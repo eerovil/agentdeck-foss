@@ -1510,7 +1510,7 @@ async def delete_session_restart_nudge(request: Request, session_key: str) -> di
 # one message when the event lands, or when the wait times out. A time wait (#2968)
 # has no event: it wakes the chat at the time it names, for long local work.
 # A needs-you wait (#3446) wakes the chat once per Work that moves into Needs answer or
-# Ready for merge, and stays registered until it is cancelled or its week runs out. A Work it
+# Ready for merge, and stays registered until it is cancelled (#4820: it has no timeout). A Work it
 # told of that no longer needs the owner leaves the chat a pending note, waking nothing (#4358).
 
 

@@ -13,9 +13,10 @@ Two pools exist and they are deliberately separate:
     ``tests/conftest.py``.
 
 ``heavy``
-    How many whole test suites or builds run at once: one for every five cores,
-    so one on the four-core host this was written for (#1287, narrowed to one in
-    #1304) and two on twelve threads (#3614). Held by a queued job for its whole
+    How many whole test suites or builds run at once: one on a host under ten
+    threads, such as the four-core host this was written for (#1287, narrowed to
+    one in #1304), and one for every three cores from ten up, so five on sixteen
+    threads (#3614, #4862). Held by a queued job for its whole
     life, and by a direct ``pytest`` through the conftest backstop.
 
 ``kube``
@@ -68,8 +69,12 @@ DESKTOP_SLOT_ENV = "AGENTDECK_DESKTOP_SLOTS"
 
 # A heavy slot per this many usable cores (#3614). A queued job runs at low priority in
 # its own slice (``jobs.JOBS_SLICE``), so a second suite can no longer freeze the deck;
-# it only shares the cores with the first, and below ten threads that is a loss.
-CORES_PER_HEAVY_SLOT = 5
+# it only shares the cores with the first, and below ``MIN_CORES_FOR_SHARED_SLOTS`` that is
+# a loss, so such a host keeps one slot. Three rather than five since #4862: on sixteen
+# threads three slots left ten jobs waiting up to two hours behind three slow browser
+# suites while CPU pressure stayed under one percent and 15 GB was free.
+CORES_PER_HEAVY_SLOT = 3
+MIN_CORES_FOR_SHARED_SLOTS = 10
 DEFAULT_KUBE_SLOTS = 3
 DEFAULT_MAC_SLOTS = 2
 DEFAULT_DESKTOP_SLOTS = 1
@@ -92,13 +97,18 @@ def usable_cores() -> int:
 
 
 def default_heavy_slots(cores: int | None = None) -> int:
-    """One heavy slot per ``CORES_PER_HEAVY_SLOT`` usable cores, and never none."""
-    return max(1, (usable_cores() if cores is None else cores) // CORES_PER_HEAVY_SLOT)
+    """One heavy slot per ``CORES_PER_HEAVY_SLOT`` usable cores, and one on a small host."""
+    cores = usable_cores() if cores is None else cores
+    if cores < MIN_CORES_FOR_SHARED_SLOTS:
+        return 1
+    return max(1, cores // CORES_PER_HEAVY_SLOT)
 
 
 def local_suite_workers(cores: int | None = None, slots: int | None = None) -> int:
     """How many xdist workers one queued local suite gets: the cores split between the
-    suites that may run at once, so two suites do not each start one per core (#3614)."""
+    suites that may run at once, so two suites do not each start one per core (#3614).
+    A suite running alone gets fewer workers than the cores, the price of every slot's
+    suite fitting the cores when all run at once (#4862)."""
     cores = usable_cores() if cores is None else cores
     slots = heavy_slot_count() if slots is None else slots
     return max(1, cores // max(1, slots))
@@ -569,6 +579,9 @@ def heavy_slot_count() -> int:
     Since #3614 the default follows the core count (``default_heavy_slots``): a
     queued job runs at low priority, so the deck no longer pays for a second
     suite, and twelve threads split between two suites lose little to switching.
+    Since #4862 a host of ten threads or more gets one per three cores (twelve threads
+    run four suites of three workers each, sixteen run five), because jobs waited hours
+    behind three slow suites while the host sat idle.
     """
     return _configured_count(HEAVY_SLOT_ENV, default_heavy_slots())
 

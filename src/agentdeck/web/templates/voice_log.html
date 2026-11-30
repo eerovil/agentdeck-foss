@@ -13,7 +13,8 @@
   <h1>Voice log</h1>
   <p class="voice-log-hint">What voice mode's fast helper heard, said and fixed, and what
     the page then sent to this chat, newest first. "Sent" is saved when the page presses
-    Send; a send that then failed still shows here.</p>
+    Send; a send that then failed still shows here. Words heard but not sent show
+    as "not sent", with why.</p>
   {% if summary %}
   {# Where a voice turn's time goes (#4360): from the end of speech to the chat's answer
      starting to play, part by part, over the recent timed phrases. #}
@@ -48,7 +49,13 @@
   </section>
   {% endif %}
   {% for phrase in phrases %}
-  {% if phrase.narrated is defined %}
+  {% if phrase.dropped is defined %}
+  {# Words the page heard and let go of without sending, and why (#4825). #}
+  <section class="voice-log-phrase voice-log-dropped" data-outcome="dropped">
+    <div class="voice-log-when">{{ phrase.when }} · <strong>not sent</strong>: {{ phrase.why }}</div>
+    <p><span class="voice-log-label">Heard</span> {% if phrase.dropped %}{{ phrase.dropped }}{% else %}<em>no words</em>{% endif %}</p>
+  </section>
+  {% elif phrase.narrated is defined %}
   {# The agent was quiet, so the helper said what it was doing (#3799). #}
   <section class="voice-log-phrase voice-log-narrated" data-outcome="{{ phrase.outcome }}">
     <div class="voice-log-when">{{ phrase.when }} · {{ phrase.ms }} ms · agent quiet {{ phrase.quiet }} s

@@ -44,7 +44,7 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
-from . import wayfinder_map
+from . import wayfinder_map, work_search
 from .github_cache import GitHubMetadata, GitHubMetadataCache
 from .webhook_tailer import Delivery, WebhookTailer, WebhookWatcher
 
@@ -295,12 +295,34 @@ class WebhookStatusCacheService:
             # An ``issue_comment`` payload carries the whole issue too, with its new comment
             # count: a hidden Work comes back on the next pass, not the next poll (#2238).
             self._apply_issue(delivery)
+            self._keep_issue_text(delivery)
         elif delivery.event == "sub_issues":
             self._apply_sub_issue(delivery)
         elif delivery.event == "issue_dependencies":
             self._apply_dependency(delivery)
         if delivery.event == "issues":
             self._drop_map_rows(delivery)
+
+    def _keep_issue_text(self, delivery: Delivery) -> None:
+        """Hold the issue's body as the delivery carried it, for the Work search (#4828).
+
+        Both ``issues`` and ``issue_comment`` payloads carry the whole issue, body included,
+        so it costs no read. Newest ``updatedAt`` wins, as on the issue's own row, so a batch
+        replayed after a deploy never puts an older body back."""
+        issue = delivery.payload.get("issue")
+        row = work_search.body_row(issue)
+        if row is None or not isinstance(issue.get("number"), int):
+            return
+        # A deleted comment is the same issue still; only an ``issues`` delivery can say it left.
+        if delivery.event == "issues" and delivery.payload.get("action") in {
+            "deleted",
+            "transferred",
+        }:
+            row = {**row, "body": ""}  # it left the repository: its old text must not match
+        repository = _issue_repository(issue, delivery.stream)
+        key = wayfinder_map.cache_key(work_search.ISSUE_TEXT_KEY, repository, issue["number"])
+        if self._is_newer(self._cache.peek(key).value, row):
+            self._cache.offer(key, GitHubMetadata(row, terminal=issue.get("state") == "closed"))
 
     def _drop_map_rows(self, delivery: Delivery) -> None:
         """Drop what a wayfinder map's diagram read of this issue, whatever changed (#3627).

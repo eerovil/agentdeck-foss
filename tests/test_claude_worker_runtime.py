@@ -2474,6 +2474,11 @@ async def test_a_spare_cli_is_asked_for_and_stopped_through_the_web_client():
     await web.prepare_spare(
         "work", "chat-2", session_token="tok2", cwd="/tmp", model=None, effort=None, role="work"
     )
+    # So does the deck chat's (#4831).
+    await web.prepare_spare(
+        "deck_chat", "chat-3", session_token="tok3", cwd="/tmp", model=None, effort=None,
+        role="deck",
+    )
 
     assert (booted, await web.drop_spare("new_chat")) == ("booted", "dropped")
     assert host.prepare_spare.await_args_list == [
@@ -2481,6 +2486,8 @@ async def test_a_spare_cli_is_asked_for_and_stopped_through_the_web_client():
              role=None),
         call("work", "chat-2", session_token="tok2", cwd="/tmp", model=None, effort=None,
              role="work"),
+        call("deck_chat", "chat-3", session_token="tok3", cwd="/tmp", model=None,
+             effort=None, role="deck"),
     ]
     host.drop_spare.assert_awaited_once_with("new_chat")
 

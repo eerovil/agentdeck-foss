@@ -207,7 +207,7 @@ def test_a_review_wait_ends_quietly_on_the_verdict_and_wakes_only_on_its_timeout
     assert service.registry.answer_reviews("claude_code:alt:one", ["Eerovil/AgentDeck#12"]) == 1
     assert service.registry.answer_reviews("claude_code:alt:one", ["eerovil/agentdeck#99"]) == 0
     # #4089: a verdict naming no pull request cannot say whose it is, so of several waits it
-    # ends none; metso#77's wait went with store#3849's findings.
+    # ends none; quarry#77's wait went with store#3849's findings.
     third = register(service, review="eerovil/agentdeck#14", timeout_minutes=30)
     assert service.registry.answer_reviews("claude_code:alt:one", None) == 0
     assert service.registry.answer_reviews("claude_code:alt:one", ["eerovil/agentdeck#14"]) == 1
@@ -2126,7 +2126,6 @@ def test_a_chat_cannot_hold_unbounded_waits(service):
         {"needs_you": "agentdeck"},
         {"needs_you": "all", "only": "review"},
         {"needs_you": "all", "name": "ci"},
-        {"needs_you": "all", "timeout_minutes": 7 * 24 * 60 + 1},
         {"pull_request": "eerovil/agentdeck#1", "only": "answer"},
     ],
 )
@@ -2366,24 +2365,42 @@ def test_a_needs_you_wait_tells_each_new_stop_once_and_stays_registered(
     assert not owner_in_chat(state, moved)
 
 
-def test_a_needs_you_wait_filters_by_category_and_times_out_with_a_rearm_hint(
-    service, scheduled, clock, here
+def test_a_needs_you_wait_filters_by_category_and_stays_until_deleted(
+    root, service, scheduled, clock, here
 ):
-    register(service, needs_you="all", only="merge", timeout_minutes=60)
+    # A timeout_minutes copied from the generic guide is ignored, not refused (#4820).
+    request = register(service, needs_you="all", only="merge", timeout_minutes=60)
     later = clock.now + 5
     assert service.needs_you([needs_you_stop(1, at=later)]) == 0
     assert service.needs_you([needs_you_stop(2, category="ready_for_merge", at=later)]) == 1
-    clock.now += 3600
-    service.expire_due()
-    assert "Register it again" in scheduled[-1].text
-    assert service.registry.all() == ()
-    assert parse_request(needs_you="all")["timeout_s"] == 7 * 24 * 3600
-    # #3464: with the owner away, its timeout ends it without a message.
-    register(service, needs_you="all", timeout_minutes=60)
-    here[0], told = False, len(scheduled)
-    clock.now += 3600
-    service.expire_due()
-    assert len(scheduled) == told and service.registry.all() == ()
+    # #4820: it has no timeout. Past the week it once had, present or away, it is still held,
+    # nothing is due for it, and the API lists no deadline.
+    assert service.next_due() is None
+    for present in (True, False):
+        here[0], told = present, len(scheduled)
+        clock.now += 8 * 24 * 3600
+        service.expire_due()
+        assert len(scheduled) == told and service.registry.all()[0].id == request.id
+    assert service.registry.all()[0].payload()["deadline"] is None
+    # A wait stored before #4820, with its week's deadline long past, is kept too, and still
+    # tells of a Work moving into Ready for merge; it survives a reload from disk.
+    week = request.registered_at + 7 * 24 * 3600
+    assert service.registry.revise(request.id, clock.now, deadline=week) is not None
+    reloaded = WakeOnService(
+        root,
+        schedule=service._schedule,
+        message_exists=lambda _id: False,
+        clock=clock,
+        present=lambda request: True,
+    )
+    [held] = reloaded.registry.all()
+    assert held.id == request.id
+    reloaded.expire_due()
+    moved = needs_you_stop(3, category="ready_for_merge", at=clock.now + 1)
+    assert reloaded.needs_you([moved]) == 1 and len(reloaded.registry.all()) == 1
+    # Only a DELETE ends it.
+    reloaded.registry.remove([request.id])
+    assert reloaded.registry.all() == ()
 
 
 def test_a_needs_you_wake_whose_save_failed_is_retried_on_a_timer(root, clock):
@@ -2414,7 +2431,7 @@ def test_a_needs_you_wake_whose_save_failed_is_retried_on_a_timer(root, clock):
     clock.now += 10
     service.expire_due()
     assert len(saved) == 1 and "Work 1" in saved[0].text
-    assert service.next_due() > clock.now + 3600  # only the wait's own week is left
+    assert service.next_due() is None  # no timeout is left to wait for (#4820)
     # #3464: the retry asks the same presence check, so an owner who left is not woken.
     failing[0] = True
     away = needs_you_stop(2, at=clock.now + 5)
@@ -4084,3 +4101,39 @@ def test_a_merged_wake_of_the_works_own_chat_is_held_for_the_decks_merged_messag
     merged("h7", 15)
     assert len(scheduled) == 4 and MERGE_HOLD_SUFFIX not in scheduled[3].text
     assert registry.all() == ()
+
+
+def test_a_wait_read_off_the_loop_is_taken_only_while_nothing_changed_here(tmp_path):
+    """#4845: the Work pass reads another process's wake-on write in a thread (``read_fresh``)
+    and takes it on the event loop (``adopt``), where the change hook runs. A write this
+    process made in between wins; a later one keeps what was taken."""
+    path = tmp_path / "wake-on.json"
+    here, there = WakeOnRegistry(path), WakeOnRegistry(path)
+    changed: list[int] = []
+    here.on_change = lambda: changed.append(1)
+
+    def wait(name: str) -> WakeRequest:
+        return WakeRequest(
+            id=name, session_key="claude_code:alt:one", chat_id="claude_code:alt:one",
+            kind=wake_on.KIND_TIME, repository="", registered_at=1.0, deadline=9e9, note=name,
+        )
+
+    assert here.all() == ()
+    assert here.read_fresh() is None  # nothing moved: no read
+    # Taken when nothing changed here since the read; the hook runs at the adopt.
+    there.add(wait("theirs"))
+    fresh = here.read_fresh()
+    assert [w.id for w in here._requests] == [] and changed == []  # noqa: SLF001
+    assert [w.id for w in here.adopt(fresh)] == ["theirs"] and changed == [1]
+    assert here.read_fresh() is None
+    here.add(wait("mine"))  # a later write keeps what was taken
+    assert sorted(w.id for w in here.all()) == ["mine", "theirs"]
+    # A write here lands between the read and the adopt: it wins, the stale read is dropped.
+    there.add(wait("second"))
+    fresh = here.read_fresh()
+    here.add(wait("third"))  # re-reads the file under its lock: "second" is in it
+    assert sorted(w.id for w in here.adopt(fresh)) == ["mine", "second", "theirs", "third"]
+    assert here.read_fresh() is None
+    # An unreadable file is no waits, as ``all`` makes it.
+    path.write_text("{not json")
+    assert here.adopt(here.read_fresh()) == ()

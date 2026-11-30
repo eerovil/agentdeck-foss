@@ -413,7 +413,7 @@ def test_prove_names_a_repository_the_apps_webhook_misses(tmp_path, monkeypatch)
     monkeypatch.setattr(github_authority, "installation_token", lambda app, ident, **_: BOT)
     instance = tmp_path / "poller" / "instances" / "acme"
     instance.mkdir(parents=True)
-    REPOS = ("bazaar", "soi", "metso")  # noqa: N806
+    REPOS = ("bazaar", "soi", "quarry")  # noqa: N806
     (instance / "poller.toml").write_text(
         'org = "AcmeCorp"\n'
         + "".join(f'[[repos]]\nid = "{r}"\nholds_issues = true\n' for r in REPOS)
@@ -437,11 +437,11 @@ def test_prove_names_a_repository_the_apps_webhook_misses(tmp_path, monkeypatch)
     ok, lines = prove()
     text = "\n".join(lines)
     assert not ok
-    assert "acmecorp/metso: the App is not installed here" in text
+    assert "acmecorp/quarry: the App is not installed here" in text
     assert "AcmeCorp/soi: no webhook log, and no delivery from the App" in text
     assert "bazaar:" not in text and not (streams / "AcmeCorp" / "soi.jsonl").exists()
 
-    installed.append({"full_name": "AcmeCorp/metso"})
+    installed.append({"full_name": "AcmeCorp/quarry"})
     with (streams / "AcmeCorp" / "bazaar.jsonl").open("a") as log:
         headers = {
             "X-GitHub-Hook-Installation-Target-Type": "integration",
@@ -451,7 +451,7 @@ def test_prove_names_a_repository_the_apps_webhook_misses(tmp_path, monkeypatch)
     ok, lines = prove()
     assert ok, lines
     assert "✓ AcmeCorp/soi: covered by the App's webhook; created its empty webhook log" in lines
-    assert (streams / "AcmeCorp" / "metso.jsonl").read_text() == ""
+    assert (streams / "AcmeCorp" / "quarry.jsonl").read_text() == ""
 
 
 def test_prove_refuses_without_any_app_installation():

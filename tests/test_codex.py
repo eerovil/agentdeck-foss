@@ -17,6 +17,7 @@ from agentdeck import kanban
 from agentdeck.attachments import ATTACHMENT_HEADER, ATTACHMENT_MARKER
 from agentdeck.config import AccountConfig
 from agentdeck.models import (
+    SNAPSHOT_DECK_ROLE_V1,
     SNAPSHOT_ROLE_V1,
     Account,
     Capability,
@@ -147,6 +148,23 @@ async def test_a_role_is_refused_by_a_runtime_that_would_drop_it(tmp_path):
     assert "cannot start a chat with a role" in refused.reason
     assert plain.accepted
     client.start_thread.assert_awaited_once()
+
+
+async def test_a_deck_chat_continued_onto_codex_starts_plain_on_an_older_runtime(tmp_path):
+    """#4831: a runtime without the deck role would refuse it, so the leg starts as a
+    primary chat there, and with the deck role on a runtime that has it."""
+    account = Account("codex:test", "codex", "test", tmp_path)
+    provider = CodexProvider()
+    for missing, expected in ((SNAPSHOT_DECK_ROLE_V1, None), ("none", "deck")):
+        client = MagicMock()
+        client.supports.side_effect = lambda capability, missing=missing: capability != missing
+        client.start_thread = AsyncMock(return_value=InjectResult(True, session_id="thread-1"))
+        provider._clients[account.key] = client
+
+        result = await provider.start_session(account, tmp_path, "Hi", timeout_s=1, role="deck")
+
+        assert result.accepted
+        assert client.start_thread.await_args.kwargs["role"] == expected
 
 
 async def test_codex_bypass_is_offered_on_owned_chats_only_and_reaches_the_runtime(tmp_path):

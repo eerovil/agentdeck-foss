@@ -1,0 +1,20 @@
+# The build image for the AgentDeck Android app (#4860): JDK 17, the Android SDK
+# command-line tools, one platform and build-tools, and Gradle. Built and cached
+# by scripts/build-android.sh; nothing here is shipped.
+FROM docker.io/library/eclipse-temurin:17-jdk
+
+ARG CMDLINE_TOOLS=11076708
+ARG GRADLE_VERSION=8.10.2
+ENV ANDROID_HOME=/opt/android-sdk
+ENV PATH=/opt/gradle/bin:/opt/android-sdk/cmdline-tools/latest/bin:$PATH
+
+RUN apt-get update && apt-get install -y --no-install-recommends unzip curl && rm -rf /var/lib/apt/lists/*
+RUN mkdir -p $ANDROID_HOME/cmdline-tools \
+ && curl -fsSL -o /tmp/tools.zip https://dl.google.com/android/repository/commandlinetools-linux-${CMDLINE_TOOLS}_latest.zip \
+ && unzip -q /tmp/tools.zip -d /tmp/tools && mv /tmp/tools/cmdline-tools $ANDROID_HOME/cmdline-tools/latest \
+ && rm -rf /tmp/tools /tmp/tools.zip
+RUN yes | sdkmanager --licenses >/dev/null \
+ && sdkmanager --install "platforms;android-35" "build-tools;35.0.0" "build-tools;34.0.0" "platform-tools" >/dev/null
+RUN curl -fsSL -o /tmp/gradle.zip https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip \
+ && unzip -q /tmp/gradle.zip -d /opt && mv /opt/gradle-${GRADLE_VERSION} /opt/gradle && rm /tmp/gradle.zip
+WORKDIR /src

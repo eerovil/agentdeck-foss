@@ -257,6 +257,30 @@ READY_TEXT = (
 #: For a case of about none a year the owner chose that the agent asks before writing the
 #: redesign at all (#4809), lifting #4762's always-written redesign for that case alone.
 DESIGN_FINDING_MARK = "Design finding:"
+#: A finding line a reviewer marked as a design finding, however it dressed the mark: a list
+#: number, bullet or heading, bold, plural, and a note in brackets before the colon (one
+#: reviewer sent ``1. **Design finding (safety), `file:line`**``). Quoted lines (``>``), prose
+#: ("Design finding procedure ...") and "Design finding: none" are not findings.
+_DESIGN_FINDING_RE = re.compile(
+    r"^[ \t]*(?:#+[ \t]*|[-*+][ \t]+(?:\[[ xX]?\][ \t]*)?)?[*_`\[]{0,3}[ \t]*"
+    r"(?:\d+[.)][ \t]*)?[*_`\[]{0,3}[ \t]*design[- ]findings?[*_`\]]{0,3}[ \t]*"
+    r"(?:(?<=[*_`\]])|(?=[:(,\u2014-]))(?![: \t\u2014-]*(?:none|n/?a)\b)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _one_commit(one: str, other: str) -> bool:
+    """Whether two commit ids, either of them abbreviated to at least 7, name one commit."""
+    one, other = (one or "").lower(), (other or "").lower()
+    return min(len(one), len(other)) >= 7 and (one.startswith(other) or other.startswith(one))
+
+
+def has_design_finding(text: str) -> bool:
+    """Whether findings ``text`` holds a design finding (#4858): one asks for a redesign the
+    owner approves first, so the round it is in is never a minor or no-code one."""
+    return bool(_DESIGN_FINDING_RE.search(text or ""))
+
+
 #: Ends ``SIBLING_SWEEP_ASK`` (#4497): a finding that comes back is fixed at the cause it
 #: shares with the earlier one. In #4490's 16 costliest Works, fixes that brought a flaw back
 #: cost 47 rounds; #4360 patched one text-and-time match four times before its shared cause
@@ -629,6 +653,16 @@ PRE_REVIEW_WORDS = "its review waits on its agent's pre-review-done"
 #: What it lacks instead while the Work's design review runs or waits (#4781): no
 #: ``PRE_REVIEW_HOLD_TEXT`` goes then, as ``pre-review-done`` would be refused until it passes.
 DESIGN_WAIT_WORDS = "its review waits on the Work's design review"
+#: How long the chat must read idle, with a head's checklist owed, before
+#: ``PRE_REVIEW_HOLD_TEXT`` goes (#4847). The checklist reaches the chat as its last turn
+#: ends (later than it was noted, when it queued behind that turn), and the look that turn's
+#: end starts read the chat idle before its new turn showed: the agent was told it owed
+#: ``pre-review-done`` seconds after the checklist, on every round of one pull request, while
+#: it was calling it. So the wait runs from the first look that read the chat idle, not from
+#: the checklist's note, and a look that reads it busy starts it again.
+PRE_REVIEW_GRACE_S = 60.0
+#: ``{"<ref>@<head>": epoch}``: when a look first read the chat idle with that checklist owed.
+PRE_REVIEW_IDLE = "pre_review_idle"
 #: The one message to a Work's agent whose turn ended with a pull request's review waiting on
 #: its ``pre-review-done`` (#4589). One pull request's checklist was printed in a ``gh pr
 #: ready`` reply among others, its agent waited on a deploy, and its sibling, reviewed and
@@ -838,7 +872,8 @@ OWNER_CALL_TEST = (
     " its reason in the pull request body"
 )
 DESIGN_FINDING_ASK = (
-    f'A finding whose line starts "{DESIGN_FINDING_MARK}" is a problem that came back after'
+    f'A finding whose line starts "{DESIGN_FINDING_MARK}" (or "Design finding (...)", however'
+    " numbered or bolded) is a problem that came back after"
     " an earlier fix. Do not patch the new case, and do not apply any standing rule to make the"
     " narrow fix (such as doing the narrow fix you recommend). First, before you write"
     " anything, estimate how many times a year the case the finding names will happen. Base"
@@ -926,7 +961,7 @@ MINOR_TEST = (
     " whose exact change the finding spells out (which line, what to change) and that raises"
     " no design question. It is never minor when it could lose data, is about security,"
     " reaches a person (sends, posts, emails), changes a database migration, locking or"
-    " concurrency, or is the owner's call"
+    " concurrency, is the owner's call, or is a design finding (#4858)"
 )
 #: How a reviewer marks a rare edge case (#3574): a finding not worth a fix round unless the
 #: agent chooses one. The owner's standing rule is to accept these as documented limits, so
@@ -1663,11 +1698,14 @@ class WorkReleaseService:
 
     # --- entry points ---
 
-    async def on_unreadable_verdict(self, work_id: str, where: str, *, by: str) -> str:
+    async def on_unreadable_verdict(
+        self, work_id: str, where: str, *, by: str, why: str = ""
+    ) -> str:
         """Tell the Work's chat a ``/reviewed`` comment from ``by`` could not be read (#3161).
 
         Only from a login that may send a verdict here, so anyone's malformed comment does not
-        reach the agent; once per comment (``where``, its URL).
+        reach the agent; once per comment (``where``, its URL). ``why`` is the word that did not
+        read (#4856), so the chat does not guess at the wrong one.
         """
         if not self.handles(work_id):
             return "not released by the deck"
@@ -1679,10 +1717,11 @@ class WorkReleaseService:
                 work_id,
                 entry,
                 f"verdict:unreadable:{where}",
-                f"AgentDeck: {by}'s review verdict at {where} could not be read, so no verdict"
-                " was recorded from it. Each line must read `/reviewed pass <head> <digest>"
-                " [owner/repo#n]` or `/reviewed changes-needed <head> [owner/repo#n]`, with"
-                " nothing else in the comment.",
+                f"AgentDeck: {by}'s review verdict at {where} could not be read"
+                + (f" ({why})" if why else "")
+                + ", so no verdict was recorded from it. Each line must read `/reviewed pass"
+                " <head> <64-character digest> [owner/repo#n]` or `/reviewed changes-needed"
+                " <head> [owner/repo#n]`; a trailing HTML comment is fine, other text is not.",
             )
             self.store.put(work_id, entry)
         return "told the Work's chat" if told else "not told (no chat, or already told)"
@@ -1797,6 +1836,11 @@ class WorkReleaseService:
         if len(chosen) != 1:
             return _unplaced(pulls, chosen)
         pull = chosen[0]
+        design = verdict in (NO_CODE, MINOR) and self._design_round(pull, head)
+        if design:
+            # A design finding asks for a redesign the owner approves before any code
+            # (#4858): the round holds as changes-needed whatever the reviewer called it.
+            verdict = "changes-needed"
         if verdict in ("changes-needed", NO_CODE, MINOR):
             standing = await self._standing_head(pull, head)
             if standing is None and verdict in (NO_CODE, MINOR):
@@ -1936,6 +1980,11 @@ class WorkReleaseService:
                 return (
                     f"changes needed on {pull}: its {verdict} verdict does not match the diff"
                     f" at {head[:12]}, so a fix is reviewed again"
+                )
+            if design:
+                return (
+                    f"changes needed on {pull}: its findings at {head[:12]} hold a design"
+                    " finding, which is never a minor or no-code fix"
                 )
             return f"{verdict} fixes needed on {pull}" if held else f"changes needed on {pull}"
         return await self._take_pass(
@@ -2839,6 +2888,30 @@ class WorkReleaseService:
             self._review_answered(work_id, entry, f"findings:{key}", None)
         return told
 
+    def _design_round(self, pull: str, head: str) -> bool:
+        """Whether the newest findings the reviewer sent about ``pull`` at ``head`` hold a
+        design finding (#4858). Unread history reads as none: the verdict then stands."""
+        try:
+            history = self._history(pull)
+        except Exception:  # noqa: BLE001 - unread: the reviewer's own word stands
+            log.warning("work-release: %s's findings unread", pull, exc_info=True)
+            return False
+        # A base merge carries the findings to the standing head, naming the head read.
+        found = [
+            event
+            for event in history
+            if event.kind == review_history.FINDINGS
+            and event.data.get("text")
+            and any(
+                _one_commit(name, head)
+                for name in (event.head, str(event.data.get("carried_from") or ""))
+            )
+        ]
+        if not found:
+            return False
+        newest = max(found, key=lambda event: (event.at, event.seq))
+        return has_design_finding(str(newest.data["text"]))
+
     def _verdict_mechanism(self, pull: str, head: str, reviewed: str, key: str) -> str:
         """The mechanism check's ask for the message of a ``changes-needed`` verdict about
         ``pull`` at ``head`` (#4596), or ``""``: the findings the reviewer sent before it, read
@@ -3603,6 +3676,7 @@ class WorkReleaseService:
         if self.ports.busy(work_id):
             # Its agent may still push (#2481): looked at again once its chats are idle.
             entry["waiting_turn"] = True
+            entry.pop(PRE_REVIEW_IDLE, None)  # a busy chat may be reading its checklist
             return "the Work's agent is still working"
         entry[PRE_REVIEW_SAYABLE] = True
         if any(facts[ref].draft for ref in open_pulls):
@@ -4059,16 +4133,33 @@ class WorkReleaseService:
         sibling with red or untested checks earlier in line would otherwise hide it, and the
         Work stalls as before (#4589 review). Only once the look got past the holds that keep
         the chat quiet (``PRE_REVIEW_SAYABLE``): never while its agent works, nor under a pause,
-        a holding label or a Ship now press."""
+        a holding label or a Ship now press, nor within ``PRE_REVIEW_GRACE_S`` of the head's
+        checklist."""
         owed = [
             row["pull"]
             for row in entry.get("pull_waits") or ()
             if row.get("lacks") == PRE_REVIEW_WORDS
         ]
         if not owed:
+            entry.pop(PRE_REVIEW_IDLE, None)
             return
         entry[PRE_REVIEW_OWED] = owed
+        now = self.ports.clock()
+        before = entry.get(PRE_REVIEW_IDLE)
+        before = before if isinstance(before, dict) else {}
+        idle = {}
+        due: list[float] = []
         for ref in owed:
+            head = facts[ref].head
+            mark = f"{ref}@{head}"
+            idle[mark] = since = float(before.get(mark) or now)
+            if now - since < PRE_REVIEW_GRACE_S:
+                # Its agent may only now be reading the checklist: looked at again once the
+                # grace is over, on a timer of its own that no other look replaces or delays.
+                due.append(since + PRE_REVIEW_GRACE_S)
+                continue
+            if not self._checklist_owed(ref, head):
+                continue  # its pre-review-done landed during this look's reads
             reviewed = [
                 other
                 for other in open_pulls
@@ -4085,13 +4176,18 @@ class WorkReleaseService:
                 if reviewed
                 else ""
             )
-            head = facts[ref].head[:12]
+            short = head[:12]
             self._tell(
                 work_id,
                 entry,
-                f"pre-review:{ref}@{head}",
-                PRE_REVIEW_HOLD_TEXT.format(ref=ref, head=head, siblings=siblings),
+                f"pre-review:{ref}@{short}",
+                PRE_REVIEW_HOLD_TEXT.format(ref=ref, head=short, siblings=siblings),
             )
+        entry[PRE_REVIEW_IDLE] = idle
+        if due:
+            # One slot for every owed head: the earliest grace sets it, as a later one set
+            # after it would cancel it (#4848 review); that look sets the next.
+            self._look_later(work_id, min(due) - now, slot="pre-review")
 
     def _light_now(self, policy: Policy, pull: Pull) -> bool:
         """Is ``pull``'s head light (#4399)? A local read; never GitHub."""
@@ -4579,20 +4675,24 @@ class WorkReleaseService:
         if work_id not in self._timers:
             self._look_later(work_id, delay)
 
-    def _look_later(self, work_id: str, delay: float) -> None:
+    def _look_later(self, work_id: str, delay: float, slot: str = "") -> None:
         """Evaluate this Work again after ``delay`` seconds, once (#3033 review).
+
+        A ``slot`` holds a timer of its own beside the Work's main one (#4847), so a look
+        that must come by a given time is neither replaced nor held back by another.
 
         Nothing else comes by on a quiet deck: the pull requests behind it are green and run no
         jobs, so a job moving is no clock. A later call replaces the earlier timer; a restart
         loses it, and the start's look at every reviewed Work sets it again.
         """
-        old = self._timers.pop(work_id, None)
+        key = f"{work_id}\x00{slot}" if slot else work_id
+        old = self._timers.pop(key, None)
         if old is not None:
             with contextlib.suppress(Exception):
                 old.cancel()  # type: ignore[attr-defined]
 
         async def look() -> None:
-            self._timers.pop(work_id, None)
+            self._timers.pop(key, None)
             try:
                 await self.evaluate(work_id)
             except asyncio.CancelledError:
@@ -4603,7 +4703,7 @@ class WorkReleaseService:
 
         delay = max(1.0, float(delay))
         if self.ports.later is not None:
-            self._timers[work_id] = self.ports.later(delay, look)
+            self._timers[key] = self.ports.later(delay, look)
             return
         loop = asyncio.get_running_loop()
 
@@ -4612,7 +4712,7 @@ class WorkReleaseService:
             self._looks.add(task)  # held, so the running look is not collected
             task.add_done_callback(self._looks.discard)
 
-        self._timers[work_id] = loop.call_later(delay, fire)
+        self._timers[key] = loop.call_later(delay, fire)
 
     # --- the merge queue (#3022) ---
 
@@ -5300,13 +5400,13 @@ def _note_hold(
 
 
 def _short(ref: str) -> str:
-    """``owner/metso#77`` as a person says it: ``metso#77``."""
+    """``owner/quarry#77`` as a person says it: ``quarry#77``."""
     return ref.rpartition("/")[2]
 
 
 def hold_line(hold: dict) -> str:
     """A kept hold as one line naming each pull request it is about (#4089): what stops the
-    Work first, then what the others lack, as ``its agent is still working; metso#77: not
+    Work first, then what the others lack, as ``its agent is still working; quarry#77: not
     reviewed``. Two of one short name read in full. A hold from before ``pulls`` was kept has
     only its own words."""
     words = str(hold.get("words") or "").removeprefix("Merge pressed; ")

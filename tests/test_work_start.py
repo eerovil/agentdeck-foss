@@ -1816,6 +1816,7 @@ async def test_the_first_message_says_whether_the_project_merges_on_its_own(
         assert tail.endswith(wanted) and "--remove-label Spec-Only" in tail
         # A spec may draw its plan's diagram, uncommitted (#3827).
         assert "other than docs and plans under `docs/` in your own worktree" in tail
+        assert "`does not use X, because <fact>`" in tail
     else:
         assert spec not in message
         assert message.endswith(f"{work_start.FIRST_TEXT} {wanted}")

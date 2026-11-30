@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AgentDeck</string>
+    <string name="channel_name">AgentDeck open</string>
+    <string name="note_open">Open: reopening shows the page as you left it</string>
+    <string name="note_open_mic">Open · may use the microphone</string>
+    <string name="notes_off">AgentDeck’s notifications are off, so the microphone stops in the background. Turn them on in Settings to keep listening with the screen off.</string>
+    <string name="close">Close</string>
+    <string name="unreachable">AgentDeck can’t be reached</string>
+    <string name="retry">Retry</string>
+    <string name="change_address">Change address</string>
+    <string name="address_title">AgentDeck address</string>
+    <string name="save">Save</string>
+    <string name="cancel">Cancel</string>
+    <string name="bad_address">Not saved: an address looks like https://host or http://host:port</string>
+    <string name="no_browser">No browser to save the file</string>
+</resources>

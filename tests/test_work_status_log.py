@@ -553,3 +553,39 @@ def test_the_routes_read_the_log_and_its_flaps(tmp_path, monkeypatch):
         ]
         == 0
     )
+
+    # #4827: one read for how the Work is going, from what the deck holds; newest log first.
+    from agentdeck.work_resolution import WorkResolution
+
+    app.state.control_db.set_work_resolution(
+        WorkResolution(work, "The bug.", "The fix.", "", "", background="The thing.")
+    )
+    worker = app.state.app_state.sessions["claude_code:test:worker"]
+    worker.last_text = "Opened the pull request. Waiting for review."
+    worker.last_role, worker.last_message_at = "agent", now
+    status = client.get(f"/api/works/{WORK.repository}/{WORK.number}").json()
+    assert status["work_id"] == work and status["listed"] and status["title"]
+    assert status["section"] == "needs_you" and status["bucket"] and status["headline"]
+    assert status["ready"] is app.state.collector.initial_scans_finished()
+    assert status["summary"]["background"] == "The thing."
+    assert (status["summary"]["problem"], status["summary"]["solution"]) == ("The bug.", "The fix.")
+    # The overview's own pass logged the newest row, needs_you; the three written above follow.
+    stamps = [row["at"] for row in status["status_log"]]
+    assert stamps == sorted(stamps, reverse=True)
+    assert [row["section"] for row in status["status_log"]] == [
+        "needs_you",
+        "active",
+        "needs_you",
+        "active",
+    ]
+    assert status["last_reply"]["first_sentence"] == "Opened the pull request."
+    assert status["last_reply"]["session_key"] == "claude_code:test:worker"
+    assert status["last_reply"]["at"] == now.isoformat()
+    # The person wrote after it: the sentence is still the agent's, but its time is not known.
+    worker.last_role = "user"
+    later = client.get(f"/api/works/{WORK.repository}/{WORK.number}").json()["last_reply"]
+    assert later["first_sentence"] == "Opened the pull request." and later["at"] is None
+    assert isinstance(status["questions"], list) and status["pull_requests"] == []
+    unknown = client.get(f"/api/works/{WORK.repository}/99999").json()
+    assert not unknown["listed"] and unknown["last_reply"] is None
+    assert unknown["summary"]["problem"] == "" and unknown["status_log"] == []

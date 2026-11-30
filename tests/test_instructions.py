@@ -1,7 +1,7 @@
 import pytest
 from public_copy import private_feature
 
-from agentdeck import mac_runner
+from agentdeck import mac_runner, meta_chat
 from agentdeck.command_artifacts import SESSION_TOKEN_ENV
 from agentdeck.providers.instructions import (
     GUIDED_ROLES,
@@ -64,6 +64,12 @@ def test_primary_session_guide_covers_agentdeck_action_contracts():
     # #3845: a review finding on an assumed detail is the agent's to settle.
     assert "is yours to settle, not the person's" in flat
     assert "act on it only once the person keeps it" in flat
+    assert "Reuse what exists or say why not" in flat
+    epics = " ".join(guide_topics()["epics"].split())
+    assert "sub-issue of the Work's issue" in epics and "AGENTDECK_NO_OWNER_LABEL=1" in epics
+    # The link takes a database id, and only `gh issue create` adds the owner label (#4869).
+    assert '-F sub_issue_id="$id"' in epics and "`gh issue create`" in epics
+    assert "/dependencies/blocked_by" in epics and "/start`" in epics
     assert "assistant response" in guide and "tool output" in guide
     assert "raw-restart the persistent AgentDeck runtime" in guide
     # File links are one line since #1548: the form, the origin, nothing else.
@@ -208,6 +214,8 @@ def test_session_guide_stays_within_its_budget_and_points_at_every_topic(
     with capsys.disabled():
         print("\nsession guide characters:", sizes)
     assert max(sizes.values()) <= SESSION_GUIDE_BUDGET_CHARS, sizes
+    # The deck chat's own topic is pointed at from its brief (#4826).
+    pointed += meta_chat.brief()
     for topic in guide_topics():
         # The public stand-in points no chat at the Mac recipe.
         if topic == "mac-runner" and getattr(mac_runner, "PUBLIC_STUB", False):
@@ -419,6 +427,48 @@ def test_delegated_session_guide_forbids_recursive_delegation():
     assert "Session role: delegated worker" in guide
     assert "must not spawn or delegate to subagents" in guide
     assert "primary user-facing coordinator" not in guide
+
+
+def test_the_deck_chat_guide_keeps_what_it_uses_and_drops_work_and_delegation_text():
+    """#4831: the deck chat files issues and reads the API; it opens no pull request,
+    names no chat of its own and delegates to no other account."""
+    for provider in ("claude_code", "codex"):
+        primary = agentdeck_session_instructions(
+            provider=provider, role="primary", session_token="t" * 43
+        )
+        deck = agentdeck_session_instructions(
+            provider=provider, role="deck", session_token="t" * 43
+        )
+        flat = " ".join(deck.split())
+        for kept in (
+            "session-key",
+            "`AGENTDECK_URL`, the loopback base",
+            "Never wait by polling.",
+            "/api/guide/waits",
+            "/api/guide/open-chat",
+            "/api/guide/merge-queue",
+            "structured user-input tool is available, use it",
+            "**None of these**",
+            "`gh issue create` in a repository a poller manages adds",
+            "AGENTDECK_NO_OWNER_LABEL=1",
+            "/api/works/<owner>/<repo>/<issue number>/message",
+            "Never raw-restart the persistent AgentDeck runtime",
+        ):
+            assert kept in flat, (provider, kept)
+        for dropped in (
+            "/pull-requests",
+            "/issues?issue=",
+            "/title",
+            "Session role: primary user-facing coordinator",
+            "agentdeck delegate --account",
+            "Changes assumed:",
+            "A review finding about an assumed detail",
+        ):
+            assert dropped not in flat, (provider, dropped)
+        assert "Session role: the deck chat" in deck
+        assert "Deckhand derives attention" in flat
+        assert "Mark each as such in an issue you file" in flat
+        assert len(deck) < len(primary) - 4000
 
 
 def test_a_stored_kanban_role_composes_the_primary_guide():

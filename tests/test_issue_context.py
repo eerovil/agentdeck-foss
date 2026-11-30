@@ -876,3 +876,37 @@ def test_a_backlog_finds_each_issue_by_its_key_the_first_listed_winning():
     assert backlog.issue("A/B", 1).title == "first"
     assert backlog.issue("c/b", 1).title == "other"
     assert backlog.issue("a/b", 2) is None
+
+
+def test_issue_records_read_in_a_thread_wait_out_a_writer_as_thread_work_does(tmp_path):
+    """#4845: the Work pages read issue records in a worker thread, where two seconds lost
+    the read on a busy disk (#4144); on the event loop the short wait stays."""
+    import asyncio
+
+    from agentdeck.github_cache import GitHubLookup
+
+    resolver = IssueResolver(poller_root=tmp_path)
+    waits: list = []
+
+    class Cache:
+        THREAD_WAIT_S = 30.0
+
+        def peek_values(self, keys, *, strict=False, wait_s=None):
+            waits.append(wait_s)
+            return {}
+
+        def peek(self, key, *, wait_s=None):
+            waits.append(wait_s)
+            return GitHubLookup(None, False)
+
+    resolver._metadata = Cache()
+
+    async def on_the_loop():
+        resolver.cached_issues([("eerovil/agentdeck", 1)])
+        await asyncio.to_thread(resolver.cached_issues, [("eerovil/agentdeck", 1)])
+        resolver._cached_pulls("eerovil/agentdeck")
+        await asyncio.to_thread(resolver._cached_pulls, "eerovil/agentdeck")
+
+    asyncio.run(on_the_loop())
+
+    assert waits == [None, 30.0, None, 30.0]

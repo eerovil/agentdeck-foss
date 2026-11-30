@@ -37,6 +37,9 @@ NEW_CHAT = "new_chat"
 DECK_CHAT = "deck_chat"
 WORK = "work"
 SHAPES = (NEW_CHAT, DECK_CHAT, WORK)
+# The role a kind of start is booted and claimed with (#4831): its spare is booted with the
+# guide that role gets, so a claim compares the same role or the press would never match.
+ROLES = {DECK_CHAT: "deck"}
 # How long a New work form's ask keeps a Work spare (#3590): opening the form or picking
 # another repository asks again.
 WORK_WANTED_S = 600.0
@@ -55,7 +58,8 @@ class Shape:
     cwd: str
     model: str | None
     effort: str | None
-    # A Work spare's (#3590): its role, and the repository whose main checkout ``cwd`` is.
+    # A Work spare's (#3590) or the deck chat's (#4831) role, and a Work spare's repository
+    # whose main checkout ``cwd`` is.
     role: str | None = None
     repository: str = ""
 
@@ -118,7 +122,9 @@ def desired_shapes(app: Any) -> list[Shape]:
             # The first start sends neither; every later leg sends the saved defaults.
             exists = meta_chat.deck_chat_session_key(app.state.app_state, db) is not None
             model, effort = _saved_defaults(db, deck_account) if exists else (None, None)
-            shapes.append(Shape(DECK_CHAT, deck_account.key, deck_cwd, model, effort))
+            shapes.append(
+                Shape(DECK_CHAT, deck_account.key, deck_cwd, model, effort, role=ROLES[DECK_CHAT])
+            )
     return shapes
 
 
@@ -272,7 +278,7 @@ class StartSpares:
                 return earlier
         offer = self._offers.get(name)
         if offer is None or offer.shape != Shape(
-            name, account_key, cwd, model or None, effort or None
+            name, account_key, cwd, model or None, effort or None, role=ROLES.get(name)
         ):
             return None
         if action_id:

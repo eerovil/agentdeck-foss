@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -10,8 +11,10 @@ from agentdeck.git_context import (
     GitContext,
     GitContextResolver,
     PullRequestContext,
+    _pull_cache_key,
     github_repository,
 )
+from agentdeck.github_cache import GitHubMetadata
 from agentdeck.github_identity import credential_helper_command
 from agentdeck.models import IssueRef, PullRequestRef, Session, SessionStatus
 
@@ -553,6 +556,7 @@ def _open_pr_resolver(monkeypatch, counter):
                         "mergedAt": None,
                         "headRefName": "fix/deckhand",
                         "baseRefName": "master",
+                        "baseRefOid": "b" * 40,
                     }
                 ),
             )
@@ -590,6 +594,91 @@ async def test_a_dormant_chat_reads_its_pull_request_once_and_then_holds_it(
     assert [pull.number for pull in first.pull_requests] == [151]
     assert again.pull_requests == first.pull_requests
     assert again.pulls_complete is True
+
+
+async def test_an_open_row_saved_without_its_base_commit_is_read_once_more(
+    tmp_path, monkeypatch
+):
+    """A row saved before #4813 has no ``baseRefOid``, which the comment-free count needs;
+    the owner chose one read for it (#4812), even for a dormant chat, and only once."""
+    calls = []
+    resolver = _open_pr_resolver(monkeypatch, calls)
+    key = _pull_cache_key("eerovil/agentdeck", 151)
+    legacy = {
+        "number": 151,
+        "title": "Keep done sessions dismissed",
+        "url": "https://github.com/eerovil/agentdeck/pull/151",
+        "state": "OPEN",
+        "isDraft": False,
+        "mergedAt": None,
+        "headRefName": "fix/deckhand",
+        "baseRefName": "master",
+    }
+    assert resolver._metadata.offer(key, GitHubMetadata(legacy, terminal=False))
+    session = _session(
+        tmp_path,
+        pull_requests=(PullRequestRef("eerovil/agentdeck", 151),),
+        last_activity=_dormant_stamp(resolver),
+    )
+
+    await resolver.resolve([session])
+    await resolver.resolve([session])
+
+    assert len(calls) == 1, "read once for its base commit, then held as a dormant chat's"
+    assert resolver._metadata.peek(key).value["baseRefOid"] == "b" * 40
+
+
+async def test_a_failed_read_for_the_base_commit_is_tried_again_later(tmp_path, monkeypatch):
+    calls = []
+    resolver = _open_pr_resolver(monkeypatch, calls)
+    working = resolver._run
+    failing = True
+
+    async def flaky(*args):
+        if args[1:3] == ("pr", "view") and failing:
+            calls.append(args)
+            return (1, "")
+        return await working(*args)
+
+    monkeypatch.setattr(resolver, "_run", flaky)
+    key = _pull_cache_key("eerovil/agentdeck", 151)
+    legacy = {"number": 151, "url": "https://github.com/eerovil/agentdeck/pull/151"}
+    legacy |= {"title": "t", "state": "OPEN", "headRefName": "fix", "baseRefName": "master"}
+    assert resolver._metadata.offer(key, GitHubMetadata(legacy, terminal=False))
+    session = _session(
+        tmp_path,
+        pull_requests=(PullRequestRef("eerovil/agentdeck", 151),),
+        last_activity=_dormant_stamp(resolver),
+    )
+
+    await resolver.resolve([session])
+    await resolver.resolve([session])
+    assert len(calls) == 1, "a failed read waits BASE_RETRY_S"
+    failing = False
+    resolver._base_tried[key] -= resolver.BASE_RETRY_S
+    await resolver.resolve([session])
+    assert len(calls) == 2
+    assert resolver._metadata.peek(key).value["baseRefOid"] == "b" * 40
+
+
+async def test_the_overview_reads_a_missing_base_once_and_never_for_a_filled_row(monkeypatch):
+    """``refresh_base`` (#4812): a row a webhook or a page-open resolve already filled costs no
+    call, and an unfilled one is read at most once per ``BASE_RETRY_S``."""
+    calls = []
+    resolver = _open_pr_resolver(monkeypatch, calls)
+    key = _pull_cache_key("eerovil/agentdeck", 151)
+    legacy = {"number": 151, "url": "https://github.com/eerovil/agentdeck/pull/151"}
+    legacy |= {"title": "t", "state": "OPEN", "headRefName": "fix", "baseRefName": "master"}
+    assert resolver._metadata.offer(key, GitHubMetadata(legacy, terminal=False))
+
+    assert await resolver.refresh_base("eerovil/agentdeck", 151) == "b" * 40
+    assert len(calls) == 1
+    assert await resolver.refresh_base("eerovil/agentdeck", 151) == "b" * 40
+    assert len(calls) == 1, "the filled row answers"
+    other = _pull_cache_key("eerovil/agentdeck", 152)
+    resolver._base_tried[other] = time.monotonic()
+    assert await resolver.refresh_base("eerovil/agentdeck", 152) is None
+    assert len(calls) == 1, "not due yet"
 
 
 async def test_a_recently_active_chat_still_refreshes_its_pull_request(

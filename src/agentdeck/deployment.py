@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import subprocess
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 
 _SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
@@ -98,7 +98,7 @@ def is_deploy_checkout(path: str | Path | None) -> bool:
 def _read_sha(path: Path) -> str | None:
     try:
         value = path.read_text().strip()
-    except OSError:
+    except (OSError, ValueError):  # ValueError: bytes that are not UTF-8
         return None
     return value if _SHA_RE.fullmatch(value) else None
 
@@ -111,7 +111,8 @@ def _read_blocked_reason(path: Path) -> str | None:
     length is capped. Jinja escapes the rest.
 
     Read bounded rather than whole: unlike the sha markers this file is free-form
-    text, and it is reread on every render of every page.
+    text, and the collector rereads it on every change in the deploy state folder
+    and once a minute (#4849).
     """
     try:
         with path.open(encoding="utf-8", errors="replace") as handle:
@@ -125,9 +126,26 @@ def _read_blocked_reason(path: Path) -> str | None:
     return reason[: _REASON_MAX - 1] + "…" if len(reason) > _REASON_MAX else reason
 
 
-@lru_cache(maxsize=32)
+#: Commit subjects resolved so far. Only a found subject is kept: a ``git show`` that
+#: timed out or failed is tried again on the next read rather than staying unknown.
+_SUBJECTS: dict[tuple[str, str], str] = {}
+_SUBJECTS_MAX = 32
+
+
 def _commit_subject(repo: str, sha: str) -> str | None:
     """Resolve one durable deploy marker to its single-line commit subject."""
+    cached = _SUBJECTS.get((repo, sha))
+    if cached is not None:
+        return cached
+    subject = _git_subject(repo, sha)
+    if subject is not None:
+        if len(_SUBJECTS) >= _SUBJECTS_MAX:
+            _SUBJECTS.clear()
+        _SUBJECTS[(repo, sha)] = subject
+    return subject
+
+
+def _git_subject(repo: str, sha: str) -> str | None:
     try:
         result = subprocess.run(
             ["git", "show", "-s", "--format=%s", sha],
@@ -143,7 +161,10 @@ def _commit_subject(repo: str, sha: str) -> str | None:
 
 
 def deployment_status() -> DeploymentStatus:
-    """Return current state on every render so deferred runtime deploys become visible."""
+    """Read the deploy markers now: four small files, and ``git show`` for a new commit.
+
+    That is disk and a subprocess, so never call this on the event loop: a page reads
+    :func:`current_deployment_status` instead (#4849)."""
     state_dir = deploy_state_dir()
     frontend_sha = _read_sha(state_dir / "web_sha")
     runtime_sha = _read_sha(state_dir / "runtime_sha")
@@ -156,3 +177,39 @@ def deployment_status() -> DeploymentStatus:
         blocked_reason=_read_blocked_reason(state_dir / "blocked"),
         poller_note=_read_blocked_reason(state_dir / "manifest_failed"),
     )
+
+
+_UNKNOWN = DeploymentStatus(None, None, None, None)
+
+#: The last read per deploy state directory (#4849). Keyed by the directory so a test,
+#: or a canary, that points ``AGENTDECK_DEPLOY_STATE`` elsewhere never sees another's.
+#: Written by :func:`refresh_deployment_status` on a worker thread, read on the loop;
+#: one dict item assignment, so no lock.
+_CURRENT: dict[str, DeploymentStatus] = {}
+
+
+def refresh_deployment_status() -> DeploymentStatus:
+    """Read the markers and keep the result for renders. Run it in a thread: the
+    collector does, at its start and whenever a file in the state directory changes."""
+    key = str(deploy_state_dir())
+    status = deployment_status()
+    _CURRENT[key] = status
+    return status
+
+
+def current_deployment_status() -> DeploymentStatus:
+    """The template global behind the deploy pill: the last read, with no disk (#4849).
+
+    Every page renders the pill on the event loop, the one loop that serves every
+    request, so it only reads what the collector's thread last read. The collector's
+    start makes that first read before the app serves a page; until then the pill is
+    hidden. Off a loop there is
+    nothing to block, so a miss there reads at once."""
+    status = _CURRENT.get(str(deploy_state_dir()))
+    if status is not None:
+        return status
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return refresh_deployment_status()
+    return _UNKNOWN

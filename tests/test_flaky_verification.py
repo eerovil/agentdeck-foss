@@ -112,6 +112,14 @@ def test_a_rerun_that_lists_no_pass_forgives_nothing_and_is_rerun_again():
     assert flaky.follow_up(skipped, [_verif(), skipped]) == flaky.FollowUp(
         flaky.RERUN, "v", (FLAKE,)
     )
+    # #4864: the skip is named, on a base check too; a run that failed outside its tests,
+    # or that ran and passed or failed them, names nothing.
+    assert flaky.not_run(skipped) == (FLAKE,)
+    assert flaky.not_run(_follow("b", flaky.BASE, [FLAKE, REAL], passed=[REAL])) == (FLAKE,)
+    assert flaky.not_run(_follow("r", flaky.RERUN, [FLAKE], failures=[FLAKE])) == ()
+    assert flaky.not_run(_follow("r", flaky.RERUN, [FLAKE], failures=["tests/x.py"])) == ()
+    assert flaky.not_run(_follow("r", flaky.RERUN, [FLAKE])) == ()
+    assert flaky.not_run(_verif(failures=())) == ()
 
 
 def test_only_a_plain_pytest_verification_is_followed_up():

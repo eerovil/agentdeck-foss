@@ -81,7 +81,7 @@ from .host_slots import kube_slot_paths as default_kube_slot_paths
 from .host_slots import mac_slot_paths as default_mac_slot_paths
 from .job_scratch import JOB_SCRATCH_ENV, scratch_problem, scratch_root
 from .poller_engine import baseline, flaky
-from .poller_engine.baseline import extract_failures, extract_passed
+from .poller_engine.baseline import extract_failures, extract_listed, extract_passed
 from .poller_engine.verification import proven_commit, proves_commit
 from .poller_engine.workspace import (
     WorkspaceSnapshot,
@@ -1798,7 +1798,7 @@ class JobQueue:
         failures, failures_complete = _read_failures(job, succeeded=state == DONE)
         passed = (
             extract_passed(read_tail(job.log_path, limit=FAILURE_SUMMARY_CHARS))
-            if job.follow_kind == flaky.RERUN
+            if job.follow_kind in {flaky.RERUN, flaky.BASE}
             else ()
         )
         result_id = hashlib.sha256(
@@ -1852,6 +1852,7 @@ class JobQueue:
                     finished.id,
                     (finished.finished_at or 0.0) - (finished.started_at or 0.0),
                 )
+            self._say_not_run(finished)
             self._say_forgiven(finished)
             return True
         # Never announce a result the runtime could not make durable. Keeping the running row
@@ -1906,6 +1907,26 @@ class JobQueue:
         if not _leaves_out_quarantined(job):
             return ()
         return self._quarantine.tests(repository, keep_for_issue=_own_issue(job, repository))
+
+    def _say_not_run(self, finished: Job) -> None:
+        """Say when a rerun or base check exited 0 without running a test it was given (#4864).
+
+        Its exit code alone reads as a pass, so the chat is told the run checked nothing about
+        those tests and counts for nothing; the next follow-up keeps off its lane.
+        """
+        missed = _not_run(finished)
+        if not missed:
+            return
+        count = len(missed)
+        said = (
+            f"{count} of the tests it was given did not run on {lane_label(finished.lane)} "
+            "(skipped or not collected), so this run checked nothing about "
+            f"{'it' if count == 1 else 'them'} and counts neither way: " + ", ".join(missed)
+        )
+        self._jobs[finished.id] = replace(
+            finished, note="\n\n".join(part for part in (finished.note, said) if part)
+        )
+        self._save()
 
     def _say_forgiven(self, finished: Job) -> None:
         """Tell the chat when this follow-up completed the evidence its verification needed.
@@ -2079,10 +2100,32 @@ class JobQueue:
                 where = f"the same commit {head[:12]} (attempt {attempt} of {flaky.MAX_RERUNS})"
             # ``-rA`` lists each passed test, the only proof one ran rather than skipped (#4197).
             command = [*prefix, "-rA", "-q", *plan.tests]
+            down = self._skipped_lanes()
+            placed = _follow_up_lane(verification, cwd, command, down)
+            # A lane where an earlier follow-up skipped one of these tests would skip it again
+            # (#4864): the pod has no git checkout. The verification's own lane ran it.
+            skipped_on = {
+                job.lane
+                for job in self._jobs.values()
+                if job.follows == verification.id
+                and set(_not_run(job)) & set(plan.tests)
+            }
+            # Pinned there, not merely placed, so a full slot cannot spill it back; never to a
+            # lane marked down or just unreachable, which a pinned job would wait on.
+            if (
+                skipped_on
+                and placed["lane_defaulted"]
+                and verification.lane not in skipped_on | down
+            ):
+                placed = {"lane": verification.lane, "lane_defaulted": False}
+                where += (
+                    f" on {lane_label(verification.lane)}, as an earlier run elsewhere "
+                    "skipped them"
+                )
             follow = self.submit(
                 command=command,
                 cwd=cwd,
-                **_follow_up_lane(verification, cwd, command, self._skipped_lanes()),
+                **placed,
                 session_key=verification.session_key,
                 label=f"{plan.kind} of verification {verification.id}",
                 work_id=verification.work_id,
@@ -2552,6 +2595,21 @@ def _checkout_pytest() -> list[str]:
     worktree, so `uv run` here. A pod drops the `uv run` and uses the checkout's own runner,
     so the one command serves whichever lane the follow-up ends up on (#3043)."""
     return ["uv", "run", "pytest"]
+
+
+def _not_run(job: Job) -> tuple[str, ...]:
+    """``flaky.not_run`` for this job, trusted only when its log's tail holds pytest's short
+    test summary: a summary cut off before its header lists no pass at all, which would read
+    every test as skipped (#4864)."""
+    missed = flaky.not_run(job.to_dict())
+    if not missed:
+        return ()
+    text = read_tail(job.log_path, limit=FAILURE_SUMMARY_CHARS)
+    if "short test summary info" not in text:
+        return ()
+    # An unexpected pass or an expected failure did run, though neither counts as a pass.
+    ran = set(extract_listed(text, {"XPASS", "XFAIL"}))
+    return tuple(test for test in missed if test not in ran)
 
 
 def _follow_up_lane(

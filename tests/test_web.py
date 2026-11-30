@@ -25,6 +25,7 @@ from agentdeck.assistant import AssistantInsight, AssistantView
 from agentdeck.config import AccountConfig, AppConfig, HistoryConfig, PollerConfig
 from agentdeck.context_delivery import ContextDelivery
 from agentdeck.db import ChatNote, Db
+from agentdeck.deployment import refresh_deployment_status
 from agentdeck.git_context import GitContext, PullRequestContext
 from agentdeck.host_stats import HostStats
 from agentdeck.inject import DelegationStatus, InjectionStatus
@@ -1151,6 +1152,7 @@ async def test_deployment_status_shows_frontend_and_pending_runtime_without_grow
     )
     app = _app_with_state(tmp_path)
 
+    refresh_deployment_status()  # the collector reads in a thread on a change (#4849)
     async with _client(app) as client:
         response = await client.get("/chats")
 
@@ -1162,8 +1164,10 @@ async def test_deployment_status_shows_frontend_and_pending_runtime_without_grow
     assert f"<code>{'b' * 12}</code>" not in response.text
 
     # The runtime can advance after the frontend process has started, so the
-    # next render must read the durable markers again rather than show startup state.
+    # collector rereads the markers off the loop on a change, and the next render
+    # shows that kept value rather than startup state (#4849).
     (deploy_state / "runtime_sha").write_text("a" * 40 + "\n")
+    refresh_deployment_status()  # the collector reads in a thread on a change (#4849)
     async with _client(app) as client:
         synchronized = await client.get("/chats")
     assert 'class="deployment-status"' in synchronized.text
@@ -1194,6 +1198,7 @@ async def test_an_unapplied_poller_manifest_turns_a_synced_pill_amber(tmp_path, 
     monkeypatch.setattr("agentdeck.deployment._commit_subject", lambda _repo, _sha: "Ship")
     app = _app_with_state(tmp_path)
 
+    refresh_deployment_status()  # the collector reads in a thread on a change (#4849)
     async with _client(app) as client:
         response = await client.get("/chats")
 
@@ -1229,6 +1234,7 @@ async def test_a_blocked_deploy_turns_the_pill_red_and_names_the_guard(
     )
     app = _app_with_state(tmp_path)
 
+    refresh_deployment_status()  # the collector reads in a thread on a change (#4849)
     async with _client(app) as client:
         response = await client.get("/chats")
 
@@ -1244,6 +1250,7 @@ async def test_a_blocked_deploy_turns_the_pill_red_and_names_the_guard(
     # otherwise the one state nobody can see anywhere else stays hidden.
     (deploy_state / "web_sha").unlink()
     (deploy_state / "runtime_sha").unlink()
+    refresh_deployment_status()  # the collector reads in a thread on a change (#4849)
     async with _client(app) as client:
         bare = await client.get("/chats")
     assert "deployment-status-blocked" in bare.text
@@ -1259,6 +1266,7 @@ async def test_a_blocked_deploy_turns_the_pill_red_and_names_the_guard(
     (deploy_state / "blocked").unlink()
     (deploy_state / "web_sha").write_text("a" * 40 + "\n")
     (deploy_state / "runtime_sha").write_text("a" * 40 + "\n")
+    refresh_deployment_status()  # the collector reads in a thread on a change (#4849)
     async with _client(app) as client:
         recovered = await client.get("/chats")
     assert 'class="deployment-status"' in recovered.text
@@ -11425,6 +11433,8 @@ async def test_a_deploy_refusal_turns_the_pill_red_on_an_open_tab(tmp_path, monk
         (state_dir / "blocked").write_text(
             "live checkout is dirty and deadbeef fix things is waiting to deploy\n"
         )
+        # The collector's part: read in a thread, then publish (#4849).
+        await asyncio.to_thread(refresh_deployment_status)
         app.state.app_state.deployment_changed()
         pushed = await asyncio.wait_for(gen.__anext__(), timeout=5.0)
         # The Work front page's own primes, and the top bar's Needs you list (#3239).

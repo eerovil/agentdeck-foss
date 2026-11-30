@@ -9,8 +9,9 @@ timeout is "unknown" (``None``), and every caller then keeps GitHub's own number
 
 A line is a comment only when it plainly is one on its own (``is_comment``). A line a diff
 without context cannot place, like a block comment's middle ``* …`` (or C's ``*ptr = 1;``),
-counts as code: a wrong guess may only overcount, never hide code from the size checks a
-review depends on.
+counts as code. One known gap is kept on purpose: a ``#`` line inside a Python string or a
+shell heredoc reads as a comment, which no diff without context can tell apart; counting
+every such line as code would undo the count for every commented Python file.
 
 A count is kept for good: commits never change, so it stays true. An unknown is kept five
 minutes, and only for the checkouts it was asked in, as a checkout or a fetch may bring the
@@ -22,11 +23,15 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 import time
+import unicodedata
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
+
+from .poller_engine.workspace import github_repository
 
 log = logging.getLogger(__name__)
 
@@ -40,6 +45,7 @@ _CHECKOUTS = 8
 # a refresh pass does not run git for an uncountable head every time (a diff that times out
 # waits 6 s), short enough that a fetch or a new checkout is picked up soon.
 _UNKNOWN_S = 300.0
+_COMMIT = re.compile(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?")
 
 # YAML is left out: a block scalar (a workflow's ``run: |``) holds shell whose ``#`` lines a
 # diff without context cannot tell from YAML's own comments.
@@ -51,15 +57,23 @@ _SLASH = frozenset(
     }
 )
 # ``#`` lines that steer how the file runs or is read, so they are code.
-_HASH_CODE = ("#!", "# -*-", "# coding:", "# coding=", "# vim: set fileencoding", "# frozen_string")
+_HASH_CODE = (
+    *("#!", "# -*-", "# coding:", "# coding=", "# encoding:", "# encoding="),
+    *("# vim: set fileencoding", "# frozen_string"),
+)
 _BLOCK = _SLASH | {".css", ".scss", ".less"}
 # Sass and Less have ``//`` line comments; plain CSS does not.
 _SLASH_ONLY = frozenset({".scss", ".less"})
 _DASH = frozenset({".sql", ".lua", ".hs"})
 _MARKUP = frozenset({".html", ".htm", ".xml", ".svg"})
 # ``//`` lines that steer the build or the compiler, so they are code: Go's build and
-# generate directives and TypeScript's triple-slash references.
-_SLASH_CODE = ("//go:", "// +build", "/// <")
+# generate directives and cgo's exports.
+_SLASH_CODE = ("//go:", "// +build", "//export ")
+# TypeScript's triple-slash references are directives; C#'s ``/// <summary>`` is a doc comment.
+_TRIPLE_SLASH_CODE = frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"})
+# Haskell's ``--`` starts a comment only when no other symbol follows the dashes: ``-->``
+# is an operator.
+_HS_SYMBOLS = frozenset("!#$%&*+./<=>?@\\^|~:")
 
 
 def is_comment(path: str, line: str) -> bool:
@@ -75,14 +89,29 @@ def is_comment(path: str, line: str) -> bool:
         # runs, so it is code (#4812 review).
         return text.startswith("#") and not text.startswith(_HASH_CODE)
     if suffix in _DASH:
+        if suffix == ".hs":
+            rest = text.lstrip("-")
+            return len(text) - len(rest) >= 2 and not _hs_symbol(rest[:1])
         return text.startswith("--")
     if suffix in _SLASH | _SLASH_ONLY and text.startswith("//"):
+        if suffix in _TRIPLE_SLASH_CODE and text.startswith("/// <"):
+            return False
         return not text.startswith(_SLASH_CODE)
     if suffix in _BLOCK:
         return _closes_on_itself(text, "/*", "*/")
     if suffix in _MARKUP:
         return _closes_on_itself(text, "<!--", "-->")
     return False
+
+
+def _hs_symbol(char: str) -> bool:
+    """Whether ``char`` is a Haskell operator symbol: ASCII ones, and any Unicode symbol or
+    punctuation (``--→`` is an operator, #4817 review)."""
+    if not char:
+        return False
+    if char in _HS_SYMBOLS:
+        return True
+    return not char.isascii() and unicodedata.category(char)[0] in "SP"
 
 
 def _closes_on_itself(text: str, start: str, end: str) -> bool:
@@ -164,7 +193,8 @@ def count_patch(patch: str) -> Counted | None:
         if in_hunk:
             if line.startswith("+") and not is_comment(new or old or name, line[1:]):
                 added += 1
-            elif line.startswith("-") and not is_comment(new or old or name, line[1:]):
+            # A removed line is read by the file's old name: a rename can change its type.
+            elif line.startswith("-") and not is_comment(old or new or name, line[1:]):
                 removed += 1
             elif line.startswith("@@"):
                 continue
@@ -211,6 +241,10 @@ class LocalCounter:
         held.insert(0, checkout)
         del held[_CHECKOUTS:]
 
+    def has_checkout(self, repository: str) -> bool:
+        """Whether a checkout of ``repository`` is remembered."""
+        return bool(self._checkouts.get(repository.lower()))
+
     def held(self, repository: str, base: str, head: str) -> Counted | None:
         """The count already made for ``base...head``, or None: a synchronous read for the
         Work overview, which runs no git. Keyed by the base too, as a pull request retargeted
@@ -218,28 +252,48 @@ class LocalCounter:
         return self._counted.get((repository.lower(), base.lower(), head.lower(), False))
 
     async def count(
-        self, repository: str, base: str, head: str, *, ancestor: bool = False
+        self,
+        repository: str,
+        base: str,
+        head: str,
+        *,
+        ancestor: bool = False,
+        candidates: Sequence[str] = (),
     ) -> Counted | None:
         """The code lines of ``base...head`` in a remembered checkout of ``repository``, or
         None when none holds both commits or git fails. ``ancestor`` also requires ``base``
-        to be an ancestor of ``head`` (a fix on top of a reviewed head, not a rewrite)."""
-        if not repository or not base or not head:
+        to be an ancestor of ``head`` (a fix on top of a reviewed head, not a rewrite).
+
+        ``candidates`` are tried first: paths nobody checked, such as the cwds of a Work's
+        chats. One is remembered only once a count in it worked, so a deleted or unrelated
+        path never takes a place from a checkout that holds the commits (#4812)."""
+        # Commit ids only: anything else would reach git as an argument (#4822 helpers).
+        if not repository or not _COMMIT.fullmatch(base) or not _COMMIT.fullmatch(head):
             return None
         key = (repository.lower(), base.lower(), head.lower(), ancestor)
         done = self._counted.get(key)
         if done is not None:
             return done
-        checkouts = tuple(self._checkouts.get(repository.lower(), ()))
+        remembered = self._checkouts.get(repository.lower(), ())
+        checkouts = tuple(dict.fromkeys((*candidates, *remembered)))
         # An unknown is kept only briefly and for the checkouts it was asked in: one remembered
         # since is tried at once (#4812 helpers).
-        if self._unknown.get(key + (checkouts,), 0.0) > time.monotonic():
+        # By the set of checkouts, not their order: remembering one moves it to the front.
+        tried = (*key, tuple(sorted(checkouts)))
+        if self._unknown.get(tried, 0.0) > time.monotonic():
             return None
         for checkout in checkouts:
             counted = await self._count_in(checkout, base, head, ancestor)
             if counted is not None:
                 self._keep(key, counted)
+                if checkout not in remembered:
+                    self.remember(repository, checkout)
                 return counted
-        self._unknown[key + (checkouts,)] = time.monotonic() + _UNKNOWN_S
+            # A candidate whose origin names the repository is a checkout still waiting for
+            # the commits: remembered, so it is tried again; a deleted or unrelated one is not.
+            if checkout not in remembered and await self._origin(checkout) == repository.lower():
+                self.remember(repository, checkout)
+        self._unknown[tried] = time.monotonic() + _UNKNOWN_S
         while len(self._unknown) > _CACHED:
             self._unknown.popitem(last=False)
         return None
@@ -265,6 +319,11 @@ class LocalCounter:
             *("--no-ext-diff", "--no-textconv", f"{base}...{head}"),
         )
         return count_patch(patch) if patch is not None else None
+
+    async def _origin(self, checkout: str) -> str | None:
+        remote = await self._git(checkout, "remote", "get-url", "origin")
+        named = github_repository(remote) if remote is not None else None
+        return named.lower() if named else None
 
     async def _git(self, checkout: str, *args: str) -> str | None:
         """Git's output, or None for any failure: a non-zero exit, an error or the timeout."""

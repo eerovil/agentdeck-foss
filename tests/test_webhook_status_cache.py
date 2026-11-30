@@ -15,6 +15,7 @@ import pytest
 from agentdeck.git_context import _pull_request
 from agentdeck.github_cache import GitHubMetadata, GitHubMetadataCache
 from agentdeck.github_webhook_log import Repository, WebhookLog
+from agentdeck.issue_context import IssueResolver
 from agentdeck.kanban import KanbanRef, KanbanTitleCache
 from agentdeck.webhook_status_cache import WebhookStatusCacheService
 from agentdeck.webhook_tailer import WebhookTailer
@@ -65,6 +66,7 @@ def issue_body(
     state_reason: str | None = "completed",
     updated_at: str = "2026-09-07T10:00:00Z",
     title: str = "Pills go stale",
+    body: str | None = "The board's pills keep last week's state after a deploy.",
 ) -> bytes:
     return json.dumps(
         {
@@ -72,6 +74,7 @@ def issue_body(
             "issue": {
                 "number": number,
                 "title": title,
+                "body": body,
                 "state": state,
                 "state_reason": state_reason,
                 "updated_at": updated_at,
@@ -384,6 +387,7 @@ def test_older_issue_snapshot_never_regresses_a_newer_row(root, cache, service):
             state_reason=None,
             updated_at="2026-09-07T09:00:00Z",
             title="Pills go stale (older)",
+            body="An older body.",
         ),
         event="issues",
         delivery="d-older",
@@ -395,6 +399,62 @@ def test_older_issue_snapshot_never_regresses_a_newer_row(root, cache, service):
     titles = KanbanTitleCache(cache.path)
     assert titles.get_status(ref) == ("closed", "done")
     assert titles.get(ref) == "Pills go stale"
+    # The body the Work search reads (#4828) keeps the newer delivery's too.
+    held = IssueResolver(poller_root=root, metadata_cache=cache).held_issue_texts
+    assert held([("eerovil/agentdeck", 3)]) == {
+        ("eerovil/agentdeck", 3): "The board's pills keep last week's state after a deploy."
+    }
+
+
+def test_the_work_search_holds_an_issues_body_from_its_deliveries(root, cache, service):
+    """#4828: an issue's and a comment's payload both carry the body, held with no read; a
+    wayfinder map's own body row stands in only when no delivery carried one."""
+    resolver = IssueResolver(poller_root=root, metadata_cache=cache)
+    cache.offer("issue-body:v1:eerovil/agentdeck#3", GitHubMetadata({"body": "map body"}))
+    cache.offer("issue-body:v1:eerovil/agentdeck#9", GitHubMetadata({"body": "Map of usage"}))
+    assert resolver.held_issue_texts([("eerovil/agentdeck", 3)]) == {
+        ("eerovil/agentdeck", 3): "map body"
+    }
+    deliver(root, issue_body(body="First words."), event="issues", delivery="d-1")
+    edited = json.loads(_commented("created", 1, "2026-09-07T11:00:00Z"))
+    edited["issue"]["body"] = "Edited words."
+    deliver(root, json.dumps(edited).encode(), event="issue_comment", delivery="d-2")
+    pull = json.loads(issue_body(4, body="A pull request's body."))
+    pull["issue"]["pull_request"] = {"url": "https://api.github.com/x"}
+    deliver(root, json.dumps(pull).encode(), event="issue_comment", delivery="d-3")
+    apply_stream(root, service)
+
+    assert resolver.held_issue_texts(
+        [("eerovil/agentdeck", 3), ("eerovil/agentdeck", 4), ("eerovil/agentdeck", 9)]
+    ) == {("eerovil/agentdeck", 3): "Edited words.", ("eerovil/agentdeck", 9): "Map of usage"}
+
+    # A deleted comment is the same issue still: its body stays.
+    gone = json.loads(_commented("deleted", 0, "2026-09-07T11:30:00Z"))
+    gone["issue"]["body"] = "Edited words."
+    deliver(root, json.dumps(gone).encode(), event="issue_comment", delivery="d-3b")
+    apply_stream(root, service)
+    assert resolver.held_issue_texts([("eerovil/agentdeck", 3)]) == {
+        ("eerovil/agentdeck", 3): "Edited words."
+    }
+    # An emptied body is held as empty, never the map row's older text; a deleted issue's
+    # text is dropped the same way.
+    deliver(root, issue_body(body=None, updated_at="2026-09-07T12:00:00Z"), event="issues",
+            delivery="d-4")
+    deliver(root, issue_body(9, action="deleted", updated_at="2026-09-07T12:00:00Z"),
+            event="issues", delivery="d-5")
+    apply_stream(root, service)
+    assert resolver.held_issue_texts([("eerovil/agentdeck", 3), ("eerovil/agentdeck", 9)]) == {
+        ("eerovil/agentdeck", 3): "",
+        ("eerovil/agentdeck", 9): "",
+    }
+    # A long body is held whole: a topic named only past its first 20,000 characters is
+    # still found (#4839 review), up to GitHub's own 65,536-character limit.
+    long_body = "x " * 15_000 + "the tail topic"
+    deliver(root, issue_body(body=long_body, updated_at="2026-09-07T13:00:00Z"),
+            event="issues", delivery="d-6")
+    apply_stream(root, service)
+    held = resolver.held_issue_texts([("eerovil/agentdeck", 3)])[("eerovil/agentdeck", 3)]
+    assert held == long_body and held.endswith("the tail topic")
 
 
 def test_issue_replay_is_idempotent(root, cache, service):

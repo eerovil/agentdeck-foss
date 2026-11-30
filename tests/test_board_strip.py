@@ -459,7 +459,7 @@ def test_a_stale_pull_request_cache_is_an_answer_not_an_unknown(tmp_path):
         "baseRefName": "master",
         "isDraft": False,
     }
-    resolver._metadata.peek = lambda key: GitHubLookup([row], False)
+    resolver._metadata.peek = lambda key, **_: GitHubLookup([row], False)
 
     entry = resolver._cached_pulls("shop/store")
     assert entry.complete is True

@@ -17,6 +17,7 @@ from ...models import (
     SNAPSHOT_BOOTED_AT_KEY,
     SNAPSHOT_CAPABILITIES_KEY,
     SNAPSHOT_CONTEXT_MANAGEMENT_V1,
+    SNAPSHOT_DECK_ROLE_V1,
     SNAPSHOT_FORK_V1,
     SNAPSHOT_RELOCATE_V1,
     SNAPSHOT_ROLE_V1,
@@ -923,6 +924,8 @@ class CodexWorkerHost:
                 SNAPSHOT_FORK_V1,
                 # `/start` takes a role and `CodexRuntime` saves it (#4092).
                 SNAPSHOT_ROLE_V1,
+                # ... the deck chat's ``deck`` role among them (#4831).
+                SNAPSHOT_DECK_ROLE_V1,
                 # The app-server resumes a thread whose directory is gone in its
                 # repository when it starts the next turn (#2524).
                 SNAPSHOT_RELOCATE_V1,

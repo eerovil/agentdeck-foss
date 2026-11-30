@@ -1,10 +1,14 @@
+import asyncio
 import subprocess
 
+from agentdeck import deployment
 from agentdeck.deployment import (
     _commit_subject,
     _read_blocked_reason,
+    current_deployment_status,
     deployment_status,
     is_deploy_checkout,
+    refresh_deployment_status,
 )
 
 
@@ -53,7 +57,7 @@ def test_commit_subject_resolves_a_deploy_marker(tmp_path):
     _git(tmp_path, "commit", "-m", "Show useful deployment names")
     sha = _git(tmp_path, "rev-parse", "HEAD")
 
-    _commit_subject.cache_clear()
+    deployment._SUBJECTS.clear()
 
     assert _commit_subject(str(tmp_path), sha) == "Show useful deployment names"
 
@@ -61,9 +65,31 @@ def test_commit_subject_resolves_a_deploy_marker(tmp_path):
 def test_commit_subject_returns_none_for_an_unknown_marker(tmp_path):
     _git(tmp_path, "init")
 
-    _commit_subject.cache_clear()
+    deployment._SUBJECTS.clear()
 
     assert _commit_subject(str(tmp_path), "a" * 40) is None
+
+
+def test_a_failed_subject_lookup_is_tried_again(monkeypatch):
+    """A ``git show`` that timed out must not leave the subject unknown until a restart."""
+    answers = [None, "Ship it"]
+    monkeypatch.setattr(deployment, "_git_subject", lambda _repo, _sha: answers.pop(0))
+    deployment._SUBJECTS.clear()
+
+    assert _commit_subject("/repo", "b" * 40) is None
+    assert _commit_subject("/repo", "b" * 40) == "Ship it"
+    assert _commit_subject("/repo", "b" * 40) == "Ship it"  # kept: no third lookup
+
+
+def test_a_marker_that_is_not_utf8_reads_as_missing(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTDECK_DEPLOY_STATE", str(tmp_path))
+    (tmp_path / "web_sha").write_bytes(b"\xff\xfe")
+    (tmp_path / "blocked").write_text("refused\n")
+
+    status = deployment_status()
+
+    assert status.frontend_sha is None
+    assert status.blocked_reason == "refused"
 
 
 def test_a_missing_or_empty_refusal_marker_is_not_a_blocked_deploy(tmp_path):
@@ -116,3 +142,45 @@ def test_an_unapplied_poller_manifest_shows_without_blocking(tmp_path, monkeypat
     assert status.available
     assert not status.blocked
     assert status.poller_note == "bazaar: exit 77 refused; trailhead: exit 75"
+
+
+def test_a_render_on_the_event_loop_reads_no_deploy_file(tmp_path, monkeypatch):
+    """#4849: every page renders the pill on the event loop, so the template global only
+    reads what the collector's thread last read: no file, no ``git show``. Before that
+    first read the pill is hidden; off a loop a miss reads at once."""
+    state = tmp_path / "deploy"
+    state.mkdir()
+    (state / "blocked").write_text("refused: dirty checkout\n")
+    monkeypatch.setenv("AGENTDECK_DEPLOY_STATE", str(state))
+    reads = []
+    real = deployment.deployment_status
+
+    def counted():
+        reads.append(asyncio_loop_running())
+        return real()
+
+    monkeypatch.setattr(deployment, "deployment_status", counted)
+
+    async def render():
+        return current_deployment_status()
+
+    assert not asyncio.run(render()).available  # nothing read yet: hidden, no read
+    assert reads == []
+
+    asyncio.run(asyncio.to_thread(refresh_deployment_status))  # the collector's read
+    assert reads == [False]
+    assert asyncio.run(render()).blocked_reason == "refused: dirty checkout"
+    assert reads == [False], "a render must not reread the files"
+
+    # Another state directory is another cache entry; off a loop, a miss reads.
+    monkeypatch.setenv("AGENTDECK_DEPLOY_STATE", str(tmp_path / "elsewhere"))
+    assert not current_deployment_status().available
+    assert reads == [False, False]
+
+
+def asyncio_loop_running() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True

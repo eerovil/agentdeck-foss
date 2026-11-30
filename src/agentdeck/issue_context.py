@@ -50,6 +50,7 @@ from .kanban import KanbanRef, KanbanTitleCache
 from .models import AttentionReport, Session
 from .poller_engine.config import role_of_status_labels
 from .poller_ops import BoardView
+from .work_search import ISSUE_TEXT_KEY
 
 log = logging.getLogger(__name__)
 
@@ -534,16 +535,28 @@ class IssueResolver:
     def read_board(self) -> BoardView:
         return poller_ops.read_board(self._poller_root)
 
+    def _wait_s(self) -> float | None:
+        """How long a cache read waits out a writer: the cache's short default on the event
+        loop, ``THREAD_WAIT_S`` in a worker thread, where two seconds lost the read on this
+        host's busy disk (#4144, #4845)."""
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return getattr(self._metadata, "THREAD_WAIT_S", None)
+        return None
+
     def cached_issues(self, refs: Iterable[tuple[str, int]]) -> dict[tuple[str, int], dict]:
         """Each issue's last cached record (``kanban._ISSUE_JQ``'s shape), keyed by the
         ``(repository, number)`` asked for, in one cache read and never a GitHub call. An
         issue the deck has never resolved is absent (#2219). A failed read raises: the Work
-        overview reads a missing record as an open, unpaused issue (#3553)."""
+        overview reads a missing record as an open, unpaused issue (#3553). Read in a worker
+        thread (the Work pages' reads, #4845), it waits out a writer as long as thread work does
+        (``THREAD_WAIT_S``): two seconds lost the read on this host's busy disk (#4144)."""
         keys = {
             f"issue:v1:{repository.lower()}#{number}": (repository, number)
             for repository, number in refs
         }
-        values = self._metadata.peek_values(keys, strict=True)
+        values = self._metadata.peek_values(keys, strict=True, wait_s=self._wait_s())
         return {keys[key]: value for key, value in values.items() if isinstance(value, dict)}
 
     async def refresh_issue_records(
@@ -668,7 +681,9 @@ class IssueResolver:
         board = self.read_board()
         repositories = []
         for repository in board.issue_repositories:
-            lookup = self._metadata.peek(f"issue-list:v1:{repository.lower()}")
+            lookup = self._metadata.peek(
+                f"issue-list:v1:{repository.lower()}", wait_s=self._wait_s()
+            )
             rows = lookup.value
             if not isinstance(rows, list):
                 repositories.append(
@@ -713,7 +728,7 @@ class IssueResolver:
         return f"pull-list:v1:{_PULL_FIELDS_TAG}:{repository.lower()}"
 
     def _cached_pulls(self, repository: str) -> RepositoryPulls:
-        lookup = self._metadata.peek(self._pull_cache_key(repository))
+        lookup = self._metadata.peek(self._pull_cache_key(repository), wait_s=self._wait_s())
         rows = lookup.value
         if not isinstance(rows, list):
             return RepositoryPulls(
@@ -935,7 +950,9 @@ class IssueResolver:
         rows: list[dict] = []
         complete = True
         for repository in scope.issue_repositories:
-            lookup = self._metadata.peek(f"issue-list:v1:{repository.lower()}")
+            lookup = self._metadata.peek(
+                f"issue-list:v1:{repository.lower()}", wait_s=self._wait_s()
+            )
             value = lookup.value
             if not isinstance(value, list):
                 complete = False
@@ -1061,6 +1078,26 @@ class IssueResolver:
         )
         value = _body_of(lookup.value)
         return (value, lookup.complete) if value is not None else (None, False)
+
+    def held_issue_texts(self, refs: Iterable[tuple[str, int]]) -> dict[tuple[str, int], str]:
+        """Each issue's last held body, keyed by the ``(repository, number)`` asked for, in one
+        cache read and never a GitHub call (#4828): the one its last webhook delivery carried,
+        even an emptied one, else a wayfinder map's own body row. An issue with neither is
+        absent; an empty body is ``""``."""
+        keys: dict[str, tuple[tuple[str, int], int]] = {}
+        for repository, number in refs:
+            for rank, prefix in enumerate((ISSUE_TEXT_KEY, wayfinder_map.ISSUE_BODY_KEY)):
+                keys[wayfinder_map.cache_key(prefix, repository, number)] = (
+                    (repository, number),
+                    rank,
+                )
+        found: dict[tuple[str, int], tuple[int, str]] = {}
+        for key, value in self._metadata.peek_values(keys).items():
+            body = _body_of(value)
+            ref, rank = keys[key]
+            if body is not None and (ref not in found or rank < found[ref][0]):
+                found[ref] = (rank, body)
+        return {ref: body for ref, (_, body) in found.items()}
 
     def _held(self, prefix: str, repository: str, number: int, parse) -> tuple[Any, bool]:
         lookup = self._metadata.peek(wayfinder_map.cache_key(prefix, repository, number))

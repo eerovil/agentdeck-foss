@@ -397,6 +397,38 @@ def test_a_long_file_is_cut_short_and_says_so():
     assert any("cut short" in note for note in notes)
 
 
+def test_the_counts_leave_out_whole_line_comments_but_show_them():
+    patch = (
+        "diff --git a/a.py b/a.py\n"
+        "--- a/a.py\n"
+        "+++ b/a.py\n"
+        "@@ -1 +1,3 @@\n"
+        "-return body\n"
+        "+    # why it is so\n"
+        "+try:\n"
+        "+    x = 1  # trailing\n"
+    )
+
+    files, _ = parse_patch(patch)
+
+    assert (files[0].added, files[0].removed) == (2, 1)
+    assert sum(line.kind == "add" for line in files[0].lines) == 3
+
+    renamed = (
+        "diff --git a/notes.txt b/notes.py\n"
+        "similarity index 50%\n"
+        "rename from notes.txt\n"
+        "rename to notes.py\n"
+        "--- a/notes.txt\n"
+        "+++ b/notes.py\n"
+        "@@ -1 +1 @@\n"
+        "-# a heading, text in a .txt file\n"
+        "+# a comment in a .py file\n"
+    )
+    files, _ = parse_patch(renamed)
+    assert (files[0].added, files[0].removed) == (0, 1), "removed lines read by the old name"
+
+
 def test_too_many_files_are_counted_rather_than_dropped_silently():
     patch = "".join(
         f"diff --git a/f{index}.txt b/f{index}.txt\n"

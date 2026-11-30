@@ -43,7 +43,11 @@ from . import (
     watch_retry,
 )
 from .config import AppConfig
-from .deployment import deploy_state_dir, deployment_status
+from .deployment import (
+    current_deployment_status,
+    deploy_state_dir,
+    refresh_deployment_status,
+)
 from .host_stats import HostStatsSampler
 from .job_view import read_job_queue
 from .models import Account, Session, SessionStatus
@@ -61,6 +65,9 @@ JOBS_INTERVAL_S = 2.0
 # How often the deck asks the Mac what is waiting for approval (#2864). Once here for every
 # open tab, instead of every tab asking every ten seconds; the badge rides the event stream.
 MAC_WAITING_INTERVAL_S = 10.0
+# Pages show the deploy pill from the collector's last read (#4849); a file event the
+# watch missed is caught up this often, in a thread like every other read.
+_DEPLOYMENT_CATCH_UP_S = 60.0
 # Filesystem watching is authoritative for transcript-backed providers, but a
 # bounded fallback still heals missed events, replaced watch roots, and provider
 # sources that were absent at startup.
@@ -579,9 +586,10 @@ class Collector:
         pill while the unattended deploy refused every two minutes (#786). It
         is re-read when something it shows can have moved (#2865): a write in
         the deploy state directory, a write to ``github-authority.toml``, or a
-        GitHub call that changed what this process holds as suspended. A page
-        renders the pill from a fresh read, which is the catch-up for a missed
-        file event; only a genuine change is published.
+        GitHub call that changed what this process holds as suspended. Pages
+        render the pill from this loop's last read and never read the files
+        themselves (#4849), so it also rereads once a minute: the catch-up for a
+        missed file event. Only a genuine change is published.
         """
         # The same slot carries the GitHub-suspended pill (#2682), so its change is
         # published by this loop too.
@@ -601,14 +609,27 @@ class Collector:
             name="deployment:files",
         )
         try:
-            last = (deployment_status(), github_suspension.suspensions())
+            # Pages show nothing until the first read lands, so that read is compared
+            # with "nothing": a pill it brings is published to open tabs too. It runs
+            # under the same guard as every later read, so a bad one never ends the loop.
+            last = (current_deployment_status(), github_suspension.suspensions())
+            first = True
             while True:
-                await changed.wait()
+                if not first:
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(changed.wait(), _DEPLOYMENT_CATCH_UP_S)
+                first = False
                 changed.clear()
                 try:
-                    current = (deployment_status(), github_suspension.suspensions())
+                    # Read in a thread: files and a ``git show`` (#4849). The read also
+                    # fills the cache every page's pill renders from.
+                    current = (
+                        await asyncio.to_thread(refresh_deployment_status),
+                        github_suspension.suspensions(),
+                    )
                 except Exception as exc:  # noqa: BLE001 -- a bad read must not kill the loop
-                    log.debug("deployment status read failed: %s", exc)
+                    # Pages keep the last good read; say why it did not move.
+                    log.warning("deployment status read failed: %s", exc)
                     continue
                 if current != last:
                     last = current
@@ -767,6 +788,13 @@ class Collector:
 
     async def start(self) -> None:
         self._start_runtime_feed()
+        # The deploy pill's first read, before any page is served: a page rendered
+        # before it would show no pill, and a stream that connects after the loop's
+        # first publish is never sent one (#4849). Off the loop, and never fatal.
+        try:
+            await asyncio.to_thread(refresh_deployment_status)
+        except Exception as exc:  # noqa: BLE001 -- the loop below reads again
+            log.warning("deployment status read failed: %s", exc)
         self._tasks.append(asyncio.create_task(self._host_loop(), name="usage:host"))
         self._tasks.append(asyncio.create_task(self._mac_waiting_loop(), name="mac:waiting"))
         self._tasks.append(asyncio.create_task(self._chat_use_loop(), name="chat:use"))

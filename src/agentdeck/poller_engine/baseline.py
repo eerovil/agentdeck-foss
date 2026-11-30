@@ -47,6 +47,7 @@ __all__ = [
     "brief",
     "compare",
     "extract_failures",
+    "extract_listed",
     "extract_passed",
     "lookup_key",
     "reports_failures",
@@ -167,10 +168,16 @@ def extract_passed(text: str) -> tuple[str, ...]:
     pytest says it ran and passed it. Exit 0 alone also covers a test that was skipped,
     deselected or never collected (#4197).
     """
+    return extract_listed(text, {"PASSED"})
+
+
+def extract_listed(text: str, words: frozenset[str] | set[str]) -> tuple[str, ...]:
+    """The test ids a run's ``-rA`` summary lists under any of ``words`` (``PASSED``,
+    ``XPASS``...). A ``SKIPPED`` line names a file and line, not a test, so it lists none."""
     passed: list[str] = []
     for section in _summary_sections(text):
         for word, body in section:
-            if word == "PASSED":
+            if word in words:
                 node = _SUMMARY_ID.match(body)
                 if node is not None and node.group(0) not in passed:
                     passed.append(node.group(0))

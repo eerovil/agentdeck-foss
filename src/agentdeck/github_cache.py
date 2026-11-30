@@ -246,15 +246,15 @@ class GitHubMetadataCache:
             return False
         return moment - float(row[2]) < self._ttl(self._decode(row[0]), bool(row[1]))
 
-    def peek(self, key: str) -> GitHubLookup:
+    def peek(self, key: str, *, wait_s: float | None = None) -> GitHubLookup:
         """Return the last shared value without refreshing it.
 
         ``complete`` says the value is still fresh and no failed/in-flight refresh
         has put the key in its lease window. The value itself remains useful
-        historical evidence when incomplete.
+        historical evidence when incomplete. ``wait_s`` is as ``peek_values``' one.
         """
         try:
-            with self._connect() as connection:
+            with self._connect(wait_s) as connection:
                 row = connection.execute(
                     """SELECT payload, terminal, fetched_at, lease_until
                     FROM github_metadata_v1 WHERE key = ?""",
@@ -320,7 +320,9 @@ class GitHubMetadataCache:
                 return GitHubLookup(lookup.value, False, age_s=lookup.age_s, reason="leased")
             sleep(poll_s)
 
-    def peek_values(self, keys: Iterable[str], *, strict: bool = False) -> dict[str, Any]:
+    def peek_values(
+        self, keys: Iterable[str], *, strict: bool = False, wait_s: float | None = None
+    ) -> dict[str, Any]:
         """The last shared value of each key that has one, in one read per 500 keys.
 
         ``peek`` without the freshness answer, for a caller that reads a set of keys on a
@@ -328,12 +330,13 @@ class GitHubMetadataCache:
 
         A failed read is empty unless ``strict``, which raises it instead: a caller that
         reads absence as a fact (an issue not closed, no paused label) must be able to
-        tell "none" from "could not read" (#3553).
+        tell "none" from "could not read" (#3553). ``wait_s`` is how long it waits out a
+        writer, ``LOOP_WAIT_S`` unless given.
         """
         wanted = list(dict.fromkeys(keys))
         found: dict[str, Any] = {}
         try:
-            with self._connect() as connection:
+            with self._connect(wait_s) as connection:
                 for start in range(0, len(wanted), 500):
                     chunk = wanted[start : start + 500]
                     marks = ", ".join("?" for _ in chunk)

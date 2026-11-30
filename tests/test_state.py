@@ -1115,3 +1115,23 @@ class _FakeDb:
         self.upserted.append(list(sessions))
 
 
+
+
+def test_tokens_a_thread_resolved_answer_the_loop_without_a_query():
+    """#4845: the Work pass resolves reviewer tokens in a thread; on the loop, a found one
+    joins the map and an unbound one is answered "no session" for the block, with no DB read."""
+    asked: list[str] = []
+
+    class Tokens:
+        def session_key_for_token(self, token):
+            asked.append(token)
+            return None
+
+    state = AppState()
+    state.budget_db = Tokens()
+    with state.tokens_resolved({"bound": "claude_code:main:a"}, {"unbound"}):
+        assert state.session_key_for_token("bound") == "claude_code:main:a"
+        assert state.session_key_for_token("unbound") is None
+    assert asked == []
+    assert state.session_tokens["bound"] == "claude_code:main:a"
+    assert state.session_key_for_token("unbound") is None and asked == ["unbound"]

@@ -1452,6 +1452,7 @@ def test_a_wait_on_its_own_pull_request_does_not_hide_ready_for_merge():
     pull request …" because their agents waited for their own pull request to merge."""
     from agentdeck.wake_on import (
         KIND_COMMIT,
+        KIND_NEEDS_YOU,
         KIND_PULL_REQUEST,
         KIND_REVIEW,
         KIND_TIME,
@@ -1554,7 +1555,7 @@ def test_a_wait_on_its_own_pull_request_does_not_hide_ready_for_merge():
 
     several = {"words": "Merge pressed; not reviewed at its head", "since": since}
     several |= {
-        "why": "o/metso#77 has no review pass",
+        "why": "o/quarry#77 has no review pass",
         "pulls": [{"pull": "o/store#3", "lacks": "checks are pending"}],
     }
     state = SimpleNamespace(
@@ -1563,7 +1564,7 @@ def test_a_wait_on_its_own_pull_request_does_not_hide_ready_for_merge():
     found = HeadReview()
     held = _pr_hold(SimpleNamespace(state=state), WORK, ((None, found), (None, found)))
     assert held.words == (
-        "Merge pressed; metso#77: not reviewed at its head; store#3: checks are pending"
+        "Merge pressed; quarry#77: not reviewed at its head; store#3: checks are pending"
     )
     # #3097: store#3553 was reviewed and green, and held by the spec-only label.
     held = {"hold": {"why": "y", "words": "held: spec-only label", "person": True, "since": since}}
@@ -1587,6 +1588,11 @@ def test_a_wait_on_its_own_pull_request_does_not_hide_ready_for_merge():
         assert merge_labels(found) == ["Merge", "Open", "Hide"]
         # Not ready, the same wait is what the Work reads.
         assert _derived_with_reviews({}, waits=(other,)).kind == WAITING
+    # #4820: a needs-you wait is about every Work and never ends, so it is no step of this one.
+    everyone = replace(wait(KIND_NEEDS_YOU, repository="", number=None), deadline=0.0)
+    assert _derived_with_reviews({}, waits=(everyone,)).kind != WAITING
+    ready = _derived_with_reviews({}, awaiting=awaiting, waits=(everyone,))
+    assert ready.kind == READY and " · also waiting on " not in ready.line
 
 
 def test_the_light_review_line_shows_beside_a_hold_and_reads_review_events(tmp_path):
@@ -2431,7 +2437,8 @@ def test_open_review_chats_carry_their_opening_activity_and_quiet_moment():
     last_start = datetime(2026, 10, 12, 17, 37, tzinfo=UTC)
     fallback = SimpleNamespace(
         enabled=True,
-        reviewers_on=lambda: {
+        reviewer_ledger=lambda: (NOW.timestamp(), {}),
+        reviewers_from=lambda read: {
             4: (last_start.timestamp(), False),
             5: (last_start.timestamp(), False),
             6: (last_start.timestamp(), False),
@@ -3122,3 +3129,61 @@ def test_the_review_chats_every_card_compares_stay_one_object_while_equal():
     assert read(2, 1) is first
     moved = read(1, 2, 3)
     assert moved is not first and [n for n, _ in moved[0]] == [1, 2, 3]
+
+
+def test_the_reviewer_ledger_read_off_the_loop_leaves_the_token_map_to_the_loop():
+    """#4845: the pass's thread resolves reviewer tokens from the control DB without writing
+    the deck state's token map, which the loop iterates; the loop takes them in, and asks
+    whether a reviewer runs with no database read, an unbound token included."""
+    from agentdeck.state import AppState
+    from agentdeck.web import work_view
+
+    keys = {"t1": "claude_code:main:reviewer"}
+    asked: list[str] = []
+
+    def lookup(token):
+        asked.append(token)
+        return keys.get(token)
+
+    state = AppState()
+    state.budget_db = SimpleNamespace(session_key_for_token=lookup)
+    ledger = {
+        3: [{"token": "t1", "at": 5.0}],
+        4: [{"token": "", "at": 6.0}],
+        5: [{"token": "t9", "at": 7.0}],  # a start that never bound a session
+    }
+    fallback = SimpleNamespace(
+        enabled=True,
+        reviewer_ledger=lambda: (10.0, ledger),
+        reviewers_from=lambda read: {
+            chat: (starts[-1]["at"], bool(t and state.session_key_for_token(t)))
+            for chat, starts in read[1].items()
+            for t in (starts[-1]["token"],)
+        },
+        quiet_after_s=lambda: 60.0,
+        switch=lambda: None,
+        last_start=lambda: None,
+    )
+    app = SimpleNamespace(state=SimpleNamespace(app_state=state, review_fallback=fallback))
+
+    reads = work_view._fallback_reads(app)
+
+    assert state.session_tokens == {} and reads.tokens == keys
+    assert reads.unbound == frozenset({"t9"})
+    asked.clear()
+    started = work_view._fallback_started(app, reads)
+    assert started == {3: (5.0, True), 4: (6.0, False), 5: (7.0, False)}
+    assert asked == [] and state.session_tokens == keys
+
+    # The control DB failing in the thread: every token unbound for the pass, so the loop
+    # answers from the map it holds and does not try the database again (#4851).
+    def broken(token):
+        asked.append(token)
+        raise OSError("disk I/O error")
+
+    state.budget_db = SimpleNamespace(session_key_for_token=broken)
+    reads = work_view._fallback_reads(app)
+    assert reads.tokens == {} and reads.unbound == frozenset({"t1", "t9"})
+    asked.clear()
+    assert work_view._fallback_started(app, reads) == started
+    assert asked == []

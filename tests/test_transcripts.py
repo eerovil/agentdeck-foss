@@ -440,6 +440,43 @@ def test_task_notification_after_empty_text_block_is_a_notice(tmp_path):
     assert meta.last_prompt == "hello there"
 
 
+def test_transcript_meta_takes_the_opening_cwd_past_a_huge_first_message(tmp_path, monkeypatch):
+    """Issue #4842: a brief over the 64 KB head left the head with no ``cwd``, so the
+    tail's — wherever the shell had wandered — became the chat's folder."""
+    p = tmp_path / "t.jsonl"
+    filler = [
+        {
+            "type": "assistant",
+            "cwd": "/home/me/project",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "x" * 4000}]},
+        }
+        for _ in range(20)
+    ]
+    brief = {
+        "type": "user",
+        "cwd": "/home/me",
+        "message": {"role": "user", "content": "b" * 150_000},
+    }
+    _write(p, [{"type": "ai-title", "aiTitle": "t"}, brief, *filler])
+
+    assert transcripts.transcript_meta(p).cwd == "/home/me"
+
+    # Like the head scan, the read past it skips a compaction summary's cwd.
+    summary = {
+        "type": "user",
+        "isCompactSummary": True,
+        "cwd": "/elsewhere",
+        "message": {"role": "user", "content": "s" * 70_000},
+    }
+    _write(p, [summary, brief, *filler])
+    assert transcripts.transcript_meta(p).cwd == "/home/me"
+    _write(p, [{"type": "ai-title", "aiTitle": "t"}, brief, *filler])
+
+    # The read stays bounded: an opening line past the limit falls back to the tail.
+    monkeypatch.setattr(transcripts, "_OPENING_CWD_SCAN_LIMIT", 100_000)
+    assert transcripts.transcript_meta(p).cwd == "/home/me/project"
+
+
 def test_truncated_task_notification_is_a_notice_without_detail(tmp_path):
     p = tmp_path / "t.jsonl"
     truncated = {

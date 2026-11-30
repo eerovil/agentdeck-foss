@@ -39,6 +39,7 @@ from .. import (
     live_prototype,
     review_history,
     review_refs,
+    row_counts,
     voice_helper,
     watch_retry,
     wayfinder_map,
@@ -60,7 +61,7 @@ from ..quota_retry import message_id_for as quota_retry_message_id
 from ..review_refs import review_target
 from ..runtime_feed import RUNTIME_TOPIC
 from ..staging_deploys import staging_copy
-from ..state import REVIEWS_TOPIC, chat_topic
+from ..state import READ, REVIEWS_TOPIC, chat_topic
 from ..wake_on import (
     KIND_COMMIT,
     KIND_NEEDS_YOU,
@@ -184,6 +185,9 @@ _DEGRADED: ContextVar[list[str] | None] = ContextVar("work_overview_degraded", d
 # deck runs its Works itself, and its paused label. The router's answer re-reads every
 # poller manifest's stat, and a pass asked it once or twice per Work.
 _PASS_REPOS: ContextVar[dict | None] = ContextVar("work_overview_repos", default=None)
+# The open pull requests one overview pass shows, for their comment-free counts (#4812).
+# Unset outside an overview pass: a Work page's read offers nothing.
+_PASS_COUNTS: ContextVar[list | None] = ContextVar("work_overview_counts", default=None)
 
 
 def _per_pass(key: tuple, read: Callable[[], Any]) -> Any:
@@ -339,7 +343,9 @@ async def current_work_ids(app: Any, queue: Sequence[dict]) -> frozenset[str]:
 UNTIED_KINDS = frozenset({KIND_NEEDS_YOU, KIND_WATCH})
 
 
-def waiting_work_ids(app: Any, projection: Any) -> frozenset[str]:
+def waiting_work_ids(
+    app: Any, projection: Any, *, waits: Sequence[Any] | None = None, chats: Any = READ
+) -> frozenset[str]:
     """Works a chat's wake-on is for (#4266): current until it fires, however quiet.
 
     A time wait may fall two weeks ahead, past ``RECENT_WORK``: without this a Work waiting
@@ -350,14 +356,19 @@ def waiting_work_ids(app: Any, projection: Any) -> frozenset[str]:
 
     Each wait keeps one Work current, never every Work its chat is in (#4272): a long wait
     for one Work held a finished one in Active for two weeks. See ``wait_works``.
+
+    ``waits`` and ``chats`` are the pass's, read off the loop (#4845); without them the
+    registry and the chat map are read here.
     """
-    registry = getattr(getattr(app.state, "wake_on", None), "registry", None)
-    if registry is None:
-        return frozenset()
-    try:
-        waits = [wait for wait in registry.all() if wait.kind not in UNTIED_KINDS]
-    except Exception:  # noqa: BLE001 -- an unreadable registry keeps no Work current
-        return frozenset()
+    if waits is None:
+        registry = _wake_registry(app)
+        if registry is None:
+            return frozenset()
+        try:
+            waits = registry.all()
+        except Exception:  # noqa: BLE001 -- an unreadable registry keeps no Work current
+            return frozenset()
+    waits = [wait for wait in waits if wait.kind not in UNTIED_KINDS]
     if not waits:
         return frozenset()
     works_of = _direct_works(projection, {wait.chat_id for wait in waits})
@@ -365,7 +376,7 @@ def waiting_work_ids(app: Any, projection: Any) -> frozenset[str]:
     found = set()
     for wait in waits:
         works = works_of.get(wait.chat_id, ())
-        candidates = wait_works(state, wait, works)
+        candidates = wait_works(state, wait, works, chats=chats)
         if len(candidates) == 1 and set(candidates) <= set(works):
             found |= candidates
     return frozenset(found)
@@ -387,7 +398,7 @@ def _direct_works(projection: Any, chats: Collection[str]) -> dict[str, Sequence
     return works_of
 
 
-def _chat_pull_works(state: Any, wait: Any) -> frozenset[str]:
+def _chat_pull_works(state: Any, wait: Any, chats: Any = READ) -> frozenset[str]:
     """The Works the waiting chat itself registered the wait's pull request for (#3392).
 
     Only that chat's own registrations, on every one of its legs: another chat registering
@@ -396,7 +407,10 @@ def _chat_pull_works(state: Any, wait: Any) -> frozenset[str]:
     """
     registered = getattr(state, "session_pull_requests", None) or {}
     legs = getattr(state, "chat_session_keys", None)
-    keys = legs(wait.session_key) if legs is not None else (wait.session_key,)
+    if legs is None:
+        keys = (wait.session_key,)
+    else:  # the pass's chat map when it has one, so no lookup reads the database (#4845)
+        keys = legs(wait.session_key) if chats is READ else legs(wait.session_key, chats)
     wanted = (wait.repository, wait.number)
     return frozenset(
         ref.work_id
@@ -406,7 +420,9 @@ def _chat_pull_works(state: Any, wait: Any) -> frozenset[str]:
     )
 
 
-def wait_works(state: Any, wait: Any, works: Sequence[str]) -> frozenset[str]:
+def wait_works(
+    state: Any, wait: Any, works: Sequence[str], *, chats: Any = READ
+) -> frozenset[str]:
     """The Works ``wait`` may be for, of ``works`` (those its chat is directly in): #4272.
 
     One rule for both questions a wait answers. A Work stays current only for a wait whose
@@ -423,7 +439,7 @@ def wait_works(state: Any, wait: Any, works: Sequence[str]) -> frozenset[str]:
     if len(works) <= 1:
         return frozenset(works)
     if wait.number is not None:
-        registered = _chat_pull_works(state, wait) & set(works)
+        registered = _chat_pull_works(state, wait, chats) & set(works)
         if registered:
             return registered
     if wait.repository:
@@ -574,6 +590,11 @@ class _Pass:
     cancelled_retry_ids: frozenset[str] = frozenset()
     # The chats a message is being handed to, or was just delivered to (#3084).
     message_handoffs: dict[str, datetime] = field(default_factory=dict)
+    # Every wake-on, read with the pass (#4845); ``None`` when not, and ``waiting_work_ids``
+    # reads the registry itself.
+    waits: tuple | None = None
+    # ``unstarted_issues`` of the pass's backlog, read with it (#4845); ``None`` when not.
+    unstarted: dict | None = None
 
 
 def _cached_issues(
@@ -679,12 +700,112 @@ class _PassReads:
     pending_message_ids: frozenset[str]
     cancelled_retry_ids: frozenset[str]
     message_handoffs: dict[str, datetime]
+    chats: Any = READ
+    work_links: tuple | None = None
+    review_fallback: _FallbackReads | None = None
+    wake_fresh: tuple | None = None
+    unstarted: dict | None = None
+
+
+@dataclass(frozen=True)
+class _FallbackReads:
+    """What ``_review_chats`` reads of the fallback reviewer's files (#4845): its ledger,
+    and the session key the control DB holds for each reviewer's token."""
+
+    ledger: tuple[float, dict] | None
+    tokens: dict[str, str]
+    unbound: frozenset[str]
+    quiet: float | None
+    start: Any
+
+
+def _fallback_reads(app: Any) -> _FallbackReads | None:
+    """The fallback reviewer's ledger, quiet time, switch and last ChatGPT start, read from
+    its files; ``None`` when it is off."""
+    fallback = getattr(app.state, "review_fallback", None)
+    if fallback is None or not fallback.enabled:
+        return None
+    ledger: tuple[float, dict] | None = None
+    tokens: dict[str, str] = {}
+    unbound: frozenset[str] = frozenset()
+    quiet: float | None = None
+    start = None
+    try:
+        ledger = fallback.reviewer_ledger()
+        quiet = fallback.quiet_after_s()
+    except Exception:  # noqa: BLE001 -- unreadable: no stuck call, never a false one
+        logger.debug("review fallback ledger unreadable for the Work overview", exc_info=True)
+        ledger, quiet = None, None
+    else:
+        tokens, unbound = _reviewer_tokens(app, ledger[1])
+    try:
+        # ChatGPT is only pressed while the switch is off (#3326).
+        start = fallback.last_start() if fallback.switch() is None else None
+    except Exception:  # noqa: BLE001 -- unreadable: no failure named, never a false one
+        logger.debug("last ChatGPT start unreadable for the Work overview", exc_info=True)
+    return _FallbackReads(ledger, tokens, unbound, quiet, start)
+
+
+def _reviewer_tokens(app: Any, ledger: dict) -> tuple[dict[str, str], frozenset[str]]:
+    """The session key the control DB holds for each reviewer's newest token, and the tokens
+    it holds none for. Read here, in the thread, and never through the deck state's token
+    map: the loop owns that map, and a lookup that misses it writes the key in (#4845)."""
+    tokens = {
+        token
+        for starts in ledger.values()
+        if starts and (token := starts[-1].get("token"))
+    }
+    db = getattr(getattr(app.state, "app_state", None), "budget_db", None)
+    lookup = getattr(db, "session_key_for_token", None)
+    if lookup is None:
+        return {}, frozenset()
+    found: dict[str, str] = {}
+    try:
+        for token in tokens:
+            if key := lookup(token):
+                found[token] = key
+    except Exception:  # noqa: BLE001 -- unreadable: the loop answers from the map it holds
+        logger.debug("reviewer tokens unreadable for the Work overview", exc_info=True)
+        # Every token unbound for this pass, so the loop does not ask the DB again (#4851).
+        return {}, frozenset(tokens)
+    return found, frozenset(tokens - found.keys())
+
+
+def _fallback_started(app: Any, reads: _FallbackReads | None) -> dict[int, tuple[float, bool]]:
+    """Each review chat's last reviewer start and whether that reviewer still runs, on the
+    loop from the thread's ledger read: the tokens it resolved, and the ones it found
+    unbound, answer the deck state's lookups here, so asking whether a reviewer runs reads
+    no database (#4845)."""
+    fallback = getattr(app.state, "review_fallback", None)
+    if reads is None or reads.ledger is None or fallback is None:
+        return {}
+    resolved = getattr(getattr(app.state, "app_state", None), "tokens_resolved", None)
+    try:
+        if resolved is None:
+            return fallback.reviewers_from(reads.ledger)
+        with resolved(reads.tokens, reads.unbound):
+            return fallback.reviewers_from(reads.ledger)
+    except Exception:  # noqa: BLE001 -- unreadable: no stuck call, never a false one
+        logger.debug("review fallback ledger unreadable for the Work overview", exc_info=True)
+        return {}
+
+
+def _wake_registry(app: Any) -> Any:
+    return getattr(getattr(app.state, "wake_on", None), "registry", None)
 
 
 def _pass_reads(app: Any) -> _PassReads:
-    """The pass's file and database reads: the Poller board, the cached backlog, the control
-    DB's names, and the review history. Each holds its own lock or
-    reads files, so ``gather_pass_off_loop`` runs this in a thread (#2841)."""
+    """Every file and database read the pass makes (#2841, #4845).
+
+    The rule: the pass's part on the event loop reads only Python objects the loop itself
+    changes (the deck state's maps, the chat board's rows, the bus, the deck's memos). Every
+    SQLite statement and every file read or ``stat``, a read behind a store's lock included,
+    is made here, in a worker thread when ``gather_pass_off_loop`` runs it, and handed in as
+    a value: the Poller board, the cached backlog and its unstarted issues (``deck_claims``
+    reads the accounts and the Poller overlays), the control DB's names, the review history,
+    the chat map, the Work link rows, the fallback reviewer's files and the wake-on file.
+    What must run on the loop (the wake-on registry's change hook) is not run here.
+    """
     board, backlog = _board_and_backlog(app)
     scheduler = getattr(app.state, "scheduled_messages", None)
     pending_message_ids = (
@@ -699,6 +820,14 @@ def _pass_reads(app: Any) -> _PassReads:
     now = datetime.now(UTC)
     handoffs = getattr(scheduler, "handoffs", None)
     message_handoffs = handoffs(now, now - HANDOFF_GRACE) if handoffs is not None else {}
+    state = app.state.app_state
+    links = getattr(state, "work_link_rows", None)
+    fresh = getattr(_wake_registry(app), "read_fresh", None)
+    try:
+        wake_fresh = fresh() if fresh is not None else None
+    except Exception:  # noqa: BLE001 -- unreadable: the loop keeps the waits it holds
+        logger.debug("wake-on registry unreadable for the Work overview", exc_info=True)
+        wake_fresh = None
     return _PassReads(
         board=board,
         backlog=backlog,
@@ -709,6 +838,13 @@ def _pass_reads(app: Any) -> _PassReads:
         pending_message_ids=pending_message_ids,
         cancelled_retry_ids=cancelled_retry_ids,
         message_handoffs=message_handoffs,
+        chats=state.chat_snapshot() if hasattr(state, "chat_snapshot") else READ,
+        work_links=links() if links is not None else None,
+        review_fallback=_fallback_reads(app),
+        wake_fresh=wake_fresh,
+        unstarted=unstarted_issues(
+            backlog, now=now, mine=getattr(app.state, "deck_claims", None)
+        ),
     )
 
 
@@ -727,8 +863,20 @@ def gather_pass(app: Any, reads: _PassReads | None = None) -> _Pass:
     if reads is None:
         reads = _pass_reads(app)
     board, backlog = reads.board, reads.backlog
-    projection = state.work_projection()
-    chats = state.chat_snapshot()
+    chats = reads.chats
+    if chats is READ:  # a state with no chat map to hand in
+        projection = state.work_projection()
+        chats = state.chat_snapshot()
+        presentation = state.session_presentation()
+    else:
+        projection = state.work_projection(chats=chats, links=reads.work_links)
+        presentation = state.session_presentation(chats=chats)
+    adopt = getattr(_wake_registry(app), "adopt", None)
+    try:
+        waits = adopt(reads.wake_fresh) if adopt is not None else None
+    except Exception:  # noqa: BLE001 -- a failed hook drops the waits, never the page
+        logger.debug("wake-on registry not adopted for the Work overview", exc_info=True)
+        waits = ()
     insights = tuple(assistant.visible_insights) if assistant is not None else ()
     chat_of = {
         insight.session_key: state.chat_identity_key(insight.session_key, chats)
@@ -743,7 +891,7 @@ def gather_pass(app: Any, reads: _PassReads | None = None) -> _Pass:
         backlog=backlog,
         insights=insights,
         owned=attribute_insights(insights, projection, chat_of),
-        presentation=state.session_presentation(),
+        presentation=presentation,
         open_pulls=_open_pulls(backlog),
         titles=reads.titles,
         agent_titles=reads.agent_titles,
@@ -754,11 +902,13 @@ def gather_pass(app: Any, reads: _PassReads | None = None) -> _Pass:
             app, "work_chat_reviews", _chat_reviews(app, reads.review_events)
         ),
         review_events=reads.review_events,
-        review_chats=_review_chats(app),
+        review_chats=_review_chats(app, reads.review_fallback),
         insight_states=assistant_insight_states(assistant) if assistant is not None else {},
         pending_message_ids=reads.pending_message_ids,
         cancelled_retry_ids=reads.cancelled_retry_ids,
         message_handoffs=reads.message_handoffs,
+        waits=waits,
+        unstarted=reads.unstarted,
     )
 
 
@@ -826,11 +976,12 @@ class OpenReview:
     stopped_by_ours: bool = False
 
 
-def _review_chats(app: Any) -> dict[int, OpenReview | None]:
+def _review_chats(app: Any, reads: Any = READ) -> dict[int, OpenReview | None]:
     """Each review chat on the board by number: an open one with when it opened and was last
     worked on (#2943), one about to be opened again (#3192), or ``None`` for one that closed.
-    The chat board's rows in memory and one read of the fallback reviewer's ledger; no
-    GitHub call. Which pull request and head a chat is about is the review history's."""
+    The chat board's rows in memory and the fallback reviewer's ledger, ``reads``, read off
+    the loop with the pass (#4845), or here when not handed in; no GitHub call. Which pull
+    request and head a chat is about is the review history's."""
     service = chat_board_service(app.state)
     if service is None:
         return {}
@@ -842,22 +993,11 @@ def _review_chats(app: Any) -> dict[int, OpenReview | None]:
             return None
         return at if at.tzinfo is not None else None
 
-    fallback = getattr(app.state, "review_fallback", None)
-    started: dict[int, tuple[float, bool]] = {}
-    quiet: float | None = None
-    start = None
-    if fallback is not None and fallback.enabled:
-        try:
-            started = fallback.reviewers_on()
-            quiet = fallback.quiet_after_s()
-        except Exception:  # noqa: BLE001 -- unreadable: no stuck call, never a false one
-            logger.debug("review fallback ledger unreadable for the Work overview", exc_info=True)
-            started, quiet = {}, None
-        try:
-            # ChatGPT is only pressed while the switch is off (#3326).
-            start = fallback.last_start() if fallback.switch() is None else None
-        except Exception:  # noqa: BLE001 -- unreadable: no failure named, never a false one
-            logger.debug("last ChatGPT start unreadable for the Work overview", exc_info=True)
+    if reads is READ:
+        reads = _fallback_reads(app)
+    started = _fallback_started(app, reads)
+    quiet = reads.quiet if reads is not None else None
+    start = reads.start if reads is not None else None
     from ..review_fallback import start_failed_on
 
     found: dict[int, OpenReview | None] = {}
@@ -901,7 +1041,7 @@ def _review_chats(app: Any) -> dict[int, OpenReview | None]:
             held_why=service.board.block_reason(row.number) if blocked else "",
             stopped_by_ours=ours_stopped,
         )
-    if fallback is not None and fallback.enabled:
+    if reads is not None:
         # A give-up whose next chat the deck is about to open (#3192): the review is still
         # the deck's, not an agent's turn that ended without a next step.
         from ..review_fallback import REOPEN_WITHIN_S, awaiting_reopen
@@ -1459,6 +1599,10 @@ def derived_for(
         for wait in chat_waits:
             if wait.kind == KIND_WATCH:
                 continue  # run by the deck after the Work finished: no step of it (#4466)
+            if wait.kind == KIND_NEEDS_YOU:
+                # About every Work, not this one, and it never ends (#4820): no step of it,
+                # as ``waiting_work_ids`` already reads it.
+                continue
             waited = wait_works(state, wait, works_of.get(owner[0], ()))
             if waited and ref.work_id not in waited:
                 continue
@@ -2773,6 +2917,42 @@ def _registrations(
     return tuple(found.values())
 
 
+def _wanted_counts(
+    snapshot: _Pass, inputs: Sequence[tuple], candidates: Sequence[Any], rows: Mapping
+) -> list[row_counts.Wanted]:
+    """Each open pull request these Works show, with the cwds of its Work's chats, for the
+    comment-free count (#4812). From rows and sessions already read: no new read."""
+    found: dict[str, row_counts.Wanted] = {}
+    for item, work_input in zip(candidates, inputs, strict=True):
+        work = getattr(item, "work", None)
+        cwds: list[str] = []
+        for membership in work.memberships if work is not None else ():
+            for leg in snapshot.legs.get(membership.chat_id, ()) or (membership.chat_id,):
+                session = snapshot.state.sessions.get(leg)
+                cwd = getattr(session, "cwd", None)
+                if cwd and str(cwd) not in cwds:
+                    cwds.append(str(cwd))
+        for url in discovery_urls(*work_input):
+            row = rows.get(url.lower())
+            where = pull_identity(url)
+            if not isinstance(row, Mapping) or where is None:
+                continue
+            head = row.get("headRefOid")
+            if str(row.get("state", "")).upper() != "OPEN" or not isinstance(head, str) or not head:
+                continue
+            base = row.get("baseRefOid")
+            held = found.get(url.lower())
+            checkouts = tuple(dict.fromkeys((*(held.checkouts if held else ()), *cwds)))
+            found[url.lower()] = row_counts.Wanted(
+                where[0],
+                where[1],
+                base if isinstance(base, str) and base else None,
+                head,
+                checkouts,
+            )
+    return list(found.values())
+
+
 def _placed_pulls(
     snapshot: _Pass, candidates: Sequence[Any], *, strict: bool
 ) -> dict[str, tuple[str, ...]]:
@@ -2906,6 +3086,9 @@ def gather_facts(
         inputs.append((ref, open_pulls, registered))
     urls = [url for item in inputs for url in discovery_urls(*item)]
     rows = _cached_pulls(app, urls, strict=strict)
+    wanted = _PASS_COUNTS.get()
+    if wanted is not None:
+        wanted.extend(_wanted_counts(snapshot, inputs, candidates, rows))
     checks = _cached_merge_checks(app, rows)
     cutoff, signoffs = signoff_inputs(app)
     held = deck_paused_ids(app)
@@ -3777,12 +3960,16 @@ POPULATION_SECTIONS = {
 }
 
 
-def needs_you_rows(overview: WorkOverview, repo: str | None = None) -> list[dict[str, Any]]:
+def needs_you_rows(
+    overview: WorkOverview, repo: str | None = None, *, finish: bool = True
+) -> list[dict[str, Any]]:
     """The front page's Needs you section as short rows to answer "do you need me?" from
     (#3773): one call for the deck chat, in the page's order, hidden Works left out.
 
     ``question`` is the card's own short line on a ``Needs answer`` row, never the whole
     question box. ``repo`` keeps one repository, compared case-insensitively.
+    ``finish=False`` leaves out the rows that wait only for Finish (``Issue closed — finish
+    it?``), which the deck chat does not read out (#4832).
 
     A parent row folded over a leading child (#3622) shows the child's attention, so the
     row names the child (``item.actor``, the Work its controls act on) and its parent as
@@ -3796,6 +3983,8 @@ def needs_you_rows(overview: WorkOverview, repo: str | None = None) -> list[dict
         if wanted and (ref is None or ref.repository != wanted):
             continue
         op = item.attention
+        if not finish and op is not None and op.category == ISSUE_CLOSED:
+            continue
         row = {
             "ref": ref.source_key if ref is not None else actor.work_id,
             "title": actor.title,
@@ -4418,7 +4607,13 @@ async def _work_candidates(app: Any, snapshot: _Pass, queue: Sequence[dict]) -> 
         owned_insights=snapshot.owned,
         legs_by_chat=snapshot.legs,
         current_work_ids=(
-            await current_work_ids(app, queue) | waiting_work_ids(app, snapshot.projection)
+            await current_work_ids(app, queue)
+            | waiting_work_ids(
+                app,
+                snapshot.projection,
+                waits=getattr(snapshot, "waits", None),
+                chats=snapshot.chats,
+            )
         ),
         # A Work paused on the deck stays built, like one waiting for Finish, so it stays on
         # the Paused list and its chats stay held however long it sits quiet (#2559). So does
@@ -4430,10 +4625,16 @@ async def _work_candidates(app: Any, snapshot: _Pass, queue: Sequence[dict]) -> 
         ),
         presentation=snapshot.presentation,
         let_go=_let_go_works(app),
-        unstarted=unstarted_issues(
-            snapshot.backlog,
-            now=datetime.now(UTC),
-            mine=getattr(app.state, "deck_claims", None),
+        # Read off the loop with the pass: ``deck_claims`` reads files (#4845).
+        unstarted=(
+            snapshot.unstarted
+            if getattr(snapshot, "unstarted", None) is not None
+            else await asyncio.to_thread(
+                unstarted_issues,
+                snapshot.backlog,
+                now=datetime.now(UTC),
+                mine=getattr(app.state, "deck_claims", None),
+            )
         ),
     )
 
@@ -4519,13 +4720,19 @@ async def load_work_overview(
     degraded: list[str] = []
     token = _DEGRADED.set(degraded)
     repos = _PASS_REPOS.set({})
+    wanted: list[row_counts.Wanted] = []
+    counts = _PASS_COUNTS.set(wanted)
     try:
-        return await _load_work_overview(
+        overview = await _load_work_overview(
             app, now=now or datetime.now(UTC), degraded=degraded, changed_since=changed_since
         )
     finally:
+        _PASS_COUNTS.reset(counts)
         _PASS_REPOS.reset(repos)
         _DEGRADED.reset(token)
+    # Counted in the background; a count that lands rebuilds the overview (#4812).
+    row_counts.ROW_COUNTS.offer(app, wanted)
+    return overview
 
 
 async def _load_work_overview(

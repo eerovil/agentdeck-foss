@@ -1552,7 +1552,12 @@ async def test_a_follow_up_of_a_queue_placed_verification_can_leave_this_host(
     named this host, or that also tested another checkout, keeps its follow-ups here."""
     worktree = _fake_worktree(tmp_path)
     other = _fake_worktree(tmp_path / "other")
-    _profile_runner(worktree)
+    # The pod skips the test as it skips one that needs git (#4864).
+    _profile_runner(
+        worktree,
+        'echo "=== short test summary info ==="\n'
+        'echo "SKIPPED [1] tests/test_a.py:1: no git checkout here"\n',
+    )
     monkeypatch.setattr(jobs_module, "_pinned_checkout", lambda cwd, sha, prefix: str(worktree))
     marked = tmp_path / "job-lanes-down"
     marked.write_text("desktop\n", encoding="utf-8")
@@ -1596,13 +1601,52 @@ async def test_a_follow_up_of_a_queue_placed_verification_can_leave_this_host(
     kept = [queue.get(follow_of(job).id) for job in (named, both)]
     assert [(job.state, job.lane) for job in kept] == [(QUEUED, LOCAL), (QUEUED, LOCAL)]
 
-    for job in (*kept, busy):
+    # #4864: the pod's run listed no pass (the pod skips a test that needs git), so it says it
+    # checked nothing, and the next follow-up waits for this host instead of the pod again.
+    assert flaky.not_run(rerun.to_dict()) == ("tests/test_a.py::t",)
+    assert "did not run on" in rerun.note and "counts neither way" in rerun.note
+    await queue._submit_follow_up(
+        queue.get(chosen.id), flaky.FollowUp(flaky.BASE, chosen.id, ("tests/test_a.py::t",))
+    )
+    [again] = [row for row in queue.list() if row.follows == chosen.id and row.id != rerun.id]
+    await asyncio.sleep(0.3)
+    again = queue.get(again.id)
+    assert (again.state, again.lane, again.lane_defaulted) == (QUEUED, LOCAL, False)
+    assert "earlier run elsewhere skipped them" in queue.get(chosen.id).note
+    # A log cut before its summary lists no pass at all: that is not read as a skip.
+    cut = tmp_path / "cut.log"
+    cut.write_text("PASSED tests/test_a.py::t\n", encoding="utf-8")
+    assert jobs_module._not_run(replace(rerun, log_path=str(cut))) == ()
+    # An unexpected pass or an expected failure ran the test, though neither forgives it.
+    for word in ("XPASS", "XFAIL"):
+        ran = tmp_path / f"{word}.log"
+        ran.write_text(
+            f"=== short test summary info ===\n{word} tests/test_a.py::t - reason\n",
+            encoding="utf-8",
+        )
+        assert jobs_module._not_run(replace(rerun, log_path=str(ran))) == ()
+    # The verification's own lane marked down: not pinned there, as a pinned job would wait.
+    marked.write_text("desktop\nlocal\n", encoding="utf-8")
+    await queue._submit_follow_up(
+        queue.get(chosen.id), flaky.FollowUp(flaky.BASE, chosen.id, ("tests/test_a.py::t",))
+    )
+    [unpinned] = [
+        row
+        for row in queue.list()
+        if row.follows == chosen.id and row.id not in {rerun.id, again.id}
+    ]
+    assert unpinned.lane_defaulted is True and unpinned.lane != LOCAL
+    await _settle(queue, unpinned.id)
+
+    for job in (*kept, again, busy):
         await queue.cancel(job.id)
     hold.unlink()
     await queue.stop()
 
     assert (rerun.state, rerun.lane, rerun.lane_defaulted) == (DONE, KUBE, True)
-    assert Path(rerun.log_path).read_text().strip() == "ran on kube: -rA -q tests/test_a.py::t"
+    assert Path(rerun.log_path).read_text().strip().endswith(
+        "ran on kube: -rA -q tests/test_a.py::t"
+    )
 
 
 async def test_a_rerun_or_base_check_starts_ahead_of_a_suite_queued_before_it(tmp_path):
@@ -2767,10 +2811,13 @@ async def test_a_disabled_queue_answers_404_rather_than_silently_accepting(tmp_p
 def test_the_heavy_slots_follow_the_cores_and_split_them():
     # Two oversubscribed the four-core host badly enough to be worth pinning
     # the narrowed value rather than only comparing against itself (#1304); the
-    # low-priority slice lets twelve threads run two at once (#3614).
-    assert [default_heavy_slots(cores) for cores in (4, 8, 12, 16)] == [1, 1, 2, 3]
+    # low-priority slice lets a host of ten threads or more run one per three (#3614, #4862).
+    assert [default_heavy_slots(cores) for cores in (4, 8, 10, 12, 16)] == [1, 1, 3, 4, 5]
     assert local_suite_workers(cores=12, slots=2) == 6
     assert local_suite_workers(cores=8, slots=1) == 8
+    # Every slot's suite together fits the cores, on a wide pool and an overridden small one.
+    assert local_suite_workers(cores=16, slots=5) == 3
+    assert local_suite_workers(cores=8, slots=2) == 4
     gib = 1024**3
     assert jobs_module.jobs_slice_properties(39 * gib) == [
         "IOWeight=20", f"MemoryHigh={27 * gib}", f"MemoryMax={31 * gib}"

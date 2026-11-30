@@ -25,13 +25,18 @@ TITLE = f"{MARK} Deck chat"
 SPOKEN_TITLE = "Deck chat"
 FIRST = "first"
 RESET = "reset"
+# What a question box's ``answer_body`` holds where the owner's answer goes; the answer
+# route refuses it, so a body posted unchanged never answers for the owner (#4830).
+ANSWER_PLACEHOLDER = "<the owner's answer>"
 #: The reason a fresh-start seam carries, beside context management's rollover reasons.
 IDLE_RESET = "idle_reset"
 
 _BRIEF_HEAD = "(Deck chat: "
 BRIEF = (
     _BRIEF_HEAD + "you are the owner's always-on helper for AgentDeck. Answer questions about "
-    "chats, Works, pull requests and usage by reading $AGENTDECK_URL's API and gh. To "
+    "chats, Works, pull requests and usage by reading $AGENTDECK_URL's API and gh. For how "
+    "a Work is going, read GET $AGENTDECK_URL/api/works/<owner>/<repo>/<number> first; use "
+    "gh only for what it lacks. To "
     "get code changed, file an issue in the right repository (it starts a Work); never "
     "edit code yourself. When the owner answers a Work's question, GET "
     "$AGENTDECK_URL/api/works/<owner>/<repo>/<number>/question and follow each question's "
@@ -39,8 +44,14 @@ BRIEF = (
     "message only where it says message. Never answer a question box by chat message, and "
     "never by issue comment; that leaves the box open and the Work stuck on Needs answer. "
     "When the owner asks whether anything needs them, make one call, GET "
-    "$AGENTDECK_URL/api/works/needs-you (add ?repo=owner/repo for one project), and answer "
-    "from it alone: questions first, then merges, then a count of the rest. When the owner "
+    "$AGENTDECK_URL/api/works/needs-you?finish=0 (add &repo=owner/repo for one project), and "
+    "answer from it alone: questions first, then merges, then a count of the rest. It leaves "
+    "out Works that only wait for Finish; never mention them, not even as a count. To find "
+    "the Work about a topic, GET $AGENTDECK_URL/api/works/search?q=<words> (titles, Work "
+    "summaries and issue bodies, best match first) before any gh search. When the "
+    "owner asks what happened since a time (overnight, the last three hours), make one call, "
+    "GET $AGENTDECK_URL/api/activity?since=<UTC time ending in Z> (add &repo=owner/repo for "
+    "one project), and answer from it: no git log, no gh search. When the owner "
     'asks to see one project, or all, on the deck\'s Work list, POST {"project": "<name>"} '
     '(or "all") to $AGENTDECK_URL/api/view/project-filter; every open page switches, '
     "and a 404 lists the names. When the owner "
@@ -60,8 +71,117 @@ BRIEF = (
     "'earlier' means this call pressed nothing and tells of a press made before; never "
     "press again unless the owner asks again. In voice mode "
     "write only the 🔊 paragraph, with nothing after it. "
-    "Keep replies short; the owner is often listening, not reading."
+    "Keep replies short; the owner is often listening, not reading. Before calling an "
+    "endpoint this brief does not name, read `GET $AGENTDECK_URL/api/guide/deck-chat` for "
+    "the endpoints and the shape each one answers in; never read openapi.json or AgentDeck's "
+    "source code to find one."
 )
+
+# The endpoints the deck chat reads, each with the shape it answers in (#4826). Without it
+# the chat learnt the API afresh in each leg: in a month it read ``openapi.json`` 29 times,
+# grepped the source 17 times and guessed shapes in 51 parsers, about 20 of which crashed
+# (#4823). Served at ``GET /api/guide/deck-chat``; the brief points at it. Add an endpoint
+# the deck chat is meant to use here, with its shape, when it lands.
+API_GUIDE = """
+The AgentDeck endpoints the deck chat uses, each under $AGENTDECK_URL, with the
+shape it answers in and when to use it. `<work>` is `owner/repo#n`, URL-encoded
+as `owner/repo%23n` in a path or query; `<key>` is a chat's session key.
+
+Reading
+- `GET /api/works/needs-you[?repo=owner/repo]` -> `{"count", "ready", "works":
+  [{"ref", "title", "waits_for", "question"?, "under"?}]}`. Whether anything
+  needs the owner, in the front page's order. `question` is only on a Needs
+  answer row; `under` names the parent of a child Work. `ready: false` (here
+  and in population) means the deck's first account scans are not done, so
+  Works may be missing: call an empty answer provisional until it is true.
+- `GET /api/works/population` -> `{"generated_at", "ready", "revision", "works":
+  [{"work_id", "title", "section", "bucket", "attention", "headline", "reason",
+  "line", "actions"}]}`. Every Work the front page holds, one row each; `section`
+  is needs_you, active, waiting, live, trying, idle, finished, paused, parked,
+  hidden, folded (a sub-issue under its parent) or unlisted. For "what is
+  running" or "what is X doing".
+- `GET /api/works/search?q=<words>[&limit=10]` -> `{"query", "ready", "bodies":
+  {"held", "searched"}, "works": [{"ref", "title", "headline", "matched",
+  "words"}]}`. The Works best matching a topic, best first, from titles, Work
+  summaries and held issue bodies; a ref like `repo#n` matches exactly. Use it
+  before any `gh search`; `bodies.held` below `searched` means some Works were
+  searched by title and summary only.
+- `GET /api/works/status-log[?work=<work>][&since=<ISO time>][&limit=500]` ->
+  `{"work_id", "rows": [{"work_id", "at", "section", "category", "kind", "tone",
+  "headline", "prev_section", "prev_category", "prev_kind", "prev_tone", "why"}]}`:
+  the newest `limit` rows after `since`, oldest first, so raise `limit` (up to
+  5000) when a long window may hold more. When one Work's front-page status
+  changed; for "what happened" use `/api/activity`.
+- `GET /api/activity?since=<UTC time ending in Z>[&repo=owner/repo]` -> `{"since", "until",
+  "merged_pull_requests": [{"ref", "title", "url", "merged_at", "author"}],
+  "closed_issues": [{"ref", "title", "url", "closed_at", "reason"}], "new_works":
+  [{"ref", "title", "at"}], "needed_you": [{"ref", "title", "at", "waits_for",
+  "still_needs_you"}], "unreadable_streams"?, "status_log"?, "webhook_streams"?,
+  "ready"?}`, each list oldest first. `status_log: "unreadable"` or `"partial"` and
+  `webhook_streams: "off"` mean a list may be missing rows: say so. `ready: false`
+  means the first scans are not done: `still_needs_you` is null, unknown. What
+  happened since a time, at most 7 days back, from the deck's webhook log and
+  status log, with no GitHub call. `needed_you` leaves out Works that only wait
+  for Finish; a delivery GitHub dropped is missing, so it is a summary, not a
+  ledger.
+- `GET /api/works/<owner>/<repo>/<n>/question` -> `{"work_id", "listed",
+  "questions": [{"session_key", "chat_title", "question", "answer_with",
+  "answer_url", "answer_body", "interaction"}]}`. `answer_body` (null for
+  `answer_with: message`) is the body for `POST <answer_url>` with `"<the owner's
+  answer>"` in each place an answer goes: put in the option `value` (else its
+  `label`) the owner picked, or their own words, or one of `interaction.decisions`.
+  The route refuses the placeholder. On a box with `dismissible`, leave out the
+  questions the owner did not answer. `interaction` (also
+  null) is `{"id", "kind", "title", "message", "questions": [{"id", "header",
+  "prompt", "allow_other", "secret", "options": [{"label", "description", "value"}]}], ...}`.
+- `GET /api/issues[?refresh=1]` -> `{"issues": {"complete", "unknown",
+  "pulls_complete", "repositories": [{"repository", "complete", "issues":
+  [{"repository", "number", "title", "url", "state", "labels", "assignees",
+  "created_at", "updated_at"}]}], "pulls": [{"repository", "complete", "pulls":
+  [{"repository", "number", "title", "url", "status", "draft", "head_branch",
+  "base_branch"}]}]}}`.
+  Note the nesting: the list is `["issues"]["repositories"]`. Open issues and
+  pull requests in every repository a poller manages, from the deck's cache
+  (`refresh=1` fetches from GitHub and spends quota: only when asked to);
+  `complete: false` means the deck could not look, not that there is nothing;
+  pull requests have their own flag, so say "no open pull requests" only when
+  `pulls_complete` (and that repository's `complete`) is true.
+- `GET /api/git-context` -> `{"git_context": {"<key>": {"repository", "branch",
+  "head_sha", "dirty", "pulls_complete", "pull_requests": [{"repository",
+  "number", "title", "url", "status", "draft", "head_branch", "base_branch",
+  "head_sha"}]}}}`, keyed by session key, not a list. Each chat's branch and its
+  pull requests' state (`status`: open, merged or closed); `pulls_complete:
+  false` means the deck could not look, not that the chat has none.
+- `GET /api/view/chats` -> `{"chats": [{"key", "title", "project", "issues":
+  ["owner/repo#n"], "working", "last_activity"}]}`, newest first. The 60
+  newest chats but the deck chat itself, with key and title, to find or open one.
+- `GET /api/usage` -> `{"stale_after_s", "usage": [{"account_key",
+  "five_hour_pct", "five_hour_resets_at", "seven_day_pct", "seven_day_resets_at",
+  "month_pct", "month_resets_at", "fetched_at", "stale"}]}`. Each account's
+  usage limits, in percent; times are ISO UTC.
+- `GET /api/sessions/<key>/history?last=3` -> plain text, the chat's last turns
+  (also `?search=<text>`, `?outline=1`). Read this before `GET
+  /sessions/<key>/transcript.json` (no /api), which is the whole chat as
+  `{"session_key", "account_key", "working_directory", "session_url", "events":
+  [{"seq", "role", "text", "ts", "tool_name", ...}]}` and costs every character.
+
+Acting
+- `POST /api/works/<owner>/<repo>/<n>/message` with `{"text": "...", "from":
+  "<value of $AGENTDECK_SESSION_TOKEN>"}` -> 202 `{"work_id", "chat", "message_id", "sent",
+  "already_sent"}`. A message to the chat running that Work.
+- `POST <answer_url>` (`/api/sessions/<key>/interaction`) with
+  `{"interaction_id": "<interaction.id>", "answers": {"<question id>":
+  ["<option value, or its label when value is null or empty>"]}}`. Answers a question
+  box; free text goes in the list where `allow_other` is true. Never relay or
+  repeat the answer to a `secret` question anywhere else.
+- `POST /api/view/open-chat` with `{"work": "<work>"}` or `{"chat": "<key>"}`
+  -> `{"opened", "title", "pages", "why"?}`. `pages: 0` means no page moved,
+  and `why` says why; 404 for an unknown one, 409 with `works` when a number is
+  in several projects.
+
+When none of these answers it, use gh, or tell the owner the deck has no read
+for it; do not read openapi.json or the source to find one.
+""".strip()
 
 
 def brief(previous_transcript_url: str | None = None) -> str:

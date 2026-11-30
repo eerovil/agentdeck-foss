@@ -6802,9 +6802,19 @@ async def test_owned_session_question_shows_stop_beside_send(tmp_path, monkeypat
         assert box["answer_url"] == "/api/sessions/codex:test:sid/interaction"
         assert [q["id"] for q in box["interaction"]["questions"]] == ["r2.0", "r1.0"]
         assert message["answer_url"] == "/sessions/claude_code:main:other/inject"
+        # #4830: the body to POST, a placeholder where each answer goes, which the route
+        # refuses, so a body posted unchanged never answers for the owner.
+        assert message["answer_body"] is None
+        assert box["answer_body"] == {
+            "interaction_id": box["interaction"]["id"],
+            "answers": {"r2.0": ["<the owner's answer>"], "r1.0": ["<the owner's answer>"]},
+        }
+        answered.clear()
+        unchanged = await client.post(box["answer_url"], json=box["answer_body"])
+        assert unchanged.status_code == 422 and "owner's answer" in unchanged.json()["detail"]
+        assert not answered
         response = await client.post(
-            box["answer_url"],
-            json={"interaction_id": box["interaction"]["id"], "answers": {"r2.0": "Yes"}},
+            box["answer_url"], json={**box["answer_body"], "answers": {"r2.0": ["Yes"]}}
         )
         assert response.status_code == 200
         assert answered["answers"] == {"r2.0": ["Yes"]}
@@ -6813,6 +6823,53 @@ async def test_owned_session_question_shows_stop_beside_send(tmp_path, monkeypat
             box["answer_url"], json={"interaction_id": interaction.id, "answers": {}}
         )
         assert empty.status_code == 422
+        # An MCP form has questions and decisions, so its body carries both (#4830).
+        form = PendingInteraction(
+            id="form-1", kind="mcp_form", thread_id="sid", turn_id="turn-1", title="Input",
+            questions=(InteractionQuestion(id="name", header="", prompt="Name?"),),
+            decisions=("accept", "decline", "cancel"),
+        )
+        monkeypatch.setattr(provider, "pending_interaction", lambda account, session: form)
+        (form_box,) = [
+            q for q in (await client.get("/api/works/eerovil/agentdeck/7/question")).json()[
+                "questions"
+            ] if q["answer_with"] == "question_box"
+        ]
+        assert form_box["answer_body"] == {
+            "interaction_id": "form-1",
+            "answers": {"name": ["<the owner's answer>"]},
+            "decision": "<the owner's answer>",
+        }
+        answered.clear()
+        unfilled = {**form_box["answer_body"], "answers": {"name": ["Ada"]}}
+        assert (await client.post(form_box["answer_url"], json=unfilled)).status_code == 422
+        assert not answered
+        filled = await client.post(form_box["answer_url"], json={**unfilled, "decision": "accept"})
+        assert filled.status_code == 200
+        assert answered["answers"] == {"name": ["Ada"]} and answered["decision"] == "accept"
+
+
+def test_a_question_boxs_answer_body_fits_a_decision_and_a_free_text_question():
+    """#4830: every answer and a permission box's decision is the placeholder, never a
+    real option or decision that would answer for the owner."""
+    from agentdeck.models import InteractionOption, InteractionQuestion, PendingInteraction
+    from agentdeck.web.routes_works import _answer_body
+
+    asked = PendingInteraction(
+        "box-1", "question", "t", None, "Name",
+        questions=(
+            InteractionQuestion("q1", "", "Name?"),
+            InteractionQuestion("q2", "", "Colour?", (InteractionOption("Red", value="red"),)),
+        ),
+    )
+    allow = PendingInteraction(
+        "box-2", "permission", "t", None, "Run it?", decisions=("accept", "deny")
+    )
+    assert _answer_body(asked) == {
+        "interaction_id": "box-1",
+        "answers": {"q1": ["<the owner's answer>"], "q2": ["<the owner's answer>"]},
+    }
+    assert _answer_body(allow) == {"interaction_id": "box-2", "decision": "<the owner's answer>"}
 
 
 async def test_pending_interaction_requires_interact_capability(tmp_path, monkeypatch):
@@ -10565,8 +10622,11 @@ async def test_new_chat_takes_the_spare_cli_booted_for_exactly_that_start(
     dropped: list[tuple] = []
     starts: list[dict] = []
 
+    roles: dict[str, str | None] = {}
+
     async def prepare_spare(account, shape, key, **kwargs):
         asked.append((shape, key, kwargs["session_token"], kwargs["cwd"]))
+        roles[shape] = kwargs.get("role")
         return "booted"
 
     async def drop_spare(account, shape):
@@ -10586,6 +10646,19 @@ async def test_new_chat_takes_the_spare_cli_booted_for_exactly_that_start(
     new_chat = [entry for entry in asked if entry[0] == start_spares.NEW_CHAT]
     assert new_chat == [(start_spares.NEW_CHAT, new_chat[0][1], new_chat[0][2], str(tmp_path))]
     _, spare_key, spare_token, _ = new_chat[0]
+    # The deck chat's spare boots with the deck chat's own guide (#4831); New chat's has none.
+    assert (roles[start_spares.DECK_CHAT], roles[start_spares.NEW_CHAT]) == ("deck", None)
+    # ... and a deck chat start claims it: the claim compares the same role.
+    deck_spare = [entry for entry in asked if entry[0] == start_spares.DECK_CHAT][-1]
+    deck_shape = spares._offers[start_spares.DECK_CHAT].shape
+    assert spares.claim(
+        start_spares.DECK_CHAT,
+        account_key=deck_shape.account_key,
+        cwd=deck_shape.cwd,
+        model=deck_shape.model,
+        effort=deck_shape.effort,
+        action_id=None,
+    ) == (deck_spare[2], deck_spare[1])
 
     async def press(cwd: Path, action_id: str):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:

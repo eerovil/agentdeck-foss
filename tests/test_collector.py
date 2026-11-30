@@ -493,7 +493,13 @@ async def test_failed_source_watcher_restores_periodic_scans(tmp_path, monkeypat
     assert wake.is_set()
 
 
-async def test_collector_populates_sessions(fake_config_dir):
+async def test_collector_populates_sessions(fake_config_dir, tmp_path, monkeypatch):
+    from agentdeck.deployment import current_deployment_status
+
+    deploy = tmp_path / "deploy"
+    deploy.mkdir()
+    (deploy / "blocked").write_text("refused: dirty checkout\n")
+    monkeypatch.setenv("AGENTDECK_DEPLOY_STATE", str(deploy))
     config = AppConfig(
         polling=PollingConfig(scan_interval_s=0.05, liveness_interval_s=0.05, usage_interval_s=999),
         accounts=[
@@ -505,6 +511,9 @@ async def test_collector_populates_sessions(fake_config_dir):
     state = AppState()
     collector = Collector(config, state)
     await collector.start()
+    # The deploy pill is read before start returns, so the first page served has it,
+    # and no stream connecting after the loop's first publish goes without it (#4849).
+    assert current_deployment_status().blocked_reason == "refused: dirty checkout"
     try:
         # Unlike its neighbours, this waits on a real provider scan of a
         # synthetic config dir — filesystem work, not in-process state. Bound it

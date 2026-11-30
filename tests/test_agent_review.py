@@ -123,6 +123,30 @@ async def test_a_ready_head_starts_one_reviewer_in_its_own_checkout(tmp_path):
     (verdict,) = parse_verdicts(minor_line)
     assert (verdict.verdict, verdict.digest) == ("minor", DIGEST)
     assert parse_verdicts(f"/reviewed minor {HEAD} {PULL}")[0].kind == CommandKind.INVALID_REVIEWED
+    # #4856: an unread verdict says which word did not read; a short name and a trailing
+    # round stamp are fine, a cut-short digest is not.
+    stamp = "\n<!-- review-round: r-9960a527e6ec -->"
+    short = PULL.partition("/")[2]
+    assert parse_verdicts(f"/reviewed pass {HEAD} {DIGEST} {short}{stamp}")[0].is_valid
+    reasons = {
+        f"/reviewed pass {HEAD} {DIGEST[:55]} {short}{stamp}": "digest is 55 characters long",
+        f"/reviewed minor {HEAD} {PULL}": "digest after the commit id is missing",
+        "/reviewed": "verdict word after `/reviewed` is missing",
+        f"/reviewed passed {HEAD} {DIGEST}": "word after `/reviewed` is not one of",
+        f"/reviewed pass zzz {DIGEST}": "commit id after the verdict",
+        f"/reviewed pass {HEAD} {DIGEST}.": "neither a 64-character hex diff digest",
+        f"/reviewed pass {HEAD} {'g' * 64} {PULL}": "neither a 64-character hex diff digest",
+        f"/reviewed changes-needed {HEAD} {DIGEST[:63]} {PULL}": "63 characters long",
+        f"/reviewed changes-needed {HEAD} {DIGEST}, {PULL}": "neither a 64-character",
+        f"/reviewed pass {HEAD} {DIGEST} {PULL} thanks": "more after the pull request",
+        f"/reviewed pass {HEAD} {DIGEST} PR-7": "after the digest is not a pull request",
+        f"/reviewed pass {HEAD} {DIGEST}\n\n\nLooks good.": "line 4: it does not start",
+        f"\n\n/reviewed pass {HEAD} {DIGEST}\nLooks good.": "line 4: it does not start",
+        f"\r\n /reviewed pass {HEAD} {DIGEST}\r\nLooks good.": "line 3: it does not start",
+    }
+    for body, reason in reasons.items():
+        (unread,) = parse_verdicts(body)
+        assert unread.kind == CommandKind.INVALID_REVIEWED and reason in unread.reason, body
     assert parse_control(minor_line, bot_marker="").verdict == "changes-needed"
     assert parse_control(findings + "\n- a finding", bot_marker="").kind == CommandKind.CLAUDE
     assert findings_target(findings, "owner/repo") == (PULL, HEAD)

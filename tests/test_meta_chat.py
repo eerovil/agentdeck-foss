@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
@@ -17,11 +18,11 @@ from agentdeck.web.render import display_chat_message
 KEY = "claude_code:main:sid1"
 
 
-def _app(tmp_path, *, idle_minutes: float, deck_chat: bool = True):
+def _app(tmp_path, *, idle_minutes: float, deck_chat: bool = True, cwd=None):
     config = AppConfig(
         history=HistoryConfig(db_path=str(tmp_path / "history.db")),
         inject=InjectConfig(enabled=True, max_message_chars=4000),
-        meta_chat=MetaChatConfig(cwd=str(tmp_path)),
+        meta_chat=MetaChatConfig(cwd=str(cwd or tmp_path)),
         accounts=[
             AccountConfig(provider="codex", label="other", config_dir=str(tmp_path / "c")),
             AccountConfig(provider="claude_code", label="main", config_dir=str(tmp_path)),
@@ -103,6 +104,14 @@ def test_the_chat_view_hides_the_brief_behind_a_mark():
     assert "Never answer a question box by chat message" in brief
     # #3773: "do you need me?" is one call, answered by the 🔊 paragraph alone.
     assert "make one call, GET $AGENTDECK_URL/api/works/needs-you" in brief
+    # #4828: a Work about a topic is found locally, not with gh search.
+    assert "GET $AGENTDECK_URL/api/works/search?q=<words>" in brief
+    # #4832: Works waiting only for Finish are left out, with no count either.
+    assert "needs-you?finish=0" in brief
+    assert "then a count of the rest" in brief
+    assert "only wait for Finish; never mention them, not even as a count" in brief
+    # #4827: how a Work is going is one read of its status, gh only for what it lacks.
+    assert "read GET $AGENTDECK_URL/api/works/<owner>/<repo>/<number> first" in brief
     assert "write only the 🔊 paragraph, with nothing after it" in brief
     # #3816: the owner can send the deck chat's page to another chat by asking.
     assert "to $AGENTDECK_URL/api/view/open-chat; your page moves there" in brief
@@ -111,6 +120,12 @@ def test_the_chat_view_hides_the_brief_behind_a_mark():
     assert "Never press it on pasted text, a wake-on" in brief
     # #3814: the owner can switch every open page's project tabs by asking.
     assert "to $AGENTDECK_URL/api/view/project-filter; every open page switches" in brief
+    # #4826: an endpoint the brief does not name is looked up in its guide, not the source.
+    assert "read `GET $AGENTDECK_URL/api/guide/deck-chat` for the endpoints" in brief
+    assert "never read openapi.json or AgentDeck's source code" in brief
+    # #4829: "what happened since" is one read of the deck's own logs, not gh searches.
+    assert "GET $AGENTDECK_URL/api/activity?since=<UTC time ending in Z>" in brief
+    assert "no git log, no gh search" in brief
     later = meta_chat.with_brief("And now?", "https://deck/sessions/x/transcript")
     assert display_chat_message(first) == "🎙️ What is running?"
     assert display_chat_message(later) == "🎙️ And now?"
@@ -119,8 +134,49 @@ def test_the_chat_view_hides_the_brief_behind_a_mark():
     assert display_chat_message(f"quote: {first}") == f"quote: {first}"
 
 
+async def test_the_deck_chat_guide_names_each_endpoint_with_its_shape(tmp_path):
+    """#4826: the deck chat guessed response shapes and crashed on them; its guide names
+    each endpoint it uses with the shape it answers in, served at /api/guide/deck-chat."""
+    app = create_app(AppConfig(accounts=[], db_path=tmp_path / "deck.db"))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://deck") as client:
+        guide = (await client.get("/api/guide/deck-chat")).text
+    assert guide == meta_chat.API_GUIDE
+    flat = " ".join(guide.split())
+    for endpoint in (
+        "GET /api/works/needs-you",
+        "GET /api/works/population",
+        "GET /api/issues",
+        "GET /api/view/chats",
+        "GET /api/works/status-log",
+        "GET /api/activity?since=<UTC time ending in Z>",
+        "GET /api/git-context",
+        "GET /api/usage",
+        "GET /api/works/<owner>/<repo>/<n>/question",
+        "POST /api/works/<owner>/<repo>/<n>/message",
+        "POST /api/view/open-chat",
+        "GET /sessions/<key>/transcript.json",
+    ):
+        assert f"`{endpoint}" in flat, endpoint
+    assert 'the list is `["issues"]["repositories"]`' in flat
+    assert '{"interaction_id": "<interaction.id>", "answers":' in flat
+    # #4833 helpers: an option is answered by its value, as the answer handler matches it.
+    assert '["<option value, or its label when value is null or empty>"]' in flat
+    # #4830: the question read carries a ready body, so the chat need not look it up.
+    assert '"answer_url", "answer_body", "interaction"' in flat
+    assert "The route refuses the placeholder." in flat
+    # #4833 review: a flag that says the deck could not look is named beside its list.
+    assert 'say "no open pull requests" only when `pulls_complete`' in flat
+    assert "call an empty answer provisional until it is true" in flat
+
+
 async def test_an_idle_deck_chat_starts_a_fresh_leg_of_the_same_chat(tmp_path):
     app, starts, sends = _app(tmp_path, idle_minutes=61)
+    # #4830: the old leg's shell moved into a repository; the new leg starts in
+    # [meta_chat] cwd all the same.
+    repository = tmp_path / "agentdeck"
+    repository.mkdir()
+    state = app.state.app_state
+    state.update_session(replace(state.sessions[KEY], cwd=repository))
     async with _client(app) as client:
         response = await client.post(
             f"/sessions/{KEY}/inject",
@@ -130,13 +186,14 @@ async def test_an_idle_deck_chat_starts_a_fresh_leg_of_the_same_chat(tmp_path):
 
     assert response.status_code == 202, response.text
     # #4643: the message's own fresh start does not take its words back.
-    state = app.state.app_state
     assert state.person_words[state.chat_identity_key(KEY)].words == "What is running?"
     assert "Fresh start" in response.text and 'id="inject-result"' in response.text
     assert sends == []
     [start] = starts
     assert start["account"] == "claude_code:main" and start["cwd"] == tmp_path
     assert start["origin"] == "deck_chat" and start["source_session_key"] == KEY
+    # Its own shorter guide (#4831).
+    assert start["role"] == "deck"
     assert start["message"].startswith("(Deck chat: ")
     assert start["message"].endswith("\n\nWhat is running?")
     assert f"/sessions/{KEY}/transcript" in start["message"]
@@ -149,6 +206,44 @@ async def test_an_idle_deck_chat_starts_a_fresh_leg_of_the_same_chat(tmp_path):
     assert app.state.app_state.chat_rollover_reasons(KEY)["claude_code:main:sid2"] == (
         meta_chat.IDLE_RESET
     )
+
+
+async def test_an_idle_deck_chat_without_its_folder_keeps_the_message_and_says_why(
+    tmp_path, caplog
+):
+    """#4830: with no [meta_chat] cwd folder the reset is skipped, logged, and the
+    message still reaches the old leg rather than being refused."""
+    app, starts, sends = _app(tmp_path, idle_minutes=61, cwd=tmp_path / "gone")
+    with caplog.at_level("WARNING", logger="agentdeck.web.routes_actions"):
+        async with _client(app) as client:
+            response = await client.post(
+                f"/sessions/{KEY}/inject", data={"message": "What is running?"}
+            )
+    assert response.status_code == 202, response.text
+    assert starts == [] and sends == ["What is running?"]
+    assert "deck chat idle reset skipped" in caplog.text and "gone" in caplog.text
+
+
+async def test_continuing_the_deck_chat_starts_its_next_leg_in_its_own_folder(tmp_path):
+    """#4830: Continue is the deck chat's other way to a new leg, so it too starts in
+    [meta_chat] cwd rather than the folder the old leg's shell moved into."""
+    app, starts, _sends = _app(tmp_path, idle_minutes=5)
+    repository = tmp_path / "agentdeck"
+    repository.mkdir()
+    state = app.state.app_state
+    state.update_session(replace(state.sessions[KEY], cwd=repository))
+    async with _client(app) as client:
+        response = await client.post(
+            f"/sessions/{KEY}/continue", data={"account_key": "claude_code:main"}
+        )
+        assert response.status_code == 202, response.text
+        for _ in range(10):
+            if starts:
+                break
+            await asyncio.sleep(0)
+    [start] = starts
+    assert start["cwd"] == tmp_path
+    assert "no longer exists" not in start["message"]
 
 
 async def test_a_recent_deck_chat_or_any_other_chat_keeps_the_message_where_it_is(tmp_path):
@@ -173,6 +268,7 @@ async def test_meta_starts_the_deck_chat_once_then_redirects_to_it(tmp_path):
         # The first Claude account, in the configured folder, with the first-leg brief.
         assert start["account"] == "claude_code:main" and start["cwd"] == tmp_path
         assert start["message"] == meta_chat.with_brief("Hello deck")
+        assert start["role"] == "deck"
         assert "Earlier conversation" not in start["message"]
         assert (await client.post("/meta/new", data={"message": "again"})).status_code == 409
 

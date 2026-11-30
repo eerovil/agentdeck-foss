@@ -94,6 +94,9 @@ class Command:
     verdict: str = ""
     head: str = ""
     digest: str = ""
+    # Why an ``INVALID_REVIEWED`` did not read, for the reviewer's chat (#4856): without it
+    # a cut-short digest was blamed on the short pull request name beside it.
+    reason: str = ""
 
     @property
     def is_valid(self) -> bool:
@@ -167,10 +170,18 @@ def parse_verdicts(body: str | None, *, bot_marker: str = "") -> tuple[Command, 
     text = _TRAILING_HTML_COMMENTS_RE.sub("", (body or "").strip())
     if not text.lower().startswith("/reviewed"):
         return None
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    commands = tuple(_reviewed(line) for line in lines)
-    if any(not command.is_valid for command in commands):
-        return (Command(CommandKind.INVALID_REVIEWED),)
+    # Numbered as the comment's own lines, blank ones counted, the leading ones too, so the
+    # chat finds the right one.
+    raw = body or ""
+    skipped = raw[: len(raw) - len(raw.lstrip())].count("\n")
+    numbered = [
+        (n, line.strip()) for n, line in enumerate(text.splitlines(), skipped + 1) if line.strip()
+    ]
+    commands = tuple(_reviewed(line) for _n, line in numbered)
+    for (number, _line), command in zip(numbered, commands, strict=True):
+        if not command.is_valid:
+            where = f"line {number}: " if len(numbered) > 1 else ""
+            return (Command(CommandKind.INVALID_REVIEWED, reason=where + command.reason),)
     return commands
 
 
@@ -178,17 +189,17 @@ def _reviewed(text: str) -> Command:
     """One ``/reviewed`` verdict, or ``INVALID_REVIEWED`` when it does not read as one."""
     reviewed = _REVIEWED_RE.match(text)
     if not reviewed:
-        return Command(CommandKind.INVALID_REVIEWED)
+        return Command(CommandKind.INVALID_REVIEWED, reason=_why_unread(text))
     verdict = reviewed.group("verdict").lower()
     digest = (reviewed.group("digest") or "").lower()
     if verdict in ("pass", "no-code", "minor") and not digest:
-        return Command(CommandKind.INVALID_REVIEWED)
+        return Command(CommandKind.INVALID_REVIEWED, reason=_why_unread(text))
     named = reviewed.group("ref")
     targets: tuple[str, ...] = ()
     if named:
         ref = _REF_RE.match(named)
         if not ref:
-            return Command(CommandKind.INVALID_REVIEWED)
+            return Command(CommandKind.INVALID_REVIEWED, reason=_why_unread(text))
         targets = (f"{ref.group('repo')}#{int(ref.group('number'))}",)
     return Command(
         CommandKind.REVIEWED,
@@ -197,6 +208,46 @@ def _reviewed(text: str) -> Command:
         head=reviewed.group("head").lower(),
         digest=digest,
     )
+
+
+_VERDICT_WORDS = ("pass", "changes-needed", "no-code", "minor")
+_HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
+
+
+def _why_unread(text: str) -> str:
+    """The first word of a ``/reviewed`` line that is not what it should be, in plain words.
+
+    It names the word by its place and shape and never quotes it: the reason goes to an agent's
+    chat, and the comment's text is not the deck's to relay there.
+    """
+    words = text.split()
+    if not words or words[0].lower() != "/reviewed":
+        return "it does not start with `/reviewed`"
+    if len(words) < 2:
+        return f"the verdict word after `/reviewed` is missing ({', '.join(_VERDICT_WORDS)})"
+    if words[1].lower() not in _VERDICT_WORDS:
+        return f"the word after `/reviewed` is not one of {', '.join(_VERDICT_WORDS)}"
+    if len(words) < 3 or not _HEX_RE.match(words[2]) or not 7 <= len(words[2]) <= 40:
+        return "the commit id after the verdict is missing or not 7 to 40 hex characters"
+    rest = words[3:]
+    token = rest[0] if rest else ""
+    if token and not _REF_RE.match(token):
+        if _HEX_RE.match(token) and len(token) != 64:
+            return f"the diff digest is {len(token)} characters long, not 64"
+        if not _HEX_RE.match(token):
+            return (
+                "the word after the commit id is neither a 64-character hex diff digest"
+                " nor a pull request such as owner/repo#12"
+            )
+    if _HEX_RE.match(token):
+        rest = rest[1:]
+    elif words[1].lower() != "changes-needed":
+        return "the 64-character diff digest after the commit id is missing"
+    if rest and not _REF_RE.match(rest[0]):
+        return "the word after the digest is not a pull request such as owner/repo#12"
+    if len(rest) > 1:
+        return "there is more after the pull request"
+    return "it does not read as a verdict"
 
 
 def _release(kind: CommandKind, tail: str | None) -> Command:

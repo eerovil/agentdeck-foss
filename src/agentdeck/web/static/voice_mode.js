@@ -214,6 +214,7 @@
       option: 'Option', more: 'More on screen.', reply: 'The reply is on screen.',
       room: 'OK, only after Hey Jarvis.', now: 'Now in:',
       again: 'I did not catch that. Please say it again.',
+      notSent: 'Not sent. It is on screen.',
       toSide: 'Side chat.', toMain: 'Main chat.'
     },
     fi: {
@@ -222,6 +223,7 @@
       option: 'Vaihtoehto', more: 'Lisää ruudulla.', reply: 'Vastaus on ruudulla.',
       room: 'Selvä, vain Hey Jarvis.', now: 'Nyt:',
       again: 'En saanut selvää. Sano uudelleen.',
+      notSent: 'Ei lähetetty. Se on ruudulla.',
       toSide: 'Sivukeskustelu.', toMain: 'Pääkeskustelu.'
     }
   };
@@ -264,6 +266,15 @@
   // 27 Nov ran 5 to 14 s past the name.
   var SAID_AFTER_NAME_MS = 1500;
   var NAME_ENDS_MS = 1200;
+  // A phrase starts with the sound just before the chunk the level gate opened on:
+  // 4 chunks (0.34 s), except while it waits for the name, when it is WAKE_BEFORE_MS
+  // (#4824). Said at a normal voice from about 1 m, "Hey" is often under the gate and
+  // only "Jarvis" opens it, and the detector, reset for each phrase, then never hears
+  // "Hey": on 79 real wakes turned down to a normal voice's level, cutting 0.3 s off
+  // the start woke 32 instead of 61; with the sound before it kept, 66. A clip's name ends
+  // that much later in it too (NAME_ENDS_MS is for 4 chunks before).
+  var BEFORE_CHUNKS = 4;
+  var WAKE_BEFORE_MS = 1300;
   // Loud noise is told from talk by the host (#4645): past TALK_FROM_MS a phrase's last
   // TALK_TAIL_MS are asked about every TALK_CHECK_MS, and no speech in them ends it.
   var TALK_FROM_MS = 3000;
@@ -1101,16 +1112,34 @@
     };
     var lang = [v.lang, v.heardLang];
     rec.onresult = function (event) {
-      if (v.overheard !== rec) return;
       var text = event.results[0][0].transcript;
+      v.misheard = false;
+      if (v.overheard !== rec) { logDropped(v, text, 'heard after the reading ended'); return; }
       var name = rec.waking && findName(text, rec.woken || event.results[0].woke);
       // Woken by a window, a phrase that is only the reading's echo was the name
       // alone (#3842).
       if (rec.woken && !name && echoOf(text, played.text)) {
         text = wakeWord().name;
         name = wakeWord().re.exec(text);
+      } else if (rec.woken && !name) {
+        // The woken listener's words are the message ("Deploy it."), but Whisper may
+        // have written the name the detector heard some other way (#4825 review): a
+        // call spelt close to it goes, and when it was all ("Harvest.") it was the
+        // name alone, so it listens for the message rather than send the call.
+        var misspelt = misspeltCall(text, event.results[0].doubts);
+        if (misspelt && misspelt.text) {
+          text = misspelt.text;
+          event.results[0].doubts = misspelt.doubts;
+        } else if (misspelt) {
+          logDropped(v, text, 'the name alone, misheard');
+          text = wakeWord().name;
+          event.results[0].doubts = [];
+          name = wakeWord().re.exec(text);
+        }
       }
       if (!rec.woken && ((rec.waking && !name && !event.results[0].woke) || echoOf(text, played.text))) {
+        logDropped(v, text, echoOf(text, played.text) ? 'the reading heard back'
+          : 'said over the reading without the name');
         // What the host made of the reading is not what the person speaks.
         v.lang = lang[0];
         v.heardLang = lang[1];
@@ -1288,7 +1317,8 @@
   // While it waits for the name, where the detector decides, each phrase also goes
   // to the deck as it is heard (`/api/speech/wake-stream`), so the beep comes on
   // the 80 ms frame the name ends in rather than after the 0.8 s pause. Only what the
-  // level gate hears goes, with its 4 chunks before, as for a clip. The deck answers
+  // level gate hears goes, with the WAKE_BEFORE_MS (1.3 s) before it, as for a clip
+  // (#4824; 4 chunks where Whisper decides). The deck answers
   // each phrase once with `done` (and "Hey Jarvis" with an early `woken`, "Alexa" with
   // a `sure` that only beeps while its confirm runs, sent only where `[speech]
   // wake_sure` names it: by default "Alexa" beeps on its `woken`, #4779); a phrase
@@ -1303,9 +1333,11 @@
   // How long an ended phrase waits for its `done` before it goes as a clip, unless
   // the deck said it is confirming the name with speech recognition.
   var STREAM_DONE_MS = 2000;
-  // Two seconds of audio the socket has not sent yet: the network is stuck, and the
-  // phrase goes as a clip.
-  var STREAM_BUFFERED_MAX = 64000;
+  // About 3.4 s of audio the socket has not sent yet (108,800 bytes): two seconds
+  // behind the microphone, plus a waiting phrase's start, which goes in one burst of
+  // up to WAKE_BEFORE_MS (#4824), 32 bytes a ms at 16 kHz. Past it the network is
+  // stuck, and the phrase goes as a clip.
+  var STREAM_BUFFERED_MAX = 64000 + 32 * (WAKE_BEFORE_MS + 100);
   // How long the stream's early beep stands for the listen after it: the longest
   // phrase (28 s) and its transcription.
   var BEEP_FRESH_MS = 40000;
@@ -1447,6 +1479,12 @@
     var chunkMs = 4096 * 1000 / cap.rate;
     if (this.streams() && !v.stream) v.stream = new WakeStream(v);
     var before = [];
+    // Only where the detector decides: Whisper writing the room's talk before the
+    // phrase could find a name in it (#4824 helpers).
+    var keepBefore = v.purpose === 'wake' && this.wake() === 'detector'
+      ? Math.max(BEFORE_CHUNKS, Math.ceil(WAKE_BEFORE_MS / chunkMs)) : BEFORE_CHUNKS;
+    // How much longer than 4 chunks this phrase's start runs, for `saidAfterName`.
+    this.beforeMs = 0;
     var phrase = [];
     var quiet = 0;
     var waited = 0;
@@ -1486,13 +1524,15 @@
       var loud = gate.loud(heard, phrase.length > 0);
       if (!phrase.length) {
         before.push(samples);
-        if (before.length > 4) before.shift();
+        if (before.length > keepBefore) before.shift();
         waited += chunkMs;
         // Any sound starts a phrase, so a short "ei" is kept: the host's VAD, not
         // this level check, tells a word from a click or a cough.
         if (loud) {
-          phrase = before.slice();
+          // Once the name is heard, the next phrase is the message: 4 chunks, as before.
+          phrase = before.slice(self.woken ? -BEFORE_CHUNKS : -keepBefore);
           before = [];
+          self.beforeMs = Math.max(0, phrase.length - BEFORE_CHUNKS) * chunkMs;
           self.streamStart(phrase, cap.rate);
           loudTo = phrase.length * chunkMs;
           sound = chunkMs;
@@ -1534,7 +1574,9 @@
         if (self.onsound) self.onsound(sound);
       }
       var paused = quiet >= HOST_PAUSE_MS;
-      var full = phrase.length * chunkMs >= HOST_PHRASE_MAX_MS;
+      // The longer start is not the speaker's time: the cap and the talk check count
+      // from where 4 chunks before would have started it.
+      var full = phrase.length * chunkMs - self.beforeMs >= HOST_PHRASE_MAX_MS;
       if (paused && !full && checksPause() && !deaf && (pausing || pauseSound)) {
         // The host's answer ends the phrase or keeps it going; chunks join meanwhile.
         if (!pausing) askPause(1);
@@ -1543,7 +1585,7 @@
         return;
       }
       var long = phrase.length * chunkMs;
-      if (long >= TALK_FROM_MS && long - asked >= TALK_CHECK_MS && checksTalk && !asking && !deaf) {
+      if (long - self.beforeMs >= TALK_FROM_MS && long - asked >= TALK_CHECK_MS && checksTalk && !asking && !deaf) {
         asking = true;
         asked = long;
         askTalk(phrase);
@@ -1773,7 +1815,7 @@
   // (`heard`): one that does not ("Harvest.") was the name and noise.
   HostRecognition.prototype.saidAfterName = function (at) {
     if (typeof this.soundedMs !== 'number') return false;
-    var name = typeof at === 'number' && at >= 0 ? at * 1000 : NAME_ENDS_MS;
+    var name = typeof at === 'number' && at >= 0 ? at * 1000 : NAME_ENDS_MS + (this.beforeMs || 0);
     var said = this.soundedMs - name >= SAID_AFTER_NAME_MS;
     if (said) this.nameFirst = true;
     return said;
@@ -2040,11 +2082,11 @@
     var v = this.v;
     if (this.hushed()) { this.end(); return; }
     (asked || this.request(body, extra)).then(function (heard) {
-      if (self.aborted) return;
       var text = (heard.text || '').trim();
+      if (self.aborted) { logDropped(v, text, 'listening had stopped'); return; }
       if (wake) logWake(wake, text);
       // A fragment of junk is no words at all (#3934).
-      if (text && fragment(v, text, heard)) text = '';
+      if (text && fragment(v, text, heard)) { logDropped(v, text, 'a fragment of junk'); text = ''; }
       if (text) {
         // Whisper can call English sound Finnish and still write English words: the
         // words win.
@@ -2062,6 +2104,7 @@
           setTimeout(function () { if (!self.aborted) self.transcribe(body, wake, null, extra); }, LOADING_RETRY_MS);
           return;
         }
+        logDropped(v, '', 'the speech service did not answer', true);
         if (self.onerror) self.onerror({ error: 'host-failed' });
         self.end();
       });
@@ -2094,16 +2137,28 @@
   HostRecognition.prototype.heard = function (text, woke, doubts, ms) {
     // Every result comes through here: one that comes back into the night, for a
     // phrase heard before it, is dropped too (#4368).
-    if (this.hushed()) return;
+    if (this.hushed()) { logDropped(this.v, text, 'quiet hours'); return; }
     // This phrase's own beep stands for the one before listening (#4539).
     // A "Hey Jarvis" phrase heard whole for its sentence (#4804) whose words do not
-    // start with the name was the name alone, misheard: it only listens, with the
-    // listening beep after it, as `listenAfterName`.
+    // start with the name: Whisper misspelt the name ("Ei Charmis, voisit …" lost a
+    // 14 s message on 28 Nov, #4825), so a sentence's worth of words is the message,
+    // without the misspelt name before its first mark. A few words ("Harvest.") were
+    // the name and noise: it only listens, with the listening beep after it, as
+    // `listenAfterName`, and the log says why.
     if (this.nameFirst && woke && !findName(text, true)) {
-      text = wakeWord().name;
-      doubts = [];
-      this.beepedAt = 0;
-      this.v.beeped = 0;
+      var misheard = misheardName(text, doubts);
+      if (misheard) {
+        text = misheard.text;
+        doubts = misheard.doubts;
+      } else {
+        logDropped(this.v, text, 'the name alone, misheard');
+        // Waiting, it says it did not catch the words before it listens (#4825).
+        this.v.misheard = true;
+        text = wakeWord().name;
+        doubts = [];
+        this.beepedAt = 0;
+        this.v.beeped = 0;
+      }
     }
     if (this.beepedAt) this.v.beeped = this.beepedAt;
     var result = [{ transcript: text }];
@@ -2116,6 +2171,67 @@
     result.doubts = doubts || [];
     if (this.onresult) this.onresult({ resultIndex: 0, results: [result] });
   };
+
+  // A phrase the detector woke on, heard whole for its sentence, whose words lack the
+  // name (#4825): at least MISHEARD_MIN_WORDS words are a message. When one of its
+  // first two words is spelt close to the name ("Ei Charmis, …", "Hei Harvis …"),
+  // it and the words before it go; any other opening word ("Okay, …", "No, …") is
+  // the owner's and stays. Null for fewer words: the name and noise.
+  var MISHEARD_MIN_WORDS = 4;
+  var NAME_EDITS = 3;
+  // One opening word with the marks and spaces around it (". Ei, …" too).
+  var OPENING = /^[\s,.!?:;-]*([^\s,.!?:;-]+)[\s,.!?:;-]*/;
+  function misheardName(text, doubts) {
+    if (words(text).length < MISHEARD_MIN_WORDS) return null;
+    var message = misspeltCall(text, doubts);
+    if (message && words(message.text).length >= 2) return message;
+    return { text: text.trim(), doubts: doubts || [] };
+  }
+
+  // `text` without a misspelt call among its first two words ("Ei Charmis, …"), and
+  // its doubts; empty when that call was all of it. Null when neither is spelt close
+  // to the name.
+  function misspeltCall(text, doubts) {
+    var one = OPENING.exec(text);
+    var two = one && OPENING.exec(text.slice(one[0].length));
+    var first = one ? one[0].length : 0;
+    var cut = two && nameLike(two[1]) ? first + two[0].length : one && nameLike(one[1]) ? first : 0;
+    return cut ? cutCalls(text, doubts, cut, false) : null;
+  }
+
+  // A word within NAME_EDITS letters of the wake word and nearly as long: "Charmis",
+  // "Harvest" for "jarvis"; "okay", "this", "yes" are not.
+  function nameLike(word) {
+    var said = (word || '').toLowerCase();
+    var name = wakeWord().word;
+    if (said.length < 4 || Math.abs(said.length - name.length) > 2) return false;
+    var row = [];
+    for (var j = 0; j <= name.length; j++) row.push(j);
+    for (var i = 1; i <= said.length; i++) {
+      var prev = row[0];
+      row[0] = i;
+      for (var k = 1; k <= name.length; k++) {
+        var keep = row[k];
+        row[k] = Math.min(row[k] + 1, row[k - 1] + 1, prev + (said[i - 1] === name[k - 1] ? 0 : 1));
+        prev = keep;
+      }
+    }
+    return row[name.length] <= NAME_EDITS;
+  }
+
+  // A phrase's words the page let go of without sending, and why (#4825): every
+  // final result is either sent (`reportSent`) or saved here, so a lost message can
+  // be traced in the voice log. Best effort.
+  function logDropped(v, text, why, unheard) {
+    text = (text || '').trim();
+    if (!v || !v.key || (!text && !unheard)) return;
+    try {
+      fetch('/api/voice/sent', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, keepalive: true,
+        body: JSON.stringify({ session_key: v.key, id: phraseId(Date.now()), dropped: text, why: why })
+      }).catch(function () { /* only logged */ });
+    } catch (e) { /* only logged */ }
+  }
 
   // What Whisper made of a waiting phrase, for the wake log; best effort.
   function logWake(wake, text) {
@@ -2731,6 +2847,7 @@
     v.doubts = [];
     // Its own reading heard back is never sent (#4368).
     if (echoOfReading(v, text)) {
+      logDropped(v, text, 'its own reading heard back');
       if (early) { v.early = early; dropEarly(v, 'not sent: its own reading heard back'); }
       restoreDraft(v);
       return;
@@ -2739,6 +2856,7 @@
     var marked = markUnsure(text, doubts);
     if (v.purpose === 'question') { answerQuestion(v, text, doubts.length > 0); return; }
     if (ROOM_PHRASE.test(said)) {
+      logDropped(v, text, 'a command: only after the name');
       restoreDraft(v);
       v.room = true;
       v.hears = true;
@@ -2747,12 +2865,14 @@
       return;
     }
     if (said === 'cancel') {
+      logDropped(v, text, 'a command: cancel');
       restoreDraft(v);
       tone(330);
       showStatus('Cancelled · listening…');
       return;
     }
     if (said === 'stop' && working()) {
+      logDropped(v, text, 'a command: stop');
       restoreDraft(v);
       // The side chat has no Stop of its own here (#4349): the main chat's is not
       // pressed for it, and "stop" is not sent to it either.
@@ -2770,7 +2890,16 @@
       return;
     }
     var send = v.form.querySelector('#composer-controls button[type="submit"]:not(.stop-button)');
-    if (!send || send.disabled) { showStatus('Could not send · on screen'); return; }
+    if (!send || send.disabled) {
+      logDropped(v, text, 'the Send button was off');
+      // Said aloud too (#4825): someone away from the screen hears it was not sent.
+      speak(ownLine('notSent'), function () {
+        listen(working() ? 'turn' : 'answer');
+        showStatus('Could not send · on screen');
+      });
+      showStatus('Could not send · on screen');
+      return;
+    }
     tone(660);
     showStatus('Heard · passing it on…');
     // One phrase at a time: listening waits for the fast agent's answer, so no
@@ -2875,7 +3004,15 @@
       if (!button || button.disabled) {
         showStatus('Could not send · on screen');
         reportSent(v, id, null, 'not sent: could not send, left on screen');
-        after();
+        // Said aloud as when Send was off at once (#4825 review): Send went off
+        // while the fast agent answered, and someone away from the screen hears it.
+        // A question box speaks for itself, and a reading playing is not cut off for
+        // it (as `after`); the status and the voice log still say it.
+        if (v.question || v.mode === 'speaking') return;
+        speak(ownLine('notSent'), function () {
+          listen(working() ? 'turn' : (v.relayPurpose || 'answer'));
+          showStatus('Could not send · on screen');
+        });
         return;
       }
       // Its own line is said only if the chat stays silent (#3799).
@@ -3247,7 +3384,7 @@
     var beeped = v.beeped;
     v.beeped = 0;
     var match = findName(text, woke);
-    if (!match && !woke) return;
+    if (!match && !woke) { logDropped(v, text, 'heard while waiting, without the name'); return; }
     var message = text;
     if (match) {
       var after = afterWake(text, doubts, match);
@@ -3256,10 +3393,16 @@
     }
     // The name alone listens at once: the listening beep is its only answer, so no
     // spoken line is there for the microphone to hear (#3781).
+    var misheard = v.misheard;
+    v.misheard = false;
     if (!message) {
       v.once = true;
       v.beeped = beeped;
-      listen(v.question ? 'question' : working() ? 'turn' : 'answer');
+      var next = v.question ? 'question' : working() ? 'turn' : 'answer';
+      // Sound went on past the name but its words were not a sentence (#4825): it
+      // says so, then listens, so a lost sentence is never only a second beep.
+      if (misheard) { speak(ownLine('again'), function () { v.once = true; listen(next); }); return; }
+      listen(next);
       return;
     }
     // A question box waiting in Hey Jarvis mode: the words after the name answer it.
@@ -4814,7 +4957,12 @@
 
   // The side chat's send (side_chat_panel.js) asks here for what its message carries
   // and is acknowledged like any send; a resend with the same action id once (#4349).
+  // `misheardName` is here for the tests, which read its cut on real misspellings.
   window.agentdeckVoiceMode = {
+    misheardName: function (text) {
+      var found = misheardName(text, []);
+      return found && found.text;
+    },
     dress: function (message, id) {
       var v = current();
       if (!v || !onSide(v)) return message;

@@ -53,7 +53,7 @@ from .chat_notes import ChatNotesService
 from .collector import Collector
 from .config import AppConfig
 from .db import open_db
-from .deployment import deployment_status, skills_sha
+from .deployment import current_deployment_status, skills_sha
 from .github_webhook_log import WebhookLog
 from .inject import InjectionService
 from .issue_context import IssueResolver
@@ -238,9 +238,9 @@ def create_app(config: AppConfig) -> FastAPI:
         config.speech.wake if config.speech.wake_socket else "whisper"
     )
     # The deploy timer may advance the persistent runtime after the web process
-    # has already started. Keep this callable request-scoped instead of freezing
-    # the two durable release markers at app startup.
-    templates.env.globals["deployment_status"] = deployment_status
+    # has already started, so this is no startup snapshot: the collector rereads the
+    # markers in a thread on every change, and a render only reads that (#4849).
+    templates.env.globals["deployment_status"] = current_deployment_status
     # Beside it in the same topbar slot: an identity GitHub has suspended (#2682).
     templates.env.globals["github_suspensions"] = github_suspension.suspensions
     templates.env.globals["github_suspension_sentence"] = github_suspension.sentence

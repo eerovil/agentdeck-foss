@@ -8,6 +8,7 @@ kept visible.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import os
 import re
@@ -678,6 +679,14 @@ def test_the_canonical_work_route_and_its_lookups(tmp_path):
     stream = re.search(r'sse-connect="(/events/works/[^"]+)"', page.text).group(1)
     assert "?sig=status-" in stream and "message-" not in stream
     assert 'sse-swap="work-status"' in page.text and 'sse-swap="work-message"' not in page.text
+    # The top bar has a stream of its own, and the deploy and job-queue pills ride it (#4852):
+    # their slots sit inside that wrapper, still open (more spans opened than closed) at each.
+    assert re.search(r'<body[^>]*sse-connect="/events/works/', page.text)
+    after = page.text.split('class="topbar-live"', 1)[1]
+    assert after.split(">", 1)[0] == ' sse-connect="/events/topbar"'
+    for slot in ('id="deployment-status-slot" sse-swap="deployment"', 'id="job-queue-slot"'):
+        before = after.split(slot, 1)[0]
+        assert before.count("<span") + 1 > before.count("</span>"), slot
 
     for spelling in ("eerovil/agentdeck/2147", "github_issue:EeroVil/AgentDeck#2147"):
         moved = client.get("/works/" + quote(spelling, safe=":"), follow_redirects=False)
@@ -1531,6 +1540,8 @@ def test_the_older_slices_routes_are_the_work_page_now(tmp_path):
         "/api/works/population",  # read-only rows for staging comparisons (#2250)
         "/api/works/merge",  # the merge button, said to the deck chat (#4643)
         "/api/works/needs-you",  # what needs the owner, for the deck chat (#3773)
+        "/api/works/search",  # find a Work by topic, for the deck chat (#4828)
+        "/api/works/{owner}/{repo}/{number:int}",  # one Work's status, for the deck chat (#4827)
         "/api/works/status-log",  # every logged status change (#2751)
         "/api/works/status-log/flaps",  # the short trips somewhere and back (#2751)
         "/partials/works/{work_id:path}/diff",  # the Work's diff, read on open (#2379)
@@ -2002,6 +2013,202 @@ def test_show_older_searches_and_filters_by_project(tmp_path):
     assert _older_next(cleared) == "/works/finished"
 
 
+def _titled(app, **records):
+    """Cached open-issue records titled ``Task number <n>``, as the webhooks keep them; a
+    keyword ``n<number>`` overrides that issue's fields."""
+
+    def lookup(refs):
+        return {
+            (repository, number): {
+                "title": f"Task number {number}",
+                "state": "open",
+                "is_pr": False,
+                **records.get(f"n{number}", {}),
+            }
+            for repository, number in refs
+        }
+
+    app.state.issues.cached_issues = lookup
+
+
+def test_the_work_search_finds_a_work_by_topic_in_its_summary_or_issue_body(tmp_path):
+    """#4828: a Work is found by words its title lacks, from its summary or its issue's held
+    body, with no GitHub call; more of the words rank first, then the newest Work."""
+    from agentdeck.work_resolution import WorkResolution
+
+    app = _archive(tmp_path, 12)
+    db = app.state.app_state.db
+    summary = WorkResolution(
+        WorkRef("eerovil/agentdeck", 5).work_id, "Weekly use runs out", "", "", ""
+    )
+    db.set_work_resolution(replace(summary, background="The Claude usage window.",
+                                   rationale="Cheaper than a dashboard."))
+    asked = []
+
+    def held(refs):
+        refs = list(refs)
+        asked.append(len(refs))
+        return {("eerovil/agentdeck", 8): "Plan the weekly budget."}
+
+    app.state.issues.held_issue_texts = held
+    _titled(app)
+    client = _client(app)
+
+    body = client.get("/api/works/search?q=Weekly  USAGE").json()
+    assert body["query"] == "weekly usage"
+    assert [(row["ref"], row["matched"], row["words"]) for row in body["works"]] == [
+        ("eerovil/agentdeck#5", ["summary"], 2),
+        ("eerovil/agentdeck#8", ["body"], 1),
+    ]
+    assert body["works"][0]["title"] == "Task number 5"
+    assert body["works"][0]["headline"] == "Not listed"
+    assert asked == [12]  # every Work's body in one read
+    assert body["bodies"] == {"held": 1, "searched": 12}
+    # Filler words are dropped and a word matches a word's start only: "use" finds "usage"
+    # in #5's background, never "because"; a ref is exact, so "#1" is not #10, #11 or #12.
+    spoken = client.get("/api/works/search?q=what is the weekly use").json()
+    assert spoken["query"] == "weekly use"
+    assert [row["ref"] for row in spoken["works"]][:2] == [
+        "eerovil/agentdeck#5",
+        "eerovil/agentdeck#8",
+    ]
+    exact = client.get("/api/works/search?q=%231").json()["works"]
+    assert [(row["ref"], row["matched"]) for row in exact] == [("eerovil/agentdeck#1", ["ref"])]
+    # A ref's Work comes first, before Works that only share words; filler beside a ref
+    # is no search word. Every part of the summary is searched, its rationale too.
+    named = client.get("/api/works/search?q=%233 weekly").json()["works"]
+    assert [row["ref"] for row in named] == [f"eerovil/agentdeck#{n}" for n in (3, 5, 8)]
+    filler = client.get("/api/works/search?q=%233 is it").json()["works"]
+    assert [row["ref"] for row in filler] == ["eerovil/agentdeck#3"]
+    assert [row["ref"] for row in client.get("/api/works/search?q=dashboard").json()["works"]] == [
+        "eerovil/agentdeck#5"
+    ]
+    # The ref's words are no topic: "github" or the repository's name alone matches nothing.
+    assert client.get("/api/works/search?q=github issue").json()["works"] == []
+    # A title hit outranks a body hit; equal ones go newest first; ``limit`` caps the list.
+    # The search reads no live chat (#4839 review), and none of these old Works has a stored
+    # date, so the newer issue comes first.
+    rows = client.get("/api/works/search?q=number&limit=3").json()["works"]
+    assert [row["ref"] for row in rows] == [
+        "eerovil/agentdeck#12", "eerovil/agentdeck#11", "eerovil/trailhead#10"
+    ]
+    assert client.get("/api/works/search?q=trailhead%2310").json()["works"][0]["ref"] == (
+        "eerovil/trailhead#10"
+    )
+    assert client.get("/api/works/search?q=nothing-like-this").json()["works"] == []
+    assert client.get("/api/works/search?q=%20").status_code == 400
+
+
+def test_the_work_search_keeps_the_newer_archived_work_at_its_limit(tmp_path, monkeypatch):
+    """#4839 review: Works only the inventory remembers have no activity. Their cached issue's
+    close time dates them, and with no date at all the higher issue number goes first, so a
+    tie at the limit never keeps #1 over #12."""
+    app = _app(tmp_path)
+    _backfilled_inventory(
+        app, monkeypatch, tmp_path, *(WorkRef("eerovil/old", n) for n in (1, 2, 12))
+    )
+    client = _client(app)
+    app.state.issues.held_issue_texts = lambda refs: {
+        ref: "Redraw the map layout." for ref in refs
+    }
+    rows = client.get("/api/works/search?q=map&limit=2").json()["works"]
+    assert [row["ref"] for row in rows] == ["eerovil/old#12", "eerovil/old#2"]
+    # A cached close time is newer than no date: #1 closed recently comes first.
+    _closed(app, {1: NOW - timedelta(days=2)})
+    rows = client.get("/api/works/search?q=map&limit=2").json()["works"]
+    assert [row["ref"] for row in rows] == ["eerovil/old#1", "eerovil/old#12"]
+
+
+@pytest.mark.asyncio
+async def test_the_work_search_reads_off_the_loop_and_never_builds_the_overview(
+    tmp_path, monkeypatch
+):
+    """#4839 review: every stored read runs in a worker thread, the overview is read as
+    built (never refreshed), an unstarted Work with no chat is found, and a GitHub rename or
+    close the overview has not caught up with shows from the cached record."""
+    import agentdeck.web.work_view as work_view
+    import agentdeck.work_overview as work_overview
+
+    app = _app(tmp_path)
+    _add(app, "claude_code:test:live", WORK, title="Live chat", thinking=True)
+    _titled(app)
+    reads = []
+
+    def off_loop(name, value):
+        def read(*args, **kwargs):
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                reads.append(name)
+                return value(*args) if callable(value) else value
+            raise AssertionError(f"{name} read on the event loop")
+
+        return read
+
+    db = app.state.app_state.db
+    for name in ("load_works", "work_resolution_texts"):
+        monkeypatch.setattr(db, name, off_loop(name, getattr(db, name)))
+    lookup = app.state.issues.cached_issues
+    app.state.issues.cached_issues = off_loop("cached_issues", lookup)
+    app.state.issues.held_issue_texts = off_loop("held_issue_texts", lambda refs: {})
+    fresh = WorkRef("eerovil/agentdeck", 77)
+    monkeypatch.setattr(
+        work_overview, "unstarted_issues", off_loop("unstarted", {fresh: NOW - timedelta(hours=1)})
+    )
+    monkeypatch.setattr(
+        app.state, "collector", type("Scans", (), {"initial_scans_finished": lambda self: True})()
+    )
+    client = _client(app)
+
+    # No overview built yet: the search answers from what is stored, and says not ready.
+    body = client.get("/api/works/search?q=task").json()
+    assert body["ready"] is False
+    assert {row["ref"] for row in body["works"]} >= {fresh.source_key}
+    assert {"load_works", "cached_issues", "held_issue_texts", "unstarted"} <= set(reads)
+    unstarted = next(row for row in body["works"] if row["ref"] == fresh.source_key)
+    assert unstarted["headline"] == "Not started"
+
+    await app.state.work_overview.refresh()
+
+    def never(*args, **kwargs):
+        raise AssertionError("the search built or refreshed the overview")
+
+    monkeypatch.setattr(work_view, "gather_pass", never)
+    monkeypatch.setattr(app.state.work_overview, "current", never)
+    monkeypatch.setattr(app.state.work_overview, "refresh", never)
+    body = client.get("/api/works/search?q=task&limit=50").json()
+    assert body["ready"] is True
+    (row,) = [row for row in body["works"] if row["ref"] == WORK.source_key]
+    assert row["title"] == f"Task number {WORK.number}"
+    # Renamed and closed on GitHub since the overview was built: the record's newer title
+    # finds it and names it, and the headline says the issue closed.
+    _titled(app, **{f"n{WORK.number}": {"title": "Rename the exporter", "state": "closed"}})
+    (row,) = client.get("/api/works/search?q=exporter").json()["works"]
+    assert (row["ref"], row["title"], row["headline"]) == (
+        WORK.source_key,
+        "Rename the exporter",
+        "Issue closed",
+    )
+    # The symmetric case (#4839 review round 3): a Work the built overview holds as finished
+    # whose issue was reopened since says so, never its old Finished headline.
+    work_overview_service = app.state.work_overview
+    finished = [
+        replace(card, work_state="done") if card.work_id == WORK.work_id else card
+        for card in work_overview_service.overview.cards
+    ]
+    monkeypatch.setattr(
+        work_overview_service, "overview",
+        replace(work_overview_service.overview, cards=tuple(finished)),
+    )
+    _titled(app, **{f"n{WORK.number}": {"title": "Rename the exporter", "state": "open"}})
+    (row,) = client.get("/api/works/search?q=exporter").json()["works"]
+    assert row["headline"] == "Reopened"
+    # Record and card agree: the built headline stands.
+    _titled(app, **{f"n{WORK.number}": {"title": "Rename the exporter", "state": "closed"}})
+    (row,) = client.get("/api/works/search?q=exporter").json()["works"]
+    assert row["headline"] not in ("Reopened", "Issue closed")
+
+
 def test_the_archived_view_lands_on_recently_finished(tmp_path):
     app = _archive(tmp_path, 2)
     moved = _client(app).get("/works?view=archived&q=x", follow_redirects=False)
@@ -2033,6 +2240,114 @@ async def test_recently_finished_always_shows_with_show_older(tmp_path):
     # The search is above the list, outside every part a push replaces (#4624).
     bar = page.split('id="front-bar"', 1)[1].split("</nav>", 1)[0]
     assert 'id="front-find-input"' in bar and "sse-swap" not in bar
+
+
+#: Set while a test watches the event loop for disk reads (#4845): an audit hook cannot be
+#: removed, so it stays installed and records only while this holds a list.
+_LOOP_OPENS: list | None = None
+
+
+def _loop_open_hook(event: str, args: tuple) -> None:
+    if _LOOP_OPENS is None or event not in ("open", "sqlite3.connect"):
+        return
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return  # a worker thread: the reads belong there
+    _LOOP_OPENS.append((event, args[0] if args else None))
+
+
+def test_the_works_list_and_show_older_read_no_disk_on_the_event_loop(tmp_path):
+    """#4845: ``/works`` and Show older make no SQLite statement and open no file on the
+    event loop, the one loop that serves every request: each is read in a thread and handed
+    in. ``os.stat`` (``Path.stat``, ``exists``, ``getmtime``) is watched too: an audit hook
+    does not see it. The pass is caught at its hardest: a session presentation cache miss,
+    which runs ``visible_sessions``; a pull request wait with no Work named, on a chat in two Works,
+    which looks up the chat's legs; another process's write to the wake-on file; and a Show
+    older search, which builds rows."""
+    import gc
+    import os
+    import sqlite3
+    import sys
+    import time
+
+    from agentdeck.wake_on import KIND_PULL_REQUEST, WakeOnRegistry, WakeRequest
+
+    global _LOOP_OPENS
+    app = _archive(tmp_path, 12)
+    shared = _add(app, "claude_code:test:both", WORK, OTHER)
+    client = _client(app)
+    paths = ("/works", "/works/finished", "/works/finished?search=1&q=task")
+    for path in paths:  # first loads: templates, lazy imports, schema checks
+        assert client.get(path).status_code == 200
+
+    statements: list = []
+
+    def traced(statement: str) -> None:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        statements.append(statement)
+
+    connections = [o for o in gc.get_objects() if isinstance(o, sqlite3.Connection)]
+    assert connections
+    for conn in connections:
+        with contextlib.suppress(sqlite3.ProgrammingError):  # another test's, closed
+            conn.set_trace_callback(traced)
+    sys.addaudithook(_loop_open_hook)
+    _LOOP_OPENS = []
+    real_stat = os.stat
+
+    def stat(path, *args, **kwargs):
+        if _LOOP_OPENS is not None:
+            try:
+                asyncio.get_running_loop()
+                _LOOP_OPENS.append(("stat", os.fspath(path)))
+            except (RuntimeError, TypeError):
+                pass  # a worker thread's, or a descriptor
+        return real_stat(path, *args, **kwargs)
+
+    os.stat = stat
+    registry = app.state.wake_on.registry
+    try:
+        for path in paths:
+            # Another process waits on a pull request for neither Work by name.
+            WakeOnRegistry(registry.path).add(
+                WakeRequest(
+                    id=f"w-{len(statements)}-{path}",
+                    session_key=shared,
+                    chat_id=shared,
+                    kind=KIND_PULL_REQUEST,
+                    repository="eerovil/agentdeck",
+                    number=OTHER.number,
+                    registered_at=time.time(),
+                    deadline=time.time() + 3600,
+                )
+            )
+            # A session change: the presentation's cache misses.
+            _add(app, shared, WORK, OTHER, title=f"Both {path}")
+            assert client.get(path).status_code == 200
+        # Every page's, not this pass's: Jinja's check that a template file did not change,
+        # a ``stat`` per template rendered.
+        import agentdeck.web as web
+
+        templates = os.path.join(os.path.dirname(os.path.realpath(web.__file__)), "templates")
+        opened = [
+            entry
+            for entry in _LOOP_OPENS
+            if not os.path.realpath(str(entry[1])).startswith(templates + os.sep)
+        ]
+    finally:
+        _LOOP_OPENS = None
+        os.stat = real_stat
+        for conn in connections:
+            with contextlib.suppress(sqlite3.ProgrammingError):
+                conn.set_trace_callback(None)
+    assert statements == [], statements
+    assert opened == [], "\n".join(map(str, opened))
+    # The other process's waits were read in the thread and taken on the loop.
+    assert {wait.id for wait in registry._requests} >= {"w-0-/works"}  # noqa: SLF001
 
 
 def test_viewing_and_classifying_works_writes_nothing(tmp_path):

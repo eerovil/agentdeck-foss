@@ -1107,12 +1107,16 @@ async def _deck_chat_fresh_leg(
 
     ``None`` means deliver as usual: not the deck chat, not idle long enough, or another
     start already holds the chat's successor fence. The new leg runs on the same
-    account and directory with a clean context; its brief names the old leg's
+    account with a clean context, in ``[meta_chat] cwd`` like the first (#4830): once
+    a leg's process is gone its folder is read from its transcript, and the deck chat's
+    brief is a first line longer than the head that read scans, so the folder came from
+    the tail, wherever the shell had last ``cd``-ed. Its brief names the old leg's
     transcript so earlier talk stays reachable on request.
     """
     state = get_state(request)
     db = get_db(request)
-    minutes = get_config(request).meta_chat.idle_reset_minutes
+    config = get_config(request).meta_chat
+    minutes = config.idle_reset_minutes
     if not meta_chat.needs_fresh_leg(
         session,
         busy=get_injector(request).session_busy(session.key),
@@ -1120,7 +1124,11 @@ async def _deck_chat_fresh_leg(
         minutes=minutes,
     ) or not meta_chat.is_deck_chat(state, db, session.key):
         return None
-    if session.cwd is None or not cwd_exists(session.cwd):
+    cwd = _deck_chat_cwd(config)
+    if cwd is None:
+        log.warning(
+            "deck chat idle reset skipped: [meta_chat] cwd %r is not a folder", config.cwd
+        )
         return None
     defaults = saved_new_session_defaults(request, account, provider)
     # A CLI already booted for this leg takes the message at once (#3420). The
@@ -1130,7 +1138,7 @@ async def _deck_chat_fresh_leg(
         request,
         start_spares.DECK_CHAT,
         account_key=account.key,
-        cwd=str(Path(session.cwd).expanduser().resolve()),
+        cwd=str(cwd),
         model=defaults.model or None,
         effort=effort or defaults.effort,
         action_id=None,
@@ -1150,7 +1158,7 @@ async def _deck_chat_fresh_leg(
         result = await get_injector(request).start_new(
             account,
             provider,
-            Path(session.cwd),
+            cwd,
             meta_chat.with_brief(message, transcript_url),
             images,
             files=files,
@@ -1160,6 +1168,7 @@ async def _deck_chat_fresh_leg(
             session_token=token,
             allow_over_budget=True,
             origin="deck_chat",
+            role="deck",
             source_session_key=session.key,
             display_message_override=display_message(message),
             **worker_key,
@@ -1786,6 +1795,16 @@ async def _answer_interaction(
         and interaction_id.startswith(OPEN_QUESTIONS_PREFIX)
     ):
         raise HTTPException(status_code=409, detail="interaction changed")
+    # A question box's example body posted unchanged would answer for the owner (#4830).
+    if decision == meta_chat.ANSWER_PLACEHOLDER or any(
+        value == meta_chat.ANSWER_PLACEHOLDER
+        for question in interaction.questions
+        for value in values(question.id)
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="put the owner's answer in place of “<the owner's answer>”",
+        )
     dismissed = (
         decision.removeprefix("dismiss:")
         if interaction.dismissible and isinstance(decision, str)
@@ -2255,12 +2274,29 @@ def session_can_write_handoff(session, provider_id: str) -> bool:
     )
 
 
-def _resolved_continue_cwd(source_session) -> tuple[Path | None, str]:
+def _deck_chat_cwd(config) -> Path | None:
+    """``[meta_chat] cwd`` as a folder that exists, or ``None``."""
+    try:
+        cwd = Path(config.cwd).expanduser().resolve()
+    except (OSError, RuntimeError):
+        return None
+    return cwd if cwd_exists(cwd) else None
+
+
+def _resolved_continue_cwd(request: Request, source_session) -> tuple[Path | None, str]:
     """Where the continuation starts, or the refusal that stands in for it.
 
-    While the recorded directory is still there, use it. Once a worker worktree is
-    gone, continue in its repository; there is no directory choice to make (#1512).
+    The deck chat's next leg starts in ``[meta_chat] cwd``, as its idle reset does
+    (#4830). Otherwise, while the recorded directory is still there, use it. Once a
+    worker worktree is gone, continue in its repository; there is no directory choice
+    to make (#1512).
     """
+    if meta_chat.is_deck_chat(get_state(request), get_db(request), source_session.key):
+        config = get_config(request).meta_chat
+        cwd = _deck_chat_cwd(config)
+        if cwd is None:
+            return None, f"The deck chat's folder ([meta_chat] cwd) {config.cwd} is not a folder."
+        return cwd, ""
     recorded = source_session.cwd
     if recorded_continue_cwd_exists(recorded):
         return recorded, ""
@@ -2362,7 +2398,7 @@ async def _continue_chat(
         effort = _selected_effort(form, provider)
     except HTTPException:
         return reject(f"{account.label} does not offer the selected effort.")
-    cwd, cwd_refusal = _resolved_continue_cwd(source_session)
+    cwd, cwd_refusal = _resolved_continue_cwd(request, source_session)
     if cwd is None:
         return reject(cwd_refusal)
     refusal, served_run = _continue_refusal(
@@ -2379,7 +2415,8 @@ async def _continue_chat(
     effort = effort or picked["effort"] or saved_defaults.effort
     relocation = (
         ""
-        if cwd == source_session.cwd
+        # The deck chat moves to ``[meta_chat] cwd`` from a folder that is still there.
+        if cwd == source_session.cwd or recorded_continue_cwd_exists(source_session.cwd)
         else (
             f"\n\nThat chat ran in {source_session.cwd}, which no longer exists on "
             f"this host; you are starting in {cwd} instead, so re-establish "
@@ -2525,8 +2562,11 @@ async def _continue_chat(
             allow_over_budget=True,
             origin="continue",
             source_session_key=source_session.key,
-            # A Work's agent keeps its Work instructions on the new leg (#3362).
-            role="work" if source_session.owned_role == "work" else None,
+            # A Work's agent keeps its Work instructions on the new leg (#3362), and the
+            # deck chat its own shorter guide (#4831).
+            role=source_session.owned_role
+            if source_session.owned_role in ("work", "deck")
+            else None,
         )
     if not result.accepted:
         get_state(request).release_chat_successor(session_token)

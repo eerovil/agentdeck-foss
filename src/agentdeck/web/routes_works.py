@@ -18,6 +18,7 @@ import logging
 import math
 import re
 import shutil
+import sqlite3
 import time
 import uuid
 from collections import OrderedDict
@@ -33,7 +34,8 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Stre
 from markupsafe import Markup
 from pydantic import BaseModel, Field
 
-from .. import review_history, wayfinder_map, work_actions, work_counter
+from .. import activity as activity_report
+from .. import meta_chat, review_history, wayfinder_map, work_actions, work_counter
 from ..board_watch import BOARD_TOPIC
 from ..models import IssueRef
 from ..state import REVIEWS_TOPIC, PersonWords
@@ -41,6 +43,7 @@ from ..work import WorkRef
 from ..work_actions import STAR, UNSTAR, WorkActionPress, finish_question
 from ..work_attention import FINISH, HIDE, ISSUE_CLOSED
 from ..work_claims import assignee_of, own_assignee, run_gh_write, start_issue, take_over
+from ..work_facts import _stamp as stamp_at
 from ..work_hidden import UNHIDE
 from ..work_overview import (
     WorkCandidate,
@@ -53,6 +56,9 @@ from ..work_overview import (
     work_title,
 )
 from ..work_resolution import MAX_TITLE, normalize_title
+from ..work_search import DEFAULT_LIMIT, MAX_LIMIT, SearchText
+from ..work_search import rank as rank_works
+from ..work_search import words as search_words
 from ..work_start import release_closed_work_worktrees, release_work_worktrees, start_action_id
 from ..work_status_log import flaps
 from ..work_story import DONE, waiting_attention
@@ -67,6 +73,7 @@ from .deps import (
     resolve_current_leg,
 )
 from .work_view import (
+    POPULATION_SECTIONS,
     SECTION_INPUTS,
     WORK_INPUTS_TOPIC,
     WORK_SECTIONS,
@@ -78,7 +85,7 @@ from .work_view import (
     _cached_issues,
     _work_candidates,
     forget_unsent,
-    gather_pass,
+    gather_pass_off_loop,
     load_work_detail,
     mark_sent,
     needs_you_rows,
@@ -277,12 +284,14 @@ async def works_index_context(
     hit = cache.get(slot)
     if hit is not None and not fresh and hit[0] == revision:
         return hit[1]
-    snapshot = gather_pass(app)
+    # Its file and database reads in threads, by ``_pass_reads``' rule (#4845); the rows are
+    # built on the loop from what they read.
+    snapshot = await gather_pass_off_loop(app)
     # The front page's own candidates, so a recently finished Work whose chats the live
     # window let go stays under Recent here too (#3229).
     candidates = await _work_candidates(app, snapshot, await runtime_queue(app))
     buckets = bucket_works(candidates, now=datetime.now(UTC))
-    records = _cached_issues(app, buckets.active + buckets.recent)
+    records = await asyncio.to_thread(_cached_issues, app, buckets.active + buckets.recent)
     active = _index_rows(snapshot, buckets.active, app=app, records=records)
     recent = _index_rows(snapshot, buckets.recent, app=app, records=records)
     # The project filter (#2467): one link per repository with an Active or Recent Work.
@@ -441,7 +450,7 @@ async def older_finished(
     from .work_view import _card, gather_facts
 
     limit = OLDER_PAGE_SIZE if limit is None else limit
-    snapshot = gather_pass(app)
+    snapshot = await gather_pass_off_loop(app)  # its reads in a thread (#4845)
     queue = await runtime_queue(app)
     candidates = await _work_candidates(app, snapshot, queue)
     buckets = bucket_works(candidates, now=datetime.now(UTC))
@@ -456,16 +465,21 @@ async def older_finished(
             for one in (row, *row.children):
                 if one.card.work_id not in hidden:
                     drawn.add(one.card.work_id)
-    archived = archived_works(buckets, work_inventory(snapshot.state.db))
+
+    def read() -> tuple:
+        # The ``works`` inventory and the issue records, in one thread hop (#4845).
+        archived = archived_works(buckets, work_inventory(snapshot.state.db))
+        # Active Works too: a Work just closed can still count as Active (its chat ran on),
+        # and the live list draws only its newest few finished ones.
+        pool = [
+            item
+            for item in (*buckets.active, *buckets.recent, *archived)
+            if item.ref.work_id not in drawn
+        ]
+        return archived, pool, _cached_issues(app, pool)
+
+    archived, pool, records = await asyncio.to_thread(read)
     archived_ids = {item.ref.work_id for item in archived}
-    # Active Works too: a Work just closed can still count as Active (its chat ran on), and
-    # the live list draws only its newest few finished ones.
-    pool = [
-        item
-        for item in (*buckets.active, *buckets.recent, *archived)
-        if item.ref.work_id not in drawn
-    ]
-    records = _cached_issues(app, pool)
     wanted = project.strip().casefold()
     timed = []
     for item in pool:
@@ -590,16 +604,190 @@ async def works_population(request: Request) -> JSONResponse:
     )
 
 
+def _stored(read, default):
+    """One stored read for the Work search, or ``default`` when it cannot answer: a search
+    that cannot read summaries or bodies still searches titles."""
+    try:
+        return read()
+    except Exception:  # noqa: BLE001 -- a part that cannot be read is searched as empty
+        logger.debug("Work search read failed", exc_info=True)
+        return default
+
+
+def _search_works(app, cards: tuple, shown: dict, q: str, limit: int) -> tuple[list, int, int]:
+    """The Work search's stored reads and ranking, in a worker thread (#4839 review).
+
+    Only plain stored data is read here, never live in-memory chat state: ``cards`` and
+    ``shown`` are the built overview's cards and population rows, taken on the loop. The
+    pool is those cards, every Work the inventory remembers and every open issue a Poller
+    deck would list as an unstarted Work, which may have no chat or inventory row yet.
+    A Work's cached issue record and the deck's own names give its title and state, so a
+    GitHub rename or close the overview has not caught up with still shows. Returns the
+    answer rows, how many Works had a body held and how many were searched.
+    """
+    from ..work_overview import unstarted_issues, work_title
+    from .work_view import _agent_titles, _board_and_backlog, _chat_titles, _custom_titles
+
+    db = app.state.app_state.db
+    _, backlog = _stored(lambda: _board_and_backlog(app), (None, None))
+    by_card = {card.work_id: card for card in cards}
+    pool: dict[str, WorkRef] = {}
+    for card in cards:
+        ref = parse_work_id(card.work_id)
+        if ref is not None:
+            pool[ref.work_id] = ref
+    for ref in work_inventory(db):
+        pool.setdefault(ref.work_id, ref)
+    unstarted = _stored(
+        lambda: unstarted_issues(
+            backlog, now=datetime.now(UTC), mine=getattr(app.state, "deck_claims", None)
+        ),
+        {},
+    )
+    for ref in unstarted:
+        pool.setdefault(ref.work_id, ref)
+    refs = list(pool.values())
+    records = _cached_issues(app, [WorkCandidate(ref, None, None, False) for ref in refs])
+    custom, agent, started = _custom_titles(app), _agent_titles(app), _chat_titles(app)
+    summaries = _stored(db.work_resolution_texts, {})
+    held = getattr(getattr(app.state, "issues", None), "held_issue_texts", None)
+    bodies = (
+        _stored(lambda: held([(ref.repository, ref.number) for ref in refs]), {}) if held else {}
+    )
+    titles: dict[str, str] = {}
+    states: dict[str, str] = {}
+    texts = []
+    recency: dict[str, float] = {}
+    opened = {ref.work_id: when for ref, when in unstarted.items()}
+    for ref in refs:
+        work_id = ref.work_id
+        record = records.get(work_id)
+        card = by_card.get(work_id)
+        fresh, state = work_title(
+            ref,
+            backlog=backlog,
+            record=record,
+            custom=custom.get(work_id, ""),
+            agent=agent.get(work_id, ""),
+            # The stored name of the chat the deck started for it: no live chat is read.
+            chat=(started.get(work_id) or ("", ""))[0],
+        )
+        old = card.title if card is not None else ""
+        if old in (ref.source_key, f"{ref.repository.rpartition('/')[2]}#{ref.number}"):
+            old = ""  # a card with no known title shows its ref, which is no topic
+        # The stored title is the newer one; the card's may be its chat's own name.
+        titles[work_id] = fresh or old
+        states[work_id] = state
+        texts.append(
+            SearchText(
+                work_id,
+                " ".join(dict.fromkeys(part for part in (fresh, old) if part)),
+                summaries.get(work_id, ""),
+                bodies.get((ref.repository, ref.number), ""),
+            )
+        )
+        stamps = [
+            when.timestamp()
+            for when in (
+                card.last_activity if card is not None else None,
+                card.finished_at if card is not None else None,
+                opened.get(work_id),
+                stamp_at((record or {}).get("closedAt")),
+                stamp_at((record or {}).get("updatedAt")),
+            )
+            if when is not None
+        ]
+        if stamps:
+            recency[work_id] = max(stamps)
+    found = rank_works(texts, q, recency=recency)[: max(1, min(limit, MAX_LIMIT))]
+    works = []
+    for match in found:
+        ref, front = pool[match.work_id], shown.get(match.work_id)
+        state = states.get(match.work_id, "")
+        closed = state in ("closed", "done")
+        card = by_card.get(match.work_id)
+        # The stored record says open or closed and the built card says the other: GitHub
+        # closed or reopened it since the overview was built, so its headline is stale.
+        moved = (
+            front is not None
+            and card is not None
+            and state in ("open", "closed", "done")
+            and closed != (card.work_state in ("closed", "done"))
+        )
+        if moved:
+            headline = "Issue closed" if closed else "Reopened"
+        elif front is not None:
+            headline = front["headline"] or front["bucket"]
+        elif closed:
+            headline = "Finished"
+        elif match.work_id in opened:
+            headline = "Not started"
+        else:
+            headline = POPULATION_SECTIONS["unlisted"]
+        works.append(
+            {
+                "ref": ref.source_key,
+                "title": titles[match.work_id],
+                "headline": headline,
+                "matched": list(match.matched),
+                "words": match.hits,
+            }
+        )
+    return works, len(bodies), len(refs)
+
+
+@router.get("/api/works/search")
+async def works_search(request: Request, q: str = "", limit: int = DEFAULT_LIMIT) -> JSONResponse:
+    """The Works best matching ``q``'s words (#4828), best first: from the deck's own Works,
+    by their titles, Work summaries and the issue bodies the deck holds. No GitHub call.
+
+    A Work matches on any of the words; one with more of them ranks first. Each row is its
+    ref, title, front-page headline (``Finished``, ``Not started`` or ``Not listed`` for a
+    Work the front page does not hold) and where the words were found. ``ready`` is false
+    until the population and the overview are built; ``bodies`` says how many of the Works
+    searched had an issue body held: one no webhook delivery has carried since the search
+    began, and that is no wayfinder map, is searched by its title and summary only.
+
+    Builds nothing of its own (#4839 review): the overview is read as already built, never
+    refreshed, and every stored read runs in a worker thread, so a search never holds the
+    loop on SQLite or a file, never writes and never starts a Work action.
+    """
+    wanted = search_words(q)
+    if not wanted:
+        raise HTTPException(status_code=400, detail="q needs at least one word")
+    app = request.app
+    overview = getattr(getattr(app.state, "work_overview", None), "overview", None)
+    cards = overview.cards if overview is not None else ()
+    shown = (
+        {row["work_id"]: row for row in population_rows(overview)} if overview is not None else {}
+    )
+    works, held, searched = await asyncio.to_thread(_search_works, app, cards, shown, q, limit)
+    collector = getattr(app.state, "collector", None)
+    scanned = collector.initial_scans_finished() if collector is not None else True
+    return JSONResponse(
+        {
+            "query": " ".join(wanted),
+            "works": works,
+            "bodies": {"held": held, "searched": searched},
+            "ready": bool(scanned and overview is not None),
+        },
+        headers={"Cache-Control": "no-cache"},
+    )
+
+
 @router.get("/api/works/needs-you")
-async def works_needs_you(request: Request, repo: str | None = None) -> JSONResponse:
+async def works_needs_you(
+    request: Request, repo: str | None = None, finish: bool = True
+) -> JSONResponse:
     """What needs the owner right now, short enough to speak from (#3773): the front page's
-    Needs you section, ``?repo=owner/repo`` for one repository. From the overview already
-    built, like ``/api/works/population``; ``ready`` is that read's flag too.
+    Needs you section, ``?repo=owner/repo`` for one repository, ``?finish=0`` without the
+    Works that wait only for Finish (#4832). From the overview already built, like
+    ``/api/works/population``; ``ready`` is that read's flag too.
     """
     service = getattr(request.app.state, "work_overview", None)
     overview = await service.current() if service is not None else None
     collector = getattr(request.app.state, "collector", None)
-    rows = needs_you_rows(overview or WorkOverview(), repo)
+    rows = needs_you_rows(overview or WorkOverview(), repo, finish=finish)
     return JSONResponse(
         {
             "count": len(rows),
@@ -658,6 +846,75 @@ async def works_status_log(
     )
     return JSONResponse(
         {"work_id": work_id, "rows": [row.as_dict() for row in rows]},
+        headers={"Cache-Control": "no-cache"},
+    )
+
+
+#: The status-log rows one activity read keeps, the newest.
+ACTIVITY_ROWS = 5000
+
+
+@router.get("/api/activity")
+async def activity(request: Request, since: str, repo: str | None = None) -> JSONResponse:
+    """What happened after ``since`` (#4829): merged pull requests, closed issues, new Works
+    and Works that started needing the owner, each with its title. Read from the webhook
+    streams and the Work status log only, never GitHub; ``repo`` keeps one repository."""
+    start = _status_log_since(since)
+    now = datetime.now(UTC)
+    if start is None:
+        raise HTTPException(status_code=400, detail="since is required")
+    if start < now - activity_report.MAX_LOOKBACK:
+        raise HTTPException(status_code=400, detail="since is more than 7 days ago")
+    webhooks = get_config(request).github_webhook
+    control = get_control_db(request)
+
+    def status_rows() -> tuple[list, str]:
+        try:
+            rows = control.work_status_activity(
+                since=start, limit=ACTIVITY_ROWS + 1, repo=repo or ""
+            )
+        except sqlite3.Error as exc:
+            logger.warning("activity: status log unreadable: %s", exc)
+            return [], "unreadable"
+        if len(rows) > ACTIVITY_ROWS:
+            return rows[1:], "partial"
+        return rows, ""
+
+    github, (points, status_log) = await asyncio.gather(
+        asyncio.to_thread(activity_report.read_github, webhooks.path, start, repo or ""),
+        asyncio.to_thread(status_rows),
+    )
+    # ``current()``, not ``.overview``: before the first pass that is None, and every title
+    # and ``still_needs_you`` would be missing (#4840 helpers).
+    service = getattr(request.app.state, "work_overview", None)
+    current = await service.current() if service is not None else None
+    collector = getattr(request.app.state, "collector", None)
+    # Before every account's first scan the overview is empty or short: an empty Needs you
+    # then is not knowledge that nothing needs the owner (#4840 review).
+    ready = current is not None and (
+        collector.initial_scans_finished() if collector is not None else True
+    )
+    overview = current or WorkOverview()
+    titles: dict[str, str] = {card.work_id: card.title for card in overview.cards}
+    needing: set[str] = set()
+    for item in overview.front.needs_you:
+        # The log keys a folded parent's row on the parent, its row's actor is the child.
+        for card in (item.card, item.actor):
+            needing.add(card.work_id)
+            titles.setdefault(card.work_id, card.title)
+    body = activity_report.report(
+        start,
+        now,
+        github,
+        points,
+        titles=titles,
+        needs_you_now=needing if ready else None,
+        repo=repo or "",
+    )
+    return JSONResponse(
+        activity_report.with_caveats(
+            body, status_log=status_log, streams_off=not webhooks.enabled, ready=ready
+        ),
         headers={"Cache-Control": "no-cache"},
     )
 
@@ -3839,6 +4096,141 @@ async def get_work_question(request: Request, work_id: str) -> JSONResponse:
         (card for card in (overview.cards if overview else ()) if card.work_id == ref.work_id),
         None,
     )
+    return JSONResponse(
+        {
+            "work_id": ref.work_id,
+            "listed": card is not None,
+            "questions": _work_questions(request, ref, card),
+        },
+        headers={"Cache-Control": "no-cache"},
+    )
+
+
+# How many of the newest status-log rows a Work's status read carries (#4827).
+WORK_STATUS_LOG_ROWS = 5
+
+
+@router.get("/api/works/{owner}/{repo}/{number:int}")
+async def get_work_status(request: Request, owner: str, repo: str, number: int) -> JSONResponse:
+    """How one Work is going, in one read, from what the deck already holds (#4827).
+
+    The deck chat answered "how is Work X going" by reading the issue's comments, its pull
+    requests and transcripts with gh, often the same issue several times in one leg. This
+    is the front page's row for it (``population_rows``: its section key, its ``bucket``
+    label, headline, reason and line),
+    the Work summary's background, problem and solution, its open questions (each with how
+    to answer it, as ``/question`` lists them; read that for a question box's options), its
+    pull requests as the deck's cached rows have them, its last few status-log rows and the
+    first sentence of its owning chat's last reply. No GitHub read is made here.
+    """
+    ref = WorkRef.from_issue(IssueRef(f"{owner}/{repo}".lower(), number))
+    service = getattr(request.app.state, "work_overview", None)
+    overview = await service.current() if service is not None else None
+    card = next(
+        (card for card in (overview.cards if overview else ()) if card.work_id == ref.work_id),
+        None,
+    )
+    row = next(
+        (
+            row
+            for row in (population_rows(overview) if overview is not None else ())
+            if row["work_id"] == ref.work_id
+        ),
+        None,
+    )
+    collector = getattr(request.app.state, "collector", None)
+    control = get_control_db(request)
+    resolution, log = await asyncio.gather(
+        asyncio.to_thread(control.work_resolution, ref.work_id),
+        asyncio.to_thread(control.work_status_log, work_id=ref.work_id, limit=WORK_STATUS_LOG_ROWS),
+    )
+    questions = [
+        {key: item[key] for key in ("question", "answer_with", "answer_url", "chat_title")}
+        for item in _work_questions(request, ref, card)
+    ]
+    return JSONResponse(
+        {
+            "work_id": ref.work_id,
+            "ref": f"{ref.repository}#{ref.number}",
+            "listed": card is not None,
+            # Before every account was scanned once, a Work known only through its chats may
+            # still be missing: ``listed: false`` then is not "not on the deck".
+            "ready": collector.initial_scans_finished() if collector is not None else True,
+            "title": card.title if card is not None else "",
+            "href": card.href if card is not None else "",
+            "issue_state": card.work_state if card is not None else "",
+            "section": row["section"] if row is not None else "",
+            "bucket": row["bucket"] if row is not None else "",
+            "headline": row["headline"] if row is not None else "",
+            "reason": row["reason"] if row is not None else "",
+            "line": row["line"] if row is not None else "",
+            "summary": {
+                "background": resolution.background if resolution is not None else "",
+                "problem": resolution.problem if resolution is not None else "",
+                "solution": resolution.solution if resolution is not None else "",
+                "updated_at": (
+                    resolution.updated_at.isoformat()
+                    if resolution is not None and resolution.updated_at is not None
+                    else None
+                ),
+            },
+            "questions": questions,
+            "pull_requests": [
+                {
+                    "ref": f"{output.repository}#{output.number}" if output.number else "",
+                    "url": output.url,
+                    "title": output.title,
+                    "state": output.state,
+                    "draft": output.draft,
+                    "head": output.head[:12],
+                    "merge_state": output.merge_state,
+                }
+                for output in (card.outputs if card is not None else ())
+            ],
+            "status_log": [
+                {
+                    "at": point.at.isoformat(),
+                    "section": point.section,
+                    "category": point.category,
+                    "headline": point.headline,
+                }
+                for point in reversed(log)
+            ],
+            "last_reply": _last_reply(request, ref, card),
+        },
+        headers={"Cache-Control": "no-cache"},
+    )
+
+
+def _last_reply(request: Request, ref: WorkRef, card) -> dict[str, Any] | None:
+    """The first sentence of the Work's owning chat's last reply, with when and which chat;
+    the chat the Work opens into when no chat owns it, else ``None``."""
+    from ..work_derived import first_sentence
+    from ..work_router import owner_of_issue
+
+    state = get_state(request)
+    owner = owner_of_issue(state, ref.repository, ref.number)
+    chat = state.chat_by_id(owner[0]) if owner is not None else None
+    leg = state.current_session_for_chat(chat) if chat is not None else None
+    leg = leg or (state.sessions.get(owner[0]) if owner is not None else None)
+    if leg is None and card is not None and card.chat_key:
+        leg = state.sessions.get(card.chat_key)
+    if leg is None:
+        return None
+    said = first_sentence(str(getattr(leg, "last_text", "") or ""))
+    # ``last_message_at`` dates the newest text message, the agent's only when it spoke last;
+    # ``last_activity`` moves on with every tool call, so it never dates the reply.
+    at = getattr(leg, "last_message_at", None) if leg.last_role == "agent" else None
+    return {
+        "session_key": leg.key,
+        "chat_title": getattr(leg, "display_title", "") or leg.key,
+        "first_sentence": said,
+        "at": at.isoformat() if isinstance(at, datetime) else None,
+    }
+
+
+def _work_questions(request: Request, ref: WorkRef, card) -> list[dict[str, Any]]:
+    """The Work's open questions as ``/question`` lists them (#3481), none without a card."""
     questions = []
     boxes: set[str] = set()
 
@@ -3852,6 +4244,7 @@ async def get_work_question(request: Request, work_id: str) -> JSONResponse:
                 "question": question,
                 "answer_with": "question_box" if interaction is not None else "message",
                 "interaction": interaction.answer_json() if interaction is not None else None,
+                "answer_body": _answer_body(interaction) if interaction is not None else None,
                 "answer_url": (
                     f"/api/sessions/{key}/interaction"
                     if interaction is not None
@@ -3882,10 +4275,26 @@ async def get_work_question(request: Request, work_id: str) -> JSONResponse:
         asked = next((q.prompt for q in interaction.questions if q.prompt.strip()), "")
         question = (asked or interaction.message or interaction.title or "").strip()
         listed(session.key, session.display_title or session.key, question, interaction)
-    return JSONResponse(
-        {"work_id": ref.work_id, "listed": card is not None, "questions": questions},
-        headers={"Cache-Control": "no-cache"},
-    )
+    return questions
+
+
+def _answer_body(interaction: Any) -> dict:
+    """The JSON body for the box's ``answer_url``, each answer a placeholder (#4830).
+
+    The asking chat puts the owner's answer in; without the example it read the route's
+    source to learn the shape. Never a real option or decision: a body posted unchanged
+    would answer for the owner (approve a tool run, pick an option), so the answer route
+    refuses the placeholder instead.
+    """
+    body: dict[str, Any] = {"interaction_id": interaction.id}
+    if interaction.questions:
+        body["answers"] = {
+            question.id: [meta_chat.ANSWER_PLACEHOLDER] for question in interaction.questions
+        }
+    # An MCP form has both: its answers, and accept to send them (#4830).
+    if interaction.decisions:
+        body["decision"] = meta_chat.ANSWER_PLACEHOLDER
+    return body
 
 
 def _owner_box(request: Request, ref: WorkRef) -> tuple[Any, Any] | None:

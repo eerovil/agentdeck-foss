@@ -627,8 +627,9 @@ STREAM_RECORD_BYTES = 16000
 # dropped, a screen went off) and frees its detector stream.
 STREAM_IDLE_S = 25.0
 # Audio the deck holds unsent to the detector before it calls the detector behind and
-# hands the page back to clips.
-STREAM_BEHIND_BYTES = 2 * STREAM_BYTES_PER_S
+# hands the page back to clips. A waiting phrase's start arrives in one burst of up
+# to 1.4 s more (the page's ``WAKE_BEFORE_MS``, #4824).
+STREAM_BEHIND_BYTES = int(3.4 * STREAM_BYTES_PER_S)
 # A phrase's audio kept for its log line and its confirm: the page cuts at 28 s.
 STREAM_PHRASE_BYTES = 30 * STREAM_BYTES_PER_S
 # A confirm hears the last 2 s, after up to this much more of the phrase: "Alexa"
@@ -1193,7 +1194,9 @@ async def voice_sent(request: Request) -> Response:
     (#3475); ``to``, the side chat it went to (#4360).
     ``{"session_key", "id", "timing"}`` instead saves the phrase's measured waits
     (#3765), and ``{"session_key", "id", "spoken"}`` the fast agent's line the page
-    really said for it, which it holds back until the chat stays quiet (#3799)."""
+    really said for it, which it holds back until the chat stays quiet (#3799).
+    ``{"session_key", "id", "dropped", "why"}`` saves words the page heard and let go
+    of without sending, and why (#4825)."""
     _require_same_origin(request)
     body = await _json_object(request)
     key = str(body.get("session_key") or "").strip()
@@ -1206,6 +1209,11 @@ async def voice_sent(request: Request) -> Response:
         return Response(status_code=204)
     if isinstance(body.get("spoken"), str):
         await voice_helper.spoken(key, phrase_id, body["spoken"][:MAX_SAY_CHARS])
+        return Response(status_code=204)
+    if isinstance(body.get("dropped"), str):
+        why = str(body.get("why") or "")[:MAX_SAY_CHARS]
+        dropped = body["dropped"][: voice_helper.MAX_HEARD_CHARS * 2]
+        await voice_helper.dropped(key, phrase_id, dropped, why)
         return Response(status_code=204)
     text = body.get("text")
     text = str(text)[: voice_helper.MAX_HEARD_CHARS * 2] if isinstance(text, str) else None

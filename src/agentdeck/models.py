@@ -70,6 +70,10 @@ SNAPSHOT_KEEP_WARM_V1 = "keep_warm_v1"
 # without it drops the role, so a Work chat would start with no Work guide; the deck
 # refuses that start until the runtime has restarted onto this code.
 SNAPSHOT_ROLE_V1 = "role_v1"
+# The Claude runtime knows the ``deck`` role (#4831) and gives the deck chat its shorter
+# guide. A runtime without it refuses the role outright, so the deck starts its chat as a
+# plain primary one there until the runtime has restarted onto this code.
+SNAPSHOT_DECK_ROLE_V1 = "deck_role_v1"
 # The runtime can roll an idle chat back to before one of its messages, in place (#3474):
 # it ends the process and resumes the next turn at the line before that message. A web
 # process asking a runtime without it would hide the messages while the agent kept them.

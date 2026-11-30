@@ -1153,6 +1153,38 @@ def read_messages(path: Path, *, since: float) -> list[tuple[str, tuple[str, ...
     return lines
 
 
+# How far past the head window ``transcript_meta`` reads for the opening ``cwd``
+# when the head holds none (#4842): a first message over 64 KB (a long brief)
+# carries the chat's real folder, and the tail's is wherever its shell ended up.
+_OPENING_CWD_SCAN_LIMIT = 4 * 1024 * 1024
+
+
+def _opening_cwd(f, start: int) -> str | None:
+    """The first ``cwd`` in whole lines from ``start`` on, read at most
+    ``_OPENING_CWD_SCAN_LIMIT`` bytes. ``start`` is a line start; a line the
+    limit cuts short is never parsed."""
+    f.seek(start)
+    budget = _OPENING_CWD_SCAN_LIMIT
+    while budget > 0:
+        raw = f.readline(budget)
+        if not raw:
+            return None
+        budget -= len(raw)
+        if not raw.endswith(b"\n") and budget <= 0:
+            return None  # cut short by the limit
+        if b'"cwd"' not in raw:
+            continue
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict) or _is_compact_boundary(obj):
+            continue  # the head scan skips a compact boundary's cwd too
+        if isinstance(obj.get("cwd"), str) and obj["cwd"]:
+            return obj["cwd"]
+    return None
+
+
 def transcript_meta(path: Path, *, head: int = 65536, tail: int = 32768) -> TranscriptMeta:
     """Cheap head/tail session metadata as a shared ``TranscriptMeta``. Claude
     Code writes an ``ai-title`` line (a concise session summary), ``last-prompt``
@@ -1267,6 +1299,14 @@ def transcript_meta(path: Path, *, head: int = 65536, tail: int = 32768) -> Tran
                 in_ping = False
 
     scan(head_bytes, skip_first_partial=False)
+    if cwd is None and tail_bytes:
+        # No whole head line named the folder: read on from the line the window
+        # cut, so the tail's folder (where the shell ended up) is a last resort.
+        try:
+            with path.open("rb") as f:
+                cwd = _opening_cwd(f, head_bytes.rfind(b"\n") + 1)
+        except OSError:
+            pass
     if tail_bytes:
         scan(tail_bytes, skip_first_partial=True)
     # The windows above can miss the newest prompt or reply entirely when one

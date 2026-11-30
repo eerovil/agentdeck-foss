@@ -21,6 +21,7 @@ from agentdeck import github_suspension, inject
 from agentdeck.collector import Collector
 from agentdeck.config import AccountConfig, AppConfig, PollingConfig
 from agentdeck.db import Db
+from agentdeck.deployment import current_deployment_status
 from agentdeck.models import Session, SessionStatus
 from agentdeck.poller_engine.github_authority import Authority
 from agentdeck.providers.claude_code.history import HistoryIndex
@@ -184,6 +185,8 @@ async def test_the_deploy_pill_follows_its_state_files_and_suspensions(tmp_path,
         assert not published.is_set()
         (deploy / "blocked").write_text("refused: dirty checkout\n")
         await asyncio.wait_for(published.wait(), 5)
+        # The pages' pill reads this loop's last read, never the files (#4849).
+        assert current_deployment_status().blocked_reason == "refused: dirty checkout"
 
         published.clear()
         monkeypatch.setattr(github_suspension, "_still_speaks", lambda _a, _o: True)
@@ -364,6 +367,42 @@ async def test_an_owner_dying_before_its_watch_still_has_its_delegation_taken(
         assert db.load_delegation("d-1")["owner_pid"] == inject.os.getpid()
     finally:
         await service.stop()
+
+
+async def test_the_first_deploy_read_is_published_and_a_failed_one_is_survived(
+    tmp_path, monkeypatch
+):
+    """#4849: pages show nothing until the loop's first read, so a pill that read brings
+    reaches open tabs; and a read that raises, first or later, never ends the loop."""
+    from agentdeck import collector as collector_module
+
+    deploy = tmp_path / "deploy"
+    deploy.mkdir()
+    (deploy / "blocked").write_text("refused: dirty checkout\n")
+    monkeypatch.setenv("AGENTDECK_DEPLOY_STATE", str(deploy))
+    monkeypatch.setenv("AGENTDECK_GITHUB_AUTHORITY_FILE", str(tmp_path / "a" / "a.toml"))
+    real = collector_module.refresh_deployment_status
+    calls = []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("a bad read")
+        return real()
+
+    monkeypatch.setattr(collector_module, "refresh_deployment_status", flaky)
+    monkeypatch.setattr(collector_module, "_DEPLOYMENT_CATCH_UP_S", 0.05)
+    collector = Collector(AppConfig(), AppState())
+    published = asyncio.Event()
+    monkeypatch.setattr(collector.state, "deployment_changed", published.set)
+    task = asyncio.create_task(collector._deployment_loop())
+    try:
+        await asyncio.wait_for(published.wait(), 5)
+        assert len(calls) >= 2, "the first read failed and the loop read again"
+        assert current_deployment_status().blocked_reason == "refused: dirty checkout"
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_a_failed_deploy_state_watch_is_retried(tmp_path, monkeypatch):

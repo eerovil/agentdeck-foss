@@ -201,6 +201,13 @@ def test_only_the_tests_a_summary_lists_as_passed_passed():
     assert baseline.extract_passed(text) == ("tests/a.py::test_x[two words]", "tests/a.py::test_y")
     assert baseline.extract_passed("1 skipped in 1.19s\n") == ()
     assert baseline.extract_passed("PASSED tests/a.py::test_y\n") == (), "outside a summary"
+    # #4864: an unexpected pass or expected failure is listed under its own word, never PASSED.
+    ran = text + "short test summary info\nXPASS tests/a.py::test_u\nXFAIL tests/a.py::test_v - x\n"
+    assert baseline.extract_listed(ran, {"XPASS", "XFAIL"}) == (
+        "tests/a.py::test_u",
+        "tests/a.py::test_v",
+    )
+    assert "tests/a.py::test_u" not in baseline.extract_passed(ran)
 
 
 # ---- what may become a base result -----------------------------------------

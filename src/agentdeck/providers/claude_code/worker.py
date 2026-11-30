@@ -48,6 +48,7 @@ from ...models import (
     SNAPSHOT_BOOTED_AT_KEY,
     SNAPSHOT_CAPABILITIES_KEY,
     SNAPSHOT_CONTEXT_MANAGEMENT_V1,
+    SNAPSHOT_DECK_ROLE_V1,
     SNAPSHOT_FORK_V1,
     SNAPSHOT_KEEP_WARM_V1,
     SNAPSHOT_RELOCATE_V1,
@@ -1127,7 +1128,7 @@ class ClaudeWorkerHost:
                 # place is this start's only if no other start took it meanwhile.
                 self._starting.add(key)
                 return True
-        if role == "primary" and not automated and not ping:
+        if role in ("primary", "deck") and not automated and not ping:
             log.warning(
                 "admitting %s:%s past the %d-slot cap: a person asked for this chat",
                 self.account.key,
@@ -2049,6 +2050,7 @@ class ClaudeWorkerHost:
             SNAPSHOT_CAPABILITIES_KEY: [
                 *WORKER_SNAPSHOT_CAPABILITIES,
                 SNAPSHOT_CONTEXT_MANAGEMENT_V1,
+                SNAPSHOT_DECK_ROLE_V1,
                 SNAPSHOT_FORK_V1,
                 SNAPSHOT_KEEP_WARM_V1,
                 SNAPSHOT_RELOCATE_V1,

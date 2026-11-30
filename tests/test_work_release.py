@@ -35,6 +35,7 @@ from agentdeck.work_release import (
     MERGED,
     OWNER_CALL_ASK,
     PASS_HELD,
+    PRE_REVIEW_GRACE_S,
     RETRY_FIRST_S,
     RETRY_MAX_AGE_S,
     RETRY_MAX_S,
@@ -1045,8 +1046,8 @@ async def test_the_router_hands_a_reviewer_verdict_and_pull_events_to_the_releas
         async def on_status(self, repository, sha):
             calls.append(("status", repository, sha))
 
-        async def on_unreadable_verdict(self, work_id, where, *, by):
-            calls.append(("unreadable", work_id, where, by))
+        async def on_unreadable_verdict(self, work_id, where, *, by, why=""):
+            calls.append(("unreadable", work_id, where, by, why))
             return "told"
 
     root = tmp_path / "github-webhooks"
@@ -1120,7 +1121,13 @@ async def test_the_router_hands_a_reviewer_verdict_and_pull_events_to_the_releas
     assert calls[:4] == [
         ("verdict", WORK, "pass", HEAD[:12], DIGEST, ("agentdeck#9",), reviewer["login"]),
         ("verdict", WORK, "changes-needed", OTHER[:12], "", ("other-repo#21",), reviewer["login"]),
-        ("unreadable", WORK, "https://x/7#c", reviewer["login"]),
+        (
+            "unreadable",
+            WORK,
+            "https://x/7#c",
+            reviewer["login"],
+            "line 3: it does not start with `/reviewed`",
+        ),
         ("verdict", WORK, "pass", HEAD[:12], DIGEST, (PR,), reviewer["login"]),
     ]
     assert ("pull", WORK, PR, "closed", True) in calls
@@ -2156,7 +2163,7 @@ async def test_a_joint_round_fixed_on_two_pull_requests_says_what_holds_and_then
     checklist and its agent never called ``pre-review-done``, so both sat unmerged with nothing
     telling the chat why. The idle chat now hears it once, the hold says it, and once that
     review passes both merge."""
-    second, fixed = "eerovil/metso#77", "f" * 40
+    second, fixed = "eerovil/quarry#77", "f" * 40
     fake.pulls[second] = Pull(second, "OPEN", False, "e" * 40, "MERGEABLE", "CLEAN", "green")
     fake.digests[(second, fixed)] = DIGEST
     # The round: one chat, findings on both heads.
@@ -2179,10 +2186,12 @@ async def test_a_joint_round_fixed_on_two_pull_requests_says_what_holds_and_then
     fake.design_waits = True
     await fake.service.evaluate(WORK)
     assert [t for t in fake.told if ":pre-review:" in t[1]] == []
-    assert "metso#77: its review waits on the Work's design review" in hold_line(
+    assert "quarry#77: its review waits on the Work's design review" in hold_line(
         fake.entry["hold"]
     )
     fake.design_waits = False
+    await fake.service.evaluate(WORK)
+    fake.now += PRE_REVIEW_GRACE_S
     await fake.service.evaluate(WORK)
     [(_c, _m, verify)] = [t for t in fake.told if ":verify:" in t[1]]
     assert "merges once it is green" in verify
@@ -2204,7 +2213,7 @@ async def test_a_joint_round_fixed_on_two_pull_requests_says_what_holds_and_then
     assert f"so {PR} waits for it too, though it is reviewed" in text
     hold = fake.entry["hold"]
     assert hold["words"] == "its review waits on its agent's pre-review-done"
-    assert hold_line(hold) == "metso#77: its review waits on its agent's pre-review-done"
+    assert hold_line(hold) == "quarry#77: its review waits on its agent's pre-review-done"
     assert fake.merged == []
     # A turn mid-way owes nothing yet: the agent may be working through the checklist.
     fake.busy = True
@@ -2212,7 +2221,7 @@ async def test_a_joint_round_fixed_on_two_pull_requests_says_what_holds_and_then
     await fake.service.evaluate(WORK)
     assert fake.entry["hold"]["words"] == "its agent is still working"
     assert hold_line(fake.entry["hold"]) == (
-        "its agent is still working; metso#77: its review waits on its agent's pre-review-done"
+        "its agent is still working; quarry#77: its review waits on its agent's pre-review-done"
     )
     # The agent calls it; the review runs and passes, and its tests are green: both merge.
     fake.busy = False
@@ -2220,7 +2229,7 @@ async def test_a_joint_round_fixed_on_two_pull_requests_says_what_holds_and_then
     fake.note(second, fixed, "checklist_done", f"checklist-done:{second}@{fixed}", fake.now, {})
     opened(fake, fixed, 12, RY, pulls=(second,))
     await fake.service.evaluate(WORK)
-    assert hold_line(fake.entry["hold"]) == "metso#77: not reviewed at its head"
+    assert hold_line(fake.entry["hold"]) == "quarry#77: not reviewed at its head"
     assert not [t for t in fake.told if ":pre-review:" in t[1]]
     fake.green.add(fixed)
     fake.note(second, fixed, "pass", f"pass:{second}@{fixed}", fake.now + 1, {"digest": DIGEST})
@@ -2239,17 +2248,70 @@ async def test_a_checklist_left_at_an_older_head_owes_no_pre_review_done(fake):
     # Sent for this head, it is owed and said.
     fake.note(PR, HEAD, "checklist", f"work-event:pre-review:{PR}@{HEAD}", fake.now + 1, {})
     await fake.service.evaluate(WORK)
+    fake.now += PRE_REVIEW_GRACE_S
+    await fake.service.evaluate(WORK)
     assert len([t for t in fake.told if ":pre-review:" in t[1]]) == 1
     assert fake.entry["hold"]["words"] == "its review waits on its agent's pre-review-done"
+
+
+async def test_staggered_checklists_each_hear_the_nudge_at_their_own_grace(fake):
+    """#4848 review: every owed head shares one timer slot, so a second checklist first read
+    idle later must not move the first one's look past its grace."""
+    tick, timers = timed(fake)
+    fake.policy = Policy(auto_release=True)
+    second, fixed = "eerovil/quarry#77", "f" * 40
+    fake.pulls[second] = Pull(second, "OPEN", False, fixed, "MERGEABLE", "CLEAN", "green")
+    fake.digests[(second, fixed)] = DIGEST
+    fake.green = {HEAD, fixed}
+    fake.note(PR, HEAD, "checklist", f"{PR}@{HEAD}", fake.now, {})
+    await fake.service.evaluate(WORK)
+    await tick(PRE_REVIEW_GRACE_S / 2)
+    fake.note(second, fixed, "checklist", f"work-event:pre-review:{second}@{fixed}", fake.now, {})
+    await fake.service.evaluate(WORK)
+    assert not [t for t in fake.told if ":pre-review:" in t[1]]
+    await tick(PRE_REVIEW_GRACE_S / 2)
+    assert [t[1].rpartition(":pre-review:")[2] for t in fake.told if ":pre-review:" in t[1]] == [
+        f"{PR}@{HEAD[:12]}"
+    ]
+    await tick(PRE_REVIEW_GRACE_S / 2)
+    assert [t[1].rpartition(":pre-review:")[2] for t in fake.told if ":pre-review:" in t[1]] == [
+        f"{PR}@{HEAD[:12]}",
+        f"{second}@{fixed[:12]}",
+    ]
+
+
+async def test_a_pre_review_done_landing_during_a_look_is_not_answered_by_the_nudge(fake):
+    """#4847 helper check: the owed pull requests are read before the look's later awaits,
+    so a ``pre-review-done`` recorded meanwhile is read again before the nudge goes."""
+    fake.green = {HEAD}
+    fake.note(PR, HEAD, "checklist", f"work-event:pre-review:{PR}@{HEAD}", fake.now, {})
+    await fake.service.evaluate(WORK)
+    fake.now += PRE_REVIEW_GRACE_S
+    reads = fake.service._pull_waits
+
+    async def done_meanwhile(*args, **kwargs):
+        said = await reads(*args, **kwargs)
+        fake.note(PR, HEAD, "checklist_done", f"checklist-done:{PR}@{HEAD}", fake.now, {})
+        return said
+
+    fake.service._pull_waits = done_meanwhile
+    await fake.service.evaluate(WORK)
+    assert not [t for t in fake.told if ":pre-review:" in t[1]]
 
 
 @pytest.mark.parametrize("label", ["paused", "spec-only"])
 async def test_a_labelled_work_is_not_told_it_owes_pre_review_done(fake, label):
     """#4589 review: a holding label keeps the Work quiet, as the hold itself stops there; so
-    does its agent's turn. Once neither holds, the owed call is said."""
+    does its agent's turn. Once neither holds, the owed call is said; not within
+    ``PRE_REVIEW_GRACE_S`` of the first look that read the chat idle, which a look can do
+    before the turn reading the checklist shows (#4847), but by a look of its own once the
+    grace is over. The grace runs from that look, not the checklist's note: a checklist
+    queued behind a long turn reaches the chat only as it ends."""
+    tick, timers = timed(fake)
     fake.policy = Policy(auto_release=True, paused_label="paused", spec_only_label="spec-only")
     fake.green = {HEAD}
     fake.note(PR, HEAD, "checklist", f"work-event:pre-review:{PR}@{HEAD}", fake.now, {})
+    fake.now += 10 * PRE_REVIEW_GRACE_S
     fake.labels = {"agent", label}
     await fake.service.evaluate(WORK)
     fake.busy = True
@@ -2259,6 +2321,20 @@ async def test_a_labelled_work_is_not_told_it_owes_pre_review_done(fake, label):
     assert not [t for t in fake.told if ":pre-review:" in t[1]]
     fake.busy = False
     await fake.service.evaluate(WORK)
+    assert not [t for t in fake.told if ":pre-review:" in t[1]]
+    # A look that reads the chat busy within the grace starts it again.
+    await tick(PRE_REVIEW_GRACE_S / 2)
+    fake.busy = True
+    await fake.service.evaluate(WORK)
+    fake.busy = False
+    await fake.service.evaluate(WORK)
+    # A longer timed look held for the Work neither delays nor replaces the grace's own.
+    fake.service._look_later(WORK, 30 * PRE_REVIEW_GRACE_S)
+    due = sorted(t[0] for t in timers if not t[2])
+    assert fake.now + PRE_REVIEW_GRACE_S in due and fake.now + 30 * PRE_REVIEW_GRACE_S in due
+    await tick(PRE_REVIEW_GRACE_S - 1)
+    assert not [t for t in fake.told if ":pre-review:" in t[1]]
+    await tick(1)
     assert len([t for t in fake.told if ":pre-review:" in t[1]]) == 1
 
 
@@ -2268,7 +2344,7 @@ async def test_a_sibling_whose_push_changed_its_passed_diff_is_named_as_awaiting
     (a base update) or an unread one is not named."""
     fake.policy = Policy(auto_release=True)
     fake.service.ports.rerun_verification = None
-    other, old, new = "eerovil/metso#77", "d" * 40, "e" * 40
+    other, old, new = "eerovil/quarry#77", "d" * 40, "e" * 40
     fake.pulls[other] = Pull(other, "OPEN", False, new, "MERGEABLE", "CLEAN", "none")
     fake.note(other, old, "pass", f"pass:{other}@{old}", fake.now, {"digest": DIGEST})
     fake.note(PR, HEAD, "pass", f"pass:{PR}@{HEAD}", fake.now, {"digest": DIGEST})
@@ -2293,7 +2369,7 @@ async def test_a_hold_names_what_each_pull_request_lacks(fake):
     """#4089: a Work of several pull requests said "not reviewed at its head", or only that its
     agent was working, and never which one. Reviewed, green ones say nothing."""
     fake.policy = Policy(auto_release=False, github_checks=frozenset({"eerovil/store"}))
-    second, third, fourth = "eerovil/metso#77", "eerovil/store#3849", "eerovil/metso#76"
+    second, third, fourth = "eerovil/quarry#77", "eerovil/store#3849", "eerovil/quarry#76"
     fake.pulls = {
         PR: fake.pulls[PR],
         second: Pull(second, "OPEN", False, OTHER, "MERGEABLE", "CLEAN", "none"),
@@ -2310,14 +2386,14 @@ async def test_a_hold_names_what_each_pull_request_lacks(fake):
     hold = fake.entry["hold"]
     assert hold["words"] == "its agent is still working"
     assert hold_line(hold) == (
-        "its agent is still working; metso#76: tests are not green; metso#77: not reviewed;"
+        "its agent is still working; quarry#76: tests are not green; quarry#77: not reviewed;"
         " store#3849: checks are pending"
     )
     # The reason names one of them: its own words stand for it, with no second line on it.
     fake.busy = False
     await fake.service.evaluate(WORK)
     assert hold_line(fake.entry["hold"]) == (
-        "metso#76: no test run started; metso#77: not reviewed; store#3849: checks are pending"
+        "quarry#76: no test run started; quarry#77: not reviewed; store#3849: checks are pending"
     )
     # A failed read of the tests leaves only them out, and a draft says so.
     fake.green_heads_fail = True
@@ -3451,10 +3527,12 @@ async def test_an_unreadable_verdict_is_told_once_from_a_reviewer_only(fake):
     url = "https://github.com/eerovil/agentdeck/issues/7#issuecomment-3"
     assert "may not" in await fake.service.on_unreadable_verdict(WORK, url, by="someone")
     assert fake.told == []
+    why = "the diff digest is 55 characters long, not 64"
     for _ in range(2):
-        await fake.service.on_unreadable_verdict(WORK, url, by="review-bot[bot]")
+        await fake.service.on_unreadable_verdict(WORK, url, by="review-bot[bot]", why=why)
     assert [m for _c, m, _t in fake.told] == [f"work-release:{WORK}:verdict:unreadable:{url}"]
     assert "could not be read" in fake.told[0][2] and url in fake.told[0][2]
+    assert f"({why})" in fake.told[0][2]  # #4856: the reason, not a guess at it
 
 
 async def test_changes_needed_on_an_unreadable_pull_still_replaces_its_pass(fake):
@@ -3803,6 +3881,64 @@ async def test_a_minor_verdict_lets_a_small_fix_pass_with_no_review(fake):
     assert fake.merge_heads == [OTHER]
     # Its pass is a standing pass: after it only doc files keep it, no code at all.
     assert fake.service.no_code_head(WORK, PR) == (OTHER, None)
+
+
+@pytest.mark.parametrize("verdict", ["minor", "no-code"])
+async def test_a_minor_verdict_on_a_design_finding_holds_as_changes_needed(fake, verdict):
+    """#4858: a reviewer sent a design finding, then ``minor``; the deck told the agent a
+    small push would pass, skipping the redesign the owner approves first. Findings a base
+    merge carried to a newer head are read under the head the reviewer read."""
+    text = (
+        f"Review findings for PR {PR} at {HEAD}\n\n"
+        "1. **Design finding (safety), `notes/a.html:119`** - the same flaw again.\n"
+        "2. cosmetic, `notes/a.html:72` - a typo."
+    )
+    data = {"text": text, "carried_from": "f" * 12}
+    fake.note(PR, HEAD, "findings", f"findings:0:{PR}", fake.now, data)
+    assert fake.service._design_round(PR, "f" * 40)
+    assert not fake.service._design_round(PR, "e" * 40)
+    fake.note(PR, HEAD, "findings", f"findings:1:{PR}", fake.now, {"text": text})
+    answer = await fake.service.on_verdict(WORK, verdict, HEAD[:12], DIGEST)
+    assert answer.startswith(f"changes needed on {PR}") and "design finding" in answer
+    assert fake.service.no_code_head(WORK, PR) is None and fake.merged == []
+    assert "asks for changes" in fake.told[-1][2]
+    row = [event for event in fake.events if event.kind == "changes"][-1]
+    assert not row.data.get("minor") and "asked" not in row.data
+    # Ordinary findings keep the reviewer's word.
+    fake.now += 5
+    fake.note(PR, HEAD, "findings", f"findings:2:{PR}", fake.now, {"text": "1. a typo"})
+    answer = await fake.service.on_verdict(WORK, verdict, HEAD[:12], DIGEST)
+    assert answer == f"{verdict} fixes needed on {PR}"
+
+
+def test_a_design_finding_is_read_in_every_shape_a_reviewer_writes():
+    """#4858: numbered, bulleted, bold, with or without a colon; never a quote or prose."""
+    from agentdeck.work_release import has_design_finding
+
+    for line in (
+        "Design finding: bug, `a.py:1`",
+        "1. Design finding: bug (safety), `a.md:135`",
+        "2. **Design finding (safety), `a.html:119`** - x",
+        "- *Design finding*: x",
+        "  3) design finding - x",
+        "Design findings: two of them",
+        "### Design finding: x",
+        "**1. Design finding**: x",
+        "1. [Design finding] x",
+        "- [ ] Design finding: x",
+        "1. `Design finding`: x",
+    ):
+        assert has_design_finding(f"Review of x\n\n{line}"), line
+    for line in (
+        "> 1. Design finding: quoted",
+        "No design finding here.",
+        "",
+        "1. bug: x",
+        "Design finding: none.",
+        "Design finding: n/a",
+        "Design finding procedure does not apply.",
+    ):
+        assert not has_design_finding(line), line
 
 
 def late_scene(fake, files=frozenset({"src/a.py"}), ahead=True):
@@ -5105,7 +5241,7 @@ async def test_a_light_sibling_is_not_named_as_waiting_for_a_review(fake):
     to verify its reviewed sibling does not say the Work waits for its review."""
     _light(fake)
     fake.service.ports.rerun_verification = None  # so the chat is told to run it itself
-    other, head = "eerovil/metso#77", "e" * 40
+    other, head = "eerovil/quarry#77", "e" * 40
     fake.pulls[other] = Pull(other, "OPEN", False, head, "MERGEABLE", "CLEAN", "none")
     fake.note(other, head, "pass", f"pass:{other}@{head}", fake.now, {"digest": DIGEST})
     fake.green = set()

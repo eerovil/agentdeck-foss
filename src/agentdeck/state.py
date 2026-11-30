@@ -7,6 +7,7 @@ Mutations publish coarse-grained topics to the EventBus:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -73,6 +74,10 @@ if TYPE_CHECKING:
     from .db import ChatSnapshot, Db
 
 log = logging.getLogger(__name__)
+
+#: "Not handed in": a state reader given it reads the chat map itself (#4845). The map
+#: itself may be ``None`` (no database), so ``None`` cannot say this.
+READ = object()
 
 _STATUS_ORDER = {SessionStatus.LIVE: 0, SessionStatus.IDLE: 1, SessionStatus.REMOTE: 2}
 _KANBAN_MODE_RE = re.compile(r"\s+\((review|merge-fix|merge-arm|resume)\)$", re.IGNORECASE)
@@ -257,6 +262,10 @@ class LetGoSessionChanged(ValueError):
 
 
 class AppState:
+    # Reviewer tokens a worker thread just found in no session's record; ``tokens_resolved``
+    # sets them for one synchronous loop pass (#4845).
+    _unbound_tokens: frozenset[str] = frozenset()
+
     def __init__(
         self,
         bus: EventBus | None = None,
@@ -612,7 +621,7 @@ class AppState:
             return None, None
         return session.display_title, self.chat_path_for_session(session.key)
 
-    def _job_activity(self, visible_keys: Container[str]) -> dict[str, datetime]:
+    def _job_activity(self, visible_keys: Container[str], chats=READ) -> dict[str, datetime]:
         """Latest unfinished-job transition for each visible owning chat.
 
         Jobs retain the concrete session key that submitted them. A durable chat
@@ -621,7 +630,8 @@ class AppState:
         leg for pre-chat or partial-scan state.
         """
         activity: dict[str, datetime] = {}
-        chats = self.chat_snapshot()
+        if chats is READ:
+            chats = self.chat_snapshot()
         for row in self._job_queue.active_rows:
             if row.session_key is None:
                 continue
@@ -981,12 +991,25 @@ class AppState:
 
     def session_key_for_token(self, token: str) -> str | None:
         session_key = self.session_tokens.get(token)
-        if session_key is not None or self.budget_db is None:
+        if session_key is not None or self.budget_db is None or token in self._unbound_tokens:
             return session_key
         session_key = self.budget_db.session_key_for_token(token)
         if session_key is not None:
             self.session_tokens[token] = session_key
         return session_key
+
+    @contextlib.contextmanager
+    def tokens_resolved(self, found: Mapping[str, str], unbound: Iterable[str]):
+        """Token lookups answered from a worker thread's read of the control DB (#4845):
+        ``found`` joins the token map, and for the block a token in ``unbound`` is answered
+        "no session" without a query, so a synchronous pass on the loop reads no database."""
+        for token, key in found.items():
+            self.session_tokens.setdefault(token, key)
+        self._unbound_tokens = frozenset(unbound)
+        try:
+            yield
+        finally:
+            self._unbound_tokens = frozenset()
 
     def session_key_has_token(self, session_key: str) -> bool:
         """Whether the deck minted a token for this key, so the key is real before any scan."""
@@ -1051,16 +1074,11 @@ class AppState:
                 refs.setdefault(ref.identity, ref)
         return tuple(refs.values())
 
-    def work_projection(self) -> WorkProjection:
-        """Group chats into issue-backed Works; read-only (#2138).
+    def work_link_rows(self) -> tuple:
+        """The two Work link tables, read again only after something committed (#2865).
 
-        Gathers each leg's explicit, saved evidence from one snapshot and leaves
-        the grouping to the pure builder. The parent chain is never read: a
-        delegated child's Work was saved on it when it was created (#2207).
-        """
-        sessions = dict(self.sessions)
-        chats = self.chat_snapshot()
-        # The two link tables, read again only after something committed (#2865).
+        A database read, so a caller on the event loop reads it in a thread and hands it
+        to ``work_projection`` (#4845)."""
         counter = getattr(self.db, "change_counter", None)
         stamp = counter() if counter is not None else None
         saved = self._work_link_rows
@@ -1070,7 +1088,22 @@ class AppState:
                 self._saved_rows("session_run_work_ids"),
                 self._saved_rows("session_work_bindings"),
             )
-        _, run_rows, binding_rows = saved
+        return saved
+
+    def work_projection(self, *, chats=READ, links: tuple | None = None) -> WorkProjection:
+        """Group chats into issue-backed Works; read-only (#2138).
+
+        Gathers each leg's explicit, saved evidence from one snapshot and leaves
+        the grouping to the pure builder. The parent chain is never read: a
+        delegated child's Work was saved on it when it was created (#2207).
+
+        ``chats`` and ``links`` are the chat map and ``work_link_rows`` already read off
+        the event loop (#4845); each one not given is read here.
+        """
+        sessions = dict(self.sessions)
+        if chats is READ:
+            chats = self.chat_snapshot()
+        _, run_rows, binding_rows = links if links is not None else self.work_link_rows()
         # Rebuilt only when an input moved: every Work page open and stream pass asks
         # for it, and the build was the costliest step of opening a Work (#2654). The
         # key holds the inputs themselves rather than revision counters, so a writer
@@ -2979,8 +3012,11 @@ class AppState:
         """
         return sorted(self.sessions.values(), key=self._sort_key)
 
-    def visible_sessions(self) -> list[Session]:
+    def visible_sessions(self, *, chats=READ) -> list[Session]:
         """One current-leg row per durable chat, with chat-owned state projected.
+
+        ``chats`` is a chat map already read off the event loop (#4845); read here
+        when not given.
 
         A single-leg chat keeps the provider visibility rule. Once a durable
         successor exists, the chat itself is a durable work object and remains
@@ -2990,7 +3026,8 @@ class AppState:
         projected: dict[str, Session] = {}
         # One chat lookup for the whole pass: this runs on every SSE tick, for
         # every attached browser, over every session the deck holds (#1291).
-        chats = self.chat_snapshot()
+        if chats is READ:
+            chats = self.chat_snapshot()
         durable = self.chat_identity_is_durable
         # Each chat's row is reused while none of its legs changed (#2865): a copy made
         # every pass for every chat is what made one chat's change cost the whole deck.
@@ -3182,7 +3219,7 @@ class AppState:
         )
 
     def _effective_activity(
-        self, visible: list[Session], parent_by_key: Mapping[str, str | None]
+        self, visible: list[Session], parent_by_key: Mapping[str, str | None], chats=READ
     ) -> tuple[set[str], set[str], dict[str, datetime | None]]:
         """Return effective-working keys, descendant-work keys, and progress.
 
@@ -3193,7 +3230,7 @@ class AppState:
         delegated workers appear as child sessions. Propagate every form through
         the parent graph without mutating provider-owned session records.
         """
-        job_activity = self._job_activity({session.key for session in visible})
+        job_activity = self._job_activity({session.key for session in visible}, chats)
         own_working = {
             session.key
             for session in visible
@@ -3331,7 +3368,7 @@ class AppState:
             current = parent_by_key[current]
         return current
 
-    def session_presentation(self) -> SessionPresentation:
+    def session_presentation(self, *, chats=READ) -> SessionPresentation:
         """Build one immutable display projection of the visible session graph.
 
         ``top_level`` and ``children_of`` split sessions into a one-level tree:
@@ -3353,7 +3390,9 @@ class AppState:
         # hands back the *same* object while the chat tables have not moved — so
         # identity here is an exact test for "another process linked a leg",
         # bought for a few microseconds on a hit against ~70 ms on a rebuild.
-        chats = self.chat_snapshot()
+        # A caller on the event loop hands in the map it read in a thread (#4845).
+        if chats is READ:
+            chats = self.chat_snapshot()
         cached = self._session_presentation_cache
         expires_at = self._session_presentation_expires_at
         if (
@@ -3368,7 +3407,7 @@ class AppState:
         ):
             return cached
         work_counter.count(work_counter.SESSION_PRESENTATION)
-        visible = self.visible_sessions()
+        visible = self.visible_sessions(chats=chats)
         all_sessions = list(self.sessions.values())
         chat_signature = (
             self.chat_identity_is_durable,
@@ -3433,11 +3472,11 @@ class AppState:
             )
 
         working_keys, through_subagents, effective_progress = self._effective_activity(
-            visible, parent_by_key
+            visible, parent_by_key, chats
         )
         own_working = frozenset(
             {session.key for session in visible if session.thinking}
-            | set(self._job_activity({session.key for session in visible}))
+            | set(self._job_activity({session.key for session in visible}, chats))
         )
         top_keys = {key for key, parent in parent_by_key.items() if parent is None}
         # One display copy per card, carrying the effective-activity overlay. A

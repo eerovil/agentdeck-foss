@@ -605,7 +605,8 @@ def _hand_back(app, tmp_path):
     )
 
 
-async def test_continue_extends_a_chat_working_on_an_earlier_leg(tmp_path, monkeypatch):
+@pytest.mark.parametrize("role", ["work", "deck"])
+async def test_continue_extends_a_chat_working_on_an_earlier_leg(tmp_path, monkeypatch, role):
     """Pressing Continue on a handed-back chat starts a chat, not a refusal.
 
     The press resolves the leg that is *working*, which is right for delivering
@@ -619,8 +620,8 @@ async def test_continue_extends_a_chat_working_on_an_earlier_leg(tmp_path, monke
     app = _app(tmp_path, _runtime("leg-three", []))
     _hand_back(app, tmp_path)
     assert app.state.app_state.chat_current_session_key(CLAUDE_KEY) == CLAUDE_KEY
-    # The chat is a Work's agent: its new leg keeps the Work role (#3362).
-    app.state.app_state.sessions[CLAUDE_KEY].owned_role = "work"
+    # A Work's agent keeps the Work role on its new leg (#3362), the deck chat its own (#4831).
+    app.state.app_state.sessions[CLAUDE_KEY].owned_role = role
     started = {}
 
     async def start_new(*args, **kwargs):
@@ -637,7 +638,7 @@ async def test_continue_extends_a_chat_working_on_an_earlier_leg(tmp_path, monke
         )
 
     assert response.status_code == 202, response.text
-    assert started["role"] == "work"
+    assert started["role"] == role
     # The reservation sits on the end of the chain, so the new leg lands there.
     assert (
         app.state.budget_db.reserve_chat_successor("another", "codex:alt:leg-two")

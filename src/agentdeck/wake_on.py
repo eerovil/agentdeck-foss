@@ -78,12 +78,13 @@ Needs answer or Ready for merge, without registering again after every question.
 GitHub event either: the Work overview hands each pass's Needs you list to ``needs_you``, and
 every Work that entered a wanted category after the registration is told once, its stop (the
 Work and when it entered its category) kept on the wait so the next pass does not repeat it.
-Its own timeout, a week by default, is the only thing that ends it besides a ``DELETE``.
+It has no timeout (#4820): the owner wants it listening until someone turns it off, so only
+a ``DELETE`` ends it (or rolling back the message that registered it). A ``timeout_minutes``
+is ignored; its stored ``deadline`` means nothing and the API lists it as null.
 It wakes its chat only while the owner is in it (#3464): the overview passes whether a chat
 has a page open on it, and the chat page closes its stream once hidden unless voice mode is
 on, so that is "open in front of them, or talking to it". A stop met while nobody is there
 is marked told without a message: nobody reads it, and the deck already lists that Work.
-Its timeout ends it silently too while nobody is there.
 
 A Work a message told of that later leaves Needs you, in a complete pass, leaves the chat a
 pending note (#4358): it wakes nothing and rides on the chat's next message, saying the Work
@@ -156,8 +157,6 @@ WATCH_MARKER = "<!-- agentdeck-watch:{id} -->"
 PATIENT_KINDS = frozenset({KIND_PULL_REQUEST, KIND_COMMIT, KIND_DEPLOYMENT})
 #: What ``only`` may name, and the ``work_attention`` category each stands for.
 NEEDS_YOU_CATEGORIES = {"answer": "needs_answer", "merge": "ready_for_merge"}
-#: A needs-you wait is meant to stay registered: a week, unless the chat asks for less.
-NEEDS_YOU_TIMEOUT_MINUTES = 7 * 24 * 60
 #: How long a deck-deploy check git could not answer waits before it is asked again.
 UNSURE_RETRY_S = 60.0
 #: How often a deck-deploy wait whose commit the bundled skills do not include yet reads the
@@ -453,7 +452,8 @@ class WakeRequest:
             "only": self.only or None,
             "waiting_for": self.target,
             "registered_at": self.registered_at,
-            "deadline": self.deadline,
+            # A needs-you wait never times out (#4820).
+            "deadline": None if self.kind == KIND_NEEDS_YOU else self.deadline,
             "work_id": self.work_id or None,
             **({"check": check} if check else {}),
         }
@@ -644,13 +644,11 @@ def _needs_you_request(
     which = (only or "").strip().lower()
     if which and which not in NEEDS_YOU_CATEGORIES:
         raise WakeRequestError(f"only must be answer or merge; got {only!r}")
-    minutes = NEEDS_YOU_TIMEOUT_MINUTES if timeout_minutes is None else timeout_minutes
-    if not 1 <= minutes <= NEEDS_YOU_TIMEOUT_MINUTES:
-        raise WakeRequestError(
-            f"a needs_you wait's timeout_minutes must be between 1 and {NEEDS_YOU_TIMEOUT_MINUTES}"
-        )
+    # The owner wants it on until it is turned off (#4820), so a ``timeout_minutes`` is
+    # ignored, not refused: a chat that copies the generic field still gets its wait.
+    del timeout_minutes
     return {
-        "timeout_s": minutes * 60.0,
+        "timeout_s": 0.0,
         "kind": KIND_NEEDS_YOU,
         "repository": "" if scope.lower() == "all" else scope.lower(),
         "only": which,
@@ -1936,11 +1934,6 @@ def timeout_message(request: WakeRequest, review_chats: str = "", reviewer_down:
             " still running."
         )
     minutes = round((request.deadline - request.registered_at) / 60)
-    if request.kind == KIND_NEEDS_YOU:
-        return (
-            f"AgentDeck wake-on: your wait for {request.target} ran its {minutes} minutes and"
-            " has ended. Register it again if you still want these messages."
-        )
     if request.kind == KIND_REVIEW:
         return review_timeout_message(request, minutes, review_chats, reviewer_down)
     text = (
@@ -2180,6 +2173,32 @@ class WakeOnRegistry:
                 self.on_change()
         return tuple(self._requests)
 
+    def read_fresh(self) -> tuple | None:
+        """The file as it is now when another process wrote it, for a reader in a worker
+        thread (#4845); ``None`` when this process already holds its version. Changes
+        nothing and calls no hook: `adopt` does that on the event loop."""
+        peeked = self._file.peek()
+        if peeked is None:
+            return None
+        token, now, raw, error = peeked
+        if error is not None:  # unreadable is no waits, as `_load` makes it
+            log.warning("wake-on: ignoring unreadable registry at %s", self.path)
+            return token, now, ([], self._unknown, self._answered)
+        return token, now, self._parse(raw)
+
+    def adopt(self, fresh: tuple | None) -> tuple[WakeRequest, ...]:
+        """Every wait, after taking what `read_fresh` read when nothing changed here since:
+        `all` without its file read, for the event loop (#4845). Calls ``on_change`` here, on
+        the loop, when the waits moved, as `all` does."""
+        if fresh is not None:
+            token, now, (requests, unknown, answered) = fresh
+            if self._file.adopt(token, now):
+                before = self._requests
+                self._requests, self._unknown, self._answered = requests, unknown, answered
+                if before != self._requests and self.on_change is not None:
+                    self.on_change()
+        return tuple(self._requests)
+
     def for_chat(self, chat_id: str) -> tuple[WakeRequest, ...]:
         return tuple(item for item in self.all() if item.chat_id == chat_id)
 
@@ -2244,7 +2263,7 @@ class WakeOnRegistry:
         their waits end. ``None`` is a verdict about the whole Work: posted on its issue and
         naming none of its pull requests, it answers the chat's one review wait. With several
         it ends none, as nothing says which one it answers: findings about store#3849 ended
-        metso#77's wait too, and nothing then told the chat no verdict had come for it (#4089).
+        quarry#77's wait too, and nothing then told the chat no verdict had come for it (#4089).
 
         The verdict is recorded (``answered``, #3611): the reviewer's closing line usually
         lands after it, and must not then cut short a merge wait held now or registered later.
@@ -2524,6 +2543,12 @@ class WakeOnRegistry:
         except (OSError, ValueError):
             log.warning("wake-on: ignoring unreadable registry at %s", self.path)
             return []
+        loaded, self._unknown, self._answered = self._parse(raw)
+        return loaded
+
+    @staticmethod
+    def _parse(raw: object) -> tuple[list[WakeRequest], dict[str, dict], dict[str, float]]:
+        """The file's waits, unknown fields and answered verdicts; reads and changes nothing."""
         items = raw.get("requests") if isinstance(raw, dict) else None
         loaded: list[WakeRequest] = []
         unknown: dict[str, dict] = {}
@@ -2543,14 +2568,16 @@ class WakeOnRegistry:
                 continue
             if len(known) < len(item):
                 unknown[request.id] = {k: v for k, v in item.items() if k not in _FIELDS}
-        self._unknown = unknown
         answered = raw.get("answered") if isinstance(raw, dict) else None
-        self._answered = {
-            str(key): float(value)
-            for key, value in (answered.items() if isinstance(answered, dict) else ())
-            if isinstance(value, (int, float))
-        }
-        return loaded
+        return (
+            loaded,
+            unknown,
+            {
+                str(key): float(value)
+                for key, value in (answered.items() if isinstance(answered, dict) else ())
+                if isinstance(value, (int, float))
+            },
+        )
 
     def _save(self, requests: list[WakeRequest]) -> None:
         # A verdict older than the longest wait can no longer meet a stop worth skipping.
@@ -2910,6 +2937,8 @@ class WakeOnService:
             if tracks_build(request):
                 due.extend(self._build_due(request, now))
                 continue
+            if request.kind == KIND_NEEDS_YOU:
+                continue  # no timeout (#4820); its retry is ``_needs_you_retry`` below
             due.append(ends_at(request) if request.deadline <= now else request.deadline)
             if request.check_command and request.id not in self._checks and now < request.deadline:
                 due.append(request.check_at)
@@ -3145,17 +3174,14 @@ class WakeOnService:
                     request.id, 0.0
                 ):
                     self._start_build_run(request, keys)
+            elif request.kind == KIND_NEEDS_YOU:
+                continue  # only a DELETE ends it (#4820)
             elif request.deadline <= now:
                 if request.kind == KIND_WATCH:
                     if now < ends_at(request):
                         continue  # a run started before the deadline may still find it back
                     # Its time ran out with the problem never back (#4466): no wake.
                     log.info("wake-on: watch %s ended quietly", request.id)
-                    self.registry.remove([request.id])
-                    continue
-                if request.kind == KIND_NEEDS_YOU and not self._present(request):
-                    # Its week is up with nobody in the chat: end it without a word (#3464).
-                    log.info("wake-on: %s is away; ended %s", request.session_key, request.id)
                     self.registry.remove([request.id])
                     continue
                 if request.kind in PATIENT_KINDS and not request.stopped and not request.cut_from:

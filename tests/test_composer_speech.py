@@ -7,6 +7,7 @@ import contextlib
 import json
 import os
 import re
+import struct
 import time
 from pathlib import Path
 from urllib.parse import unquote_plus
@@ -93,6 +94,10 @@ async def test_both_composers_and_the_settings_page_offer_dictation(tmp_path):
         voice_helper._save("codex:test:sid", {"at": 5.5, "timing_for": "h", "timing": {
             "words": 1400, "sent": 2400, "pressed": 3500, "shown": 10900, "voice": 11850,
             "agent": 3000, "answer": 3900, "early": "checked"}})
+        # Words the page heard and let go of, and why (#4825).
+        dropped = await client.post("/api/voice/sent", json={
+            "session_key": "codex:test:sid", "id": "d", "dropped": "Harvest.",
+            "why": "the name alone, misheard"})
         voiced = (await client.get("/sessions/codex:test:sid")).text
         log_page = (await client.get("/sessions/codex:test:sid/voice-log")).text
         front = (await client.get("/")).text
@@ -111,6 +116,12 @@ async def test_both_composers_and_the_settings_page_offer_dictation(tmp_path):
         finnish = (await client.get("/sessions/codex:test:sid")).text
 
     assert "voice-log" not in chat
+    assert dropped.status_code == 204
+    lost = re.findall(r'<section class="voice-log-phrase voice-log-dropped".*?</section>',
+                      log_page, re.S)
+    assert len(lost) == 1 and "Harvest." in lost[0]
+    assert "not sent</strong>: the name alone, misheard" in lost[0]
+    assert log_page.index("voice-log-dropped") < log_page.index("Check the logs.")
     assert 'href="/sessions/codex:test:sid/voice-log"' in voiced
     phrases = re.findall(r'<section class="voice-log-phrase".*?</section>', log_page, re.S)
     assert ["Agent Dick" in phrases[1], "Thanks" in phrases[2], "bag" in phrases[3]] == [
@@ -3383,8 +3394,9 @@ async def test_voice_mode_speaks_the_marked_paragraph_and_sends_what_it_hears(tm
 
         async def sent_route(route):
             report = json.loads(route.request.post_data)
-            # How long a phrase waited (#3765) is reported apart; not checked here.
-            if "timing" not in report:
+            # How long a phrase waited (#3765), the line really said (#3799) and words
+            # let go of unsent (#4825) are reported apart; not checked here.
+            if "how" in report:
                 reports.append(report)
             await route.fulfill(status=204)
 
@@ -5204,6 +5216,50 @@ async def test_voice_mode_listens_and_speaks_through_the_host(tmp_path):
                          f"() => ['Listening…', null]"
                          f".includes({bubble})", timeout=10000)
 
+        # The Send button is off when a phrase ends (#4825): nothing is sent, and it
+        # says so aloud for someone away from the screen, then listens again.
+        await _pick(page, "open")
+        await wait_until(page, "Always listens before Send goes off", listening)
+        send_off = """() => document.querySelector(
+            '#composer-controls button[type="submit"]:not(.stop-button)').disabled = true"""
+        await page.evaluate(send_off)
+        before_off, said_off = len(sent), len(said)
+        heard.append({"text": "while send is off", "language": "en"})
+        await page.evaluate("__mic.level(0.5)")
+        await page.wait_for_timeout(300)
+        await page.evaluate("__mic.level(0)")
+        for _ in range(60):
+            if len(said) > said_off:
+                break
+            await page.wait_for_timeout(100)
+        await wait_until(page, "it listens after saying it was not sent", listening)
+        not_sent = [len(sent) - before_off, [line["text"] for line in said[said_off:]]]
+        await page.evaluate(send_off.replace("= true", "= false"))
+        # Send goes off while the fast agent answers (#4825 review): it is said too.
+        async def send_goes_off(route):
+            await page.evaluate(send_off)
+            await route.fulfill(status=503, body="{}", content_type="application/json")
+
+        # "Hey Jarvis" and the words in one breath send at once, so Send is read
+        # again once the fast agent answers.
+        await page.route("**/api/voice/heard", send_goes_off)
+        await page.clock.fast_forward(6000)
+        await wait_until(page, "it waits before Send goes off later",
+                         f"() => ({state})() === 'waiting'", timeout=8000)
+        before_off, said_off = len(sent), len(said)
+        heard.append({"text": "Hey Jarvis, while send goes off.", "language": "en"})
+        await page.evaluate("__mic.level(0.5)")
+        await page.wait_for_timeout(300)
+        await page.evaluate("__mic.level(0)")
+        for _ in range(60):
+            if len(said) > said_off:
+                break
+            await page.wait_for_timeout(100)
+        await wait_until(page, "it listens after saying it went unsent", listening)
+        not_sent.append([len(sent) - before_off, [line["text"] for line in said[said_off:]]])
+        await page.unroute("**/api/voice/heard")
+        await page.evaluate(send_off.replace("= true", "= false"))
+
         # The service goes away: it turns off once the retries run out.
         # A sound as short as a clipped "ei" (120 ms) is enough to reach the host.
         before_down = len(phrases)
@@ -5262,6 +5318,8 @@ async def test_voice_mode_listens_and_speaks_through_the_host(tmp_path):
     assert mid_turn == [[{"text": "Checking the logs.", "language": "en"}], "waiting"]
     assert "Run+the+tests" in sent[2] or "Run the tests" in sent[2]
     assert "Jarvis" not in sent[2] and "Hey" not in sent[2]
+    assert not_sent == [0, ["Not sent.", "It is on screen."],
+                        [0, ["Not sent.", "It is on screen."]]]
     assert status == "Speech service unreachable"
     assert mic_stopped == ["live"] and mic_muted == ["ended"]
 
@@ -6283,18 +6341,40 @@ async def test_voice_mode_waits_on_the_wake_word_detector(tmp_path, monkeypatch)
             await page.wait_for_timeout(100)
         sentence = [len(sent) - before, len(transcribed) - heard_before,
                     sent[-1].replace("+", " ") if len(sent) > before else ""]
+        # As long, with the name misspelt (#4825: "Ei Charmis, …" lost 14 s of words):
+        # a sentence's worth of words is the message, sent without the misspelt name.
+        await page.clock.fast_forward(31000)
+        await wait_until(page, "it waits for the misspelt name", waiting)
+        before, heard_before = len(sent), len(transcribed)
+        await say_phrase({"woken": True, "score": 0.64, "speech_after": True,
+                          "name_only": True}, "Ei Charmis, add it to the deck chat list.",
+                         hold=3000)
+        for _ in range(60):
+            if len(sent) > before:
+                break
+            await page.wait_for_timeout(100)
+        misspelt = [len(sent) - before, len(transcribed) - heard_before,
+                    sent[-1].replace("+", " ") if len(sent) > before else ""]
+        # Only a word spelt close to the name is cut: one of the owner's ("Okay,",
+        # "No,") stays, with or without a mark after the name (#4825 helpers).
+        opening = await page.evaluate("""() => [
+            'Okay, add it to the deck chat list.', 'No, cancel that thing now please',
+            'Hei Harvis add it to the list now', 'Ei Charmis, voisit lisätä listalle nyt.',
+            'Harvest.', '. Ei Charmis, add it now', '... -- -- ...'
+            ].map((text) => window.agentdeckVoiceMode.misheardName(text))""")
         # As long, but its words lack the name: the name and noise, misheard. Nothing
         # is sent, and it listens with the beep after the phrase.
         await page.clock.fast_forward(31000)
         await wait_until(page, "it waits for the long name", waiting)
         before, heard_before = len(sent), len(transcribed)
         tones = await page.evaluate("__tones.length")
+        said_before = len(said)
         await say_phrase({"woken": True, "score": 0.97, "speech_after": True,
                           "name_only": True}, "Harvest.", settle=0, hold=3000)
         await wait_until(page, "the long name listens", _LISTENING, timeout=5000)
         await page.wait_for_timeout(1500)
         misheard = [len(sent) - before, len(transcribed) - heard_before,
-                    await page.evaluate(f"__tones.slice({tones})")]
+                    await page.evaluate(f"__tones.slice({tones})"), said[said_before:]]
         # As long, but Silero heard no speech after the name: the name alone.
         await page.clock.fast_forward(31000)
         await wait_until(page, "it waits for the name and noise", waiting)
@@ -6352,6 +6432,32 @@ async def test_voice_mode_waits_on_the_wake_word_detector(tmp_path, monkeypatch)
             await page.wait_for_timeout(100)
         await page.wait_for_timeout(2500)
         own_echo = [transcribed[-1] == heard[-1], len(sent) - before]
+        # A window wake over a reading whose name Whisper misspelt (#4825 review): a
+        # sentence is sent without the misspelt call, and a word alone was the name, so
+        # nothing is sent and it listens.
+        over_reading = []
+        for words_heard in ("Ei Alexus, add it to the deck chat list.", "Alexus."):
+            await page.clock.fast_forward(31000)
+            await wait_until(page, "it waits to read again", waiting, timeout=8000)
+            await read("🔊 Netin mukaan huomenna on pilvistä ja tuulista koko päivän.")
+            before, reported = len(sent), len(reports)
+            window_found.append({"woken": True, "score": 1.0, "speech_after": True})
+            await wait_until(page, "a window wake stops the reading", """() =>
+                document.querySelector('.voice-control .speech-status').textContent
+                === 'Listening…'""", timeout=3000)
+            heard.append(words_heard)
+            await page.evaluate("__mic.level(0.5)")
+            await page.wait_for_timeout(500)
+            await page.evaluate("__mic.level(0)")
+            for _ in range(40):
+                if len(sent) > before:
+                    break
+                await page.wait_for_timeout(100)
+            over_reading.append([len(sent) - before,
+                                 sent[-1].replace("+", " ") if len(sent) > before else "",
+                                 await page.evaluate(f"({_VOICE_STATE})()"),
+                                 [(r.get("dropped"), r.get("why")) for r in reports[reported:]
+                                  if "dropped" in r]])
 
         # A kiosk's night (#4368): from its first minute nothing nobody tapped for
         # hears anything — not a reading that started before it — so talk in the room
@@ -6497,13 +6603,24 @@ async def test_voice_mode_waits_on_the_wake_word_detector(tmp_path, monkeypatch)
     assert name_only == [0, 0, [880]] and unanswered == [0, 0, [880]]
     assert sentence[:2] == [1, 1] and "what did the last task do" in sentence[2]
     assert "Jarvis" not in sentence[2]
-    assert misheard == [0, 1, [880]] and noise_after == [0, 0]
+    assert misspelt[:2] == [1, 1] and "add it to the deck chat list" in misspelt[2]
+    assert "Charmis" not in misspelt[2]
+    assert opening == ["Okay, add it to the deck chat list.", "No, cancel that thing now please",
+                       "add it to the list now", "voisit lisätä listalle nyt.", None,
+                       "add it now", None]
+    # It says it did not catch the words, then listens (#4825).
+    assert misheard == [0, 1, [880], ["I did not catch that.", "Please say it again."]]
+    assert noise_after == [0, 0]
     assert alexa_hint is None
     assert alexa[0] and set(alexa[0]) == {"alexa"} and alexa[1] == 1
     assert "oven off" in alexa[2] and "Alexa" not in alexa[2] and alexa[3] == 0
     # The host hears it with the language of the last words, as any phrase (#4372).
     assert alexa[4] == ["en"] and wake_langs[0] == ""
     assert own_echo == [True, 0]
+    assert over_reading[0][0] == 1 and "add it to the deck chat list" in over_reading[0][1]
+    assert "Alexus" not in over_reading[0][1]
+    assert over_reading[0][3] == []
+    assert over_reading[1] == [0, "", "listening", [("Alexus.", "the name alone, misheard")]]
     assert night_line.startswith("Quiet until ") and "tap 🎤 to talk" in night_line
     assert night == [0, 0, "resting"]
     assert night_tap[:1] == [880]
@@ -6513,7 +6630,7 @@ async def test_voice_mode_waits_on_the_wake_word_detector(tmp_path, monkeypatch)
     assert fell_asleep[:3] == [0, 0, "resting"] and fell_asleep[3].startswith("Quiet until ")
     # Every other page asks for its own word without naming it.
     assert set(wake_words[:alexa_from]) == {""} and set(wake_words[alexa_from:]) == {"alexa"}
-    cut = sent[2].replace("+", " ") if len(sent) == 7 else ""
+    cut = sent[2].replace("+", " ") if len(sent) == 9 else ""
     assert "what changed" in cut and "Jarvis" not in cut and "had not heard" in cut
     # Each phrase is named, and Whisper's words for the woken ones are logged.
     assert len(set(woken)) == 4 and all(woken)
@@ -6798,6 +6915,8 @@ async def test_the_waiting_microphone_beeps_on_the_streamed_name(tmp_path):
         page = await context.new_page()
         await page.clock.install()
         clips, transcribed, marks, frames = [], [], [], []
+        # When each of the phrase's audio frames came, to tell its start's burst.
+        arrivals, peaks = [], []
         # What the stand-in deck answers each phrase: "woken" early, "done", or
         # nothing; "refuse" closes the stream as a deck with no detector does.
         plan = ["refuse"]
@@ -6822,6 +6941,10 @@ async def test_the_waiting_microphone_beeps_on_the_streamed_name(tmp_path):
             def on_message(message):
                 if isinstance(message, bytes):
                     frames.append(len(message))
+                    arrivals.append(time.monotonic())
+                    # The frame's loudest sample, to tell sound from silence.
+                    peaks.append(max(abs(x) for x in struct.unpack(f"<{len(message) // 2}h",
+                                                                    message)))
                     current = marks[-1].get("phrase") if marks else None
                     if plan[-1] == "sure" and current and len(frames) == 6:
                         ws.send(json.dumps({"confirming": current}))
@@ -6838,6 +6961,8 @@ async def test_the_waiting_microphone_beeps_on_the_streamed_name(tmp_path):
                 marks.append(mark)
                 if "phrase" in mark:
                     frames.clear()
+                    arrivals.clear()
+                    peaks.clear()
                 if "end" in mark and plan[-1] in ("woken", "sentence", "done"):
                     woke = plan[-1] != "done"
                     done = {"done": mark["end"], "woken": woke, "score": 0.5}
@@ -6906,8 +7031,20 @@ async def test_the_waiting_microphone_beeps_on_the_streamed_name(tmp_path):
         # No done: a clip 2 s after the end, under the stream's own id.
         plan.append("silent")
         marks.clear()
+        # The room heard long enough to fill what goes before a phrase, then a soft
+        # "Hey" under the level gate, then the loud name that opens the phrase.
+        await page.wait_for_timeout(1000)
+        await page.evaluate("__mic.level(0.002)")
+        await page.wait_for_timeout(700)
         await speak()
         await settle(lambda: any("end" in m for m in marks), "the silent phrase ends")
+        # A waiting phrase starts with 1.3 s of the sound before it (#4824), in one
+        # burst as the phrase opens: "Hey" said under the level gate reaches the
+        # detector. It was 4 chunks (0.34 s).
+        assert arrivals, "the silent phrase streamed no audio"
+        burst = sum(1 for at in arrivals if at - arrivals[0] < 0.04)
+        # The burst's frames before the loud one that carry the soft sound.
+        soft = sum(1 for peak in peaks[: burst - 1] if 20 < peak < 1000)
         await page.wait_for_timeout(300)
         before_two_s = len(clips)
         await page.clock.fast_forward(2100)
@@ -6997,6 +7134,11 @@ async def test_the_waiting_microphone_beeps_on_the_streamed_name(tmp_path):
     assert refused[0] and refused[1] == 1
     assert answered == [0, True, 0, "waiting"]
     assert unanswered == [0, True]
+    # 1.3 s at the fake microphone's 85 or 93 ms chunks, the loud chunk with it.
+    assert burst >= 14, burst
+    # The soft "Hey" under the gate reaches the detector: 0.7 s is about 7 chunks,
+    # where the old 4-chunk start held at most 3 before the loud one.
+    assert soft >= 5, (soft, peaks[:burst])
     assert taken_back == [True, [880], "waiting", 0]
     assert clipped[0] and clipped[1].count(880) == 1
     assert confirmed == [True, 1, 1]

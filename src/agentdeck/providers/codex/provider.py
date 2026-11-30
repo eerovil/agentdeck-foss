@@ -1641,6 +1641,12 @@ class CodexProvider(SessionProvider):
                 return InjectResult(
                     False, "a web-only chat takes no images, fork or other sandbox"
                 )
+        if role == "deck" and (
+            client is None or not client.supports(models_mod.SNAPSHOT_DECK_ROLE_V1)
+        ):
+            # A Continue of the deck chat onto Codex (#4831): a runtime not restarted onto
+            # the deck role would refuse it, so the leg starts as a plain primary chat.
+            role = None
         if role and (client is None or not client.supports(models_mod.SNAPSHOT_ROLE_V1)):
             # The exec fallback takes no role, and an older runtime would drop it.
             return InjectResult(False, "the Codex runtime cannot start a chat with a role yet")

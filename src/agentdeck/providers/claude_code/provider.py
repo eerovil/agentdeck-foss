@@ -360,6 +360,15 @@ def _moved_cwd(cwd: Path | None, worker_cwd: str | None) -> Path | None:
         return cwd
     return Path(worker_cwd)
 
+def _role_for(client, role: str | None) -> str | None:
+    """``role`` as this runtime can take it: the deck chat's ``deck`` role (#4831) is a
+    plain primary start on a runtime that has not restarted onto it, which would refuse
+    the start outright."""
+    if role == "deck" and not client.supports(models_mod.SNAPSHOT_DECK_ROLE_V1):
+        return None
+    return role
+
+
 class ClaudeCodeProvider(SessionProvider):
     provider_id = "claude_code"
     # New chats spawn deck-owned worker processes via the runtime service. When
@@ -675,6 +684,7 @@ class ClaudeCodeProvider(SessionProvider):
         client = self._workers.get(account.key)
         if client is None or not client.supports(models_mod.SNAPSHOT_SPARE_V1):
             return ""
+        role = _role_for(client, role)
         return await client.prepare_spare(
             shape,
             key,
@@ -1018,6 +1028,7 @@ class ClaudeCodeProvider(SessionProvider):
         if fork_from is not None and not client.supports(models_mod.SNAPSHOT_FORK_V1):
             # An older runtime would drop the fork fields and start an empty chat.
             return InjectResult(False, "the runtime cannot make side chats yet")
+        role = _role_for(client, role)
         # A retried new-chat request carries the same client-action id. Derive a
         # stable worker key + delivery id from it so the retry maps to exactly one
         # worker (deduped at the deliver layer) instead of spawning a duplicate.
@@ -1046,7 +1057,7 @@ class ClaudeCodeProvider(SessionProvider):
             session_token=session_token,
             # Only a side chat carries it, so every other start calls exactly as before.
             **({"fork_from": fork_from} if fork_from is not None else {}),
-            # Only a deck-started Work agent names a role (#2895 step 5b).
+            # Only a Work agent and the deck chat name a role (#2895 step 5b, #4831).
             **({"role": role} if role else {}),
         )
         if not result.accepted and result.reason == "delivery_id_conflict":

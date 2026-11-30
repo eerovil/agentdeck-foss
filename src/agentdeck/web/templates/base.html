@@ -388,7 +388,7 @@
           </svg>
         </a>
         {# A page with no stream of its own connects this wrapper to /events/topbar,
-           which carries both icons below (#2864, #3239). #}
+           which carries the icons and the deploy and job-queue pills below (#2864, #3239, #4852). #}
         <span class="topbar-live"{% block topbar_sse %}{% endblock %}>
         {# The deck chat's view change (#3814): every page stream sends it here, and
            front_filters.js applies it. Never shown. #}
@@ -403,7 +403,6 @@
         {% if mac_runner_configured() %}
         <span id="mac-runner-slot" sse-swap="mac_runner">{% include 'partials/mac_runner_link.html' %}</span>
         {% endif %}
-        </span>
         <button class="notif-bell" type="button" data-state="busy" hidden
                 aria-label="Notifications" aria-pressed="false" title="Notifications">
           <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor"
@@ -417,6 +416,9 @@
            queue is idle, so the pill can appear on an open tab the moment a
            job is submitted without the topbar reserving width for it. #}
         <span id="job-queue-slot" sse-swap="jobs">{% include 'partials/job_queue.html' %}</span>
+        {# The deploy and job-queue slots sit inside this wrapper so a page on /events/topbar
+           gets their pushes too (#4852); the wrapper takes no box, so the order is unchanged. #}
+        </span>
       </div>
     </div>
     <div id="limit-bars" sse-swap="usage">

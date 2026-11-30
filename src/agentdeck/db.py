@@ -4535,6 +4535,35 @@ class Db:
             return []
         return [p for p in map(_status_point, reversed(rows)) if p is not None]
 
+    def work_status_activity(
+        self, *, since: datetime, limit: int = 5000, repo: str = ""
+    ) -> list[WorkStatusPoint]:
+        """The newest ``limit`` rows after ``since`` that ``GET /api/activity`` tells (#4829),
+        oldest first: each Work's first sighting, and each move into Needs you or to a new
+        category in it, leaving out a move into Finish-only (``issue_closed``, #4823) as
+        ``activity.is_activity`` does, so those rows cannot fill the limit (#4840 review).
+
+        Filtered here, by the ``at`` index: a busy night is tens of thousands of rows.
+        ``repo`` keeps one repository's Works before the limit, so a busy one cannot crowd
+        a quiet one out; Work ids are lower-cased, and so is it.
+        Raises ``sqlite3.Error``, so a failed read does not look like a quiet night.
+        """
+        where, args = "", [since.isoformat()]
+        if repo:
+            # A repository name may hold ``_``, which LIKE reads as any one character.
+            where = " AND work_id LIKE ? ESCAPE '\\'"
+            args.append(f"github_issue:{_escape_like(repo.strip().lower())}#%")
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT {self._STATUS_LOG_FIELDS} FROM work_status_log"
+                " WHERE at >= ? AND (prev_section = '' OR (section = 'needs_you'"
+                " AND category != 'issue_closed'"
+                f" AND (prev_section != 'needs_you' OR prev_category != category))){where}"
+                " ORDER BY id DESC LIMIT ?",
+                (*args, max(0, int(limit))),
+            ).fetchall()
+        return [p for p in map(_status_point, reversed(rows)) if p is not None]
+
     def latest_work_status_points(self) -> dict[str, WorkStatusPoint]:
         """Each Work's newest status-log row: where the next pass compares from.
 
@@ -4744,6 +4773,23 @@ class Db:
             log.debug("work agent title write failed: %s", exc)
             return False
         return True
+
+    def work_resolution_texts(self) -> dict[str, str]:
+        """Every written Work summary's parts joined, by Work id, in one read (#4828: the Work
+        search); empty when unreadable."""
+        try:
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT work_id, background_summary, problem_summary, solution_summary,"
+                    " decision_rationale, correctness_summary FROM work_metadata"
+                    " WHERE resolution_updated_at IS NOT NULL"
+                ).fetchall()
+        except sqlite3.Error as exc:
+            log.debug("work resolution texts read failed: %s", exc)
+            return {}
+        return {
+            str(row[0]): "\n".join(str(part) for part in row[1:] if part) for row in rows
+        }
 
     def work_resolution(self, work_id: str) -> WorkResolution | None:
         """The Work's resolution (#2328), or None when none was written or it is unreadable."""

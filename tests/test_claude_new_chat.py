@@ -519,6 +519,54 @@ async def test_start_session_forwards_manual_budget_override():
     assert fake.allow_over_budget == [True]
 
 
+async def test_the_deck_role_reaches_only_a_runtime_that_knows_it():
+    """#4831: a runtime not yet restarted onto the deck role would refuse it, so the deck
+    chat starts there as a plain primary chat, with the guide it had before."""
+    from agentdeck.models import SNAPSHOT_DECK_ROLE_V1, SNAPSHOT_SPARE_V1
+
+    class _RoleClient(_FakeWorkerClient):
+        def __init__(self, capabilities):
+            super().__init__()
+            self.capabilities = capabilities
+            self.roles = []
+
+        def supports(self, capability):
+            return capability in self.capabilities
+
+        async def deliver(self, key, message, *, role=None, **kwargs):
+            self.roles.append(role)
+            return await super().deliver(key, message, **kwargs)
+
+        async def prepare_spare(self, shape, key, *, role=None, **_kwargs):
+            self.roles.append(role)
+            return "booted"
+
+    provider = ClaudeCodeProvider()
+    for capabilities, expected in (
+        ({SNAPSHOT_SPARE_V1, SNAPSHOT_DECK_ROLE_V1}, "deck"),
+        ({SNAPSHOT_SPARE_V1}, None),
+    ):
+        fake = _RoleClient(capabilities)
+        provider._workers["claude_code:main"] = fake
+        result = await provider.start_session(
+            _account(), Path("/tmp"), "hello", timeout_s=1, role="deck"
+        )
+        assert result.accepted
+        await provider.prepare_spare(
+            _account(),
+            "deck_chat",
+            "chat-s",
+            session_token="t",
+            cwd="/tmp",
+            model=None,
+            effort=None,
+            role="deck",
+        )
+        # A Work's role goes to every runtime as before.
+        await provider.start_session(_account(), Path("/tmp"), "hi", timeout_s=1, role="work")
+        assert fake.roles == [expected, expected, "work"]
+
+
 async def test_start_session_errors_when_workers_absent():
     provider = ClaudeCodeProvider()
     result = await provider.start_session(_account(), Path("/tmp"), "hello", timeout_s=1)

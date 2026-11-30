@@ -44,7 +44,7 @@ def test_a_stale_checkout_on_master_moves_to_origins_tip(clone):
 
 def test_a_detached_or_feature_branch_checkout_goes_onto_master(clone):
     clone, tip = clone
-    # Left detached on an old commit, as metso was; then on a branch holding nothing new.
+    # Left detached on an old commit, as quarry was; then on a branch holding nothing new.
     git(clone, "switch", "-q", "--detach", "HEAD")
     assert refresh_checkout(str(clone)) == "updated"
     assert git(clone, "branch", "--show-current") == "master"

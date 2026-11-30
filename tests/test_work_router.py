@@ -1639,7 +1639,7 @@ async def test_an_ask_again_that_cannot_start_now_keeps_its_place_and_note(root,
     assert harness.agains(pull, OLD) == 1
 
     # #4089: an ask for want of a verdict has no reason left once one stands. Made after it, it
-    # is refused; kept pending while it landed, it drops. Its row would void metso#77's pass.
+    # is refused; kept pending while it landed, it drops. Its row would void quarry#77's pass.
     with pytest.raises(AgainRefused, match="has its verdict"):
         await harness.service.ask_again("eerovil/agentdeck", 9, "no verdict", no_verdict=True)
     harness.asked(pull, NEW)

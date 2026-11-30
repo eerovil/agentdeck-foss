@@ -156,6 +156,13 @@ RULES: tuple[Rule, ...] = (
     Rule("skills/*", PYTHON_ONLY, "a bundled skill asset, asserted without a browser"),
     Rule("systemd/*", PYTHON_ONLY, "unit files, asserted without a browser"),
     Rule("src/*", THROUGH_THE_BROWSER, "shipped code outside the agentdeck package"),
+    # The Android app (#4860) talks to the page through composer_speech.js, and no
+    # Python test builds or runs it, so it keeps what an unclaimed path ran.
+    Rule(
+        "android/*",
+        EVERYTHING,
+        "the Android app, built outside the suite; it keeps the whole suite as before",
+    ),
     Rule("docs/*", NOTHING, "documentation"),
     Rule(".claude/*", NOTHING, "documentation"),
     Rule(".github/*", NOTHING, "repository metadata, not imported by anything"),

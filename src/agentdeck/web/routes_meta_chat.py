@@ -131,6 +131,7 @@ async def start_deck_chat(request: Request) -> HTMLResponse:
                 session_token=token,
                 allow_over_budget=True,
                 origin="deck_chat",
+                role="deck",
                 display_message_override=display_message(message),
                 **({"worker_key": spare[1]} if spare is not None else {}),
             )

@@ -2911,7 +2911,7 @@ class WorkRouterService:
             answers = [
                 await self._check_verdict(repository, number, item, key, by="", at=None)
                 if item.kind == CommandKind.REVIEWED
-                else "a verdict that did not read as one was dropped"
+                else f"a verdict that did not read as one was dropped ({item.reason})"
                 for item in commands
             ]
             detail = "; ".join(answers)
@@ -3659,7 +3659,10 @@ class WorkRouterService:
                 # Dropping it quietly left a Work waiting on a pass its reviewer had sent (#3161).
                 url = _text(comment.get("html_url")) if isinstance(comment, dict) else ""
                 answer = await release.on_unreadable_verdict(
-                    _work_id(owner), url or f"{repository}#{number}", by=login
+                    _work_id(owner),
+                    url or f"{repository}#{number}",
+                    by=login,
+                    why=commands[0].reason,
                 )
                 log.info("work-router: unreadable verdict on %s#%s: %s", repository, number, answer)
                 return False
@@ -5635,7 +5638,7 @@ class WorkRouterService:
             return
         if event.again.startswith(NO_VERDICT) and self._has_verdict(pull, event.head):
             # The verdict came while this ask waited for the open review chat to close. Its
-            # ``asked`` row would void that pass, as metso#77's did at 20:49 (#4089).
+            # ``asked`` row would void that pass, as quarry#77's did at 20:49 (#4089).
             self.pending.discard(pending_key)
             log.info("work-router: %s has its verdict; no-verdict ask dropped", key)
             return

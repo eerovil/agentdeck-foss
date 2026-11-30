@@ -1008,6 +1008,14 @@ async def sent(key: str, phrase_id: str, text: str | None, how: str, to: str = "
     await asyncio.to_thread(_save, key, record)
 
 
+async def dropped(key: str, phrase_id: str, text: str, why: str) -> None:
+    """Words the page heard in chat ``key`` and let go of without sending, and why
+    (#4825): an echo of the reading, talk without the wake word, the name misheard.
+    Every final result is then either sent or saved here."""
+    record = {"at": time.time(), "id": phrase_id, "dropped": text, "why": why}
+    await asyncio.to_thread(_save, key, record)
+
+
 async def spoken(key: str, phrase_id: str, text: str) -> None:
     """The fast agent's line the page really said for ``phrase_id`` (#3799): it is held
     back until the chat stays quiet, so a line proposed is often never heard."""
@@ -1277,7 +1285,7 @@ def saved(keys) -> list[dict]:
                 }
             elif record.get("spoken_for"):
                 spoken_lines[record["spoken_for"]] = record.get("spoken")
-            elif "heard" in record or NARRATED in record:
+            elif "heard" in record or NARRATED in record or "dropped" in record:
                 records.append(record)
     for record in records:
         record["report"] = reports.get(record.get("id")) if record.get("id") else None

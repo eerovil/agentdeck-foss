@@ -83,6 +83,35 @@ class SharedFile:
         except FileNotFoundError:
             return None
 
+    def peek(self) -> tuple[tuple[bool, Stamp], Stamp, object, Exception | None] | None:
+        """For a reader in a worker thread (#4845): ``None`` while the file is the version this
+        process last read or wrote; else what it holds now, changing nothing here.
+
+        Returns ``(token, stamp, data, error)``: ``token`` is the version this process held
+        when the read started, which `adopt` checks; ``data`` the parsed JSON (``None`` when
+        the file is missing); ``error`` the OSError or ValueError an unreadable file gave,
+        with ``data`` ``None``."""
+        token = (self._loaded, self._seen)
+        now = stamp(self.path)
+        if self._loaded and now == self._seen:
+            return None
+        try:
+            return token, now, json.loads(self.path.read_text(encoding="utf-8")), None
+        except FileNotFoundError:
+            return token, now, None, None
+        except (OSError, ValueError) as exc:
+            return token, now, None, exc
+
+    def adopt(self, token: tuple[bool, Stamp], now: Stamp) -> bool:
+        """Take the version a `peek` read as the one last read, if this process still holds
+        the version that `peek` started from: compare and set. A write or read made since
+        wins, and the next look reads the file again if it moved after that."""
+        if (self._loaded, self._seen) != token:
+            return False
+        self._seen = now
+        self._loaded = True
+        return True
+
     def write(self, data: object, *, indent: int | None = None) -> None:
         """Replace the file atomically: a crash leaves the old version or the new one."""
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)

@@ -8,7 +8,7 @@ import logging
 import re
 import shutil
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -348,6 +348,7 @@ class GitContextResolver:
     # visible regression for a saving the terminal TTL already collects. A day
     # of silence is what actually distinguishes finished work from resting work.
     DORMANT_AFTER_S = 24 * 3600.0
+    BASE_RETRY_S = 600.0
 
     def __init__(
         self,
@@ -359,6 +360,9 @@ class GitContextResolver:
         self._gh = shutil.which("gh")
         self._metadata = metadata_cache or GitHubMetadataCache(cache_path)
         self._command_limit = asyncio.Semaphore(6)
+        # When each open pull request was last read for the base commit its saved row lacks
+        # (#4812). A read that worked fills the row, so this only spaces out failed ones.
+        self._base_tried: dict[str, float] = {}
 
     async def _run(self, *args: str, owner: str | None = None) -> tuple[int, str]:
         try:
@@ -484,6 +488,82 @@ class GitContextResolver:
         if not git_found and repository is None and not ordered:
             return None
         return GitContext(repository, branch, dirty, ordered, pulls_complete, head_sha)
+
+    def _pull_fetch(
+        self, repository: str, number: int
+    ) -> Callable[[], Awaitable[GitHubMetadata | None]]:
+        """The one ``gh pr view`` that reads a pull request's cached row."""
+
+        async def fetch() -> GitHubMetadata | None:
+            assert self._gh is not None
+            code, output = await self._run(
+                self._gh,
+                "pr",
+                "view",
+                str(number),
+                "--repo",
+                repository,
+                "--json",
+                _PR_FIELDS,
+            )
+            try:
+                value = json.loads(output) if code == 0 else None
+                pull = _pull_request(repository, value) if isinstance(value, dict) else None
+                if pull is None:
+                    raise ValueError("GitHub PR was unavailable")
+            except (TypeError, ValueError):
+                log.debug(
+                    "Deckhand PR lookup unavailable for %s#%s",
+                    repository,
+                    number,
+                )
+                return None
+            return GitHubMetadata(value, terminal=pull.is_terminal)
+
+        return fetch
+
+    @property
+    def reads_github(self) -> bool:
+        """Whether this host has ``gh`` to read a pull request with."""
+        return self._gh is not None
+
+    async def refresh_base(self, repository: str, number: int) -> str | None:
+        """The base commit of an open pull request whose overview row has none (#4812).
+
+        The row is looked at again off the event loop first: one a page-open resolve or a
+        webhook already filled costs no call. Otherwise one ``gh pr view``, at most once per
+        ``BASE_RETRY_S`` for a row, shared with ``_pull_for_ref``. None when no ``gh``,
+        not yet due or the read failed."""
+        if self._gh is None:
+            return None
+        cache_key = _pull_cache_key(repository, number)
+        held = (await asyncio.to_thread(self._metadata.peek, cache_key)).value
+        base = held.get("baseRefOid") if isinstance(held, dict) else None
+        if isinstance(base, str) and _COMMIT_RE.fullmatch(base):
+            return base
+        tried = self._base_tried.get(cache_key)
+        if tried is not None and time.monotonic() - tried < self.BASE_RETRY_S:
+            return None
+        self._base_tried[cache_key] = time.monotonic()
+        lookup = await self._metadata.resolve(
+            cache_key, self._pull_fetch(repository, number), force=True, ignore_backoff=True
+        )
+        value = lookup.value
+        base = value.get("baseRefOid") if isinstance(value, dict) else None
+        return base if isinstance(base, str) and _COMMIT_RE.fullmatch(base) else None
+
+    def _needs_base(self, cache_key: str) -> bool:
+        """Whether the open pull request saved under ``cache_key`` lacks its base commit and
+        has not been read again for it in this process."""
+        if self._gh is None:
+            return False
+        tried = self._base_tried.get(cache_key)
+        if tried is not None and time.monotonic() - tried < self.BASE_RETRY_S:
+            return False
+        held = self._metadata.peek(cache_key).value
+        if not isinstance(held, dict) or str(held.get("state", "")).upper() != "OPEN":
+            return False
+        return not held.get("baseRefOid")
 
     async def _count_code_lines(self, pulls: Iterable[PullRequestContext]) -> None:
         """Count each open pull request's code lines at its head in a local checkout, for the
@@ -673,43 +753,29 @@ class GitContextResolver:
         # card is never permanently unknown, and a manual refresh (``force``)
         # still reads live.
         cache_key = _pull_cache_key(repository, number)
+        base_refresh = self._needs_base(cache_key)
+        if base_refresh:
+            # A row saved before #4813 has no base commit, which the Work row's comment-free
+            # count needs, and an unchanged pull request is not read again by itself. The
+            # owner chose one read per such open pull request (#4812); a failed read is
+            # tried again after BASE_RETRY_S (#4817 review).
+            self._base_tried[cache_key] = time.monotonic()
+            force, cached_first = True, False
         if cached_first:
             held = self._metadata.peek(cache_key).value
             pull = _pull_request(repository, held) if isinstance(held, dict) else None
             if pull is not None:
                 return (pull, True)
 
-        async def fetch() -> GitHubMetadata | None:
-            assert self._gh is not None
-            code, output = await self._run(
-                self._gh,
-                "pr",
-                "view",
-                str(number),
-                "--repo",
-                repository,
-                "--json",
-                _PR_FIELDS,
-            )
-            try:
-                value = json.loads(output) if code == 0 else None
-                pull = _pull_request(repository, value) if isinstance(value, dict) else None
-                if pull is None:
-                    raise ValueError("GitHub PR was unavailable")
-            except (TypeError, ValueError):
-                log.debug(
-                    "Deckhand PR lookup unavailable for %s#%s",
-                    repository,
-                    number,
-                )
-                return None
-            return GitHubMetadata(value, terminal=pull.is_terminal)
+        fetch = self._pull_fetch(repository, number)
 
         lookup = await self._metadata.resolve(
             cache_key,
             fetch,
             force=force,
             fresh_after=fresh_after,
+            # Its own BASE_RETRY_S spacing stands in for the cache's shorter failure back-off.
+            ignore_backoff=base_refresh,
         )
         value = lookup.value
         pull = _pull_request(repository, value) if isinstance(value, dict) else None

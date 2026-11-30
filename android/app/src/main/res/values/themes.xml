@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.AgentDeck" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/deck_background</item>
+        <item name="android:statusBarColor">@color/deck_background</item>
+        <item name="android:navigationBarColor">@color/deck_background</item>
+    </style>
+    <color name="deck_background">#0f1115</color>
+    <color name="deck_accent">#4f8cff</color>
+</resources>

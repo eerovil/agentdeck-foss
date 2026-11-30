@@ -59,6 +59,7 @@ __all__ = [
     "forgiveness",
     "no_test_result",
     "not_pytest",
+    "not_run",
     "runs_pytest",
     "unfollowable_tree",
 ]
@@ -197,6 +198,27 @@ def _follow_ups(verification: dict, jobs: Iterable[dict], kind: str) -> list[dic
         for job in jobs
         if wanted and str(job.get("follows") or "") == wanted and job.get("follow_kind") == kind
     ]
+
+
+def not_run(job: object) -> tuple[str, ...]:
+    """The tests a finished rerun or base check was asked to run and never ran (#4864).
+
+    Such a test is neither listed as passed nor as failed: it was skipped (a pod has no git
+    checkout, for one) or not collected. A run like that checked nothing about it, though it
+    exits 0. Empty when the run reported a failure outside the tests it was given, as then
+    none of them may have run and the run says so itself.
+    """
+    if not isinstance(job, dict) or job.get("follow_kind") not in {RERUN, BASE}:
+        return ()
+    # Whether the tree held still does not matter here: a skipped test ran on no tree at all.
+    if str(job.get("state") or "") not in {"done", "failed"} or not job.get("failures_complete"):
+        return ()
+    requested = [str(test) for test in job.get("follow_tests") or ()]
+    failures = {str(test) for test in job.get("failures") or ()}
+    if not failures <= set(requested):
+        return ()
+    ran = failures | {str(test) for test in job.get("passed") or ()}
+    return tuple(test for test in requested if test not in ran)
 
 
 def _passed_on_rerun(verification: dict, reruns: Iterable[dict]) -> dict[str, str]:

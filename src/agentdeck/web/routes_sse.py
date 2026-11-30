@@ -538,9 +538,9 @@ async def topbar_events(request: Request) -> StreamingResponse:
     """The top bar's live icons alone, for a page with no stream of its own (#2864, #3239).
 
     `/works`, the Work page and the local-file view render no page stream, so the top bar
-    connects here itself for the Mac icon and the new Needs you list. Both are primed once
-    after subscribing, for the same reason as every other stream: a change that landed
-    after the page rendered is already counted as seen.
+    connects here itself for the Mac icon, the new Needs you list and the deploy and job-queue
+    pills (#4852). All are primed once after subscribing, for the same reason as every other
+    stream: a change that landed after the page rendered is already counted as seen.
     """
     state = get_state(request)
     templates = get_templates(request)
@@ -554,12 +554,33 @@ async def topbar_events(request: Request) -> StreamingResponse:
             out += needs_you_event(shared, templates)
         return out
 
+    def pills(topics) -> str:
+        """The deploy and job-queue pills (#4852), each only when asked for."""
+        out = ""
+        if "deployment" in topics:
+            out += format_sse(
+                "deployment",
+                shared.get(
+                    "deployment", ("deployment",), (), lambda: render_deployment_status(templates)
+                ),
+            )
+        if "jobs" in topics:
+            out += format_sse(
+                "jobs", shared.get("jobs", ("jobs",), (), lambda: render_job_queue(templates))
+            )
+        return out
+
     async def stream() -> AsyncIterator[str]:
         loop = asyncio.get_running_loop()
         both = ("mac_runner", NEEDS_YOU_TOPIC)
-        with state.bus.subscribe(*both, VIEW_TOPIC) as sub:
+        # The deploy and job-queue pills too (#4852). Primed on connect, unlike on
+        # `/events`: these pages have no other stream to carry a change made while this
+        # one was closed (a hidden tab, a dropped connection). Never in the quiet
+        # re-send, since a deploy push collapses an open panel.
+        both_pills = ("deployment", "jobs")
+        with state.bus.subscribe(*both, *both_pills, VIEW_TOPIC) as sub:
             watching_needs_you(request)
-            yield icons(both) or ": ping\n\n"
+            yield pills(both_pills) + icons(both)
             last_sent = loop.time()
             while True:
                 if await request.is_disconnected():
@@ -579,8 +600,12 @@ async def topbar_events(request: Request) -> StreamingResponse:
                 dirty = {topic}
                 while (item := sub.get_nowait()) is not None:
                     dirty.add(item[0])
+                # A pill change displaced by a burst on another topic still lands.
+                dirty.update(sub.changed_topics())
                 if VIEW_TOPIC in dirty and (view_change := view_event(request)):
                     yield view_change
+                if sent := pills(dirty):
+                    yield sent
                 if sent := icons(dirty):
                     last_sent = loop.time()
                     yield sent

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 
@@ -49,8 +50,15 @@ def repo(tmp_path):
         ("a.sh", "#!/bin/sh", False),
         ("a.py", "# -*- coding: latin-1 -*-", False),
         ("a.rb", "# frozen_string_literal: true", False),
+        ("a.rb", "# encoding: utf-8", False),
+        ("a.go", "//export Foo", False),
+        ("a.hs", "-- note", True),
+        ("a.hs", "--> x", False),
+        ("a.hs", "--→ x", False),
+        ("a.hs", "--é not an operator", True),
         ("a.ts", "// note", True),
         ("a.ts", "/// <reference types='x' />", False),
+        ("a.cs", "/// <summary>", True),
         ("a.go", "//go:build linux", False),
         ("a.c", "/* one line */", True),
         ("a.c", "/* one */ x = 1;", False),
@@ -98,6 +106,14 @@ def test_a_patch_counts_code_lines_per_file_and_both_names_of_a_rename(repo):
     assert counted.total == 4
 
 
+def test_a_removed_line_is_read_by_the_old_name_of_a_rename():
+    patch = (
+        "diff --git a/notes.txt b/notes.py\nrename from notes.txt\nrename to notes.py\n"
+        "--- a/notes.txt\n+++ b/notes.py\n@@ -1 +1 @@\n-# text\n+# comment\n"
+    )
+    assert count_patch(patch).files == {"notes.py": (0, 1)}
+
+
 def test_a_quoted_name_leaves_the_whole_patch_uncounted():
     patch = 'diff --git "a/t\\tab.py" "b/t\\tab.py"\n--- "a/t\\tab.py"\n+++ "b/t\\tab.py"\n'
     assert count_patch(patch + "@@ -1 +1 @@\n-a\n+b\n") is None
@@ -127,6 +143,47 @@ async def test_counts_only_where_a_checkout_holds_both_commits_and_keeps_only_co
     assert counted == Counted({"a.py": (1, 1)})
     assert counter.held("o/r", base, head.upper()) is counted
     assert counter.held("o/r", "e" * 40, head) is None, "another base is another diff"
+
+
+async def test_a_candidate_checkout_is_remembered_only_once_it_counted(repo):
+    """A Work's chat cwds are tried first, but a deleted or wrong one never takes a place from
+    the checkout that holds the commits (#4812 design review)."""
+    base = _commit(repo, {"a.py": "x = 1\n"}, "base")
+    head = _commit(repo, {"a.py": "# why\nx = 2\n"}, "head")
+    counter = LocalCounter()
+    gone = [str(repo.parent / f"gone-{n}") for n in range(code_lines._CHECKOUTS + 1)]
+    assert await counter.count("o/r", base, head, candidates=gone) is None
+    assert not counter.has_checkout("o/r"), "a path that counted nothing is not remembered"
+    counted = await counter.count("o/r", base, head, candidates=(gone[0], str(repo)))
+    assert counted == Counted({"a.py": (1, 1)})
+    assert counter._checkouts["o/r"] == [str(repo)]
+    # A checkout of the repository still waiting for the commits is remembered, so the row is
+    # tried again; one of another repository is not (#4822 review).
+    _git(repo, "remote", "add", "origin", "https://github.com/O/R.git")
+    waiting, other = LocalCounter(), LocalCounter()
+    assert await waiting.count("o/r", "e" * 40, head, candidates=(str(repo),)) is None
+    assert waiting._checkouts["o/r"] == [str(repo)]
+    assert await other.count("o/x", "e" * 40, head, candidates=(str(repo),)) is None
+    assert not other.has_checkout("o/x")
+    assert await counter.count("o/r", "--output=/tmp/x", head, candidates=(str(repo),)) is None
+    assert await counter.count("o/r", base, "-" + head[1:]) is None, "commit ids only"
+
+
+async def test_an_unknown_stands_for_the_same_checkouts_in_any_order(repo, tmp_path):
+    head = _commit(repo, {"a.py": "x = 1\n"}, "head")
+    counter = LocalCounter()
+    counter.remember("o/r", str(repo))
+    counter.remember("o/r", str(tmp_path / "other"))
+    assert await counter.count("o/r", "e" * 40, head) is None
+    counter.remember("o/r", str(repo))
+    calls = []
+
+    async def counting(*args):
+        calls.append(args)
+
+    counter._count_in = counting
+    assert await counter.count("o/r", "e" * 40, head) is None
+    assert calls == [], "remembering one again only reordered them"
 
 
 async def test_a_minor_fix_count_needs_the_old_head_to_be_an_ancestor(repo):
@@ -227,3 +284,149 @@ async def test_the_review_counters_take_the_local_count_and_fall_back_to_github(
     assert ("o/r", "old", "remote", True) in fake.asked
     assert await work_router.no_code_between("o/r", 9, "old", "local", before, minor=True)
     assert compared == [("old", "remote")], "counted locally: no compare call"
+
+
+class _Overview:
+    def __init__(self):
+        self.refreshes = 0
+
+    def refresh_soon(self):
+        self.refreshes += 1
+
+
+class _Resolver:
+    reads_github = True
+
+    def __init__(self, answers):
+        self.answers = list(answers)
+        self.calls = []
+
+    async def refresh_base(self, repository, number):
+        self.calls.append((repository, number))
+        return self.answers.pop(0)
+
+
+def _app(resolver, overview):
+    from types import SimpleNamespace
+
+    assistant = SimpleNamespace(context_resolver=resolver)
+    return SimpleNamespace(state=SimpleNamespace(assistant=assistant, work_overview=overview))
+
+
+async def test_a_row_count_reads_a_missing_base_once_and_rebuilds_the_overview(repo):
+    """The base read once is kept for the step's retries, and the overview is rebuilt even when
+    no checkout counted it, so neither a retry nor the next build reads it again (#4812)."""
+    from agentdeck.row_counts import RowCounts, Wanted
+
+    base = _commit(repo, {"a.py": "x = 1\n"}, "base")
+    head = _commit(repo, {"a.py": "# why\nx = 2\n"}, "head")
+    resolver, overview = _Resolver([base]), _Overview()
+    step = RowCounts(LocalCounter())
+    step._app = _app(resolver, overview)
+    step._wanted = {("o/r", 7): Wanted("o/r", 7, None, head, (str(repo),))}
+    assert await step._run() is False, "counted: nothing left to try"
+    assert overview.refreshes == 1
+    assert step._wanted[("o/r", 7)].base == base
+    assert step._counter.held("o/r", base, head) == Counted({"a.py": (1, 1)})
+    assert await step._run() is False
+    assert resolver.calls == [("o/r", 7)], "the base is not read again"
+    assert overview.refreshes == 1, "nothing new landed"
+
+
+async def test_a_row_count_rebuilds_once_per_count_and_keeps_every_works_checkouts(repo):
+    """A count the counter dropped from memory and made again is not news (#4822 helpers), and
+    a pull request a pass reaches twice keeps the checkouts of both reaches."""
+    from agentdeck.row_counts import RowCounts, Wanted
+
+    base = _commit(repo, {"a.py": "x = 1\n"}, "base")
+    head = _commit(repo, {"a.py": "# why\nx = 2\n"}, "head")
+    overview = _Overview()
+    step = RowCounts(LocalCounter())
+    step.offer(
+        _app(None, overview),
+        [Wanted("o/r", 7, base, head, (str(repo),)), Wanted("O/R", 7, base, head, ())],
+    )
+    await step._task
+    assert step._wanted[("o/r", 7)].checkouts == (str(repo),)
+    assert overview.refreshes == 1
+    step._counter._counted.clear()
+    assert await step._run() is False
+    assert overview.refreshes == 1, "made again, but reported already"
+
+
+async def test_a_row_count_that_failed_is_tried_again_by_its_own_timer(repo, monkeypatch):
+    """No Deckhand or overview pass comes on a quiet deck, so the step arms its own retry
+    (#4812 design review); a pull request no checkout here may hold keeps no timer."""
+    from agentdeck.row_counts import RowCounts, Wanted
+
+    head = _commit(repo, {"a.py": "x = 1\n"}, "head")
+    resolver, overview = _Resolver([None, "e" * 40]), _Overview()
+    step = RowCounts(LocalCounter())
+    monkeypatch.setattr(step, "RETRY_S", 0.01)
+    step.offer(_app(resolver, overview), [Wanted("o/r", 7, None, head)])
+    await step._task
+    assert step._timer is not None, "a failed base read is tried again"
+    assert overview.refreshes == 0
+    for _ in range(100):
+        if overview.refreshes:
+            break
+        await asyncio.sleep(0.01)
+    await step._task
+    assert resolver.calls == [("o/r", 7), ("o/r", 7)], "the timer read the base again"
+    assert overview.refreshes == 1
+    assert step._timer is None, "no checkout of o/r here: nothing left to try"
+    resolver.reads_github = False
+    step._wanted = {("o/r", 8): Wanted("o/r", 8, "e" * 40, head)}
+    await step._run_all()
+    assert step._timer is None, "no checkout of o/r here: nothing to try again"
+
+
+async def test_a_row_that_raises_keeps_the_other_rows_count_and_rebuild(repo):
+    """One row's failed read does not drop another row's count, whose rebuild would otherwise
+    never come: the count is held by the next try (#4822 review)."""
+    from agentdeck.row_counts import RowCounts, Wanted
+
+    base = _commit(repo, {"a.py": "x = 1\n"}, "base")
+    head = _commit(repo, {"a.py": "# why\nx = 2\n"}, "head")
+
+    class Raising(_Resolver):
+        async def refresh_base(self, repository, number):
+            raise OSError("cache read failed")
+
+    overview, counter = _Overview(), LocalCounter()
+    counter.remember("o/r", str(repo))
+    step = RowCounts(counter)
+    wanted = [Wanted("o/r", 1, None, head), Wanted("o/r", 2, base, head)]
+    step.offer(_app(Raising([]), overview), wanted)
+    await step._task
+    assert counter.held("o/r", base, head) == Counted({"a.py": (1, 1)})
+    assert overview.refreshes == 1
+    assert step._timer is not None, "the raising row is tried again"
+    step._timer.cancel()
+
+
+def test_the_overview_pass_wants_each_open_pull_request_with_its_works_chat_cwds():
+    """Every open pull request a Work shows, registered or found, with its Work's chats' cwds;
+    a merged one and one with no row are not wanted (#4812 design review)."""
+    from types import SimpleNamespace
+
+    from agentdeck.row_counts import Wanted
+    from agentdeck.web.work_view import _wanted_counts
+    from agentdeck.work_facts import Registration
+
+    url = "https://github.com/O/R/pull/{}".format
+    sessions = {"a": SimpleNamespace(cwd="/w/a"), "a2": SimpleNamespace(cwd="/w/a")}
+    sessions["b"] = SimpleNamespace(cwd=None)
+    snapshot = SimpleNamespace(legs={"a": ("a", "a2")}, state=SimpleNamespace(sessions=sessions))
+    memberships = (SimpleNamespace(chat_id="a"), SimpleNamespace(chat_id="b"))
+    candidates = [SimpleNamespace(work=SimpleNamespace(memberships=memberships))]
+    inputs = [(None, ({"url": url(1)},), (Registration(url(2), True), Registration(url(3), True)))]
+    rows = {
+        url(1).lower(): {"state": "OPEN", "headRefOid": "h1", "baseRefOid": "b1"},
+        url(2).lower(): {"state": "OPEN", "headRefOid": "h2"},
+        url(3).lower(): {"state": "MERGED", "headRefOid": "h3", "baseRefOid": "b3"},
+    }
+    assert _wanted_counts(snapshot, inputs, candidates, rows) == [
+        Wanted("O/R", 1, "b1", "h1", ("/w/a",)),
+        Wanted("O/R", 2, None, "h2", ("/w/a",)),
+    ]

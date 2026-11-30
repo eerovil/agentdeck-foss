@@ -5,13 +5,15 @@ from __future__ import annotations
 import hashlib
 from typing import Literal, get_args
 
-from .. import mac_runner
+from .. import mac_runner, meta_chat
 from ..mac_runner import session_instructions as mac_runner_instructions
 from ..public_origin import public_origin
 
 # ``locked``: a chat limited to web search, public pages and its folder's own MCP
 # servers, started without this guide (``providers/claude_code/locked.py``). Claude only.
-SessionRole = Literal["primary", "delegated", "work", "locked"]
+# ``deck``: the deck chat (#3403), a primary chat with a shorter guide that leaves out the
+# Work, pull request and delegation text it never acts on (#4831).
+SessionRole = Literal["primary", "delegated", "work", "locked", "deck"]
 SESSION_ROLES: frozenset[str] = frozenset(get_args(SessionRole))
 # The roles that get AgentDeck's session guide: every one but ``locked``, whose
 # prompt is ``LOCKED_SYSTEM_PROMPT`` and its folder's guide, so it learns nothing about the deck.
@@ -332,8 +334,8 @@ names another call.
   `"only": "answer"` or `"merge"`. It sends one message per Work that moves into
   Needs answer or Ready for merge, naming it and its question, but only while
   the person has this chat open or in voice mode; a Work that moves while they
-  are away is not sent later. It stays registered for a week unless you
-  `DELETE` it.
+  are away is not sent later. It has no timeout: it stays registered, across
+  restarts, until you `DELETE` it.
 - To be woken once new code is running — your own merge, or a fix you are waiting
   for — register a `deck_deploy` wake-on for that commit, as above; it fires
   whether or not the runtime restarts. The older
@@ -384,6 +386,27 @@ MERGE_QUEUE_GUIDE = """
   When a person asks you to star a Work (put it ahead in every queue), make one
   `PUT $AGENTDECK_URL/api/works/<owner>/<repo>/<issue number>/star`; `DELETE`
   on the same path unstars it.
+""".strip()
+
+# #4865's spec built its own table of steps beside the deck's sub-issue tree (#3622), and no
+# watched repository's guide said the tree existed (#4869). The session guide is at its budget
+# (#4459), so it points here.
+EPICS_GUIDE = """
+- When work splits into several Works, make each part a GitHub sub-issue of the
+  Work's issue. The deck folds sub-issues under their parent on the front page
+  and lists them on its Work page, so do not invent a separate list or table of
+  steps. Linking takes the child's database id, not its number:
+  `id=$(gh api repos/<owner>/<repo>/issues/<child> -q .id)`, then
+  `gh api -X POST repos/<owner>/<repo>/issues/<parent>/sub_issues -F sub_issue_id="$id"`.
+- A part that can start now: create it with `gh issue create`, which adds the
+  owner label, so its Work starts, then link it.
+- A part that waits on another: create it with `AGENTDECK_NO_OWNER_LABEL=1`
+  set, link it, mark it blocked by the part it waits on (`gh api -X POST
+  repos/<owner>/<repo>/issues/<child>/dependencies/blocked_by -F issue_id=<id>`,
+  the blocker's database id),
+  then start it with `POST $AGENTDECK_URL/api/works/<owner>/<repo>/<child>/start`.
+  The deck holds it until its last blocker closes. Linking first keeps it from
+  starting early.
 """.strip()
 
 OPEN_CHAT_GUIDE = """
@@ -479,11 +502,13 @@ def guide_topics() -> dict[str, str]:
         "prototype": PROTOTYPE_GUIDE,
         "merge-queue": MERGE_QUEUE_GUIDE,
         "open-chat": OPEN_CHAT_GUIDE,
+        "epics": EPICS_GUIDE,
         "restart": RESTART_GUIDE,
         "replay": REPLAY_GUIDE,
         "web": WEB_RESEARCH_CLAUDE_BULLET + "\n" + WEB_READ_BULLET,
         "web-read": WEB_READ_BULLET,
         "html-live": LIVE_HTML_INSTRUCTIONS,
+        "deck-chat": meta_chat.API_GUIDE,
         # Only a deck that knows where the Mac program is offers its recipe, as before.
         "mac-runner": mac_runner.MAC_RUNNER_GUIDE
         if mac_runner.configured()
@@ -512,8 +537,105 @@ _PROVIDER_CONVENTIONS_BULLETS: tuple[tuple[frozenset[str], str], ...] = (
 )
 
 
-def _conventions(identity: str, provider: ProviderId, origin: str = "") -> str:
-    """One provider's guide, with this session's identity bullet already rendered."""
+REGISTER_ISSUES_BULLET = """\
+- The issue this session was started for (its Work's, or a poller dispatch's
+  card) is already related structurally; do not POST that same issue. Register
+  only additional issues this session will work on or is asked to shepherd with
+  `POST $AGENTDECK_URL/api/sessions/<session-key>/issues` and
+  `{"issue": "<full issue URL or owner/repo#number>"}`. Replace the whole list
+  with `PUT` (`{"issues": [...]}`), drop one with
+  `DELETE .../issues?issue=<ref>`, and read the current list with `GET`. An
+  issue you file for someone else to do is not registered; mention it in your
+  reply instead.
+"""
+
+PULL_REQUESTS_BULLET = """\
+- A session's pull requests are the ones it registers for itself; AgentDeck never
+  guesses them from what a chat says. Whenever you open a pull request for this
+  session's work, register it:
+  `POST $AGENTDECK_URL/api/sessions/<session-key>/pull-requests` with
+  `{"pull_request": "<full PR URL or owner/repo#number>"}`; `PUT`, `DELETE` and
+  `GET` follow the same shapes as the issues list above. A chat in several Works
+  adds `"work_id": "<owner/repo#issue>"` for the Work the pull request is for,
+  and passes the same issue as `--work` to a `--verification` job and as
+  `work_id` to its Work summary. Register only pull
+  requests this session actually produced or was asked to shepherd — the deck
+  reads live GitHub state (open, draft, merged) from these registrations alone,
+  so a missing one leaves finished work looking unfinished and a wrong one hides
+  it.
+"""
+
+ATTENTION_BULLET = """\
+- Deckhand derives attention from the session lifecycle. Do not report attention
+  state or perform a bookkeeping tool call before or after the final response.
+"""
+
+TITLE_BULLET = """\
+- Name this chat yourself; nothing else does. Once you know what this chat is
+  actually for — on your first substantive turn, before you end it — call
+  `PUT $AGENTDECK_URL/api/sessions/<session-key>/title` with
+  `{"title": "<concise objective>"}`. Name the concrete objective, keep it under
+  80 characters, and leave out the project or issue prefix — the deck adds that.
+  Without this the deck shows the provider's own title, which is often stale
+  continuation boilerplate the operator cannot tell your chat apart by. Nothing
+  regenerates your title afterwards, so
+  update it when the chat's objective genuinely changes; `DELETE` on the same
+  path restores the provider's own title. If the operator has renamed this chat
+  by hand, their name stands: neither your `PUT` nor your `DELETE` replaces or
+  clears it, and the reply's `source` says `user` rather than `agent`.
+"""
+
+CHOSEN_BULLET = """\
+- Keep what the person chose apart from what you assumed, in specs and issues
+  too. Chosen is only what they picked or wrote; anything you settled yourself
+  (a default, a limit, a wording) is assumed, and approving a spec does not make
+  it chosen. Change a wrong assumed detail yourself and say so in the pull
+  request (`Changes assumed: <detail> — <why>`); change a chosen one only on
+  their word, asking "You chose X. I think Y is better, because <fact>."
+  A review finding about an assumed detail, or a test gap with a cheap fix, is
+  yours to settle, not the person's: fix it or give your reason.
+"""
+
+#: The deck chat's form of it (#4831): it files issues and opens no pull request, so the
+#: pull request and review sentences go and the rule for the issues it writes stays.
+DECK_CHOSEN_BULLET = """\
+- Keep what the person chose apart from what you assumed, in specs and issues
+  too. Chosen is only what they picked or wrote; anything you settled yourself
+  (a default, a limit, a wording) is assumed, and approving a spec does not make
+  it chosen. Mark each as such in an issue you file; change a chosen one only on
+  their word, asking "You chose X. I think Y is better, because <fact>."
+"""
+
+CHEAP_CHOICE_BULLET = """\
+- Do not ask about a choice that is cheap to undo: what people and other
+  programs see changes at most in a small, harmless way (a test, a log line, a
+  report to Sentry), it touches no stored data, deploy, money or quota, breaks
+  no safety rule, and one small pull request takes it back. Decide it yourself,
+  record it as assumed with a review point (when it is looked at again, and
+  what would make you drop it), and say in your reply "I picked X; say if you
+  want Y" without waiting. Pick the safest option, the one that fixes the
+  most: more work is no reason to pick a smaller one unless the code grows out
+  of proportion. When unsure whether it is cheap, ask. When you do ask, put in
+  the reply above the question, for each option, its pros and cons, its rough
+  size in code, and how hard it is to undo. Give each wish that clearly
+  adds to the size its own price and the version without it, and mark a price
+  you only guessed.
+"""
+
+
+def _conventions(
+    identity: str, provider: ProviderId, origin: str = "", *, deck: bool = False
+) -> str:
+    """One provider's guide, with this session's identity bullet already rendered.
+
+    ``deck`` leaves out the bullets the deck chat never acts on (#4831): it opens no pull
+    request, names no chat (the deck names it) and registers no issue, since it files issues
+    for Works to do.
+    """
+    register_issues_bullet = "" if deck else REGISTER_ISSUES_BULLET
+    pull_requests_bullet = "" if deck else PULL_REQUESTS_BULLET
+    chat_bullets = ATTENTION_BULLET + ("" if deck else TITLE_BULLET)
+    choice_bullets = CHEAP_CHOICE_BULLET + (DECK_CHOSEN_BULLET if deck else CHOSEN_BULLET)
     provider_bullets = "".join(
         f"{text}\n"
         for audience, text in _PROVIDER_CONVENTIONS_BULLETS
@@ -536,16 +658,7 @@ AgentDeck conventions:{identity}
   below when one is given, else from `AGENTDECK_SESSION_KEY` (set on owned
   Claude turns; absent on Codex chats) or the transcript URL or key
   given in your task; never invent one, and never guess an endpoint path.
-- The issue this session was started for (its Work's, or a poller dispatch's
-  card) is already related structurally; do not POST that same issue. Register
-  only additional issues this session will work on or is asked to shepherd with
-  `POST $AGENTDECK_URL/api/sessions/<session-key>/issues` and
-  `{{"issue": "<full issue URL or owner/repo#number>"}}`. Replace the whole list
-  with `PUT` (`{{"issues": [...]}}`), drop one with
-  `DELETE .../issues?issue=<ref>`, and read the current list with `GET`. An
-  issue you file for someone else to do is not registered; mention it in your
-  reply instead.
-- `gh issue create` in a repository a poller manages adds that project's
+{register_issues_bullet}- `gh issue create` in a repository a poller manages adds that project's
   ownership label by itself (`agent` in some projects, `claude` in others), so
   the deck starts a Work on it; the shim says which on stderr. Leave the label
   on: it is the owner's default. Opt out with `AGENTDECK_NO_OWNER_LABEL=1` only
@@ -557,20 +670,7 @@ AgentDeck conventions:{identity}
   issue. To change or correct what it was asked, message its chat:
   `POST $AGENTDECK_URL/api/works/<owner>/<repo>/<issue number>/message` with
   `{{"text": "<what changed>", "from": "<session-key>"}}`, and edit the issue too.
-- A session's pull requests are the ones it registers for itself; AgentDeck never
-  guesses them from what a chat says. Whenever you open a pull request for this
-  session's work, register it:
-  `POST $AGENTDECK_URL/api/sessions/<session-key>/pull-requests` with
-  `{{"pull_request": "<full PR URL or owner/repo#number>"}}`; `PUT`, `DELETE` and
-  `GET` follow the same shapes as the issues list above. A chat in several Works
-  adds `"work_id": "<owner/repo#issue>"` for the Work the pull request is for,
-  and passes the same issue as `--work` to a `--verification` job and as
-  `work_id` to its Work summary. Register only pull
-  requests this session actually produced or was asked to shepherd — the deck
-  reads live GitHub state (open, draft, merged) from these registrations alone,
-  so a missing one leaves finished work looking unfinished and a wrong one hides
-  it.
-- When a person asks you to reorder a repository's merge queue or to star a
+{pull_requests_bullet}- When a person asks you to reorder a repository's merge queue or to star a
   Work, read `GET $AGENTDECK_URL/api/guide/merge-queue` first.
 - Never wait by polling. Do not loop `gh`, `git fetch`, `gh pr checks --watch`, the
   GitHub API, or a sleep-and-retry over any of them to watch for a push, a CI run,
@@ -603,21 +703,7 @@ AgentDeck conventions:{identity}
   command reports its own exit, and `agentdeck job` messages this chat when a
   queued run finishes. Before you end a turn, stop any timer you started that no
   longer has a purpose, so it cannot wake the chat after the work is done.
-- Deckhand derives attention from the session lifecycle. Do not report attention
-  state or perform a bookkeeping tool call before or after the final response.
-- Name this chat yourself; nothing else does. Once you know what this chat is
-  actually for — on your first substantive turn, before you end it — call
-  `PUT $AGENTDECK_URL/api/sessions/<session-key>/title` with
-  `{{"title": "<concise objective>"}}`. Name the concrete objective, keep it under
-  80 characters, and leave out the project or issue prefix — the deck adds that.
-  Without this the deck shows the provider's own title, which is often stale
-  continuation boilerplate the operator cannot tell your chat apart by. Nothing
-  regenerates your title afterwards, so
-  update it when the chat's objective genuinely changes; `DELETE` on the same
-  path restores the provider's own title. If the operator has renamed this chat
-  by hand, their name stands: neither your `PUT` nor your `DELETE` replaces or
-  clears it, and the reply's `source` says `user` rather than `agent`.
-- Before you list a step as the person's, check what this host already has for
+{chat_bullets}- Before you list a step as the person's, check what this host already has for
   the owner's own accounts (credential files, CLIs already logged in) and say
   what you checked. Hand over only what needs their login, a payment or their
   judgment.
@@ -634,31 +720,10 @@ AgentDeck conventions:{identity}
   types an answer that doubts a fact or an earlier decision, ask first which of
   the facts and decisions the options rested on they doubt, check it again, and
   only then ask again with options that fit.
-- Do not ask about a choice that is cheap to undo: what people and other
-  programs see changes at most in a small, harmless way (a test, a log line, a
-  report to Sentry), it touches no stored data, deploy, money or quota, breaks
-  no safety rule, and one small pull request takes it back. Decide it yourself,
-  record it as assumed with a review point (when it is looked at again, and
-  what would make you drop it), and say in your reply "I picked X; say if you
-  want Y" without waiting. Pick the safest option, the one that fixes the
-  most: more work is no reason to pick a smaller one unless the code grows out
-  of proportion. When unsure whether it is cheap, ask. When you do ask, put in
-  the reply above the question, for each option, its pros and cons, its rough
-  size in code, and how hard it is to undo. Give each wish that clearly
-  adds to the size its own price and the version without it, and mark a price
-  you only guessed.
-- Keep what the person chose apart from what you assumed, in specs and issues
-  too. Chosen is only what they picked or wrote; anything you settled yourself
-  (a default, a limit, a wording) is assumed, and approving a spec does not make
-  it chosen. Change a wrong assumed detail yourself and say so in the pull
-  request (`Changes assumed: <detail> — <why>`); change a chosen one only on
-  their word, asking "You chose X. I think Y is better, because <fact>."
-  A review finding about an assumed detail, or a test gap with a cheap fix, is
-  yours to settle, not the person's: fix it or give your reason.
-- Go wide before you narrow: when you plan or spec something, look for other
-  ways to reach the goal, not doing it included, and take in the person's own
-  ideas. An idea is not work: note it in one line with where it came from, and
-  act on it only once the person keeps it.
+{choice_bullets}- Go wide before you narrow: when you plan or spec, look for other ways to the
+  goal, not doing it too, and take in the person's ideas. Note an idea in
+  one line with its source; act on it only once the person keeps it. Reuse what
+  exists or say why not; steps: `GET $AGENTDECK_URL/api/guide/epics`.
 - Never infer approval from silence or from a pending interaction; wait for the
   user's explicit answer.
 - Put material findings, caveats, completion status, and blockers in the assistant response;
@@ -723,6 +788,15 @@ thread re-sends the whole conversation, so a long command sequence costs far les
 in a subagent that starts empty. Batch the calls you do keep here — issue
 independent tool calls together in one message rather than one per turn, and put
 commands that would repeat the same `cd` prefix into a single shell call.
+""".strip()
+
+
+#: The deck chat's role (#4831). What it does is in the brief its first message opens with
+#: (``meta_chat.BRIEF``), so this only says what it does not do.
+DECK_SESSION_ROLE_INSTRUCTIONS = """
+Session role: the deck chat, the owner's always-on helper. Work in this thread: do not
+delegate to another AgentDeck account. To get code changed, file an issue; its Work
+does the rest.
 """.strip()
 
 
@@ -1019,6 +1093,7 @@ def agentdeck_session_instructions(
         "primary": _primary_role_instructions(provider),
         "delegated": DELEGATED_SESSION_ROLE_INSTRUCTIONS,
         "work": WORK_SESSION_ROLE_INSTRUCTIONS,
+        "deck": DECK_SESSION_ROLE_INSTRUCTIONS,
     }[stored_role]
     token_in_env = provider in TOKEN_IN_ENV_PROVIDERS
     named_token = "$AGENTDECK_SESSION_TOKEN" if token_in_env else session_token
@@ -1029,7 +1104,8 @@ def agentdeck_session_instructions(
     )
     identity = "\n" + identity_text.format(token=named_token) if session_token else ""
     resolved_origin = public_origin() if origin is None else origin
-    guide = f"{_conventions(identity, provider, resolved_origin)}\n\n{role_instructions}"
+    conventions = _conventions(identity, provider, resolved_origin, deck=stored_role == "deck")
+    guide = f"{conventions}\n\n{role_instructions}"
     return guide + mac_runner_instructions(session_token, token_in_env=token_in_env)
 
 

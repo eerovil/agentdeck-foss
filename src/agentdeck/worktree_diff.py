@@ -48,6 +48,7 @@ from time import monotonic
 from typing import Any
 
 from . import gh_cli
+from .code_lines import is_comment
 
 log = logging.getLogger(__name__)
 
@@ -866,8 +867,12 @@ def _parse_file(chunk: Sequence[str], budget: int) -> DiffFile | None:
         )
 
     body = list(chunk[body_start:])
-    added = sum(1 for line in body if line.startswith("+"))
-    removed = sum(1 for line in body if line.startswith("-"))
+    # The counts leave out whole-line comments, as the Work row's do, so a change that
+    # explains itself does not look bigger than its code (#4812). The lines are all shown.
+    added = sum(1 for line in body if line.startswith("+") and not is_comment(path, line[1:]))
+    # A removed line is read by the file's old name: a rename can change its type.
+    old_type = old_path or old_name or path
+    removed = sum(1 for line in body if line.startswith("-") and not is_comment(old_type, line[1:]))
     allowed = max(0, min(MAX_LINES_PER_FILE, budget))
     truncated = len(body) > allowed
     lines = tuple(DiffLine(_classify(line), line) for line in body[:allowed])

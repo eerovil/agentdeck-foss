@@ -384,6 +384,9 @@ def _merge_text(app: Any, repository: str) -> str:
 # so a worker that doubts a choice now challenges it unasked, with no cap, while the spec is open.
 # A loose idea is the other exception (#3887): deciding everything at once turned it into a
 # pick-one choice before its owner had thought it through, so it is talked through first.
+# #4865's spec invented its own table of steps and put folding off to a later version, while
+# GitHub sub-issues and the #3622 tree already did both; the owner found it only after the pull
+# request (#4869). So a spec names each existing system it could build on as a decision.
 SPEC_ONLY_QUESTION_RULE = (
     "First judge the request. If it is a loose idea (a wish or a problem, with no concrete "
     "change named), talk it through in this chat before any spec (#3887): say the idea back "
@@ -408,6 +411,11 @@ SPEC_ONLY_QUESTION_RULE = (
     "you narrow: up to three other ways your research turned up to meet the issue, not doing "
     "it included, each one line under **Ideas** with where it came from; none is built unless "
     "the person keeps it. "
+    "Before you design a new table, list, store, process or page section, look for what the "
+    "project already has that does part of it: its guide's building blocks, then a search of "
+    "the code and its guides. Each existing system the spec could build on is a Decision of "
+    "its own, `builds on X` or `does not use X, because <fact>`; never build a parallel copy "
+    "without saying so (#4869). "
     "The one other question is a challenge, asked without being asked to (#3234): while the "
     "spec is still open, grill the person on anything in it you think is not a good idea, "
     "whether a choice they made, one of yours they accepted, or an earlier choice of theirs "

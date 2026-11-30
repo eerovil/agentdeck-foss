@@ -1703,7 +1703,7 @@ class InjectionService:
                 kwargs["fork_from"] = fork_from
             if sandbox is not None:
                 kwargs["sandbox"] = sandbox
-            # Only the deck's start of a Work agent names a role (#2895 step 5b).
+            # Only a Work agent's start and the deck chat's name a role (#2895 step 5b, #4831).
             if role:
                 kwargs["role"] = role
             # Only a start that took a spare CLI names its key (#3420).
