@@ -14,9 +14,11 @@
 # as int8_float32, its fastest. The Whisper model is `[speech] whisper_model`, else
 # AGENTDECK_SPEECH_MODEL; Orukeet is downloaded either way, as the fallback.
 #
-# CPU-only torch, transformers and librosa (Parakeet's feature extractor needs it)
-# are for NVIDIA Parakeet TDT and Orukeet (#3499); they add no CUDA library
-# and change none of the packages above. With the deck config's
+# torch, transformers and librosa (Parakeet's feature extractor needs it) are for
+# NVIDIA Parakeet TDT and Orukeet (#3499). With an NVIDIA card (`nvidia-smi` answers)
+# torch is the CUDA 12 build, so Parakeet runs on the card beside Whisper and its
+# 2.4 GB of weights leave host memory (#4885); its CUDA libraries live beside
+# CTranslate2's CUDA 11 ones in one process. Without a card, the CPU-only build. With the deck config's
 # `[speech] engine = "parakeet"` (#3509) the service runs Orukeet on the CPU from
 # `[speech] parakeet_model`, which this downloads (2.4 GB); Parakeet is the default,
 # and with `engine = "whisper"` it hears what Whisper cannot (#3517).
@@ -41,10 +43,14 @@ MODEL="${AGENTDECK_SPEECH_MODEL:-large-v3-turbo}"
 "$VENV/bin/pip" install -q --upgrade \
   'ctranslate2==3.24.0' 'nvidia-cublas-cu11' 'nvidia-cuda-runtime-cu11' \
   'nvidia-cudnn-cu11==8.9.*' 'piper-tts==1.8.0' patchelf numpy tokenizers \
-  huggingface_hub av onnxruntime tqdm 'openwakeword==0.4.0'
+  huggingface_hub av onnxruntime tqdm 'openwakeword==0.4.0' \
+  'kaldi-native-fbank==1.23.3' 'wordfreq==3.1.1'
 "$VENV/bin/pip" install -q --no-deps 'faster-whisper==1.2.1'
-"$VENV/bin/pip" install -q --index-url https://download.pytorch.org/whl/cpu \
-  --extra-index-url https://pypi.org/simple 'torch==2.8.0' 'transformers==5.19.0' \
+# The build is named in the pin, so a host that had the other one switches.
+TORCH_BUILD=cpu
+if nvidia-smi >/dev/null 2>&1; then TORCH_BUILD=cu126; fi
+"$VENV/bin/pip" install -q --index-url "https://download.pytorch.org/whl/$TORCH_BUILD" \
+  --extra-index-url https://pypi.org/simple "torch==2.8.0+$TORCH_BUILD" 'transformers==5.19.0' \
   'librosa==0.11.0'
 for lib in "$VENV"/lib/python3*/site-packages/ctranslate2.libs/*.so*; do
   "$VENV/bin/patchelf" --clear-execstack "$lib"
@@ -73,7 +79,7 @@ from pathlib import Path
 from faster_whisper.utils import download_model
 from huggingface_hub import hf_hub_download
 sys.path.insert(0, sys.argv[1])
-from speech_server import PARAKEET_MODEL, configured_engine
+from speech_server import PARAKEET_MODEL, VOICE_MODEL, VOICE_MODEL_FILE, VOICE_MODEL_REPO, configured_engine
 engine = configured_engine(sys.argv[2])
 download_model(engine.get("whisper_model", sys.argv[3]))
 # Orukeet is the Parakeet engine's model and the Whisper engine's fallback (#3517).
@@ -87,6 +93,9 @@ for name in (
     "model.safetensors",
 ):
     hf_hub_download("oruk/orukeet", name, local_dir=folder.expanduser())
+# The owner check's voice model (#5126); its voiceprint is scripts/owner_voice_enroll.py's.
+voice = Path(VOICE_MODEL).expanduser()
+hf_hub_download(VOICE_MODEL_REPO, VOICE_MODEL_FILE, local_dir=voice.parent)
 PY
 
 [[ "${1:-}" == --no-units ]] && exit 0

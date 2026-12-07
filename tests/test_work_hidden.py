@@ -322,7 +322,7 @@ async def test_hide_then_bring_back_on_a_phone(tmp_path, monkeypatch):
             "document.addEventListener('htmx:sseOpen', () => { window.__sseOpen = true; }, true)"
         )
         await page.goto(base + "/")
-        row = page.locator(f'#works-stuck [data-work-id="{WORK.work_id}"]')
+        row = page.locator(f'#works-needs_retry [data-work-id="{WORK.work_id}"]')
         await row.wait_for()
         await page.wait_for_function("() => window.__sseOpen === true")
         # Hide is on the Work page with every other action (#2254); the row only opens it.
@@ -335,6 +335,27 @@ async def test_hide_then_bring_back_on_a_phone(tmp_path, monkeypatch):
         await link.wait_for()
         assert "Hidden (1)" in await link.text_content()
         await _no_overflow(page, 320)
+        # On a wide screen the link keeps its column (#5131), even while a project tab hides
+        # Paused's header for rows elsewhere.
+        await page.set_viewport_size({"width": 1280, "height": 800})
+        await page.locator("main > .front-cols").wait_for(state="attached")
+        assert await link.is_visible()
+        # Added, measured and taken away in one step: a live push to Paused between steps
+        # redraws its rows by key and drops this unkeyed header (#5175).
+        assert await page.evaluate("""() => {
+          const paused = document.getElementById('works-paused');
+          paused.insertAdjacentHTML(
+            'afterbegin', '<h3 class="fr-group" data-front-group="paused" hidden>Paused</h3>');
+          const head = paused.firstElementChild;
+          const shown = paused.querySelector('[data-hidden-link]');
+          const box = shown.getBoundingClientRect();
+          const visible = box.width > 0 && box.height > 0
+            && getComputedStyle(shown).visibility !== 'hidden';
+          head.remove();
+          return visible;
+        }""")
+        await page.set_viewport_size({"width": 320, "height": 640})
+        await page.wait_for_function("!document.querySelector('.front-cols')")
 
         await link.click()
         hidden = page.locator(f'#works-hidden [data-work-id="{WORK.work_id}"]')
@@ -345,7 +366,7 @@ async def test_hide_then_bring_back_on_a_phone(tmp_path, monkeypatch):
         await page.locator('#work-action-result [data-wd-receipt="sent"]').wait_for()
 
         await page.goto(base + "/")
-        await page.locator(f'#works-stuck [data-work-id="{WORK.work_id}"]').wait_for()
+        await page.locator(f'#works-needs_retry [data-work-id="{WORK.work_id}"]').wait_for()
         assert await page.locator("#works-paused [data-hidden-link]").count() == 0
         assert app.state.control_db.hidden_works() == {} and _NoGh.calls == 0
         await browser.close()

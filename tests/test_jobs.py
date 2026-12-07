@@ -2316,6 +2316,125 @@ async def test_a_crash_after_fenced_delivery_replays_without_a_second_write(tmp_
     assert len(writes) == 1
 
 
+@pytest.mark.parametrize(
+    ("moved_on", "kind"),
+    [
+        ("running", flaky.RERUN),
+        # A verification queued at the new head has no tested head yet; the head its checkout
+        # was at when it was submitted says where it is (#5187 helper checks).
+        ("queued", flaky.BASE),
+        ("running", flaky.RESUBMIT),
+        ("", flaky.RERUN),
+        ("queued at the old head", flaky.RERUN),
+        # A poller Run's card waits on the message even from a rerun with no run_id of its
+        # own (#5187 review).
+        ("running, a Run's", flaky.RERUN),
+    ],
+)
+async def test_a_follow_up_of_a_head_the_work_moved_past_does_not_wake_its_chat(
+    tmp_path, moved_on, kind
+):
+    """#5186: two reruns and a merge-base run of an old head woke the chat that had already
+    queued a verification of its new head. A follow-up finishing then is noted, not sent."""
+    now = time.time()
+    work = "github_issue:eerovil/agentdeck#5184"
+    run = "gen-1" if moved_on.endswith("Run's") else ""
+
+    def tested(head: str) -> dict:
+        return {"head": head, "repository": "eerovil/agentdeck"}
+
+    follow = {"follows": "v", "follow_kind": kind, "state": "failed", "exit_code": 1}
+    if kind == flaky.RESUBMIT:
+        follow |= {"purpose": VERIFICATION, "work_id": work, "tested_workspace": tested("old")}
+    rows = [
+        _row(id="v", purpose=VERIFICATION, work_id=work, run_id=run, state="failed",
+             exit_code=1, finished_at=now, notified=True, submitted_at=now - 60,
+             tested_workspace=tested("old")),
+        _row(id="r", finished_at=now, submitted_at=now - 50, **follow),
+    ]
+    if moved_on:
+        queued = moved_on.startswith("queued")
+        at = "old" if moved_on.endswith("old head") else "new"
+        rows.append(_row(id="n", purpose=VERIFICATION, work_id=work, run_id=run,
+                         submitted_at=now - 40, state=QUEUED if queued else RUNNING,
+                         tested_workspace=None if queued else tested(at),
+                         submitted_workspace=tested(at)))
+    _write_jobs(tmp_path, rows)
+    sent: list[str] = []
+
+    async def notify(job: Job, message: str) -> bool:
+        sent.append(job.id)
+        return True
+
+    queue = _queue(tmp_path, notify=notify)
+    queue.load()
+    await queue._announce(queue.get("r"))
+
+    silenced = moved_on in {"running", "queued"}
+    assert queue.get("r").notified is True
+    assert sent == ([] if silenced else ["r"])
+    # The queued one is named by the head it was submitted at (#5187 review).
+    said = "Not announced: verification v was superseded by job n at new."
+    assert (said in queue.get("r").note) is silenced
+
+
+async def test_no_rerun_is_submitted_once_a_newer_head_is_queued_while_its_checkout_is_made(
+    tmp_path, monkeypatch
+):
+    """#5187 review: making the pinned checkout yields, and a verification of the new head
+    queued meanwhile must stop the rerun, and its unused checkout is removed."""
+    now = time.time()
+    work = "github_issue:eerovil/agentdeck#5184"
+    pinned = tmp_path / "pinned"
+    removed: list[str] = []
+    _write_jobs(tmp_path, [
+        _row(id="v", purpose=VERIFICATION, work_id=work, state="failed", exit_code=1,
+             finished_at=now, notified=True, submitted_at=now - 60,
+             tested_workspace={"head": "old", "repository": "eerovil/agentdeck"}),
+    ])
+    queue = _queue(tmp_path)
+    queue.load()
+
+    def pin(cwd, head, prefix):
+        queue._jobs["n"] = Job.from_dict(_row(
+            id="n", purpose=VERIFICATION, work_id=work, state=QUEUED, submitted_at=now,
+            submitted_workspace={"head": "new", "repository": "eerovil/agentdeck"},
+        ))
+        return str(pinned)
+
+    monkeypatch.setattr(jobs_module, "_pinned_checkout", pin)
+    monkeypatch.setattr(jobs_module, "_remove_pinned_checkout", removed.append)
+    before = set(queue._jobs)
+    await queue._submit_follow_up(queue.get("v"), flaky.FollowUp(flaky.RERUN, "v", ("t",)))
+
+    assert set(queue._jobs) - before == {"n"}
+    assert removed == [str(pinned)]
+
+
+def test_a_verification_reads_its_checkouts_head_when_submitted(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for args in (
+        ["init", "-q"],
+        ["remote", "add", "origin", "git@github.com:Eerovil/AgentDeck.git"],
+        ["-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "--allow-empty", "-m", "x"],
+    ):
+        subprocess.run(["git", "-C", str(repo), *args], check=True)
+    head = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+    assert jobs_module.checkout_at(str(repo)) == {"head": head, "repository": "eerovil/agentdeck"}
+    assert jobs_module.checkout_at(str(tmp_path / "missing")) == {}
+    row = Job.from_dict(
+        {**_row(), "submitted_workspace": {"head": head, "repository": "eerovil/agentdeck"}}
+    )
+    assert Job.from_dict(row.to_dict()).submitted_workspace == {
+        "head": head,
+        "repository": "eerovil/agentdeck",
+    }
+
+
 async def test_a_job_that_waited_all_morning_is_dropped_rather_than_run(tmp_path):
     stale = _row(id="stale", state=QUEUED, submitted_at=time.time() - QUEUED_TTL_S - 60)
     fresh = _row(id="fresh", state=QUEUED, submitted_at=time.time(), command=["true"])
@@ -2591,8 +2710,17 @@ def test_a_failed_test_job_names_its_failing_tests_and_asks_for_a_focused_rerun(
 
 
 def _runtime_app(tmp_path):
+    from agentdeck.config import PollerConfig
+
+    manifest = tmp_path / "poller" / "instances" / "o" / "poller.toml"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text(
+        'contract = 1\n[board]\norg = "o"\nproject_number = 1\n'
+        '[[repos]]\nid = "r"\nholds_code = true\ntest_command = ["bin/test.sh", "--fast"]\n'
+    )
     return create_runtime_app(
         AppConfig(
+            poller=PollerConfig(root=str(tmp_path / "poller")),
             history=HistoryConfig(db_path=str(tmp_path / "runtime-jobs.db")),
             jobs=JobsConfig(state_dir=str(tmp_path / "jobs")),
             accounts=[],
@@ -2620,9 +2748,17 @@ async def test_the_runtime_accepts_lists_and_refuses_unknown_jobs(tmp_path):
         script = await client.post(
             "/jobs/rerun-verification", json={**rerun, "command": ["bin/test.sh"]}
         )
+        # #5068: and the command the manifest names as that repository's test_command.
+        fast = ["bin/test.sh", "--fast"]
+        named = await client.post("/jobs/rerun-verification", json={**rerun, "command": fast})
+        elsewhere = await client.post(
+            "/jobs/rerun-verification", json={**rerun, "repository": "o/s", "command": fast}
+        )
 
     assert other.status_code == 400
     assert script.status_code == 200 and script.json() == {"job": None}
+    assert named.status_code == 200 and named.json() == {"job": None}
+    assert elsewhere.status_code == 400
     assert submitted.status_code == 200
     assert submitted.json()["state"] == QUEUED
     assert [job["id"] for job in listed.json()["jobs"]] == [submitted.json()["id"]]
@@ -2653,6 +2789,33 @@ async def test_the_topbar_s_read_gets_only_running_and_queued_rows(tmp_path, mon
     assert "heavy_slots" in active.json()
     assert active.json()["memory_waiting"] == 0
     assert [job["id"] for job in everything.json()["jobs"]] == [live.json()["id"], "finished-job"]
+    app.state.budget_db.close()
+
+
+async def test_a_verification_submitted_to_the_runtime_records_the_head_it_was_queued_at(
+    tmp_path, monkeypatch
+):
+    """#5186: a queued verification of a new head supersedes the old one's follow-ups before
+    it starts, so the route records where its checkout was; an ordinary job reads nothing."""
+    import agentdeck.runtime as runtime_module
+
+    read: list[str] = []
+    monkeypatch.setattr(
+        runtime_module,
+        "checkout_at",
+        lambda cwd: read.append(cwd) or {"head": "h", "repository": "o/r"},
+    )
+    app = _runtime_app(tmp_path)
+    body = {"command": ["true"], "cwd": str(tmp_path), "session_key": None, "label": "a"}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://runtime") as client:
+        plain = await client.post("/jobs", json=body)
+        proof = await client.post(
+            "/jobs", json={**body, "purpose": VERIFICATION, "work_id": "github_issue:o/r#1"}
+        )
+
+    assert plain.json()["submitted_workspace"] is None
+    assert proof.json()["submitted_workspace"] == {"head": "h", "repository": "o/r"}
+    assert read == [str(tmp_path)]
     app.state.budget_db.close()
 
 
@@ -2980,6 +3143,51 @@ async def test_a_local_job_waits_for_the_scratch_folder_or_moves_to_a_pod(tmp_pa
     final = await _settle(queue, held.id)
     assert Path(final.log_path).read_text().strip() == str(root)
     await _wait_for(lambda: queue.scratch_waiting == 0, what="nothing left waiting")
+
+    # #5148: the settings file moves the next job, read at its start, with no restart.
+    deck_disk = tmp_path / "var-tmp" / "adjs"
+    monkeypatch.setattr(job_scratch, "DECK_DISK_SCRATCH", str(deck_disk))
+    # Everything but the scratch disk sits on the deck's one.
+    monkeypatch.setattr(
+        job_scratch, "_disk_of", lambda path: path if path.startswith(str(root)) else "/dev/deck"
+    )
+    settings = tmp_path / "job-scratch.toml"
+    monkeypatch.setenv(job_scratch.SETTINGS_ENV, str(settings))
+    settings.write_text('place = "deck-disk"\n')
+    moved_here = await _settle(
+        queue, queue.submit(command=["bash", "-c", "echo $TMPDIR"], cwd=str(worktree)).id
+    )
+    assert Path(moved_here.log_path).read_text().strip() == str(deck_disk)
+    # A setting it cannot read holds local jobs rather than guess a folder.
+    settings.write_text('place = "ram"\n')
+    stuck = queue.submit(command=["bash", "-c", "echo $TMPDIR"], cwd=str(worktree))
+    await _wait_for(lambda: queue.scratch_waiting == 1, what="the bad setting")
+    assert queue.get(stuck.id).state == QUEUED
+    settings.write_text('place = "default"\n')
+    back = await _settle(queue, stuck.id)
+    assert Path(back.log_path).read_text().strip() == str(root)
+
+    # A job keeps the folder it was admitted with, though the file changes before it runs.
+    entered, release = threading.Event(), threading.Event()
+    snapshots = jobs_module._snapshots
+
+    def held_once(job):
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(10)
+        return snapshots(job)
+
+    monkeypatch.setattr(jobs_module, "_snapshots", held_once)
+    settings.write_text('place = "deck-disk"\n')
+    admitted = queue.submit(command=["bash", "-c", "echo $TMPDIR"], cwd=str(worktree))
+    await _wait_for(entered.is_set, what="the job admitted, not yet started")
+    settings.write_text('place = "default" \n')
+    after = queue.submit(command=["bash", "-c", "echo $TMPDIR"], cwd=str(worktree))
+    release.set()
+    assert Path((await _settle(queue, admitted.id)).log_path).read_text().strip() == str(
+        deck_disk
+    )
+    assert Path((await _settle(queue, after.id)).log_path).read_text().strip() == str(root)
     await queue.stop()
 
 
@@ -2988,8 +3196,8 @@ def test_a_job_on_a_remote_lane_keeps_its_temp_folder(tmp_path, monkeypatch):
     monkeypatch.setenv(JOB_SCRATCH_ENV, "/ssd")
     job = SimpleNamespace(id="j", lane="kube", log_path=tmp_path / "j.log", quarantined=())
 
-    assert jobs_module._child_env(job)["TMPDIR"] == "/var/tmp"
-    assert JOB_SCRATCH_ENV not in jobs_module._child_env(job)
+    assert jobs_module._child_env(job, "/ssd")["TMPDIR"] == "/var/tmp"
+    assert JOB_SCRATCH_ENV not in jobs_module._child_env(job, "/ssd")
     # #4662: the helper checks run on this host but write no test files, so they take no
     # scratch folder either, and run as their chat's own Claude account.
     monkeypatch.setenv("AGENTDECK_ACCOUNT_KEY", "claude_code:main")
@@ -3003,7 +3211,7 @@ def test_a_job_on_a_remote_lane_keeps_its_temp_folder(tmp_path, monkeypatch):
         command=["/x/agentdeck", "pre-review-helpers"],
         session_key="claude_code:alt:abc",
     )
-    env = jobs_module._child_env(helpers)
+    env = jobs_module._child_env(helpers, "/ssd")
     assert env["TMPDIR"] == "/var/tmp" and env["AGENTDECK_ACCOUNT_KEY"] == "claude_code:alt"
     assert env["AGENTDECK_URL"] == "http://127.0.0.1:9999", "the helpers read its usage"
     helpers.session_key = "codex:cx:t1"

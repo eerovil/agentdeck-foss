@@ -14,7 +14,8 @@ What the page may read is decided here, not in the browser:
   thinking blocks are ignored.
 - Each text block that opens with 🔊 is marked ``first`` (the turn's first one), ``later``
   or ``unknown`` (this process did not see the turn start). The page reads a first block as
-  it streams, and the others only once the message ends with ``end_turn``.
+  it streams, and the others once the message ends with ``end_turn``, or sooner once
+  their 🔊 paragraph is closed and more text follows it in the block (#4924).
 - Only whole sentences are shown while the block is being written, so the projection moves
   a handful of times a reply, not once per piece.
 - The draft outlives ``message_stop``, the finished line and the turn's ``result``: those

@@ -26,7 +26,7 @@ _MERGE_REVIEW_RE = re.compile(r"^\s*/merge\s+review(?:\s+(.*?))?\s*$", re.IGNORE
 # One named release target: `repo#12`, or `owner/repo#12` for the same thing spelled in full.
 # The owner is dropped, because a card's targets all live under the project's own org and the
 # rest of the engine keys a pull request as `repo#number`.
-_REF_RE = re.compile(r"^(?:[A-Za-z0-9._-]+/)?(?P<repo>[A-Za-z0-9._-]+)#(?P<number>\d+)$")
+_REF_RE = re.compile(r"^(?:(?P<owner>[A-Za-z0-9._-]+)/)?(?P<repo>[A-Za-z0-9._-]+)#(?P<number>\d+)$")
 # An outside reviewer's verdict on one pull request (#2108):
 # `/reviewed pass <head> <digest>`, optionally naming the pull request when the card has more
 # than one. The digest is what the reviewer read, hashed the way the engine hashes it:
@@ -97,6 +97,9 @@ class Command:
     # Why an ``INVALID_REVIEWED`` did not read, for the reviewer's chat (#4856): without it
     # a cut-short digest was blamed on the short pull request name beside it.
     reason: str = ""
+    # The owner a ``REVIEWED`` target was written with, lowercased, or "" when it named none:
+    # a verdict posted on an issue in another repository must not land on a namesake (#5188).
+    owner: str = ""
 
     @property
     def is_valid(self) -> bool:
@@ -196,14 +199,17 @@ def _reviewed(text: str) -> Command:
         return Command(CommandKind.INVALID_REVIEWED, reason=_why_unread(text))
     named = reviewed.group("ref")
     targets: tuple[str, ...] = ()
+    owner = ""
     if named:
         ref = _REF_RE.match(named)
         if not ref:
             return Command(CommandKind.INVALID_REVIEWED, reason=_why_unread(text))
         targets = (f"{ref.group('repo')}#{int(ref.group('number'))}",)
+        owner = (ref.group("owner") or "").lower()
     return Command(
         CommandKind.REVIEWED,
         targets=targets,
+        owner=owner,
         verdict=verdict,
         head=reviewed.group("head").lower(),
         digest=digest,

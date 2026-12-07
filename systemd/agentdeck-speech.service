@@ -12,6 +12,11 @@ Requires=agentdeck-speech.socket
 # With DISPLAY set, ssh runs its built-in askpass even then, unless told never to.
 UnsetEnvironment=SSH_ASKPASS SUDO_ASKPASS GIT_ASKPASS
 Environment=GIT_TERMINAL_PROMPT=0 SSH_ASKPASS_REQUIRE=never
+# Each request runs on its own thread, and the C library gives each thread that
+# finds the others' heaps busy a heap of its own, each keeping what it once held.
+# Two heaps took live use from 1145 to 655 MiB of the service's own memory (#4885).
+# Only the variable works: mallopt from the running script did nothing live.
+Environment=MALLOC_ARENA_MAX=2
 ExecStart=%h/.local/share/agentdeck/speech-venv/bin/python %h/agentdeck/scripts/speech_server.py --device cuda --idle-exit 0
 # Speech is heard live: keep it ahead of test suites for the CPU.
 CPUWeight=500

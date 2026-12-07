@@ -65,6 +65,25 @@
     </label>
   </section>
 
+  {# #4908: built by the deploy timer from the live web commit (scripts/android_autobuild.py). #}
+  <section class="account-section" aria-labelledby="android-app-title">
+    <h2 id="android-app-title">Android app</h2>
+    {% set app = android_app %}
+    {% if app.latest %}
+      <p><a href="/android/agentdeck.apk" download="{{ app.latest.download_name }}"
+            data-android-app-download>Download the Android app</a></p>
+      <p class="muted">Version {{ app.latest.version_name }}, built
+        {% if app.latest.built_at %}<time datetime="{{ app.latest.built_at }}">{{ app.latest.built_at[:16] | replace("T", " ") }} UTC</time>{% else %}at an unknown time{% endif %}.
+        Installs over the app already on the phone.</p>
+    {% else %}
+      <p class="muted">No Android app has been built on this deck yet.</p>
+    {% endif %}
+    {% if app.failed_at %}
+      <p class="muted">The newest build failed at {{ app.failed_at[:16] | replace("T", " ") }} UTC.</p>
+    {% endif %}
+    {% if app.waiting %}<p class="muted">{{ app.waiting }}</p>{% endif %}
+  </section>
+
   <section class="account-section" aria-labelledby="settings-accounts-title">
     <h2 id="settings-accounts-title">Accounts</h2>
     <p class="muted">New-chat model and effort defaults, usage limits, and login

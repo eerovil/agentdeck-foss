@@ -26,6 +26,13 @@
     {% include "partials/account_capacity.html" %}
   </section>
 
+  {% if week_chart %}
+  <section class="account-section" aria-labelledby="week-chart-title">
+    <h2 id="week-chart-title">{% if week_chart.back %}{{ week_chart.back }} week{{ 's' if week_chart.back > 1 }} back, by hour{% else %}This week by hour{% endif %}</h2>
+    {% include "partials/account_week_chart.html" %}
+  </section>
+  {% endif %}
+
   <section class="account-section" aria-labelledby="planned-reset-title">
     <h2 id="planned-reset-title">Planned reset</h2>
     <p class="muted">If you will reset this account's usage at a set time, enter it here. Until then the deck sends this account work first and uses its week up to 100%.</p>

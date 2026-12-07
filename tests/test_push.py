@@ -105,8 +105,9 @@ def test_send_to_all_prunes_gone_subscriptions(tmp_path, monkeypatch):
         def __init__(self, code):
             self.status_code = code
 
-    def fake_webpush(*, subscription_info, data, vapid_private_key, vapid_claims):
+    def fake_webpush(*, subscription_info, data, vapid_private_key, vapid_claims, timeout):
         calls.append(subscription_info["endpoint"])
+        assert timeout == push_mod.PUSH_TIMEOUT_SECONDS  # a stalled push service cannot hang
         assert json.loads(data) == {
             "title": "New attention", "body": "body", "url": "/chats/x", "tag": "work:w"
         }
@@ -141,8 +142,12 @@ def _app(tmp_path, *, enabled, subject=""):
     return app
 
 
-async def test_push_routes_subscribe_and_unsubscribe(tmp_path):
+async def test_push_routes_subscribe_and_unsubscribe(tmp_path, monkeypatch):
+    import asyncio
+
     app = _app(tmp_path, enabled=True, subject="mailto:you@example.com")
+    monkeypatch.setattr(push_mod, "webpush", lambda **kw: None)
+    push = app.state.push
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
         pk = await c.get("/push/public-key")
         assert pk.status_code == 200
@@ -163,6 +168,38 @@ async def test_push_routes_subscribe_and_unsubscribe(tmp_path):
         assert app.state.db.load_push_subscriptions() == []
         assert not app.state.work_overview._phone_listening()
 
+        # The Android app's poll (#4900); the platform comes from the browser's agent.
+        r = await c.post(
+            "/push/subscribe",
+            json={"endpoint": "https://push.example/p", "keys": {"p256dh": "k", "auth": "a"}},
+            headers={"origin": "http://test", **ANDROID_UA},
+        )
+        assert r.status_code == 201
+        await c.post(
+            "/push/subscribe",
+            json={"endpoint": "https://push.example/d", "keys": {"p256dh": "k", "auth": "a"}},
+            headers={"origin": "http://test", **DESKTOP_UA},
+        )
+        assert app.state.db.load_push_platforms() == {
+            "https://push.example/p": "android", "https://push.example/d": "other",
+        }
+        app.state.work_overview._rearm.clear()
+        first = (await c.get("/push/app/poll")).json()
+        assert first["entries"] == [] and first["boot"] == push.app.boot
+        # The Work list's clock is told a phone now listens.
+        assert app.state.work_overview._rearm.is_set()
+        held = asyncio.create_task(
+            c.get("/push/app/poll", params={"boot": first["boot"], "after": first["cursor"]})
+        )
+        await asyncio.sleep(0.05)
+        assert not held.done()
+        sent = asyncio.create_task(asyncio.to_thread(push.send_to_all, "N", "b", "/c", "t"))
+        answer = (await held).json()
+        assert [e["title"] for e in answer["entries"]] == ["N"]
+        assert answer["open"] == ["t"]
+        push.app.take(first["boot"], answer["cursor"])  # the app's next poll acknowledges
+        assert await sent == 2  # the desktop browser and the app
+
 
 async def test_push_subscribe_rejected_when_disabled(tmp_path):
     app = _app(tmp_path, enabled=False)
@@ -174,3 +211,173 @@ async def test_push_subscribe_rejected_when_disabled(tmp_path):
             headers={"origin": "http://test"},
         )
         assert r.status_code == 503
+        # The Android app's poll too (#4900).
+        assert (await c.get("/push/app/poll")).status_code == 503
+
+
+# The Android app's notifications (#4900).
+
+ANDROID_UA = {"user-agent": "Mozilla/5.0 (Linux; Android 15) Chrome/140 Mobile"}
+DESKTOP_UA = {"user-agent": "Mozilla/5.0 (X11; Linux x86_64) Chrome/140"}
+
+
+def _subs(svc):
+    """An Android browser, a desktop one, and a row from before platforms were stored."""
+    for name, platform in (("phone", "android"), ("desk", "other"), ("old", None)):
+        svc.subscribe(
+            {"endpoint": f"https://push.example/{name}", "keys": {"p256dh": "k", "auth": "a"}},
+            platform,
+        )
+
+
+def _record(monkeypatch):
+    pushed = []
+    monkeypatch.setattr(
+        push_mod,
+        "webpush",
+        lambda **kw: pushed.append((kw["subscription_info"]["endpoint"].rsplit("/", 1)[1],
+                                    json.loads(kw["data"]))),
+    )
+    return pushed
+
+
+def test_no_app_polling_pushes_every_browser_at_once(tmp_path, monkeypatch):
+    svc, db = _svc(tmp_path)
+    svc.start()
+    _subs(svc)
+    pushed = _record(monkeypatch)
+    assert db.load_push_platforms() == {
+        "https://push.example/phone": "android",
+        "https://push.example/desk": "other",
+        "https://push.example/old": None,
+    }
+    assert svc.send_to_all("Needs you", "b", "/chats/x", "work:w") == 3
+    assert sorted(name for name, _ in pushed) == ["desk", "old", "phone"]
+    # An app that starts afterwards is not handed what the browsers took.
+    first = svc.app.take(None, None)
+    assert first.started_listening and first.entries == [] and first.open_tags == ["work:w"]
+    assert svc.app.take(first.boot, 0).entries == []
+    # A note no device took is not open: it is not listed to the app forever.
+    for sub in db.load_push_subscriptions():
+        svc.unsubscribe(sub["endpoint"])
+    svc.app._last_poll = None
+    assert svc.send_to_all("Nobody", "b", "/chats/y", "work:y") == 0
+    assert svc.app.take(None, None).open_tags == ["work:w"]
+
+
+def test_app_takes_the_note_and_android_browsers_get_none(tmp_path, monkeypatch):
+    import threading
+
+    svc, _db = _svc(tmp_path)
+    svc.start()
+    _subs(svc)
+    pushed = _record(monkeypatch)
+    first = svc.app.take(None, None)
+    assert svc.has_subscriptions()
+    result = []
+    sender = threading.Thread(
+        target=lambda: result.append(svc.send_to_all("Needs you", "b", "/chats/x", "work:w"))
+    )
+    sender.start()
+    import time
+
+    deadline = time.monotonic() + 5
+    while not svc.app.take(first.boot, first.cursor).entries and time.monotonic() < deadline:
+        time.sleep(0.001)
+    answer = svc.app.take(first.boot, first.cursor)
+    assert answer.entries == [
+        {"id": answer.cursor, "title": "Needs you", "body": "b", "url": "/chats/x",
+         "tag": "work:w"}
+    ]
+    # Asking for what comes after it acknowledges it.
+    assert svc.app.take(first.boot, answer.cursor).entries == []
+    sender.join(5)
+    assert result == [3]  # desk, old, and the app
+    assert sorted(name for name, _ in pushed) == ["desk", "old"]
+    # The clear goes to the app and the other browsers; the Android browser, which
+    # never showed it, hears nothing (a push that closes nothing can make it notify).
+    pushed.clear()
+    assert svc.clear_all(["work:w"]) == 2
+    assert sorted(name for name, _ in pushed) == ["desk", "old"]
+    cleared = svc.app.take(first.boot, answer.cursor)
+    assert cleared.entries == [{"id": cleared.cursor, "clear": ["work:w"]}]
+    assert cleared.open_tags == []
+
+
+def test_a_row_that_turns_out_android_still_hears_its_clear(tmp_path, monkeypatch):
+    """A row from before platforms were stored showed a note; it tells the deck it runs
+    on Android before the note's clear, which must still reach it, and it alone."""
+    svc, _db = _svc(tmp_path)
+    svc.start()
+    _subs(svc)
+    pushed = _record(monkeypatch)
+    svc.app.take(None, None)  # an app is listening: Android browsers are held back
+    entry_ids = []
+    real_wait = svc.app.wait_for_app
+    svc.app.wait_for_app = lambda entry, timeout=None: entry_ids.append(entry.id) or True
+    assert svc.send_to_all("Needs you", "b", "/chats/x", "work:w") == 3
+    svc.app.wait_for_app = real_wait
+    assert sorted(name for name, _ in pushed) == ["desk", "old"]
+    svc.subscribe(
+        {"endpoint": "https://push.example/old", "keys": {"p256dh": "k", "auth": "a"}},
+        "android",
+    )
+    pushed.clear()
+    assert svc.clear_all(["work:w", "work:other"]) == 2
+    assert sorted(pushed) == [
+        ("desk", {"clear": ["work:w", "work:other"]}),
+        ("old", {"clear": ["work:w"]}),
+    ]
+    # Told once: a later clear of the same tag does not go to it again.
+    pushed.clear()
+    svc.clear_all(["work:w"])
+    assert [name for name, _ in pushed] == ["desk"]
+
+
+def test_unacknowledged_note_falls_back_to_android_browsers(tmp_path, monkeypatch):
+    from agentdeck import push_app
+
+    monkeypatch.setattr(push_app, "ACK_SECONDS", 0.01)
+    svc, _db = _svc(tmp_path)
+    svc.start()
+    _subs(svc)
+    pushed = _record(monkeypatch)
+    first = svc.app.take(None, None)  # the app polled, then went silent
+    assert svc.send_to_all("Needs you", "b", "/chats/x", "work:w") == 3
+    assert sorted(name for name, _ in pushed) == ["desk", "old", "phone"]
+    # An app that did not answer counts as gone: the next note does not wait for it.
+    assert not svc.app.listening()
+    # Back late, the app is not handed what the Android browser showed...
+    assert svc.app.take(first.boot, first.cursor).entries == []
+    # ...and the browser that showed it hears of its clear.
+    pushed.clear()
+    svc.clear_all(["work:w"])
+    assert sorted(name for name, _ in pushed) == ["desk", "old", "phone"]
+
+
+def test_a_new_app_still_gets_a_note_waiting_for_one(tmp_path):
+    from agentdeck.push_app import AppRelay
+
+    relay = AppRelay()
+    old = relay.take(None, None)
+    entry = relay.add_note({"title": "t", "url": "/c"})
+    assert entry.state == "waiting"
+    # The app restarted before it took the note: its first poll's cursor stops short.
+    fresh = relay.take(None, None)
+    assert fresh.cursor == old.cursor
+    assert [e["id"] for e in relay.take(fresh.boot, fresh.cursor).entries] == [entry.id]
+
+
+def test_app_stops_listening_after_silence(tmp_path):
+    from agentdeck.push_app import AppRelay
+
+    now = [0.0]
+    relay = AppRelay(clock=lambda: now[0])
+    assert not relay.listening()
+    assert relay.take(None, None).started_listening
+    now[0] = 69.0
+    assert relay.listening()
+    assert not relay.take(relay.boot, 0).started_listening
+    now[0] = 69.0 + 71.0
+    assert not relay.listening()
+    assert relay.add_note({"title": "t"}).state == "web"

@@ -101,6 +101,9 @@ os.environ["AGENTDECK_HEAVY_SHIM_DIR"] = str(Path(_scratch_share_dir) / "heavy-s
 # This host's temp folder setting is not the suite's: a queue under test would judge its own
 # temp folders by it, and wait for ever when they sit on that disk (#4143).
 os.environ.pop("AGENTDECK_JOB_SCRATCH", None)
+# Nor is its job temp folder settings file (#5148): a test that sets the folder above must
+# never find the live deck's choice, which can move jobs onto this host's own disk.
+os.environ["AGENTDECK_JOB_SCRATCH_SETTINGS"] = str(Path(_scratch_share_dir) / "job-scratch.toml")
 atexit.register(shutil.rmtree, _scratch_share_dir, ignore_errors=True)
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -835,6 +838,8 @@ def _isolate_public_origin(tmp_path, monkeypatch):
     from agentdeck.public_origin import ORIGIN_FILE_ENV, forget_recorded_origin
 
     monkeypatch.setenv(ORIGIN_FILE_ENV, str(tmp_path / "public-origin.json"))
+    # Nor this host's Android build on a rendered Settings page (#4908).
+    monkeypatch.setenv("AGENTDECK_ANDROID_APK", str(tmp_path / "android-apk"))
     forget_recorded_origin()
     yield
     forget_recorded_origin()

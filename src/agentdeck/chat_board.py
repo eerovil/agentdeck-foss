@@ -50,6 +50,10 @@ def verdict_lines(body: str) -> list[str]:
     return []
 
 
+def is_superseded(text: str) -> bool:
+    return False
+
+
 class ChatBoardService:
     """Always off: no board, nothing started."""
 

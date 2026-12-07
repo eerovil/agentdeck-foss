@@ -19,6 +19,7 @@ from ... import runtime_feed
 from ...models import (
     SNAPSHOT_CAPABILITIES_KEY,
     SNAPSHOT_KEEP_WARM_V1,
+    SNAPSHOT_VOICE_DENY_V1,
     Account,
     ForkFrom,
     InjectResult,
@@ -473,6 +474,22 @@ class ClaudeWorkerClient(RuntimeSocketClient):
         if pending is not None and pending.get("kind") != "question":
             return pending
         return entry.get("open_questions") or pending
+
+    def live_questions(self) -> dict[str, str]:
+        """The question each chat's turn is inside now, as its request id by session id
+        (#4927); empty from a runtime that cannot turn one down for voice mode."""
+        if not self.supports(SNAPSHOT_VOICE_DENY_V1):
+            return {}
+        asked: dict[str, str] = {}
+        for session_id, entry in self._owned.items():
+            pending = entry.get("pending_interaction")
+            if (
+                isinstance(pending, dict)
+                and pending.get("kind") == "question"
+                and isinstance(pending.get("id"), str)
+            ):
+                asked[session_id] = pending["id"]
+        return asked
 
     def forget_interaction(self, session_id: str, question_ids: Iterable[str]) -> None:
         """Take an answer held for the runtime out of the copy kept here (#4106).

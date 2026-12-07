@@ -193,6 +193,10 @@ async def test_whole_deck_routes_return_current_in_memory_state(tmp_path):
                     # fixture predates the field, and an unknown commit is spelled out
                     # rather than left off the payload.
                     "head_sha": None,
+                    # The chip's size (#4967); unknown for this fixture.
+                    "additions": None,
+                    "deletions": None,
+                    "source_files": None,
                 }
             ],
             "pulls_complete": True,

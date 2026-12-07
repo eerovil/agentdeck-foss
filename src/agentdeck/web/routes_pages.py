@@ -6,18 +6,28 @@ import asyncio
 import logging
 import re
 from dataclasses import asdict
+from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 
-from .. import chat_read, github_suspension, issue_post, live_prototype, meta_chat, voice_helper
+from .. import (
+    chat_read,
+    github_suspension,
+    issue_post,
+    live_prototype,
+    meta_chat,
+    step_questions,
+    voice_helper,
+)
 from ..chat_transcript import chat_event_id, load_chat_transcript
 from ..composer_phrases import composer_phrases
 from ..composer_suggestions import composer_suggestions
 from ..providers import PROVIDERS
 from ..providers.base import DETAIL_WINDOW, SessionProvider
+from ..usage_week_chart import WEEK, summed_week_chart, week_chart, week_start
 from .account_settings import choice_label, effective_new_session_defaults
 from .action_timing import action_timing, timing_span
 from .deps import (
@@ -269,6 +279,28 @@ async def settings_page(request: Request) -> HTMLResponse:
     )
 
 
+@router.get("/android/agentdeck.apk", dependencies=[Depends(require_access)])
+async def android_app_download(request: Request) -> Response:
+    """The newest Android app build (#4908), which Settings links.
+
+    Only the file `latest.json` names in the build folder is ever served; the
+    signing key lives in another folder and is never reachable from here.
+    """
+    from fastapi.responses import FileResponse
+
+    from ..android_apk import APK_MEDIA_TYPE, latest_build
+
+    build = latest_build()
+    if build is None:
+        return Response("No Android app has been built on this deck yet.", status_code=404)
+    return FileResponse(
+        build.path,
+        media_type=APK_MEDIA_TYPE,
+        filename=build.download_name,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 def _process_chats(request: Request) -> dict:
     from ..host_processes import ChatOwner
 
@@ -284,7 +316,58 @@ async def _process_context(request: Request) -> dict:
     from ..host_processes import sample_processes
 
     snapshot = await asyncio.to_thread(sample_processes, _process_chats(request))
-    return {"snapshot": snapshot, "host": get_state(request).host_stats}
+    state = get_state(request)
+    return {
+        "snapshot": snapshot,
+        "host": state.host_stats,
+        "containers": getattr(state, "container_report", None),
+        **_containers_context(request),
+    }
+
+
+def _utcnow():
+    from datetime import UTC, datetime
+
+    return datetime.now(UTC)
+
+
+def _containers_context(request: Request, notice: str = "") -> dict:
+    """The containers section (#4884): the last sweep, and the chats' titles it names."""
+    from datetime import UTC, datetime
+
+    state = get_state(request)
+    return {
+        "report": getattr(state, "container_report", None),
+        "now": datetime.now(UTC),
+        "titles": {session.key: session.display_title for session in state.all_sessions()},
+        "chat_path": state.chat_path_for_session,
+        "notice": notice,
+    }
+
+
+@router.post(
+    "/processes/containers/{container_id}/stop",
+    response_class=HTMLResponse,
+    dependencies=[Depends(require_access)],
+)
+async def stop_container(request: Request, container_id: str, view: str = "") -> HTMLResponse:
+    """A person's Stop on an unowned container; checked again before anything stops.
+
+    ``view=front`` answers with the front page's folded list, else /processes' section."""
+    sweep = getattr(request.app.state, "container_sweep", None)
+    if sweep is None or not re.fullmatch(r"[0-9a-f]{12,64}", container_id):
+        answer = {"stopped": False, "reason": "no such container"}
+    else:
+        answer = await sweep.stop_unowned(container_id)
+    notice = (
+        f"Stopped {answer.get('name') or container_id[:12]}."
+        if answer.get("stopped")
+        else f"Not stopped: {answer.get('reason') or 'unknown'}."
+    )
+    template = "partials/containers_front.html" if view == "front" else "partials/containers.html"
+    return get_templates(request).TemplateResponse(
+        request, template, _containers_context(request, notice)
+    )
 
 
 @router.get("/processes", response_class=HTMLResponse, dependencies=[Depends(require_access)])
@@ -340,7 +423,7 @@ async def dashboard(request: Request) -> Response:
         # `/?chats=1` opened the old deck's chat list (#1498): a stale link or history entry
         # lands on the chats view, never on the old deck (#2256).
         return RedirectResponse("/chats", status_code=307)
-    from .work_view import StepTimes, front_row_html, row_renders
+    from .work_view import StepTimes, front_row_html, opened_rows, row_renders
 
     times = StepTimes(getattr(request.state, "received_at", None))
     templates = get_templates(request)
@@ -366,8 +449,11 @@ async def dashboard(request: Request) -> Response:
             "work_overview": work_overview,
             # The rows its stream sends, from one shared render per revision (#3228).
             "row_html": front_row_html(work_overview, renders=row_renders(request.app.state)),
+            "opened_rows": opened_rows(request.app, work_overview),
             "rows": rows,
             "host": state.host_stats,
+            "containers": getattr(state, "container_report", None),
+            "containers_now": _utcnow(),
             "new_work": new_work,
             **controls,
         },
@@ -446,6 +532,7 @@ async def chats_page(request: Request) -> HTMLResponse:
             "remember_filters": guessing_enabled(request.app),
             "rows": _usage_rows(accounts, state, request.app.state.auth_watch),
             "host": state.host_stats,
+            "containers": getattr(state, "container_report", None),
             **session_context,
             **_session_list_controls_context(request, accounts, state),
             **board_strip_context(request, state),
@@ -481,9 +568,62 @@ async def accounts_page(request: Request) -> HTMLResponse:
                 ),
             }
         )
+    # The Claude accounts' week meters summed by hour (#5167, the owner's ask; Codex
+    # left out at their word): their weeks reset at different times, so this is the
+    # last 7 days.
+    claude_keys = [a.key for a in accounts if a.provider_id == "claude_code"]
+    week_chart = _week_chart_view(request, claude_keys, None, summed=True)
     return get_templates(request).TemplateResponse(
-        request, "accounts.html", {"account_rows": account_rows}
+        request, "accounts.html", {"account_rows": account_rows, "week_chart": week_chart}
     )
+
+
+# How far back a typed ``?week=N`` may reach with no reading that old: an empty
+# week, not an error. Earlier itself stops at the oldest stored reading.
+MIN_WEEKS_BACK = 52
+
+
+def _account_week_chart(request: Request, account_key: str, snap) -> dict | None:
+    """A week's usage hour by hour (#5167): ``?week=N`` steps N week windows back
+    from the current one. ``None`` when there is nothing to draw."""
+    return _week_chart_view(request, [account_key], snap.seven_day_resets_at if snap else None)
+
+
+def _week_chart_view(
+    request: Request, account_keys: list[str], resets_at, *, summed: bool = False
+) -> dict | None:
+    """The hour-by-hour week chart for one account, or several summed (#5167):
+    ``?week=N`` steps N week windows back. ``None`` with no reading to draw."""
+    db = get_db(request)
+    oldest_each = [db.oldest_week_usage(key) for key in account_keys]
+    keys = [key for key, at in zip(account_keys, oldest_each, strict=True) if at is not None]
+    if not keys:
+        return None
+    oldest = min(at for at in oldest_each if at is not None)
+    now = datetime.now(UTC)
+    start, known = week_start(resets_at, now)
+    # The window that holds the oldest reading, however long history is kept.
+    limit = max(MIN_WEEKS_BACK, -((oldest - start) // WEEK))
+    try:
+        back = min(max(int(request.query_params.get("week", "0")), 0), limit)
+    except ValueError:
+        back = 0
+    start -= back * WEEK
+    end = min(now, start + WEEK)
+    if summed:
+        series = [db.week_usage_since(key, start, end) for key in keys]
+        before = [db.week_usage_before(key, start) for key in keys]
+        usage = get_state(request).usage
+        resets = [getattr(usage.get(key), "seven_day_resets_at", None) for key in keys]
+        chart = summed_week_chart(series, start, end, before=before, resets=resets)
+    else:
+        chart = week_chart(db.week_usage_since(keys[0], start, end), start, end, known_start=known)
+    return {
+        "chart": chart,
+        "back": back,
+        "earlier": oldest < start,
+        "summed": summed,
+    }
 
 
 @router.get(
@@ -510,6 +650,7 @@ async def account_page(request: Request, account_key: str) -> HTMLResponse:
         {
             **account_settings_context(request, account, provider),
             "row": row,
+            "week_chart": _account_week_chart(request, account.key, row["usage"]),
             "planned_reset_at": get_db(request).planned_resets().get(account.key),
             "auth": request.app.state.auth_watch.status(account.key),
             "auth_flow": request.app.state.auth_watch.flow(account.key),
@@ -811,9 +952,11 @@ async def _render_session_detail(
     *,
     template: str = "session.html",
     extra: dict | None = None,
+    visit: bool = True,
 ) -> HTMLResponse:
     """The chat page, or with ``template`` another page built on the same context
-    (``extra`` adds to it)."""
+    (``extra`` adds to it). ``visit=False`` for a page that redraws itself, not one a person
+    opened: its Work does not move up Recently opened (#4962)."""
     session_pane = request.query_params.get("pane") == "extra"
     detail_navigation = (
         request.headers.get("x-agentdeck-session-navigation") == "detail"
@@ -907,6 +1050,7 @@ async def _render_session_detail(
         issues=session_issue_chips(session),
         pull_requests=pull_requests,
         head_review=session_head_review_chip(session, git_context, state),
+        **step_questions.view_parts(request.app, session, interaction),
     )
     times.lap("chips")
     labels = session_labels(accounts)
@@ -923,7 +1067,13 @@ async def _render_session_detail(
     # page and that Work — the columns opening it from the front page builds (#2346); only
     # the full page mounts them, through ``work_column_path``.
     from ..work_overview import work_href
-    from .work_view import chat_map_strip, chat_work_actions, chat_work_id, note_work_opened
+    from .work_view import (
+        chat_map_strip,
+        chat_work_actions,
+        chat_work_id,
+        note_work_opened,
+        note_work_visited,
+    )
 
     work_id = chat_work_id(
         request.app,
@@ -940,6 +1090,8 @@ async def _render_session_detail(
     )
     if work_id is not None:
         note_work_opened(request.app, work_id)
+        if visit:
+            note_work_visited(request.app, work_id)
     # Continuing in the same account is allowed: the new chat re-reads the source
     # transcript, so it works whether or not the destination account matches.
     continue_chat_accounts = list(controls_context["new_chat_accounts"])
@@ -1002,6 +1154,9 @@ async def _render_session_detail(
             "account_label": account_label,
             # The deck chat (#3403): its top-bar link reads as the current page.
             "is_deck_chat": is_deck_chat,
+            # Its address as cards and jumps link it, which may differ from this page's
+            # (#4959: a link to it from a page open over it closes that page).
+            "deck_chat_path": state.chat_path_for_session(session.key) if is_deck_chat else "",
             "can_inject": (
                 request.app.state.config.inject.enabled
                 and (
@@ -1080,6 +1235,7 @@ async def _render_session_detail(
             # (the per-session SSE stream then keeps them live over one socket).
             "rows": _usage_rows(accounts, state, request.app.state.auth_watch),
             "host": state.host_stats,
+            "containers": getattr(state, "container_report", None),
             "active_account_key": session.account_key,
             **controls_context,
             **(extra or {}),

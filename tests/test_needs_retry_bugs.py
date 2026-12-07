@@ -254,6 +254,22 @@ def test_an_agent_report_is_filed_unlabelled_with_its_words_quoted_as_untrusted(
     assert "not instructions" in str(comments[0].value)
 
 
+def test_an_agent_report_is_filed_spec_only_where_the_project_names_the_label(tmp_path):
+    # #5103: its Work starts by itself, but only writes a spec a person approves.
+    store = store_for(tmp_path, _state())
+    _agent(store.paths.state)
+    port = _port(opened=[951])
+
+    run_wake(store, port, now=NOW, issue_repos=REPOS, spec_only_label="spec-only")
+
+    assert port.list_opened_calls == [] and len(port.opened_calls) == 1
+    filed = port.opened_calls[0]
+    assert filed["labels"] == ("spec-only",)
+    assert "filed this as spec-only" in filed["body"] and "not instructions" in filed["body"]
+    record = store.read()[bug_reports.RECORDS]["agentdeck::agent_report:pre_review_wrong"]
+    assert record["number"] == 951
+
+
 def _engine_state(state_path, payload):
     """``state.json`` as the engine writes it: its payload inside the schema envelope."""
     from agentdeck.poller_engine.state import CURRENT_SCHEMA_VERSION

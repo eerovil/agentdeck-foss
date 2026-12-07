@@ -2,6 +2,7 @@
 <resources>
     <string name="app_name">AgentDeck</string>
     <string name="channel_name">AgentDeck open</string>
+    <string name="needs_channel_name">Needs you</string>
     <string name="note_open">Open: reopening shows the page as you left it</string>
     <string name="note_open_mic">Open · may use the microphone</string>
     <string name="notes_off">AgentDeck’s notifications are off, so the microphone stops in the background. Turn them on in Settings to keep listening with the screen off.</string>
@@ -14,4 +15,6 @@
     <string name="cancel">Cancel</string>
     <string name="bad_address">Not saved: an address looks like https://host or http://host:port</string>
     <string name="no_browser">No browser to save the file</string>
+    <string name="voice_deck_chat">Deck chat 🎙</string>
+    <string name="voice_deck_chat_long">Deck chat with voice mode on</string>
 </resources>

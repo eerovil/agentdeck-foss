@@ -113,6 +113,77 @@ def test_the_rule_names_the_first_reason_for_full_review(changes, base, head, li
     assert words in decision.rule
 
 
+def test_a_change_to_docs_alone_is_docs_only():
+    """#5179: docs/ and README.md alone pass with no bench; any Python beside them does not."""
+    assert _decide([M("M", "docs/a.md"), M("M", "README.md")], {}, {}).docs_only
+    with_code = _decide(
+        [M("M", "docs/a.md"), M("M", "robot/core.py")],
+        {},
+        {"robot/core.py": CORE.replace("return 2", "return 3")},
+    )
+    assert with_code.light and not with_code.docs_only
+    script = _decide(
+        [M("M", "docs/tool.py")], {"docs/tool.py": "a = 1\n"}, {"docs/tool.py": "a = 2\n"}
+    )
+    assert script.light and not script.docs_only
+    moved_in = _decide([M("R", "docs/a.md", "notes/a.md")], {}, {})
+    assert not moved_in.light and not moved_in.docs_only
+
+
+def test_a_docs_only_head_passes_with_no_bench(tmp_path):
+    """#5179: a light change to docs alone runs no bench, at pre-review-done or on a head the
+    deck made; it still merges on its test command."""
+    h = Harness(tmp_path)
+    h.head_files = {"docs/guide.md": "x", "README.md": "y"}
+    h.kept = {"robot/core.py": CORE}
+
+    async def go():
+        decision = await h.checked()
+        await h.checked()
+        assert await h.service.updating(PULL, HEAD)
+        h.live = HEAD2
+        await h.service.look(PULL, HEAD2)
+        await h.settle_runs()
+        return decision, await h.service.look(PULL, HEAD2)
+
+    decision, then = asyncio.run(go())
+    assert decision.light and h.benches == []
+    assert h.entry()["verdict"] == lr.PASS and h.entry()["docs_only"] is True
+    assert then["verdict"] == lr.PASS and h.entry(HEAD2)["docs_only"] is True
+    assert [key for key in h.keys() if "@" + HEAD + ":" in key] == [
+        f"light-review:{PULL}@{HEAD}:pass:r1",
+        f"light-review:{PULL}@{HEAD}:pass:r2",
+    ]
+    assert all("changes only docs, so it needs no bench verdict" in t for _c, _k, t in h.told)
+    assert "a run of exactly `bin/test.sh` is green" in h.told[0][2]
+    assert "with no bench verdict" in h.service.view(PULL, HEAD)["text"]
+
+
+@pytest.mark.parametrize(("docs", "benched"), [(True, 0), (False, 1)])
+def test_a_light_head_decided_before_docs_only_reads_it_once(tmp_path, docs, benched):
+    """#5179: a pending docs-only head stored before the flag existed passes with no bench at
+    its next pre-review-done; a code head stored so still benches."""
+    h = Harness(tmp_path)
+    if docs:
+        h.head_files, h.kept = {"docs/guide.md": "x"}, {"robot/core.py": CORE}
+    pending = (3, "pending: re-run on abc: --case a\n", "")
+    h.bench_answers = [pending, pending]
+
+    async def go():
+        await h.checked()
+        row = h.db.light_review_row(PULL)
+        for key in ("docs_only", "verdict", "attempt"):
+            row["heads"][HEAD].pop(key, None)
+        h.service._put(PULL, row)
+        h.benches.clear()
+        await h.checked()
+
+    asyncio.run(go())
+    assert len(h.benches) == benched
+    assert h.entry()["docs_only"] is docs
+    assert h.entry().get("verdict") == (lr.PASS if docs else None)
+
+
 def test_a_missing_or_broken_guarded_list_is_full_review():
     assert "missing" in lr.decide(None, [M("M", "docs/a.md")], {}.get, {}.get).rule
     assert "does not parse" in lr.decide("{", [M("M", "docs/a.md")], {}.get, {}.get).rule
@@ -186,6 +257,8 @@ class Harness:
         self.benches: list[tuple[str, str]] = []
         self.live = HEAD
         self.head_files = {"robot/core.py": CORE.replace("return 2", "return 3")}
+        # Files at the head the pull request does not change.
+        self.kept: dict[str, str] = {}
         self.filed: list[tuple[str, str]] = []
         self.now = 1000.0
         self.limit = limit
@@ -216,15 +289,15 @@ class Harness:
                 sha = args[4]
                 tree = {TIP: ["guarded.json"], BASE: ["robot/core.py"]}.get(sha, [])
                 if sha in (HEAD, HEAD2):
-                    tree = list(self.head_files)
+                    tree = [*self.head_files, *self.kept]
                 return "".join(f"{name}\0" for name in tree)
             sha, _, path = args[1].partition(":")
             if sha == TIP and path == "guarded.json":
                 return GUARDED
             if sha == BASE and path == "robot/core.py":
                 return CORE
-            if sha in (HEAD, HEAD2) and path in self.head_files:
-                return self.head_files[path]
+            if sha in (HEAD, HEAD2) and path in {**self.kept, **self.head_files}:
+                return {**self.kept, **self.head_files}[path]
             raise RuntimeError("missing")
 
         async def bench(checkout, tip, head):
@@ -306,8 +379,14 @@ def test_a_light_head_runs_the_bench_and_tells_its_answer_once(tmp_path):
     assert h.benches == [(TIP, HEAD)]
     assert h.keys() == [f"light-review:{PULL}@{HEAD}:pass:r1"]
     assert "no worse than master" in h.told[0][2]
+    assert "a run of exactly `bin/test.sh` is green" in h.told[0][2]
     assert h.looks == [WORK]
     assert h.service.is_light(PULL, HEAD)
+    # #5068: a repository's own test_command is what the chat and the Work page are told.
+    h.service.ports.command = lambda repo: ("bin/test.sh", "--fast")
+    assert "`bin/test.sh --fast`" in h.service.view(PULL, HEAD)["text"]
+    text = lr.answer_text(PULL, HEAD, lr.Answer(lr.PASS), command=h.service.command_text(PULL))
+    assert "a run of exactly `bin/test.sh --fast` is green" in text
     entry = h.entry()
     assert entry["decision"] == lr.LIGHT and entry["verdict"] == lr.PASS
     assert "running" not in entry

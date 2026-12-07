@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import sys
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -25,7 +26,8 @@ class _Store:
 
     def load_due_scheduled_messages(self, now):
         return tuple(
-            row for row in self.rows.values()
+            row
+            for row in self.rows.values()
             if row.state in ("scheduled", "dispatching") and row.due_at <= now
         )
 
@@ -75,9 +77,11 @@ def _message(identity="scheduled-retry-1"):
 
 def _target():
     return SimpleNamespace(
-        account=object(), session=SimpleNamespace(
+        account=object(),
+        session=SimpleNamespace(
             key="codex:test:session-1", capabilities=frozenset({Capability.INJECT})
-        ), provider=object()
+        ),
+        provider=object(),
     )
 
 
@@ -204,3 +208,197 @@ async def test_due_batch_keeps_order_and_stable_delivery_ids():
         await service.stop()
     assert injector.ids == [message.id for message in messages]
     assert all(store.rows[message.id].state == "delivered" for message in messages)
+
+
+async def test_a_new_web_worker_sends_nothing_until_every_worker_it_replaced_exited(monkeypatch):
+    """Quick consecutive deploys (#5107): C starts while A is still draining and B is being
+    replaced. B's exit is no permission; only once A has exited too does C send, once."""
+    import agentdeck.scheduled_messages as scheduled
+
+    monkeypatch.setattr(scheduled, "PREDECESSOR_POLL_S", 0.01)
+    message = _message()
+    store = _Store(message)
+    injector = _Injector()
+    running = {101: True, 102: True}  # A, B
+    taken = []
+
+    def predecessors():
+        taken.append(dict(running))
+        return [pid for pid, up in running.items() if up]
+
+    service = ScheduledMessageService(
+        store,
+        injector,
+        lambda _chat_id: _target(),
+        predecessors=predecessors,
+        alive=lambda pid: running.get(pid, False),
+    )
+    service.start()
+    try:
+        await asyncio.sleep(0.05)
+        running[102] = False  # B drained and exited
+        running[103] = True  # a later worker is a replacement, never a predecessor
+        await asyncio.sleep(0.05)
+        assert injector.ids == []
+        assert store.rows[message.id].state == "scheduled"
+        running[101] = False  # A exits at last
+        for _ in range(200):
+            if injector.ids:
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        await service.stop()
+    assert injector.ids == [message.id]
+    assert store.rows[message.id].state == "delivered"
+    assert taken == [{101: True, 102: True}]  # asked once, at start
+
+
+async def test_a_worker_that_never_leaves_is_stopped_and_only_then_replaced(monkeypatch):
+    """A replaced worker hung on its way out is stopped after the limit, and nothing is
+    sent while it still runs, even past the limit: never two senders (#5107)."""
+    import agentdeck.scheduled_messages as scheduled
+
+    monkeypatch.setattr(scheduled, "PREDECESSOR_POLL_S", 0.01)
+    monkeypatch.setattr(scheduled, "PREDECESSOR_WAIT_LIMIT_S", 0.05)
+    message = _message()
+    store = _Store(message)
+    injector = _Injector()
+    running = {101: True}
+    stopped = []
+    service = ScheduledMessageService(
+        store,
+        injector,
+        lambda _chat_id: _target(),
+        predecessors=lambda: [101],
+        alive=lambda pid: running[pid],
+        stop_predecessor=stopped.append,
+    )
+    service.start()
+    try:
+        await asyncio.sleep(0.2)  # well past the limit; the signal has not landed yet
+        assert stopped == [101]  # stopped once, not on every pass
+        assert injector.ids == []
+        assert store.rows[message.id].state == "scheduled"
+        running[101] = False
+        for _ in range(200):
+            if injector.ids:
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        await service.stop()
+    assert injector.ids == [message.id]
+    assert stopped == [101]
+
+
+async def test_only_a_web_worker_waits_and_only_for_web_workers(monkeypatch):
+    """A test run or a bare web process never waits; a sibling that merely runs from the
+    same venv (an xdist worker) is no web worker (#5107)."""
+    import os
+
+    import agentdeck.scheduled_messages as scheduled
+
+    me = os.getpid()
+    commands = {
+        me: b"python\0-m\0agentdeck.web_worker\0--listener-fd\0003",
+        11: b"python\0-m\0agentdeck.web_worker\0",
+        12: b"/home/x/agentdeck/.venv/bin/python\0-c\0import sys",
+    }
+    monkeypatch.setattr(scheduled, "_command", lambda pid: commands.get(pid, b""))
+    monkeypatch.setattr(scheduled, "_start_time", lambda pid: 7000 + pid)
+    monkeypatch.setattr(scheduled, "_sibling_pids", lambda: {11, 12})
+    assert scheduled.replaced_web_workers() == frozenset({(11, 7011)})
+    commands[me] = b"python\0-m\0pytest"
+    assert scheduled.replaced_web_workers() == frozenset()
+
+
+def _stat(pid: int, state: bytes, started: int) -> bytes:
+    # A name holding a space and a bracket, as /proc may show one.
+    rest = [state] + [b"0"] * 18 + [str(started).encode()] + [b"0"] * 30
+    return b"%d (web w) rk) " % pid + b" ".join(rest) + b"\n"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="/proc is Linux")
+async def test_a_reused_pid_is_neither_waited_for_nor_stopped(monkeypatch, tmp_path):
+    """Once the replaced worker is gone its pid may go to another AgentDeck worker; that
+    one is not the predecessor, so it is neither waited for nor killed (#5107)."""
+    import builtins
+    import os
+    import signal
+
+    import agentdeck.scheduled_messages as scheduled
+
+    stats = {101: _stat(101, b"S", 5000)}
+    real_open = builtins.open
+
+    def fake_open(path, mode="r", *args, **kwargs):
+        if isinstance(path, str) and path.startswith("/proc/") and path.endswith("/stat"):
+            pid = int(path.split("/")[2])
+            if pid not in stats:
+                raise FileNotFoundError(path)
+            target = tmp_path / f"stat-{pid}"
+            target.write_bytes(stats[pid])
+            return real_open(target, mode, *args, **kwargs)
+        return real_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+    kills = []
+    monkeypatch.setattr(scheduled, "_pidfd_open", lambda pid: os.open(os.devnull, os.O_RDONLY))
+    monkeypatch.setattr(scheduled, "pidfd_send_signal", lambda fd, sig: kills.append(sig))
+    monkeypatch.setattr(scheduled.os, "kill", lambda *_args: pytest.fail("killed by pid"))
+    worker = (101, 5000)
+    assert scheduled.still_running(worker)
+    scheduled.stop_process(worker)
+    assert kills == [signal.SIGKILL]
+    kills.clear()
+    stats[101] = _stat(101, b"Z", 5000)  # killed, not yet reaped: gone
+    assert not scheduled.still_running(worker)
+    stats[101] = _stat(101, b"S", 9000)  # the pid went to another worker
+    assert not scheduled.still_running(worker)
+    scheduled.stop_process(worker)
+    del stats[101]
+    assert not scheduled.still_running(worker)
+    scheduled.stop_process(worker)
+    assert kills == []
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="/proc is Linux")
+async def test_a_worker_that_exits_between_the_check_and_the_signal_takes_nobody_with_it(
+    monkeypatch,
+):
+    """The replaced worker exits and is reaped after its identity was checked: the
+    signal goes through the handle on that very process, so it reaches nobody
+    (#5107 review)."""
+    import signal
+    import subprocess
+
+    import agentdeck.scheduled_messages as scheduled
+
+    old = subprocess.Popen(["sleep", "30"])
+    bystander = subprocess.Popen(["sleep", "30"])
+    try:
+        worker = (old.pid, scheduled._start_time(old.pid))
+        real_check = scheduled.still_running
+
+        def check_then_exit(process):
+            alive = real_check(process)
+            old.kill()
+            old.wait()  # reaped: its pid is free for the next process
+            return alive
+
+        monkeypatch.setattr(scheduled, "still_running", check_then_exit)
+        sent = []
+        real_send = scheduled.pidfd_send_signal
+
+        def send(fd, sig):
+            sent.append(sig)
+            real_send(fd, sig)  # ESRCH: the pinned process is gone
+
+        monkeypatch.setattr(scheduled, "pidfd_send_signal", send)
+        scheduled.stop_process(worker)
+        assert sent == [signal.SIGKILL]
+        assert old.returncode == -signal.SIGKILL  # our own kill() above, nothing else
+        assert bystander.poll() is None
+    finally:
+        for process in (old, bystander):
+            process.kill()
+            process.wait()

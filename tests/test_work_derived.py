@@ -45,6 +45,7 @@ from agentdeck.work_derived import (
     SCHEDULED,
     SPEC_WAIT,
     STALLED,
+    TESTING,
     UNFINISHED,
     WAITING,
     WORKING,
@@ -64,6 +65,7 @@ from agentdeck.work_story import derived_story, front_row, work_status
 
 NOW = datetime(2026, 10, 12, 10, 0, tzinfo=UTC)
 AT = NOW - timedelta(minutes=20)
+JUST = NOW - timedelta(minutes=2)  # an ending still inside ``CLOSE_GRACE`` (#5033)
 UNTIL = NOW + timedelta(hours=1)
 WORK = WorkRef("eerovil/agentdeck", 2895)
 
@@ -275,6 +277,26 @@ def card(**fields):
          ' "Merged." · 09:40'),
         ({"closed": True, "live_result": "verified", "live_line": "checked live: it shows"},
          "Issue closed", "finish it? · checked live: it shows"),
+        # #5033: checked live and the agent's close not seen yet: a short wait for it, not an
+        # ending without a next step. After ``CLOSE_GRACE``, or once asked, the ending rules
+        # apply again; the ask for a check and an open pull request lead as before.
+        ({"merged": True, "live_result": "verified", "last_text": "Closed it.",
+          "ended_at": JUST, "asks": True}, "Waiting", "the issue to close, until 10:08"),
+        ({"merged": True, "live_result": "nothing_to_check", "ended_at": JUST},
+         "Waiting", "the issue to close, until 10:08"),
+        ({"merged": True, "live_result": "verified", "ended_at": AT, "asks": True},
+         "Working", "asking the agent for its next step"),
+        ({"merged": True, "live_result": "verified", "ended_at": JUST, "nudged_at": JUST},
+         "Working", "asked the agent for its next step · 09:58"),
+        # #5033 helper checks: an ask an earlier turn answered does not stand over this one.
+        ({"merged": True, "live_result": "verified", "ended_at": JUST, "nudged_at": AT},
+         "Waiting", "the issue to close, until 10:08"),
+        ({"merged": True, "live_result": "verified", "live_pending": True, "ended_at": JUST},
+         "Needs you", "no live check recorded · the agent ended without a next step · 09:58"),
+        ({"merged": True, "pr_open": True, "live_result": "verified", "ended_at": JUST},
+         "Needs you", "the agent ended without a next step · 09:58"),
+        ({"merged": True, "live_result": "verified", "ended_at": JUST, "parked": True},
+         "Parked", "waits for your message"),
         ({"closed": True, "live_result": "failed", "live_line": "live check failed: 500"},
          "Needs you", "live check failed: 500"),
         # #3220: part of the merge runs nowhere yet, so it does not read as done.
@@ -319,6 +341,8 @@ def test_the_work_page_reads_the_derived_line(fields, headline, summary):
         ({"ended_at": AT, "asks": True}, "active", None, []),
         ({"died": True, "died_at": AT}, "needs_you", "needs_retry", ["Message", "Open", "Hide"]),
         ({"closed": True}, "needs_you", "issue_closed", ["Finish", "Message", "Hide"]),
+        # #5033: checked live, the issue's close not seen yet: a wait, not a stopped chat.
+        ({"merged": True, "live_result": "verified", "ended_at": JUST}, "active", None, []),
         # #3187: another chat closed the issue; its own pull request still waits for Merge.
         ({"closed": True, "pr_open": True, "ready_pr": 40}, "needs_you", "ready_for_merge",
          ["Merge", "Open", "Hide"]),
@@ -547,6 +571,28 @@ def test_a_reply_ending_on_a_question_waits_for_the_answer_and_is_never_asked():
     for plain in ("**Done.** 🙂", "See [the link](https://x.example/?q=1).", "Pushed ✅"):
         assert asked_in_last_paragraph(f"Why? Found it.\n\n{plain}") == "", plain
     assert status(last_text="Done. Pushed.", ended_at=AT, asks=True).kind == ENDED
+    # A quoted question is a quote, not the reply asking the person (#5060).
+    step = (
+        'Saved.\n\nA test chat with "Suosittelisitko minulle hyviä vaelluskenkiä naisille?" is'
+        " running and finishes by itself. I'll report its answer when it's done."
+    )
+    assert asked_in_last_paragraph(step) == ""
+    assert status(last_text=step, ended_at=AT, asks=True).kind == ENDED
+    for quoted in (
+        'Next: a test chat with "Is it raining?"',
+        "Running `curl -s 'x?y'` now.",
+        "Sent “Mikä on paras?” to the bot.",
+        "Testi ”Onko sade?” on käynnissä. Odotan.",
+        "Lähetin „Mikä on paras?” botille.",
+        "Testi »Onko sade?» on käynnissä.",
+        "Sent ‘Is it raining?’ to the bot.",
+    ):
+        assert asked_in_last_paragraph(f"Idea.\n\n{quoted}") == "", quoted
+    # A question that only names a quote still asks, and is shown whole.
+    assert (
+        asked_in_last_paragraph('Done.\n\nShould the bot answer "Is it raining?" too? Say.')
+        == 'Should the bot answer "Is it raining?" too?'
+    )
     # Its answer to the deck's own request for a next step counts too: not the bug.
     nudged = status(last_text=ideas, ended_at=AT, asks=True, nudged_at=AT - timedelta(minutes=1))
     assert nudged.kind == ASKED_IN_CHAT
@@ -591,6 +637,251 @@ def test_a_reply_ending_on_a_question_waits_for_the_answer_and_is_never_asked():
 
 def merge_labels(derived):
     return [button.label for button in front_row(card(derived=derived), current=False).buttons]
+
+
+def test_a_work_handed_to_a_tester_is_in_testing_not_ready_for_merge(tmp_path, monkeypatch):
+    """#5109: four Works the owner sent to a colleague for testing read Ready for merge, in the
+    envelope, Needs you and the merge wake-on, and each move sent another notice."""
+    from agentdeck.db import ChatNote, Db
+
+    db = Db(tmp_path / "deck.db", 30)
+    policy = SimpleNamespace(testing_marker="board:test-for")
+    awaiting = {"eerovil/agentdeck#9": "a" * 40}
+    posted = AT + timedelta(minutes=5)
+
+    def comment(comment_id, body, *, number=2895, is_pull=False):
+        db.save_chat_note(
+            ChatNote(
+                "eerovil/agentdeck", comment_id, "chat-a", number, is_pull, "deck-bot", "u",
+                body, None, posted.isoformat(), posted.isoformat(),
+            )
+        )
+
+    records: dict = {}
+
+    def ready(**fields):
+        return _derived_with_reviews(
+            {}, awaiting=awaiting, control_db=db, policy=policy, records=records, **fields
+        )
+
+    assert ready().kind == READY
+    comment(10, "Testausohjeet:\n1. Avaa sivu\n<!-- board:test-for=kuutti.k@example.fi -->")
+    found = ready()
+    assert (found.kind, found.pr) == (TESTING, 9)
+    assert found.line == (
+        f"In testing — Kuutti since {deck_clock(posted)} · reviewed clean {deck_clock(AT)}"
+    )
+    row = front_row(card(derived=found), current=False)
+    assert row.attention is None and row.section != "needs_you"
+    assert "Merge" not in [button.label for button in row.buttons]
+    assert work_status(card(derived=found)).headline == "In testing"
+    # A wait it stands over is still named, as on a Ready line.
+    from agentdeck.wake_on import KIND_TIME, WakeRequest
+
+    render = WakeRequest(
+        id="w-time", session_key="s", chat_id="chat-a", kind=KIND_TIME, repository="",
+        number=None, deadline=(NOW + timedelta(days=1)).timestamp(), note="the render",
+    )
+    assert " · also waiting on the render" in ready(waits=(render,)).line
+    # Not ready, the hand-over changes nothing: the agent works on what the tester found.
+    # It still carries the tester, so Merge when ready waits (review finding 1).
+    fixing = _derived_with_reviews({}, control_db=db, policy=policy)
+    assert (fixing.kind, fixing.tester) == (ENDED, "Kuutti")
+    # A question asked meanwhile keeps its headline, without the Merge beside it.
+    asked = status(question="Which day?", ready_pr=40, tester="Kuutti")
+    assert (asked.ready_pr, asked.tester) == (None, "Kuutti")
+    parked = status(parked=True, ready_pr=40, tester="Kuutti")
+    assert (parked.kind, parked.tester) == (PARKED, "Kuutti")
+    # A marker quoted in a code block, a quote or a sentence, on a pull request, or another
+    # project's word hands nothing over; the newest real one still decides.
+    comment(11, "Design:\n```\n<!-- board:test-for= -->\n```")
+    comment(12, "> <!-- board:test-for= -->\nSee `<!-- board:test-for= -->`")
+    comment(13, "<!-- board:test-for= -->", is_pull=True)
+    comment(14, "<!-- board:test-for= -->", number=7)
+    # However many quoted ones came after it (review finding 2).
+    for quoted in range(100, 125):
+        comment(quoted, f"> <!-- board:test-for= --> ({quoted})")
+    assert ready().kind == TESTING
+    assert _derived_with_reviews(
+        {}, awaiting=awaiting, control_db=db, policy=SimpleNamespace(testing_marker="")
+    ).kind == READY
+    # Taken back (the tester approved, or the test was cancelled): Ready for merge again.
+    comment(200, "Kuutti hyväksyi.\n<!-- board:test-for= -->")
+    assert ready().kind == READY
+    # Anything but a plain email takes it back too, as the project's board reads it.
+    comment(201, "<!-- board:test-for=Kuutti -->")
+    assert ready().kind == READY
+    comment(202, "<!-- board:test-for=aino@example.fi -->")
+    assert ready().line.startswith("In testing — Aino since ")
+    # A failed read keeps the last hand-over read, or holds the merge when none was (finding
+    # 3), and the next good read decides again.
+    from agentdeck.web import work_view
+
+    class Broken:
+        def issue_notes_with(self, *args):
+            raise OSError("database is locked")
+
+    def broken():
+        return _derived_with_reviews({}, awaiting=awaiting, control_db=Broken(), policy=policy)
+
+    assert broken().line.startswith("In testing — Aino since ")
+    work_view._LAST_TESTER.clear()
+    assert broken().line.startswith("In testing — someone")
+    assert ready().line.startswith("In testing — Aino since ")
+    comment(203, "<!-- board:test-for= -->")
+    assert ready().kind == READY and broken().kind == READY
+    # The cached card's key moves with the comment and the manifest alone (review r-11cd14a0c776
+    # finding 1), so a hand-over or take-back rebuilds the card.
+    from agentdeck.web.work_view import _derived_key
+
+    keyed = SimpleNamespace(state=SimpleNamespace(
+        work_router=SimpleNamespace(switched=lambda repository: True), wake_on=None,
+        control_db=db, work_release=SimpleNamespace(
+            store=SimpleNamespace(get=lambda work_id: {}),
+            ports=SimpleNamespace(policy=lambda repo: policy),
+        ),
+        issues=SimpleNamespace(
+            cached_issues=lambda refs: {ref: records[ref] for ref in refs if ref in records}
+        ),
+    ))
+    snapshot = SimpleNamespace(
+        state=SimpleNamespace(sessions={}), projection=SimpleNamespace(get=lambda ref: None),
+        review_chats={}, review_events={},
+    )
+
+    def tester_key():
+        return _derived_key(keyed, snapshot, WORK)[-2]
+
+    assert tester_key() is None
+    comment(204, "<!-- board:test-for=kuutti.k@example.fi -->")
+    assert tester_key() == ("Kuutti", posted)
+    policy.testing_marker = ""
+    assert tester_key() is None
+    policy.testing_marker = "board:test-for"
+    comment(205, "<!-- board:test-for= -->")
+    assert tester_key() is None
+    # The cached card itself, through its cheap gate (review r-3c5877c5f665): a comment moves
+    # it by the chat-notes topic, a manifest-only edit by the full-check bucket.
+    from agentdeck.state import AppState
+    from agentdeck.web.work_view import CHAT_NOTES_TOPIC, _cached_card
+
+    # Its own last-tester memory: the take-back below leaves a hand-over remembered.
+    monkeypatch.setattr(work_view, "_LAST_TESTER", {})
+    keyed.state.app_state = state = AppState()
+    snapshot.state, snapshot.board, snapshot.chat_reviews = state, None, {}
+    for name in ("legs", "owned", "insight_states", "titles", "agent_titles", "chat_titles"):
+        setattr(snapshot, name, {})
+    snapshot.pending_message_ids = snapshot.cancelled_retry_ids = frozenset()
+    snapshot.presentation = snapshot.backlog = None
+    clock = [0.0]
+    monkeypatch.setattr(work_view.time, "monotonic", lambda: clock[0])
+    built: list[str] = []
+
+    def build(*args, **kwargs):
+        derived = ready()
+        built.append(derived.kind)
+        return card(derived=derived), ()
+
+    monkeypatch.setattr(work_view, "_card", build)
+
+    def shown():
+        # Each look is one overview pass, with its own per-pass memo.
+        token = work_view._PASS_REPOS.set({})
+        try:
+            made = _cached_card(
+                keyed, snapshot, WORK, None, hydrated=False, now=NOW, jobs=[], claims=None,
+                facts=work_facts(WORK),
+            )
+        finally:
+            work_view._PASS_REPOS.reset(token)
+        return made[0].derived.kind, len(built)
+
+    assert shown() == (READY, 1) and shown() == (READY, 1)
+    comment(206, "<!-- board:test-for=kuutti.k@example.fi -->")
+    assert shown() == (READY, 1), "no topic moved: the gate skips the read"
+    state.bus.publish(CHAT_NOTES_TOPIC)
+    assert shown() == (TESTING, 2) and shown() == (TESTING, 2)
+    assert "Merge" not in merge_labels(card(derived=ready()).derived)
+    comment(207, "<!-- board:test-for= -->")
+    state.bus.publish(CHAT_NOTES_TOPIC)
+    assert shown() == (READY, 3)
+    comment(208, "<!-- board:test-for=kuutti.k@example.fi -->")
+    state.bus.publish(CHAT_NOTES_TOPIC)
+    assert shown() == (TESTING, 4)
+    policy.testing_marker = ""
+    assert shown() == (TESTING, 4), "a manifest edit announces nothing"
+    clock[0] += work_view.FULL_CHECK_S
+    assert shown() == (READY, 5)
+    # An epic's hand-over reaches its sub-issue's cached card the same way (review
+    # r-12bbd3382bf4 finding 1): the lines sit only on the parent, issue 7000.
+    db.close()
+    db = keyed.state.control_db = Db(tmp_path / "epic.db", 30)
+    policy.testing_marker = "board:test-for"
+    records[("eerovil/agentdeck", 2895)] = {
+        "parent": "https://api.github.com/repos/eerovil/agentdeck/issues/7000"
+    }
+    clock[0] += work_view.FULL_CHECK_S
+    assert shown()[0] == READY
+    done = len(built)
+    comment(300, "<!-- board:test-for=kuutti.k@example.fi -->", number=7000)
+    assert shown() == (READY, done), "no topic moved: the gate skips the read"
+    state.bus.publish(CHAT_NOTES_TOPIC)
+    assert shown() == (TESTING, done + 1) and shown() == (TESTING, done + 1)
+    comment(301, "<!-- board:test-for= -->", number=7000)
+    state.bus.publish(CHAT_NOTES_TOPIC)
+    assert shown() == (READY, done + 2)
+    db.close()
+
+
+def test_a_hand_over_on_an_epic_covers_its_sub_issues(tmp_path, monkeypatch):
+    """#5109 live check: issues#1787 was handed to Kuutti, but the Ready for merge came from
+    its sub-issue issues#1793, which read only its own comments."""
+    from agentdeck.db import ChatNote, Db
+
+    monkeypatch.setattr(work_view, "_LAST_TESTER", {})
+    db = Db(tmp_path / "deck.db", 30)
+    policy = SimpleNamespace(testing_marker="board:test-for")
+    api = "https://api.github.com/repos/eerovil/agentdeck/issues/"
+    records = {("eerovil/agentdeck", 2895): {"parent": api + "7000"}}
+
+    def comment(comment_id, number, value):
+        db.save_chat_note(
+            ChatNote(
+                "eerovil/agentdeck", comment_id, "chat-a", number, False, "deck-bot", "u",
+                f"Steps.\n<!-- board:test-for={value} -->", None, AT.isoformat(), AT.isoformat(),
+            )
+        )
+
+    def ready(control_db=db):
+        return _derived_with_reviews(
+            {}, awaiting={"eerovil/agentdeck#9": "a" * 40}, control_db=control_db,
+            policy=policy, records=records,
+        )
+
+    assert ready().kind == READY
+    # A loop in the chain with no line anywhere ends, nobody testing.
+    records[("eerovil/agentdeck", 7000)] = {"parent": api + "7001"}
+    records[("eerovil/agentdeck", 7001)] = {"parent": api + "2895"}
+    assert ready().kind == READY
+    # A line anywhere up the chain hands it over, the nearest deciding.
+    comment(1, 7001, "kuutti.k@example.fi")
+    assert ready().line.startswith("In testing — Kuutti since ")
+    comment(3, 7000, "")
+    assert ready().kind == READY
+    comment(4, 7000, "aino@example.fi")
+    assert ready().line.startswith("In testing — Aino since ")
+    # An unreadable record keeps the last hand-over read.
+    records_read = work_view._parent_issue
+    monkeypatch.setattr(work_view, "_parent_issue", lambda app, ref: 1 / 0)
+    assert ready().line.startswith("In testing — Aino since ")
+    # With none read before, it holds the merge, as an unreadable comment read does.
+    work_view._LAST_TESTER.clear()
+    assert ready().line.startswith("In testing — someone")
+    monkeypatch.setattr(work_view, "_parent_issue", records_read)
+    # The sub-issue's own line decides over its parent's.
+    comment(2, 2895, "")
+    assert ready().kind == READY
+    db.close()
 
 
 def test_a_question_over_a_ready_pull_request_still_offers_its_merge():
@@ -778,8 +1069,59 @@ def test_a_permission_prompt_holds_the_turn_like_a_question(monkeypatch):
     assert derived_for(app, snapshot, WORK, card()).kind == QUESTION
 
 
+def test_a_box_left_open_at_the_finish_keeps_the_work_finished(monkeypatch):
+    """#5040: the runtime keeps an unanswered question box for good. A Work a person finished
+    with its box still open flipped to Needs answer whenever its chat was read again, and
+    told its epic's chat the old question each time. The box's own ask time decides, so a
+    later follow-up reply does not bring it back; a question asked since still shows."""
+    import agentdeck.providers as providers
+    from agentdeck.web.work_view import derived_for
+    from agentdeck.work_derived import FINISHED
+
+    pressed = AT + timedelta(minutes=15)
+    box = {"asked_at": AT.timestamp()}
+
+    def pending(*_):
+        return SimpleNamespace(
+            kind="question", title="Claude is asking", message="",
+            questions=(SimpleNamespace(prompt="Which cuts?", header="Cuts"),),
+            asked_at=box["asked_at"],
+        )
+
+    monkeypatch.setattr(providers, "pending_interaction_for", pending)
+    control = SimpleNamespace(work_signoffs=lambda: {WORK.work_id: (pressed, pressed)})
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            work_router=SimpleNamespace(switched=lambda repository: True),
+            assistant=SimpleNamespace(accounts=[]),
+            wake_on=None,
+            control_db=control,
+        )
+    )
+    done = card(finished_at=pressed - timedelta(minutes=1))
+
+    def kind(last_message_at, work=done):
+        snapshot = SimpleNamespace(state=_state(_session(last_message_at=last_message_at)))
+        return derived_for(app, snapshot, WORK, work).kind
+
+    later = pressed + timedelta(minutes=5)
+    # Asked before the finish: finished, whether or not the chat said anything since.
+    assert kind(AT) == FINISHED
+    assert kind(later) == FINISHED, "a follow-up reply is no new question"
+    assert kind(None) == FINISHED
+    assert kind(AT, card()) == QUESTION, "never finished"
+    # Asked since the finish: a new question.
+    box["asked_at"] = later.timestamp()
+    assert kind(later) == QUESTION
+    # A runtime that does not say when: the chat's last message judges.
+    box["asked_at"] = 0.0
+    assert kind(AT) == FINISHED
+    assert kind(later) == QUESTION
+    assert kind(None) == QUESTION, "unknown either way: a question, as before"
+
+
 @private_feature(_mac_runner)
-def test_a_chat_waiting_on_the_macs_approval_needs_you_not_a_next_step(monkeypatch):
+def test_a_chat_waiting_on_the_macs_approval_needs_you_not_a_next_step(monkeypatch, tmp_path):
     """#3106: a chat that sent a Mac command and ended its turn waiting for the boss's tap read
     Needs retry, and the deck asked it for a next step it did not have."""
     from agentdeck.web.work_view import derived_for
@@ -794,10 +1136,12 @@ def test_a_chat_waiting_on_the_macs_approval_needs_you_not_a_next_step(monkeypat
         )
     )
     marks = {"chat-a": SimpleNamespace(state="waiting", detail="")}
+    mac = {"waiting": 1}
 
     def found(text):
         state = _state(_session(key="chat-a", last_text=text))
         state.attention_report_for = lambda key: marks.get(key)
+        state.mac_waiting = mac["waiting"]
         return derived_for(app, SimpleNamespace(state=state), WORK, card())
 
     asked = found("**Approve this check** (HTTPS://Mac.Example:8443/#run-7).")
@@ -822,6 +1166,41 @@ def test_a_chat_waiting_on_the_macs_approval_needs_you_not_a_next_step(monkeypat
     assert found("https://mac.example:8443/#x").kind == UNFINISHED
     marks["chat-a"] = SimpleNamespace(state="finished", detail="")
     assert found("https://mac.example:8443/#x").kind == UNFINISHED
+    # #5155: a deck notice turn expired the mark, and the reply still links a run with no
+    # outcome in the callback ledger: still the boss's tap, not an ending without a step.
+    del marks["chat-a"]
+    from agentdeck.db import Db
+
+    ledger = Db(tmp_path / "control.db")
+    for run, outcome, settled in (
+        ("run-done", "denied", "delivered"),
+        ("run-told", "done", ""),
+        ("run-on.running", "running", "delivered"),
+    ):
+        assert ledger.reserve_mac_runner_callback(run, "chat-a", outcome)
+        if settled:
+            ledger.settle_mac_runner_callback(run, settled)
+    app.state.control_db = ledger
+    link = "Still waiting: [Approve](https://mac.example:8443/#run-8)."
+    waiting = found(link)
+    assert (waiting.kind, waiting.approval_href) == (QUESTION, "https://mac.example:8443/#run-8")
+    settled_first = found(
+        "https://mac.example:8443/#run-done was denied; [Approve](https://mac.example:8443/#run-9)."
+    )
+    assert settled_first.approval_href == "https://mac.example:8443/#run-9"
+    for run in ("run-done", "run-told", "run-on", "paused-run-8"):
+        assert found(f"https://mac.example:8443/#{run}").kind == UNFINISHED, run
+    assert found("No link here.").kind == UNFINISHED
+    # Nothing waits on the Mac: the linked run was withdrawn, or approved with its running
+    # notice lost, so the reply's link is no proof of a tap still owed.
+    mac["waiting"] = 0
+    assert found(link).kind == UNFINISHED, "the Mac has nothing waiting"
+    mac["waiting"] = 1
+    # A ledger read that fails is no evidence of an unseen run.
+    assert ledger._write("DROP TABLE mac_runner_callbacks")
+    assert found(link).kind == UNFINISHED, "a failed read is not an unseen run"
+    app.state.control_db = None
+    assert found(link).kind == UNFINISHED, "no ledger: nothing to tell it by"
 
 
 def test_a_chats_reply_ending_on_a_question_renders_as_needs_you_with_answer():
@@ -1146,6 +1525,85 @@ def test_a_message_just_handed_to_the_chat_is_its_next_step():
     assert derived({"other-chat": now}).kind == UNFINISHED
 
 
+def test_the_pass_as_the_decks_next_step_request_lands_reads_asked():
+    """#5000: the turn ended at 06:32:50, the deck asked at 06:40:06.7 and its request landed in
+    the chat at 06:40:08.85 as a user message, stamped after both the ask and the handoff,
+    before the answering turn showed as running. That pass read Needs retry ("asked once, and
+    it ended the same way"); it is still the deck's own request on its way."""
+    from agentdeck.web.work_view import derived_for
+    from agentdeck.work_endings import NUDGE_TEXT
+
+    asked = datetime.now(UTC) - timedelta(seconds=2)  # 06:40:06.7
+    ended = asked - timedelta(minutes=7, seconds=16)  # the turn end it asked about, 06:32:50
+    endings = SimpleNamespace(get=lambda work_id: (asked, ended), review_started=lambda c: False)
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            work_router=SimpleNamespace(switched=lambda repository: True),
+            assistant=None,
+            wake_on=None,
+            control_db=None,
+            work_endings=endings,
+        )
+    )
+    session = _session(last_message_at=ended, last_progress=ended, last_text="Tests queued.")
+    asking = "Working — asked the agent for its next step"
+
+    def derived(handoffs):
+        snapshot = SimpleNamespace(state=_state(session), message_handoffs=handoffs)
+        return derived_for(app, snapshot, WORK, card())
+
+    # Asked, the request not landed yet, with the handoff read or not.
+    for handoffs in ({}, {"chat-a": asked}):
+        assert derived(handoffs).line.startswith(asking), handoffs
+    # It lands as the chat's last message, newer than the ask and the handoff.
+    landed = asked + timedelta(seconds=2.15)
+    session.last_message_at, session.last_role = landed, "user"
+    session.last_prompt = NUDGE_TEXT.format(ref="acme/issues#1731")
+    for handoffs in ({}, {"chat-a": asked}):
+        found = derived(handoffs)
+        assert found.kind == NUDGED and found.line.startswith(asking), handoffs
+    # The answering turn moved, then ended with no text: it ended the same way, a bug.
+    session.last_progress = landed + timedelta(seconds=20)
+    for handoffs in ({}, {"chat-a": asked}):
+        again = derived(handoffs)
+        assert again.kind == UNFINISHED and again.bug, handoffs
+    # A person's message, not the deck's request, is no ask: as before.
+    session.last_progress, session.last_prompt = ended, "What about the robots?"
+    assert derived({}).kind == UNFINISHED
+    # Or it ended with text.
+    session.last_message_at, session.last_role = landed + timedelta(seconds=30), "agent"
+    session.last_text = "Done."
+    again = derived({"chat-a": asked})
+    assert again.kind == UNFINISHED and again.bug
+
+
+def test_a_cut_off_turn_after_a_handoff_is_not_handed():
+    """#5000 review: a handed message that started a turn cut off before any text leaves the
+    user's message last; that is a cut-off turn, never the message still on its way."""
+    from agentdeck.web.work_view import derived_for
+
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            work_router=SimpleNamespace(switched=lambda repository: True),
+            assistant=None,
+            wake_on=None,
+            control_db=None,
+        )
+    )
+    now = datetime.now(UTC)
+    handed = now - timedelta(seconds=40)
+    session = _session(
+        last_message_at=handed + timedelta(seconds=2), last_role="user",
+        last_progress=handed + timedelta(seconds=2),
+    )
+    snapshot = SimpleNamespace(state=_state(session), message_handoffs={"chat-a": handed})
+    assert derived_for(app, snapshot, WORK, card()).kind == WORKING  # landed, not started
+    session.turn_cut_off, session.turn_cut_off_at = True, handed + timedelta(seconds=30)
+    assert derived_for(app, snapshot, WORK, card()).kind != WORKING
+    session.turn_cut_off, session.last_progress = False, handed + timedelta(seconds=30)
+    assert derived_for(app, snapshot, WORK, card()).kind != WORKING  # moved, then ended
+
+
 def test_a_turn_ended_with_a_background_command_running_is_not_working():
     """#683/#2783: a dev server left running keeps the chat `thinking`, but it is not work.
     #3405: within two hours of the turn's end it is the Work's wait, since Claude wakes the
@@ -1206,6 +1664,9 @@ def _derived_with_reviews(
     history=(),
     closed=(),
     pre_review=(),
+    control_db=None,
+    policy=None,
+    records=None,
 ):
     """``open_reviews`` (``(repository, number) -> (_open(...), ...)``) are review chats opened
     at their heads and still open; ``passes`` (``pull -> {"head", "at", "chat"}``) pass verdicts;
@@ -1216,7 +1677,8 @@ def _derived_with_reviews(
     release = SimpleNamespace(
         store=SimpleNamespace(
             get=lambda work_id: {"awaiting_merge": awaiting or {}, **(entry or {})}
-        )
+        ),
+        **({"ports": SimpleNamespace(policy=lambda repo: policy)} if policy is not None else {}),
     )
     app = SimpleNamespace(
         state=SimpleNamespace(
@@ -1225,8 +1687,12 @@ def _derived_with_reviews(
             ),
             assistant=None,
             wake_on=SimpleNamespace(registry=SimpleNamespace(for_chat=lambda chat: waits)),
-            control_db=None,
+            control_db=control_db,
             work_release=release,
+            issues=SimpleNamespace(
+                cached_issues=lambda refs: {ref: (records or {})[ref] for ref in refs
+                                            if ref in (records or {})}
+            ),
             work_endings=SimpleNamespace(
                 get=lambda work_id: (None, None), review_started=lambda chat: retried
             ),
@@ -1494,6 +1960,12 @@ def test_a_wait_on_its_own_pull_request_does_not_hide_ready_for_merge():
     assert held.kind == ENDED
     other = _derived_with_reviews({}, waits=own, ended=fresh, pre_review={"eerovil/agentdeck#8"})
     assert other.kind == WAITING
+    # #5184: turned back to draft on the owner's word, its old checklist holds nothing: the
+    # wait on it is a real wait, not an ending that asks for pre-review-done.
+    draft = _derived_with_reviews(
+        {}, waits=own, ended=fresh, pre_review={"eerovil/agentdeck#9"}, draft=True
+    )
+    assert draft.kind == WAITING
     # A wait on that pull request's review is no next step either (#4575 review).
     review = (wait(KIND_REVIEW),)
     held = _derived_with_reviews({}, waits=review, ended=fresh, pre_review={"eerovil/agentdeck#9"})
@@ -1706,6 +2178,12 @@ def test_the_overview_pass_sends_one_request_and_forgets_a_work_that_rests_again
     assert ledger.get(ended.work_id) == (NOW, AT)
     ask_for_next_steps(app, [card(derived=status(question="Which?"))])
     assert ledger.get(ended.work_id) == (None, None)
+    # So does a Work handed to a tester (#5109).
+    ask_for_next_steps(app, [ended])
+    testing = status(ready_pr=40, tester="Kuutti")
+    assert testing.kind == TESTING
+    ask_for_next_steps(app, [card(derived=testing)])
+    assert ledger.get(ended.work_id) == (None, None)
     # A paused Work is not asked.
     assert ask_for_next_steps(app, [replace(ended, paused=True)]) == 0
 
@@ -1834,6 +2312,18 @@ async def test_an_ended_works_issue_is_reread_once_before_it_is_asked(tmp_path):
     # Still open on the next pass: read once per turn end, so it is asked now.
     assert await reread_ended_issues(app, [ended]) == frozenset()
     assert ask_for_next_steps(app, [ended]) == 1
+    # #5033: a merge checked live is read as its wait for the close starts, and again once
+    # the wait is over and the same ending is about to be asked about.
+    closing = replace(
+        card(derived=status(ended_at=JUST, merged=True, live_result="verified")),
+        work_id=WorkRef(WORK.repository, 7).work_id,
+    )
+    assert closing.derived.kind == "live_done"
+    assert await reread_ended_issues(app, [closing]) == {closing.work_id}
+    assert await reread_ended_issues(app, [closing]) == frozenset()
+    asked = replace(closing, derived=replace(closing.derived, kind="ended"))
+    assert await reread_ended_issues(app, [asked]) == {closing.work_id}
+    assert await reread_ended_issues(app, [asked]) == frozenset()
 
     def other(number, derived):
         return replace(card(derived=derived), work_id=WorkRef(WORK.repository, number).work_id)
@@ -1902,6 +2392,16 @@ async def test_a_resumed_work_is_asked_only_once_the_refresher_shows_it_resumed(
     degraded = ()
     await service.refresh()
     assert held == [False] and len(scheduled) == 1
+    # #5136 review: a pass whose cards are equal but whose parents moved still replaces the
+    # snapshot, so the owner-answer refusal never reads a stale closed-parent map.
+    closed = {"github_issue:o/r#2": "github_issue:o/r#1"}
+
+    async def load(_app, *, now, changed_since=None):
+        return WorkOverview((ended,), closed_parents=closed)
+
+    monkeypatch.setattr(work_view, "load_work_overview", load)
+    assert not await service.refresh()
+    assert (await service.current()).closed_parents == closed
 
 
 def test_a_work_held_only_for_its_tests_is_asked_to_run_them(tmp_path):
@@ -1941,6 +2441,15 @@ def test_a_work_whose_review_waits_on_its_checklist_is_asked_for_pre_review_done
     text = scheduled[0].text
     assert "pre-review-done" in text and '{"pull_request": "eerovil/agentdeck#9"}' in text
     assert "question box" not in text
+    # #5184: a pull request went back to draft on the owner's word, and the request
+    # still said to call pre-review-done now; a draft is asked for an ordinary next step.
+    scheduled.clear()
+    drafted = card(
+        derived=status(ended_at=AT - timedelta(seconds=1), asks=True),
+        outputs=(replace(output, draft=True),),
+    )
+    assert ask_for_next_steps(app, [drafted]) == 1
+    assert "pre-review-done" not in scheduled[0].text
     # Two held pull requests: the request gives a body for each (#4575 review).
     app.state.work_router = SimpleNamespace(pre_review_held=lambda pull: True)
     second = replace(output, url=output.url.replace("/9", "/10"), number=10)

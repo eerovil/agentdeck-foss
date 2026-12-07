@@ -326,11 +326,11 @@ def test_replacement_does_not_wait_for_the_old_worker_to_finish_draining(
         def __init__(self, pid: int, *, slow: bool = False) -> None:
             self.pid = pid
             self.slow = slow
-            self.terminated = False
+            self.terminated = threading.Event()
             self.killed = False
 
         def terminate(self) -> None:
-            self.terminated = True
+            self.terminated.set()
 
         def wait(self, timeout=None):
             if self.slow:
@@ -359,10 +359,13 @@ def test_replacement_does_not_wait_for_the_old_worker_to_finish_draining(
         started = time.monotonic()
         supervisor._replace_worker()
 
-        assert time.monotonic() - started < 0.5
+        # Well under the old worker's 5 s drain, with room for a loaded host.
+        assert time.monotonic() - started < 2.0
         assert supervisor.worker is replacement
         assert commands == [(101, b"Q"), (202, b"A")]
-        assert old.terminated
+        # The drain thread terminates the old worker; on a busy host it may not
+        # have run yet when the hand-over returns (#5171).
+        assert old.terminated.wait(5)
         assert not old.killed
         release.set()
 

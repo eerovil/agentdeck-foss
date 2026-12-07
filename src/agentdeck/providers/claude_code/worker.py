@@ -30,7 +30,15 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from ... import classifier_grants, claude_env, gh_shim, github_identity, worker_limits
+from ... import (
+    chat_scopes,
+    classifier_grants,
+    claude_env,
+    containers,
+    gh_shim,
+    github_identity,
+    worker_limits,
+)
 from ...chat_cwd import continued_chat_cwd, cwd_exists
 from ...command_artifacts import (
     ACCOUNT_KEY_ENV,
@@ -43,6 +51,7 @@ from ...command_artifacts import (
 from ...images import UnsupportedImage, read_supported_image
 from ...job_scratch import point_chat_temp_files
 from ...models import (
+    ANSWER_NOT_WRITTEN,
     OPEN_QUESTIONS_PREFIX,
     RUNTIME_BOOTED_AT,
     SNAPSHOT_BOOTED_AT_KEY,
@@ -54,6 +63,7 @@ from ...models import (
     SNAPSHOT_RELOCATE_V1,
     SNAPSHOT_REWIND_V1,
     SNAPSHOT_SPARE_V1,
+    SNAPSHOT_VOICE_DENY_V1,
     SNAPSHOT_WAKE_V1,
     WORKER_SNAPSHOT_CAPABILITIES,
     Account,
@@ -70,6 +80,7 @@ from ..delivery import (
     ReceiptSweep,
 )
 from ..instructions import (
+    WORK_ROLES,
     SessionRole,
     agentdeck_session_instructions,
     relocation_notice,
@@ -115,6 +126,17 @@ QUESTION_SUPERSEDED = (
     " person's screen and their answer will come as a later message. Do not ask it again;"
     " read the new message and carry on, or end your turn if you need the answer first."
 )
+# What the agent reads when it opens a question box while the chat's page has voice mode on
+# (#4927): the person is listening, so the box is turned down and asked again in speech.
+VOICE_QUESTION_DENIED = (
+    "Voice mode is on: the person is listening, not looking at the screen, so question"
+    " boxes are off. Ask this in your spoken 🔊 paragraph instead: say the question, number"
+    " the options, say which you recommend and why, then end your turn and wait for their"
+    " spoken answer. Act only on an explicit pick; if they ask what you think or the answer"
+    " is unclear, explain and ask once more, and if that answer picks nothing either, leave"
+    " it unanswered and choose nothing for them."
+)
+
 # How many answered or dismissed questions' request ids a chat remembers, so a held
 # worker's log read again after a restart cannot open them a second time (#3451).
 CLOSED_QUESTIONS_MAX = 50
@@ -829,6 +851,9 @@ def _open_questions_view(
         "thread_id": session_id or "",
         "title": "Claude is asking",
         "dismissible": True,
+        # When the newest of them was asked (#5040): a finished Work tells a box left open
+        # at its finish from one asked since. 0.0 for items kept from before ``asked_at``.
+        "asked_at": max(float(item.get("asked_at") or 0.0) for item in items),
         "questions": [
             {
                 "id": item["id"],
@@ -888,8 +913,16 @@ class ClaudeWorkerHost:
         usage_reader=None,
         bind_session_token: Callable[[str, str], None] | None = None,
         artifact_root: Path | None = None,
+        container_tags: tuple[Path, str] | None = None,
+        scope_ledger: Path | None = None,
     ) -> None:
         self.account = account
+        # Where each spawn's scope entry goes (#4926): which chat runs in which systemd
+        # scope, so the programs it leaves behind can be stopped. None writes none.
+        self._scope_ledger = scope_ledger
+        # Where each chat's podman tag file goes, and this deck's name on it (#4884). None
+        # for a directly-constructed host, so a test double never writes one.
+        self._container_tags = container_tags
         # Loopback base for AgentDeck's HTTP API, injected into each spawned
         # worker as AGENTDECK_URL so the agent can reach its own transcript
         # without guessing a host. None only in tests that never exercise it.
@@ -957,6 +990,9 @@ class ClaudeWorkerHost:
         self._holders: dict[str, HolderInfo] = self._holder_store.load()
         # Booted CLIs waiting for a new chat, one per kind of start (#3420).
         self._spares: dict[str, _Spare] = {}
+        # A spare's key and session token from before its boot until it is kept or failed:
+        # a scope stop must see the chat it is for while it boots (#4926).
+        self._spare_boots: dict[str, str] = {}
         # Chats voice mode woke, and until when their idle process is reclaimed last
         # (#4360). In memory only: a restart loses it with the processes.
         self._voice_until: dict[str, float] = {}
@@ -986,7 +1022,7 @@ class ClaudeWorkerHost:
         """What this chat starts without: its repository's cut (#4252), a Work's own chat
         also its repository's unused connectors and skills, and a second copy of the
         account's global guide (#4727)."""
-        work = resolve_session_role(delegated=rec.delegated, role=rec.role) == "work"
+        work = resolve_session_role(delegated=rec.delegated, role=rec.role) in WORK_ROLES
         repository = None
         if self._worker_cuts.repositories:
             # With no repository of its own lists there is no remote to read.
@@ -2053,6 +2089,7 @@ class ClaudeWorkerHost:
                 SNAPSHOT_DECK_ROLE_V1,
                 SNAPSHOT_FORK_V1,
                 SNAPSHOT_KEEP_WARM_V1,
+                SNAPSHOT_VOICE_DENY_V1,
                 SNAPSHOT_RELOCATE_V1,
                 SNAPSHOT_REWIND_V1,
                 SNAPSHOT_SPARE_V1,
@@ -3041,7 +3078,10 @@ class ClaudeWorkerHost:
                 },
             )
         except WorkerError as exc:
-            return DeliverResult(False, "rejected", reason=str(exc))
+            # Begun and maybe read by the CLI: never written twice (#4927).
+            if exc.write_started:
+                return DeliverResult(False, "uncertain", reason=str(exc))
+            return DeliverResult(False, "rejected", reason=f"{ANSWER_NOT_WRITTEN}: {exc}")
         live.pending_interaction = None
         # Answered: the next runtime must not ask it again (#3248).
         self._save_holder(key, live)
@@ -3193,6 +3233,8 @@ class ClaudeWorkerHost:
         tool_input = pending.get("input") if isinstance(pending.get("input"), dict) else {}
         deny = decision in ("decline", "cancel")
         if tool_name == "AskUserQuestion":
+            if decision == "voice":
+                return {"behavior": "deny", "message": VOICE_QUESTION_DENIED}
             if deny:
                 return {"behavior": "deny", "message": "The user dismissed the questions."}
             questions = tool_input.get("questions")
@@ -3589,7 +3631,7 @@ class ClaudeWorkerHost:
             ]
         return cmd
 
-    async def _memory_scope(self, key: str) -> tuple[str, list[str]]:
+    async def _memory_scope(self, key: str, token: str | None = None) -> tuple[str, list[str]]:
         """The transient scope this spawn runs in, as ``(unit, argv prefix)``.
 
         ``("", [])`` when no cap applies — either none is configured or this host
@@ -3602,7 +3644,60 @@ class ClaudeWorkerHost:
         if not await worker_limits.available(self.memory_max):
             return "", []
         unit = worker_limits.scope_unit(self.account.label, key)
+        # Before the spawn: a scope named only by its unit could be taken for another
+        # chat's, as names are sanitized and cut (#4926).
+        chat_scopes.note(self._scope_ledger, unit, account=self.account.key, key=key, token=token)
         return unit, worker_limits.scope_prefix(unit, self.memory_max)
+
+    def scope_claims(self) -> tuple[set[str], set[str]]:
+        """The scopes this host's workers hold now (live, held across a restart, or
+        spare), and the chats (token hashes) a live, starting or spare worker serves."""
+        units: set[str] = set()
+        owners: set[str] = set()
+        for key, live in self._live.items():
+            running = live.process.returncode is None
+            if live.scope_unit:
+                units.add(live.scope_unit)
+            rec = self._records.get(key)
+            if running and rec is not None and rec.session_token:
+                owners.add(containers.owner_id(rec.session_token))
+        for key in self._starting:
+            rec = self._records.get(key)
+            if rec is not None and rec.session_token:
+                owners.add(containers.owner_id(rec.session_token))
+        for info in self._holders.values():
+            if info.scope_unit:
+                units.add(info.scope_unit)
+        for spare in self._spares.values():
+            if spare.scope_unit:
+                units.add(spare.scope_unit)
+            if spare.session_token:
+                owners.add(containers.owner_id(spare.session_token))
+        for token in self._spare_boots.values():
+            owners.add(containers.owner_id(token))
+        return units, owners
+
+    def scope_legs(
+        self, session_keys: Iterable[str], owners: Iterable[str]
+    ) -> list[tuple[str, asyncio.Lock, dict[str, Any]]]:
+        """Every record and spare serving the chat (#4926): one named by session key, or
+        one under one of these token hashes; as ``(token hash or "", key lock, snapshot
+        row)``. A scope stop holds every lock, so a send, spawn, spare boot or voice wake
+        of the chat waits for it, and a lock already held refuses the stop."""
+        wanted, owned = set(session_keys), set(owners)
+        legs: list[tuple[str, asyncio.Lock, dict[str, Any]]] = []
+        for key, rec in sorted(self._records.items()):
+            owner = containers.owner_id(rec.session_token) if rec.session_token else ""
+            named = bool(rec.session_id) and f"{self.account.key}:{rec.session_id}" in wanted
+            if named or (owner and owner in owned):
+                row = self._snapshot_rows([(key, rec)])[key]
+                legs.append((owner, self._key_lock(key), row))
+        spares = {spare.key: spare.session_token for spare in self._spares.values()}
+        for key, token in sorted({**spares, **self._spare_boots}.items()):
+            owner = containers.owner_id(token) if token else ""
+            if owner and owner in owned:
+                legs.append((owner, self._key_lock(key), {}))
+        return legs
 
     async def _settle_scope(self, key: str, live: _LiveWorker) -> None:
         """Record why a dead worker died, and tidy its scope away.
@@ -3786,7 +3881,17 @@ class ClaudeWorkerHost:
             await self._retire_spare(spare)
         return "dropped"
 
-    async def _boot_spare(
+    async def _boot_spare(self, shape: str, key: str, *, session_token: str, **fields: Any) -> str:
+        """Boot a spare with its chat claimed from before the boot until it is kept or
+        failed, for each caller (a start's spare, a watcher's reboot): a scope stop must see
+        the chat while it boots (#4926)."""
+        self._spare_boots[key] = session_token
+        try:
+            return await self._boot_spare_now(shape, key, session_token=session_token, **fields)
+        finally:
+            self._spare_boots.pop(key, None)
+
+    async def _boot_spare_now(
         self,
         shape: str,
         key: str,
@@ -4005,7 +4110,7 @@ class ClaudeWorkerHost:
             # A locked chat gets none of the deck setup below: no identity, no gh
             # shim, no git credential helper (#4343).
             env = locked.lock_env(env)
-            scope_unit, scope_prefix = await self._memory_scope(key)
+            scope_unit, scope_prefix = await self._memory_scope(key, rec.session_token)
             return (
                 env,
                 scope_unit,
@@ -4018,6 +4123,11 @@ class ClaudeWorkerHost:
         env[WORKER_KEY_ENV] = key
         if rec.session_token:
             env[SESSION_TOKEN_ENV] = rec.session_token
+        if self._container_tags is not None:
+            # Every container this chat creates names it, so the deck can stop it once
+            # unneeded (#4884). The same path on every spawn of this record: a spare
+            # booted for it must keep matching the env it is compared on.
+            containers.tag_env(env, *self._container_tags, rec.session_token)
         env[POLICY_MODE_ENV] = str((rec.command_artifacts or {}).get("mode") or "off")
         if self.auto_compact_window:
             env[AUTO_COMPACT_WINDOW_ENV] = str(self.auto_compact_window)
@@ -4038,7 +4148,7 @@ class ClaudeWorkerHost:
                 env["AGENTDECK_SESSION_KEY"] = f"{self.account.key}:{resume_id}"
         # Each worker gets a cgroup of its own, so a runaway one is killed alone
         # instead of taking the runtime and every other chat with it (#1546).
-        scope_unit, scope_prefix = await self._memory_scope(key)
+        scope_unit, scope_prefix = await self._memory_scope(key, rec.session_token)
         cut = await self._cut_for(rec)
         command = self._command(
             resume_id,

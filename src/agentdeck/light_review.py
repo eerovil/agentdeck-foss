@@ -1,8 +1,9 @@
 """Lighter review for pull requests that stay outside a repository's guarded code (#4399).
 
 A repository whose manifest entry says ``light_review = "guarded.json"`` gets it: a pull request
-that changes nothing its guarded list names merges on a green run of exactly ``bin/test.sh``
-and a bench verdict of "no worse than master" (``bin/bench verdict``), with no reviewer.
+that changes nothing its guarded list names merges on a green run of exactly its test command
+(``bin/test.sh``, or the repository's ``test_command``, #5068) and a bench verdict of "no worse
+than master" (``bin/bench verdict``), with no reviewer.
 Everything else, and every pull request a full review ever started for, keeps full review. The
 design is on the issue (comments 6893451306 and its revisions up to 6893654956).
 
@@ -33,6 +34,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import signal
 import time
 import uuid
@@ -45,7 +47,8 @@ from . import review_history
 
 log = logging.getLogger(__name__)
 
-#: The command whose green run a light merge needs, exactly: no arguments, no shell around it.
+#: The command whose green run a light merge needs, exactly: no arguments, no shell around it,
+#: where the repository names no ``test_command`` of its own (#5068, ``LightPorts.command``).
 TEST_COMMAND = ("bin/test.sh",)
 #: The bench's limit, and the one automatic retry's delay after a run that could not run.
 BENCH_TIMEOUT_S = 600.0
@@ -78,6 +81,8 @@ STICKY_KINDS = frozenset({review_history.ASKED, review_history.CHAT}) | review_h
 
 DOCS = ("docs/",)
 README = "README.md"
+#: The reason of a pass the deck records with no bench for a change to docs only (#5179).
+DOCS_ONLY = "docs only"
 
 
 class LightError(Exception):
@@ -93,6 +98,9 @@ class Decision:
     unread: bool = False
     #: ``guarded``, ``limit`` or ``other`` for a full decision (rule 2).
     kind: str = ""
+    #: A light change to ``docs/`` and ``README.md`` only: no robot code runs differently, so
+    #: it passes with no bench (#5179).
+    docs_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -136,6 +144,11 @@ def _covered(path: str, entries: Iterable[str]) -> str:
 
 def _allowed(path: str) -> bool:
     return path.endswith(".py") or path.startswith(DOCS) or path == README
+
+
+def _is_docs(path: str) -> bool:
+    """A file no code runs: under ``docs/`` but not Python, or ``README.md`` (#5179)."""
+    return (path.startswith(DOCS) and not path.endswith(".py")) or path == README
 
 
 def _is_test(path: str) -> bool:
@@ -292,7 +305,7 @@ def _decide(
             return Decision(False, f"{path} is missing at the head")
         if _parse(head, path) is None:
             return Decision(False, f"{path} does not parse")
-    return Decision(True)
+    return Decision(True, docs_only=all(_is_docs(path) for path in paths))
 
 
 def _parse(text: str, path: str) -> ast.Module | None:
@@ -451,6 +464,8 @@ class LightPorts:
     #: Did a pull request merge? ``None`` when unread.
     merged: Callable[[str], Awaitable[bool | None]] | None = None
     clock: Callable[[], float] = time.time
+    #: ``owner/repo`` -> the command a light head there merges on (#5068).
+    command: Callable[[str], tuple[str, ...]] = lambda repository: TEST_COMMAND
     #: Run a coroutine function after a delay; returns something with ``cancel()``.
     later: Callable[[float, Callable[[], Awaitable[object]]], Any] | None = None
 
@@ -517,6 +532,15 @@ class LightReview:
     def handles(self, repository: str) -> bool:
         return self.ports.policy(repository.lower()) is not None
 
+    def command_text(self, pull: str) -> str:
+        """The command a light head of ``pull`` (or its repository) merges on, as the chat
+        types it (#5068)."""
+        try:
+            command = self.ports.command(_repository(pull)) or TEST_COMMAND
+        except Exception:  # noqa: BLE001 - unread: the default names it
+            command = TEST_COMMAND
+        return shlex.join(command)
+
     def _load(self, pull: str) -> dict:
         found = self.ports.store.light_review_row(pull)
         record = dict(found) if found else {}
@@ -569,7 +593,9 @@ class LightReview:
         if not self.handles(_repository(pull)):
             return None
         try:
-            return line_for(self._load(pull), head, self._reviewed(pull))
+            return line_for(
+                self._load(pull), head, self._reviewed(pull), command=self.command_text(pull)
+            )
         except Exception:  # noqa: BLE001
             return None
 
@@ -654,19 +680,27 @@ class LightReview:
                 # The one automatic retry, kept across restarts (rule 1).
                 entry["retry_at"] = now + RETRY_S
                 self._arm_retry(pull, head, float(entry["retry_at"]))
-                text = answer_text(pull, head, answer, retry_left=True)
+                text = answer_text(
+                    pull, head, answer, retry_left=True, command=self.command_text(pull)
+                )
                 self._owe(record, f"{key}:first:r{round_}", head, text)
                 return
-            text = answer_text(pull, head, answer, retry_left=False)
+            text = answer_text(
+                pull, head, answer, retry_left=False, command=self.command_text(pull)
+            )
             self._owe(record, f"{key}:last:r{round_}", head, text)
             return
         if answer.cases:
             key += ":" + ",".join(sorted(answer.cases))
         if answer.verdict != PASS:
             # One message per head and case set; only a pass is told again on each call.
-            self._owe(record, key, head, answer_text(pull, head, answer))
+            text = answer_text(pull, head, answer, command=self.command_text(pull))
+            self._owe(record, key, head, text)
             return
-        self._owe(record, f"{key}:r{round_}", head, answer_text(pull, head, answer))
+        if entry.get("docs_only"):
+            answer = Answer(PASS, reason=DOCS_ONLY)
+        text = answer_text(pull, head, answer, command=self.command_text(pull))
+        self._owe(record, f"{key}:r{round_}", head, text)
 
     def _owe(self, record: dict, key: str, head: str, text: str) -> None:
         if key in record["told"] or any(item["id"] == key for item in record["owed"]):
@@ -688,7 +722,12 @@ class LightReview:
     async def _run(self, pull: str, head: str, ran: dict) -> None:
         """One bench run and its answer."""
         try:
-            answer = await self._bench(pull, head, first=bool(ran.get("first")))
+            decided = _heads(self._load(pull)).get(head) or {}
+            if decided.get("docs_only"):
+                # Docs only: a bench cannot tell this head from master (#5179).
+                answer = Answer(PASS, reason=DOCS_ONLY, base_tip=str(decided.get("base_tip") or ""))
+            else:
+                answer = await self._bench(pull, head, first=bool(ran.get("first")))
         except asyncio.CancelledError:
             raise  # its marker is reaped as could not run
         except Exception as exc:  # noqa: BLE001 - no answer is not a pass
@@ -874,7 +913,8 @@ class LightReview:
             if not found:
                 body = (
                     f"{len(pulls)} pull requests in {repository} merged with lighter review (no"
-                    " reviewer; a green `bin/test.sh` and a bench verdict of no worse). The deck"
+                    f" reviewer; a green `{self.command_text(repository)}` and a bench"
+                    " verdict of no worse, or no bench for a change to docs only). The deck"
                     " stopped making light decisions there. Review them, then raise"
                     " `light_review_limit` in the manifest to resume, or leave it to keep full"
                     " review (agentdeck#4399).\n\n" + "\n".join(f"- {pull}" for pull in pulls)
@@ -902,7 +942,10 @@ class LightReview:
         """Written once (rule 1): an earlier writer's decision stands, and is answered."""
         if entry.get("decision"):
             return Decision(
-                entry["decision"] == LIGHT, str(entry.get("rule") or ""), kind=entry.get("kind")
+                entry["decision"] == LIGHT,
+                str(entry.get("rule") or ""),
+                kind=entry.get("kind"),
+                docs_only=bool(entry.get("docs_only")),
             )
         entry.update(
             decision=LIGHT if decision.light else FULL,
@@ -910,6 +953,8 @@ class LightReview:
             kind=decision.kind or ("" if decision.light else OTHER),
             base_tip=tip,
         )
+        if decision.light:
+            entry["docs_only"] = decision.docs_only
         if digest:
             entry["digest"] = digest
         return decision
@@ -928,6 +973,7 @@ class LightReview:
             return Decision(False, f"it takes a full review: {why}")
         entry = self._load(pull)["heads"].get(head) or {}
         tip = digest = ""
+        docs_only = None
         if entry.get("decision"):
             decision = Decision(entry["decision"] == LIGHT, str(entry.get("rule") or ""))
             if decision.light:
@@ -937,6 +983,12 @@ class LightReview:
                 if rule:
                     await self._overtaken(pull, rule)
                     return Decision(False, f"it takes a full review: {rule}", kind=LIMIT)
+                if "docs_only" not in entry and not entry.get("verdict"):
+                    # A light head decided before #5179: read once whether it is docs only,
+                    # so it passes with no bench. An unread diff leaves it to the bench.
+                    again, _tip = await self._decide_git(pull, head)
+                    if not again.unread:
+                        docs_only = again.light and again.docs_only
         else:
             decision, tip, digest = await self._decision(pull, head, work_id)
             if decision.unread:
@@ -950,13 +1002,18 @@ class LightReview:
             self._reap(pull, record)
             record["work"] = work_id
             entry = record["heads"].setdefault(head, {"seen_at": self.ports.clock()})
+            if docs_only is not None and "docs_only" not in entry:
+                entry["docs_only"] = docs_only
             decision = self._write_decision(entry, decision, tip, digest)
             why = full_for_good(record, self._reviewed(pull))
             if decision.light and not why:
                 round_ = int(record.get("round") or 0) + 1
                 record["round"] = round_
                 if entry.get("verdict") == PASS:
-                    text = answer_text(pull, head, Answer(PASS))
+                    reason = DOCS_ONLY if entry.get("docs_only") else ""
+                    text = answer_text(
+                        pull, head, Answer(PASS, reason=reason), command=self.command_text(pull)
+                    )
                     self._owe(record, f"light-review:{pull}@{head}:pass:r{round_}", head, text)
                 elif not entry.get("verdict") and not entry.get("running"):
                     # Pending and could not run rerun here only (rule 1).
@@ -1255,12 +1312,24 @@ class LightReview:
         self._timers.clear()
 
 
-def answer_text(pull: str, head: str, answer: Answer, *, retry_left: bool = False) -> str:
+def answer_text(
+    pull: str,
+    head: str,
+    answer: Answer,
+    *,
+    retry_left: bool = False,
+    command: str = "bin/test.sh",
+) -> str:
     at = f"{pull} at {_short(head)}"
+    if answer.verdict == PASS and answer.reason == DOCS_ONLY:
+        return (
+            f"AgentDeck: {at} changes only docs, so it needs no bench verdict. It merges once a"
+            f" run of exactly `{command}` is green there."
+        )
     if answer.verdict == PASS:
         return (
             f"AgentDeck: the bench verdict for {at} is no worse than master. It merges once a"
-            " run of exactly `bin/test.sh` is green there."
+            f" run of exactly `{command}` is green there."
         )
     if answer.verdict == WORSE:
         return (
@@ -1294,8 +1363,10 @@ def answer_text(pull: str, head: str, answer: Answer, *, retry_left: bool = Fals
     )
 
 
-def line_for(record: dict, head: str, reviewed: bool) -> dict | None:
-    """The Work page's lighter-review line for ``head``."""
+def line_for(
+    record: dict, head: str, reviewed: bool, *, command: str = "bin/test.sh"
+) -> dict | None:
+    """The Work page's lighter-review line for ``head``; ``command`` is what it merges on."""
     why = full_for_good(record, reviewed)
     if why:
         return {"light": False, "text": f"Full review: {why}"}
@@ -1311,6 +1382,12 @@ def line_for(record: dict, head: str, reviewed: bool) -> dict | None:
         return None
     if entry.get("decision") != LIGHT:
         return {"light": False, "text": f"Full review: {entry.get('rule') or 'full review'}"}
+    if entry.get("docs_only"):
+        return {
+            "light": True,
+            "text": f"Light review: no reviewer; it changes only docs, so it merges on a green"
+            f" `{command}` with no bench verdict",
+        }
     state = {
         PASS: "bench no worse",
         PENDING: "bench pending: " + ", ".join(head_cases(entry)),
@@ -1327,7 +1404,7 @@ def line_for(record: dict, head: str, reviewed: bool) -> dict | None:
     }.get(head_state(entry), head_state(entry))
     return {
         "light": True,
-        "text": "Light review: no reviewer; merges on a green `bin/test.sh` and a bench"
+        "text": f"Light review: no reviewer; merges on a green `{command}` and a bench"
         f" verdict of no worse ({state})",
     }
 

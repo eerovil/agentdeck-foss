@@ -1218,6 +1218,73 @@ async def put_work_resolution(
     return payload
 
 
+# --- Steps for a person ---------------------------------------------------
+# What a Work's agent left for a person while it also waits on a timer, a deploy or its own work
+# (#5039): root commands, a login, a yes/no question. The front-page row shows their count
+# beside what the agent waits on; the Work page is unchanged (the owner's pick). The agent
+# replaces the whole list with each PUT and clears it with an empty one or DELETE; a person's
+# own message to the chat clears it as well (``Db.note_person_message``).
+
+PERSON_STEPS_MAX = 10
+PERSON_STEP_CHARS = 300
+
+
+class PersonStepsRequest(BaseModel):
+    steps: list[str] = []
+    questions: list[str] = []
+    work_id: str = ""  # as on the resolution: which Work, for a Run-less chat in several
+
+
+def _person_items(items: list[str], name: str) -> list[str]:
+    kept = [" ".join(item.split()) for item in items if item.strip()]
+    if len(kept) > PERSON_STEPS_MAX:
+        raise HTTPException(status_code=422, detail=f"at most {PERSON_STEPS_MAX} {name}")
+    if any(len(item) > PERSON_STEP_CHARS for item in kept):
+        raise HTTPException(
+            status_code=422, detail=f"each of {name} at most {PERSON_STEP_CHARS} characters"
+        )
+    return kept
+
+
+async def _store_person_steps(
+    request: Request, session_key: str, body: PersonStepsRequest
+) -> dict:
+    _account, session, _provider = resolve_current_leg(request, session_key)
+    binding = _session_run(request, session_key, session.key, work_id=body.work_id)
+    steps = _person_items(body.steps, "steps")
+    questions = _person_items(body.questions, "questions")
+    chat_id = get_state(request).chat_identity_key(session.key)
+    if not get_control_db(request).set_person_steps(binding.work_id, chat_id, steps, questions):
+        raise HTTPException(status_code=503, detail="the steps could not be stored")
+    service = getattr(request.app.state, "work_overview", None)
+    if service is not None:
+        try:
+            await service.refresh()
+        except Exception:  # noqa: BLE001 -- stored; the next pass shows it
+            log.exception("work overview refresh after person steps failed")
+    return {"work_id": binding.work_id, "steps": steps, "questions": questions}
+
+
+@router.get("/sessions/{session_key}/person-steps")
+async def get_person_steps(request: Request, session_key: str) -> dict:
+    _account, session, _provider = resolve_current_leg(request, session_key)
+    binding = _session_run(request, session_key, session.key)
+    steps, questions = get_control_db(request).person_steps().get(binding.work_id, ((), ()))
+    return {"work_id": binding.work_id, "steps": list(steps), "questions": list(questions)}
+
+
+@router.put("/sessions/{session_key}/person-steps")
+async def put_person_steps(
+    request: Request, session_key: str, body: PersonStepsRequest
+) -> dict:
+    return await _store_person_steps(request, session_key, body)
+
+
+@router.delete("/sessions/{session_key}/person-steps")
+async def delete_person_steps(request: Request, session_key: str, work_id: str = "") -> dict:
+    return await _store_person_steps(request, session_key, PersonStepsRequest(work_id=work_id))
+
+
 # --- Work live check ------------------------------------------------------
 # What the Work's agent found when it checked its merged change in the live app (#3141), found
 # the same way as the resolution. The deck asks for it once the Work's last pull request

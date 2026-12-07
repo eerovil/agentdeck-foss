@@ -154,11 +154,12 @@
     return '"' + String(value).replace(/["\\]/g, '\\$&') + '"';
   }
 
-  // Show older's rows (#4289) are hidden by project like the rest, but name no tab: an old
-  // project with nothing current must not get one by being scrolled past.
+  // Show older's rows (#4289) and Recently created's (#5064) are hidden by project like the
+  // rest, but name no tab: an old project with nothing current must not get one by being
+  // scrolled past.
   function projectRows() {
-    return Array.prototype.slice.call(
-      document.querySelectorAll('.front-page [data-work-project]:not([data-front-in="older"])'));
+    return Array.prototype.slice.call(document.querySelectorAll(
+      '.front-page [data-work-project]:not([data-front-in="older"]):not([data-front-in="created"])'));
   }
 
   function shown(el, hidden) {
@@ -197,12 +198,13 @@
     var counted = {};  // a starred Work is a row in Starred and in its own group (#4745)
     if (finding) {
       Array.prototype.forEach.call(document.querySelectorAll(
-        '.front-page .front-sec:not(.front-stopped) article[data-work-id]:not([data-front-in="older"]):not([data-work-finishing])'
+        '.front-page .front-sec:not(.front-stopped):not(.front-created) article[data-work-id]:not([data-front-in="older"]):not([data-work-finishing])'
       ), function (row) {
         var id = row.getAttribute('data-work-id');
         if (!found(row)) {
+          // Recently created (#5064) is a list of its own, which the search leaves alone.
           rules.push('.front-sec article[data-work-id=' + quoted(id) +
-            ']:not([data-front-in="older"]){display:none !important}');
+            ']:not([data-front-in="older"]):not([data-front-in="created"]){display:none !important}');
           return;
         }
         if (counted[id]) return;
@@ -306,7 +308,9 @@
   // finished already. Its button shows while there are two.
   function finishable() {
     var hidden = hiddenProjects();
-    if (!query() && isShut(folded(), 'issue_closed')) return [];  // a search unfolds it
+    // A search unfolds it, and so do columns (#5131, `front_board.js`), where nothing folds.
+    var columns = document.body && document.body.getAttribute('data-front-layout') === 'columns';
+    if (!query() && !columns && isShut(folded(), 'issue_closed')) return [];
     return Array.prototype.filter.call(
       document.querySelectorAll('article[data-front-in="issue_closed"][data-finish-id]:not([data-work-finishing])'),
       function (row) { return shown(row, hidden); });
@@ -690,9 +694,10 @@
   // Show older (#4289) and the search (#4624) ask for the one project the tabs show alone, so a page
   // is ten rows of that project; with several held together the rows of the others are
   // hidden like any row. A tab change empties what was loaded and starts the button over.
+  // Recently created (#5064) asks the same way.
   document.addEventListener('htmx:configRequest', function (e) {
     var el = e.detail && e.detail.elt;
-    if (!el || !el.closest || !el.closest('[data-front-older]')) return;
+    if (!el || !el.closest || !el.closest('[data-front-older], [data-front-created]')) return;
     var project = onlyProject();
     if (project) e.detail.parameters.project = project;
     else delete e.detail.parameters.project;
@@ -717,6 +722,32 @@
     }
   }
   document.addEventListener('agentdeck:front-projects', resetOlder);
+
+  // Recently created (#5064) starts over in the new tab: its first twenty load at once if it
+  // had loaded any, else when it scrolls into view, as on a fresh page.
+  function resetCreated() {
+    var rows = document.getElementById('front-created-rows');
+    var more = document.getElementById('front-created-more');
+    if (!rows || !more) return;
+    // A first load still in flight counts too: its spent `intersect once` would never fire again,
+    // and htmx does not re-arm a button whose attributes did not change (#5064 review).
+    var loaded = rows.childElementCount > 0 || more.classList.contains('htmx-request');
+    // A press still on its way would add the old tab's rows and cursor after the reset.
+    if (window.htmx) window.htmx.trigger(more, 'htmx:abort');
+    rows.textContent = '';
+    var count = document.getElementById('front-created-count');
+    if (count) { count.textContent = ''; count.removeAttribute('data-count-all'); }
+    more.hidden = false;
+    more.setAttribute('hx-get', '/works/created');
+    more.setAttribute('hx-target', '#front-created-rows');
+    more.setAttribute('hx-swap', 'beforeend');
+    more.setAttribute('hx-trigger', loaded ? 'click' : 'click, intersect once');
+    if (window.htmx) {
+      window.htmx.process(more);
+      if (loaded) window.htmx.trigger(more, 'click');
+    }
+  }
+  document.addEventListener('agentdeck:front-projects', resetCreated);
 
   // Run where this file loads, in the head: both stylesheets exist before the first row is
   // parsed, so a folded group or a hidden project is never painted first and hidden after.

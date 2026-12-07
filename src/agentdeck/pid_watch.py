@@ -21,6 +21,7 @@ import ctypes
 import errno
 import logging
 import os
+import signal
 import sys
 from collections.abc import Callable, Iterable
 
@@ -29,6 +30,8 @@ log = logging.getLogger(__name__)
 # The same number on every Linux architecture but alpha, since 5.3.
 _SYS_PIDFD_OPEN = 434
 _NATIVE_PIDFD_OPEN = getattr(os, "pidfd_open", None)
+_SYS_PIDFD_SEND_SIGNAL = 424
+_NATIVE_PIDFD_SEND_SIGNAL = getattr(signal, "pidfd_send_signal", None)
 
 
 def _pidfd_open(pid: int) -> int:
@@ -47,6 +50,26 @@ def _pidfd_open(pid: int) -> int:
         code = ctypes.get_errno() or errno.ENOSYS
         raise OSError(code, os.strerror(code))  # ESRCH comes back a ProcessLookupError
     return fd
+
+
+def pidfd_send_signal(fd: int, sig: int) -> None:
+    """``signal.pidfd_send_signal``, or the system call itself where Python left it out.
+
+    The signal reaches the process the pidfd names or none: ``ProcessLookupError`` once
+    it has exited, even when its pid now belongs to another process (#5107).
+    """
+    if _NATIVE_PIDFD_SEND_SIGNAL is not None:
+        _NATIVE_PIDFD_SEND_SIGNAL(fd, sig)
+        return
+    if not sys.platform.startswith("linux"):
+        raise AttributeError("pidfd_send_signal is Linux-only")
+    libc = ctypes.CDLL(None, use_errno=True)
+    result = libc.syscall(
+        _SYS_PIDFD_SEND_SIGNAL, ctypes.c_int(fd), ctypes.c_int(sig), None, ctypes.c_uint(0)
+    )
+    if result < 0:
+        code = ctypes.get_errno() or errno.ENOSYS
+        raise OSError(code, os.strerror(code))  # ESRCH comes back a ProcessLookupError
 
 
 class ExitWatches:

@@ -164,30 +164,41 @@ def credited_head_for_work_alone(job: object, *, work_id: str, jobs: Iterable[ob
 SCRIPT_COMMAND = ("bin/test.sh",)
 
 
-def _runs_script(job: object) -> bool:
-    return isinstance(job, dict) and tuple(str(part) for part in job.get("command") or []) == (
-        SCRIPT_COMMAND
+def _runs_script(job: object, commands: Iterable[Iterable[str]] = (SCRIPT_COMMAND,)) -> bool:
+    """Does ``job`` run exactly one of ``commands`` (#4399; a repository's own, #5068)?"""
+    wanted = {tuple(str(part) for part in command) for command in commands}
+    return isinstance(job, dict) and tuple(str(part) for part in job.get("command") or []) in (
+        wanted
     )
 
 
-def script_green_head_for_work_alone(job: object, *, work_id: str) -> str:
-    """The commit a verification of exactly ``bin/test.sh`` proves green (#4399), or "".
+def script_green_head_for_work_alone(
+    job: object, *, work_id: str, commands: Iterable[Iterable[str]] = (SCRIPT_COMMAND,)
+) -> str:
+    """The commit a verification of exactly one of ``commands`` proves green (#4399), or "".
 
     The lighter review merges on the script passing on its own: unlike a full suite, a failed
     script is never forgiven by flaky follow-ups (#4401 review), so no other row is read.
     """
-    return credited_head_for_work_alone(job, work_id=work_id) if _runs_script(job) else ""
+    if not _runs_script(job, commands):
+        return ""
+    return credited_head_for_work_alone(job, work_id=work_id)
 
 
 def script_failed_head_for_work_alone(
-    job: object, *, work_id: str, jobs: Iterable[object] = ()
+    job: object,
+    *,
+    work_id: str,
+    jobs: Iterable[object] = (),
+    commands: Iterable[Iterable[str]] = (SCRIPT_COMMAND,),
 ) -> str:
-    """The commit a verification of exactly ``bin/test.sh`` failed at, settled (#4401 review).
+    """The commit a verification of exactly one of ``commands`` failed at, settled (#4401
+    review).
 
     Only unfinished rows are read: they keep a failure unsettled, while finished follow-ups
     forgive nothing, as ``script_green_head_for_work_alone`` credits no forgiven failure.
     """
-    if not _runs_script(job):
+    if not _runs_script(job, commands):
         return ""
     unfinished = [
         row

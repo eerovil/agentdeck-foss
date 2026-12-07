@@ -7,12 +7,21 @@ agent's turn, not part of the web process.
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Any
 
 import httpx
 
 _TIMEOUT_S = 30.0
+# A deploy restarts the runtime, and its socket is gone or refusing for about ten
+# seconds (#4935). The CLI waits that out instead of failing a worker's submit.
+_CONNECT_RETRY_S = 30.0
+_CONNECT_RETRY_PAUSE_S = 1.0
+_UNREACHABLE = (
+    "the agentdeck runtime is not reachable at {socket} (it may be restarting after a "
+    "deploy; tried for {seconds:.0f}s); is agentdeck-codex.service running?"
+)
 
 
 class JobClientError(RuntimeError):
@@ -27,14 +36,42 @@ def _client(socket_path: Path) -> httpx.Client:
     )
 
 
+def _request(socket_path: Path, method: str, path: str, **kwargs: Any) -> httpx.Response:
+    """Send one request, waiting out a runtime that is restarting (#4935).
+
+    A failure to *connect* is retried: the runtime then never saw the request, so a
+    ``POST /jobs`` cannot be queued twice. A ``GET`` changes nothing, so it is also
+    retried when a stopping runtime drops it after connecting. Any other failure after
+    connecting may follow an accepted request, so it fails at once, as any HTTP
+    response does.
+    """
+    deadline = time.monotonic() + _CONNECT_RETRY_S
+    retried = (httpx.ConnectError, httpx.ConnectTimeout)
+    if method == "GET":
+        retried = (httpx.TransportError,)
+    while True:
+        try:
+            # A retry gets only the time left, so a connect that hangs near the end
+            # cannot stretch the wait past the limit. httpx applies this to each phase
+            # (connect, write, read) on its own, so a try that connects late and then
+            # stalls can still overrun by a little: a known limit (PR #4938).
+            timeout = min(_TIMEOUT_S, deadline - time.monotonic())
+            with _client(socket_path) as client:
+                return client.request(method, path, timeout=timeout, **kwargs)
+        except retried as exc:
+            if time.monotonic() + _CONNECT_RETRY_PAUSE_S > deadline:
+                raise JobClientError(
+                    _UNREACHABLE.format(socket=socket_path, seconds=_CONNECT_RETRY_S)
+                ) from exc
+            time.sleep(_CONNECT_RETRY_PAUSE_S)
+        except httpx.HTTPError as exc:
+            raise JobClientError(
+                "the agentdeck runtime stopped answering; is agentdeck-codex.service running?"
+            ) from exc
+
+
 def _call(socket_path: Path, method: str, path: str, **kwargs: Any) -> Any:
-    try:
-        with _client(socket_path) as client:
-            response = client.request(method, path, **kwargs)
-    except httpx.HTTPError as exc:
-        raise JobClientError(
-            "the agentdeck runtime is not reachable; is agentdeck-codex.service running?"
-        ) from exc
+    response = _request(socket_path, method, path, **kwargs)
     if response.status_code == 404 and path == "/jobs":
         # The queue is either turned off or older than this CLI — a live runtime
         # keeps running across deploys, so "route not found" is a real state.
@@ -121,13 +158,7 @@ def records_other_workspaces(socket_path: Path) -> bool:
     route shipped with the feature, so its presence is the answer; asked before submitting,
     so a runtime that would silently drop ``workspaces`` never gets the job at all.
     """
-    try:
-        with _client(socket_path) as client:
-            response = client.get("/job-evidence", params={"work_id": "-"})
-    except httpx.HTTPError as exc:
-        raise JobClientError(
-            "the agentdeck runtime is not reachable; is agentdeck-codex.service running?"
-        ) from exc
+    response = _request(socket_path, "GET", "/job-evidence", params={"work_id": "-"})
     if response.status_code == 404:
         return False
     if response.status_code >= 400:

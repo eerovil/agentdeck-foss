@@ -1,0 +1,8 @@
+{#- A Keeper press's answer (#5092): its receipt in the slot, and, when the press learned the
+    wake's state, that state and its button out of band. #}
+{%- from "partials/work_keeper_switch.html" import keeper_switch, keeper_button %}
+{%- include "partials/work_message_receipt.html" %}
+{%- if on is not none %}
+{{ keeper_switch(on, oob=True) }}
+{{ keeper_button(on, url, oob=True) }}
+{%- endif %}

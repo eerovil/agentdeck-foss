@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -162,6 +163,66 @@ def test_github_not_the_poller_lease_decides_whether_a_worker_write_succeeds(shi
     shim.code, shim.answer = 1, "HTTP 403: Resource not accessible by integration"
     assert main.main(["issue", "comment", "814", "--body", "denied"]) == 1
     assert ["issue", "comment", "814", "--body", "denied"] in shim.calls
+
+
+def test_linking_a_sub_issue_under_a_sub_issue_is_refused_and_names_the_top(
+    shim, monkeypatch, capsys
+):
+    """#5124: an epic's parts are its direct sub-issues only. Linking under an issue that has
+    a parent of its own is refused, naming the top issue; under a top issue, or when the
+    parent's record cannot be read, the link goes through."""
+    parents = {
+        "repos/o/r/issues/1828": "https://api.github.com/repos/o/r/issues/1777",
+        "repos/o/r/issues/1777": None,
+    }
+    calls: list = []
+
+    def gh(argv, environment, *, stderr_seen=None, kind="", quiet=False):
+        calls.append(list(argv))
+        if argv[:2] == ["api", "rate_limit"] or "--include" in argv:
+            return shim(argv, environment, kind=kind, quiet=quiet)
+        if kind == "read" and argv[1] in parents:
+            return (0, json.dumps({"number": 1, "parent_issue_url": parents[argv[1]]}))
+        if kind == "read":
+            return (1, "")
+        return (0, "{}")
+
+    monkeypatch.setattr(main, "_run_real", gh)
+    monkeypatch.setattr(main, "repo_identity", lambda **_: "git@github.com:o/r.git")
+    link = ["api", "-X", "POST", "repos/o/r/issues/1828/sub_issues", "-F", "sub_issue_id=9"]
+    assert main.main(link) == main.EXIT_REFUSED
+    err = capsys.readouterr().err
+    assert "o/r#1828 is itself a sub-issue of o/r#1777" in err
+    assert "under o/r#1777 instead" in err and "Nothing was linked" in err
+    assert link not in calls
+    # `gh` fills {owner}/{repo} from the checkout, so the same link spelled that way is refused.
+    templated = ["api", "-X", "POST", "repos/{owner}/{repo}/issues/1828/sub_issues", "-F", "x=9"]
+    assert main.main(templated) == main.EXIT_REFUSED
+    assert templated not in calls
+    # `GH_REPO` names the repository the placeholders stand for, over the checkout's.
+    monkeypatch.setattr(main, "repo_identity", lambda **_: "git@github.com:x/y.git")
+    assert main.main(templated) == 0
+    monkeypatch.setenv("GH_REPO", "O/R")
+    assert main.main(templated) == main.EXIT_REFUSED
+    monkeypatch.delenv("GH_REPO")
+    monkeypatch.setattr(main, "repo_identity", lambda **_: "git@github.com:o/r.git")
+    # An unread grandparent names no top it cannot vouch for.
+    parents["repos/o/r/issues/1777"] = "https://api.github.com/repos/o/r/issues/1700"
+    assert main.main(link) == main.EXIT_REFUSED
+    assert "under the top issue above o/r#1700 instead" in capsys.readouterr().err
+    parents["repos/o/r/issues/1777"] = None
+    # A refresh refused at the quota floor serves the cached parent as maybe stale: unread,
+    # so the link goes through rather than trusting a parent that may since be gone.
+    with monkeypatch.context() as floor:
+        floor.setattr(main, "_quota", lambda *_: SimpleNamespace(below_floor=lambda: "low"))
+        assert main.main(link) == 0 and link in calls
+
+    for through in (
+        ["api", "-X", "POST", "repos/o/r/issues/1777/sub_issues", "-F", "sub_issue_id=9"],
+        ["api", "repos/o/r/issues/5/sub_issues", "-F", "sub_issue_id=9"],  # unread parent
+    ):
+        assert main.main(through) == 0
+        assert through in calls
 
 
 def test_below_the_floor_a_cached_answer_is_served_as_stale(shim, capsys, monkeypatch):
@@ -590,6 +651,20 @@ def test_real_calls_are_counted_by_consumer_and_kind(shim, tmp_path, monkeypatch
         ("claude_code:main:issue-914", "read", 1),
         ("claude_code:main:issue-914", "write", 1),
     ]
+    # #4894: the shim and the poller's rate-limit store share the cache file; on it in WAL
+    # their commits do not each wait on the disk, and on one still in the old mode they do.
+    from agentdeck.poller_engine import rate_limits
+
+    stores = (
+        accounting,
+        limits.FetchBudget(tmp_path / "github.sqlite3"),
+        rate_limits.RateLimitStore(tmp_path / "github.sqlite3"),
+    )
+    for store in stores:
+        assert store._connect().execute("PRAGMA synchronous").fetchone() == (1,)
+    old_mode = tmp_path / "old.sqlite3"
+    for store in (limits.CallAccounting(old_mode), limits.FetchBudget(old_mode)):
+        assert store._connect().execute("PRAGMA synchronous").fetchone() == (2,)
 
 
 def test_named_consumer_is_preferred_to_session_and_process_group(monkeypatch):

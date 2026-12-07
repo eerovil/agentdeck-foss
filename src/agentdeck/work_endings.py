@@ -36,6 +36,10 @@ log = logging.getLogger(__name__)
 
 STORE_FILENAME = "work-endings.json"
 
+#: How every next-step request below opens: the deck's own request, read back from the chat
+#: as its last message, is the Work still asked (#5000).
+NUDGE_PREFIX = "AgentDeck: your last turn on "
+
 NUDGE_TEXT = (
     "AgentDeck: your last turn on {ref} ended without a next step, so the Work has nothing to"
     " wait on. End every turn in one of these ways:\n"

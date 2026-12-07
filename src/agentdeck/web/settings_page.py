@@ -15,6 +15,7 @@ from __future__ import annotations
 from fastapi import Request
 from starlette.datastructures import FormData
 
+from ..android_apk import android_app_status
 from ..composer_phrases import (
     MAX_LABEL_CHARS,
     MAX_PHRASES,
@@ -89,4 +90,5 @@ def settings_context(request: Request) -> dict[str, object]:
     return {
         **composer_phrase_context(request),
         "guessing_enabled": get_db(request).load_guessing_enabled(),
+        "android_app": android_app_status(),
     }

@@ -26,6 +26,8 @@ from agentdeck.review_history import (
 )
 from agentdeck.review_refs import head_digest
 from agentdeck.work_release import (
+    ACCEPT_OPTION_ASK,
+    ACCEPT_RECOMMEND,
     ALREADY_MERGED,
     CHECKS_NEVER_REPORTED,
     CHECKS_STUCK_S,
@@ -33,12 +35,15 @@ from agentdeck.work_release import (
     FAILED,
     HELD_PASSES,
     MERGED,
+    NO_CODE_TEXT,
     OWNER_CALL_ASK,
     PASS_HELD,
     PRE_REVIEW_GRACE_S,
     RETRY_FIRST_S,
     RETRY_MAX_AGE_S,
     RETRY_MAX_S,
+    REVIEW_FIX_PRICE_ASK,
+    SHIP_ASK,
     SIBLING_SWEEP_ASK,
     Policy,
     Ports,
@@ -81,6 +86,7 @@ class Fake:
         self.merged: list[tuple[str, str]] = []
         self.merge_heads: list[str] = []
         self.updated: list[str] = []
+        self.reread: list[str] = []  # merged rows read again (#5032)
         self.told: list[tuple[str, str, str]] = []
         self.noted: list[tuple[str, str, str]] = []  # pending notes, waking nothing (#4303)
         self.note_ok = True
@@ -102,6 +108,9 @@ class Fake:
         self.replaced: dict[str, str] | None = None
         self.same: bool | None = False  # a base merge left every file alone; ``None`` unread
         self.same_asked: list[tuple[str, str, str]] = []
+        # The deck's base update left only doc files changed (#5066); ``None`` unread.
+        self.doc_update: bool | None = False
+        self.doc_asked: list[tuple[str, str, str]] = []
         self.replaced_asked: list[tuple[str, str, str]] = []
         self.service = WorkReleaseService(
             ReleaseStore(tmp_path / "work-release.json"),
@@ -116,6 +125,7 @@ class Fake:
                 green_heads=self.green_heads,
                 merge=self.merge,
                 update_branch=self.update_branch,
+                reread_pull=self.reread_pull,
                 tell=lambda chat, message_id, text: self.told.append((chat, message_id, text)),
                 note=lambda chat, note_id, text: (
                     self.note_ok and (self.noted.append((chat, note_id, text)) or True)
@@ -128,6 +138,7 @@ class Fake:
                 failed_heads=self.failed_heads,
                 replaced_checks=self.replaced_checks,
                 same_files=self.same_files,
+                doc_base_merge=self.doc_base_merge,
                 moved_heads=self.moved_heads,
                 unclean_heads=self.unclean_heads,
                 review_event=self.note,
@@ -163,6 +174,10 @@ class Fake:
             raise OSError("no answer")
         return self.same
 
+    async def doc_base_merge(self, ref, old, new):
+        self.doc_asked.append((ref, old, new))
+        return self.doc_update
+
     async def replaced_checks(self, ref, old, new):
         self.replaced_asked.append((ref, old, new))
         return self.replaced
@@ -191,6 +206,9 @@ class Fake:
     async def update_branch(self, ref):
         self.updated.append(ref)
         return self.update_ok
+
+    async def reread_pull(self, ref):
+        self.reread.append(ref)
 
     async def issue_labels(self, work_id):
         return self.labels
@@ -264,6 +282,8 @@ async def test_a_pass_at_the_current_head_and_diff_merges_a_tested_work_at_that_
     await passed(fake)
     assert len(fake.noted) == 1
     assert fake.merged == [(PR, "merge")] and fake.merge_heads == [HEAD]
+    # #5032: the deck's own merge reads the row again; no webhook may say it merged.
+    assert set(fake.reread) == {PR}
     # #3141: its agent is asked once to check the merge live, on this deck's own deploy, and
     # GitHub's event for the same merge asks nothing more.
     assert len(live_checks(fake)) == 1 and '"deck_deploy"' in live_checks(fake)[0]
@@ -272,6 +292,19 @@ async def test_a_pass_at_the_current_head_and_diff_merges_a_tested_work_at_that_
     await fake.service.on_pull_event(WORK, PR, "closed", True)
     assert len(live_checks(fake)) == 1
     assert fake.entry["live_check_asked"]["at"] == asked_at
+
+
+async def test_a_merge_read_live_with_no_webhook_reads_its_row_again_once(fake):
+    """#5032 review: a merge by hand, auto-merge or the agent that sent no webhook is first
+    seen by a look's own live read; that read has the cached row read again, once."""
+    fake.policy = Policy(auto_release=False)
+    await fake.service.evaluate(WORK)
+    assert fake.reread == [], "an open pull request is not read again"
+    fake.set(PR, state="MERGED")
+    await fake.service.evaluate(WORK)
+    assert fake.reread == [PR] and fake.merged == []
+    await fake.service.evaluate(WORK)
+    assert fake.reread == [PR], "once per pull request"
 
 
 async def test_a_pass_whose_note_cannot_be_kept_is_sent_as_a_message_instead(fake):
@@ -310,6 +343,8 @@ async def test_a_merge_seen_live_asks_for_a_live_check_once_nothing_is_open(fake
     await fake.service.evaluate(WORK)
     [text] = live_checks(fake)
     assert ended == [("chat-a", [other])]
+    # #5032: a merge the deck did not make, seen live, has its cached row read again too.
+    assert other in fake.reread and fake.merged == []
     # A draft named beside the merge keeps its chat's wait: only what landed ends one. A port
     # that fails changes nothing else.
     for landed, wanted in (([other], [other]), ((), None)):
@@ -673,6 +708,7 @@ async def test_a_merge_github_refuses_is_told_once_and_tried_again(fake):
     await passed(fake)
     await fake.service.evaluate(WORK)
     assert len(fake.merged) == 2, "tried again on the next wake"
+    assert fake.reread == [], "a refused merge moved nothing"
     assert [m for _c, m, _t in problems(fake)] == [f"work-release:{WORK}:merge:{PR}@{HEAD[:12]}"]
     assert "Required status check" in problems(fake)[0][2]
 
@@ -681,6 +717,48 @@ async def test_an_already_merged_pull_request_is_not_told(fake):
     fake.merge_answer = ALREADY_MERGED
     assert "already merged" in (await passed(fake) and await fake.service.evaluate(WORK))
     assert problems(fake) == []
+    assert set(fake.reread) == {PR}  # #5032: merged elsewhere, still read again
+
+
+async def test_merged_rereads_run_as_one_task_per_pull_request_and_swallow_failures():
+    """#5032: the port returns at once; a second ask while one runs reads nothing more, a
+    failed read is only logged, and a later ask reads again."""
+    from agentdeck.work_services import MergedRereads
+
+    gate = asyncio.Event()
+    asked: list[tuple[str, int]] = []
+
+    class Issues:
+        async def reread_merged_pull(self, repository, number):
+            asked.append((repository, number))
+            await gate.wait()
+            raise RuntimeError("GitHub down")
+
+    port = MergedRereads(Issues())
+    await port("Owner/Site#4")
+    await port("owner/site#4")  # the same pull request, spelled otherwise
+    await port("owner/site#x")  # no number: nothing to read
+    await asyncio.sleep(0)
+    assert asked == [("Owner/Site", 4)] and list(port.running) == ["owner/site#4"]
+    gate.set()
+    await asyncio.gather(*port.running.values())
+    assert port.running == {}
+    await port("owner/site#4")
+    await asyncio.gather(*port.running.values())
+    assert asked == [("Owner/Site", 4), ("owner/site", 4)]
+    await MergedRereads(object())("owner/site#4")  # an issues object without the read
+
+
+async def test_a_failed_reread_of_a_merged_row_leaves_the_merge_standing(fake, monkeypatch):
+    """#5032: reading the row again is a courtesy; its failure is only logged."""
+
+    async def boom(ref):
+        fake.reread.append(ref)
+        raise RuntimeError(ref)
+
+    monkeypatch.setattr(fake.service.ports, "reread_pull", boom)
+    await passed(fake)
+    assert fake.merged == [(PR, "merge")] and set(fake.reread) == {PR}
 
 
 # --- watching ---
@@ -743,11 +821,13 @@ async def test_red_checks_refuse_a_tested_work_and_tell_its_agent(fake, checks_g
 
 @pytest.mark.parametrize("required", [True, False])
 async def test_a_tested_work_with_no_checks_waits_only_where_they_are_required(fake, required):
-    """#3919: a job that proves only part of the suite: CI that has not reported is no pass."""
+    """#3919: a job that proves only part of the suite: CI that has not reported is no pass.
+    #4976 review: a Drone promote alone, green or pending, is no CI either."""
     fake.policy = Policy(
         auto_release=True, checks_required=frozenset({"eerovil/agentdeck"} if required else ())
     )
-    fake.set(PR, checks="none")
+    promote = {"context": "continuous-integration/drone/promote/staging", "state": "SUCCESS"}
+    fake.set(PR, checks=checks_state([promote]))
     await passed(fake)
     if not required:
         assert fake.merged == [(PR, "merge")]
@@ -783,6 +863,37 @@ def test_checks_state_reads_the_rollup():
     assert checks_state([{"conclusion": "SUCCESS"}, {"state": "SUCCESS"}]) == "green"
     assert checks_state([{"conclusion": "SUCCESS"}, {"status": "IN_PROGRESS"}]) == "pending"
     assert checks_state([{"conclusion": "FAILURE"}, {"state": "PENDING"}]) == "red"
+    # #4975: a deploy is no test, whatever it says; a stuck pull request's rollup as GitHub gave it.
+    promote = {
+        "__typename": "StatusContext",
+        "context": "continuous-integration/drone/promote/staging",
+        "startedAt": "2026-12-01T13:33:00Z",
+        "state": "PENDING",
+    }
+    tests = [
+        {"__typename": "StatusContext", "context": "continuous-integration/drone/pr"},
+        {"__typename": "StatusContext", "context": "continuous-integration/drone/push"},
+    ]
+    tests = [dict(item, state="SUCCESS") for item in tests]
+    assert checks_state([*tests, promote]) == "green"
+    assert pending_since([*tests, promote]) is None
+    assert checks_state([*tests, dict(promote, state="FAILURE")]) == "green"
+    # Deploys alone are no CI (#4976 review): pending or green, they read ``none``.
+    assert checks_state([promote]) == "none"
+    assert checks_state([dict(promote, state="SUCCESS")]) == "none"
+    rollback = dict(promote, context="continuous-integration/drone/rollback/staging")
+    assert checks_state([*tests, rollback]) == "green"
+    # Only Drone's own status paths (#4976 review): a test with the word in its path counts.
+    for name in ("ci/rollback/unit", "promote/e2e", "other/drone/promote/x"):
+        assert checks_state([*tests, {"context": name, "state": "FAILURE"}]) == "red"
+    # A check merely named for a deploy may be a test, and still counts.
+    assert checks_state([{"name": "deploy", "status": "IN_PROGRESS"}, *tests]) == "pending"
+    assert checks_state([{"name": "e2e/deployment", "conclusion": "FAILURE"}]) == "red"
+    # GraphQL's rollup nodes carry the context as the name.
+    nodes = [{"context": promote["context"], "state": "PENDING"}]
+    assert checks_state(rollup_items(nodes) + tests) == "green"
+    # A name merely containing the word is still a test.
+    assert checks_state([{"name": "test-deployer", "status": "IN_PROGRESS"}]) == "pending"
 
 
 def test_pending_since_reads_the_oldest_pending_check():
@@ -877,6 +988,7 @@ def test_release_policies_come_from_switched_manifests(tmp_path):
         '[staging]\nenvironment_prefix = "staging-"\nrepos = ["site"]\n'
         'links = [{label = "Site", url = "https://{slug}.example/"},'
         ' {label = "Bad", url = "http://{slug}.example/"}]\n'
+        '[testing]\nmarker = "board:test-for"\n'
     )
     policies = release_policies(tmp_path)
     policy = policies["eerovil/agentdeck"]
@@ -893,6 +1005,8 @@ def test_release_policies_come_from_switched_manifests(tmp_path):
     assert policy.staging_repos == {"eerovil/site"}
     assert policy.staging.prefix == "staging-"
     assert policy.staging.links == (("Site", "https://{slug}.example/"),)
+    # [testing] (#5109): the hand-over marker a Work's issue carries while a person tests it.
+    assert policy.testing_marker == "board:test-for"
     assert policies["eerovil/review-chats"] is policy
     assert policy.auto_release_repos == set()
     # One repository's own switch (#4172), as the deck reads it from [[repos]].
@@ -926,6 +1040,30 @@ def test_release_policies_come_from_switched_manifests(tmp_path):
     (path.parent / "overlay.toml").unlink()
     policy = release_policies(tmp_path)["eerovil/agentdeck"]
     assert policy.light("eerovil/site") == ("guarded.json", 4, "")
+    # A repository's own test command (#5068): a list, or a string split as a shell would;
+    # a malformed one reads as none. A light head counts it and plain bin/test.sh.
+    assert policy.test_command("eerovil/site") == ()
+    assert policy.light_commands("eerovil/site") == (("bin/test.sh",),)
+    for value, want in (
+        ('["bin/test.sh", "--fast"]', ("bin/test.sh", "--fast")),
+        ('"bin/test.sh --fast"', ("bin/test.sh", "--fast")),
+        ("[]", ()),
+        ('["bin/test.sh", ""]', ()),
+        ("true", ()),
+        ('"bin/test.sh \'unclosed"', ()),
+    ):
+        base = path.read_text()
+        path.write_text(base.replace('id = "site"\n', f'id = "site"\ntest_command = {value}\n'))
+        assert release_policies(tmp_path)["eerovil/agentdeck"].test_command("Eerovil/Site") == want
+        path.write_text(base)
+    path.write_text(
+        path.read_text().replace(
+            'id = "site"\n', 'id = "site"\ntest_command = "bin/test.sh --fast"\n'
+        )
+    )
+    policy = release_policies(tmp_path)["eerovil/agentdeck"]
+    assert policy.light_command("eerovil/site") == ("bin/test.sh", "--fast")
+    assert policy.light_commands("eerovil/site") == (("bin/test.sh", "--fast"), ("bin/test.sh",))
 
 
 def test_a_work_job_with_no_run_proves_its_work_head():
@@ -992,6 +1130,23 @@ def test_a_work_job_with_no_run_proves_its_work_head():
     assert script_green_head_for_work_alone(script, work_id=WORK) == HEAD
     assert script_green_head_for_work_alone(job, work_id=WORK) == "", "another command"
     assert script_green_head_for_work_alone(failed, work_id=WORK) == ""
+    # A repository's own command counts beside plain bin/test.sh where it names one (#5068).
+    fast = {**script, "command": ["bin/test.sh", "--fast"]}
+    both = (("bin/test.sh", "--fast"), ("bin/test.sh",))
+    assert script_green_head_for_work_alone(fast, work_id=WORK) == "", "not named: not counted"
+    assert script_green_head_for_work_alone(fast, work_id=WORK, commands=both) == HEAD
+    assert script_green_head_for_work_alone(script, work_id=WORK, commands=both) == HEAD
+    fast_red = {**failed, "command": ["bin/test.sh", "--fast"]}
+    assert script_failed_head_for_work_alone(fast_red, work_id=WORK, commands=both) == HEAD
+    # A bare pytest test_command: the deck's fresh-checkout rerun runs `uv run pytest -q`,
+    # and that row proves or fails the light head too (#5069 review).
+    bare = Policy(test_commands=(("eerovil/site", ("pytest", "-q")),))
+    named = bare.light_commands("eerovil/site")
+    assert named == (("pytest", "-q"), ("uv", "run", "pytest", "-q"), ("bin/test.sh",))
+    uv_green = {**script, "command": ["uv", "run", "pytest", "-q"]}
+    uv_red = {**failed, "command": ["uv", "run", "pytest", "-q"]}
+    assert script_green_head_for_work_alone(uv_green, work_id=WORK, commands=named) == HEAD
+    assert script_failed_head_for_work_alone(uv_red, work_id=WORK, commands=named) == HEAD
     assert script_failed_head_for_work_alone(failed, work_id=WORK, jobs=rows) == HEAD
     unsettled = [*rows, {**rerun, "id": "q", "state": "running"}]
     assert script_failed_head_for_work_alone(failed, work_id=WORK, jobs=unsettled) == ""
@@ -1178,6 +1333,37 @@ async def test_the_deck_reviewers_verdict_reaches_the_release(fake):
     assert await _deck_released_verdict(request, "eerovil/agentdeck", 7, command) is None
 
 
+async def test_a_verdict_on_a_pull_reviewed_before_its_work_registered_it_is_the_works(
+    fake, monkeypatch
+):
+    """#5038: a pull request opened ready before its chat registered it is reviewed under its
+    own name. Its verdict, naming no pull request, goes to the Work that registered it since,
+    about that pull request, not to a "Work" of its own number that holds none."""
+    from agentdeck import work_router
+    from agentdeck.web.routes_works import _deck_released_verdict
+
+    second = "eerovil/agentdeck#10"
+    fake.pulls[second] = Pull(second, "OPEN", False, OTHER, "MERGEABLE", "CLEAN", "green")
+    placed = {("eerovil/agentdeck", 9): ("chat-a", "eerovil/agentdeck#7")}
+    monkeypatch.setattr(
+        work_router, "owner_of_pull", lambda _s, repo, n: placed.get((repo.lower(), n))
+    )
+    state = SimpleNamespace(work_release=fake.service, app_state=object())
+    request = SimpleNamespace(app=SimpleNamespace(state=state))
+    command = f"/reviewed pass {HEAD[:12]} {DIGEST}"
+    receipt = await _deck_released_verdict(request, "Eerovil/AgentDeck", 9, command)
+    assert "review pass recorded" in receipt and fake.passed() is not None
+    assert set(fake.service.store.works) == {WORK}
+    # A Work the deck does not release keeps the verdict on the pull request's own name.
+    placed[("eerovil/agentdeck", 9)] = ("chat-a", "eerovil/elsewhere#7")
+    receipt = await _deck_released_verdict(request, "eerovil/agentdeck", 9, command)
+    assert "the verdict names no single pull request" in receipt
+    # A target no Work holds is still its own Work, as before.
+    placed.clear()
+    receipt = await _deck_released_verdict(request, "eerovil/agentdeck", 9, command)
+    assert "the verdict names no single pull request" in receipt
+
+
 async def test_a_replaced_review_chats_stamped_request_verdict_answers_nothing(fake):
     """#4386 review: the deck-request path reads the stamp from the request body, so chat X's
     late ``changes-needed`` after Y opened writes nothing, and Y's own verdict is taken."""
@@ -1309,6 +1495,7 @@ async def test_a_design_verdict_reaches_the_works_chat_once(fake):
     assert "found a gap" in text and "race for row 4" in text and "/design-review" in text
     # #4802: an existing guard is named, not duplicated.
     assert "already covered: <file:line>, <test>" in text and "instead of adding" in text
+    assert "**Design (withdrawn, the owner dropped it):**" in text  # #5145
     passed = "/claude Design review of eerovil/agentdeck#7: pass 4\nok"
     assert await fake.service.on_design_review(WORK, "abcdefgh16", passed, url, gap=False)
     assert "passed" in fake.told[1][2] and "build to it" in fake.told[1][2]
@@ -1324,7 +1511,7 @@ async def test_a_design_verdict_reaches_the_works_chat_once(fake):
         assert OWNER_WAIT in said and "Otherwise" not in said
         assert "For any other design, " in said.split(OWNER_WAIT, 1)[1]
     assert "unanswered, write no code" in OWNER_WAIT and "once all are answered" in OWNER_WAIT
-    assert "rethinking it together, shipping now or a pause" in OWNER_WAIT
+    assert "accepting it as is, rethinking it together, shipping now or a pause" in OWNER_WAIT
     # On a closed issue each verdict asks for nothing more here (#4675).
     for n, asks in enumerate(({"gap": True}, {"gap": False, "notes": True}, {"gap": False})):
         key = f"abcdefgh3{n}"
@@ -2667,6 +2854,24 @@ async def test_a_reviewed_head_gone_back_to_draft_or_closed_asks_for_no_verifica
     assert "needs_verify" not in fake.entry
 
 
+async def test_a_head_nothing_tests_runs_the_repositorys_own_test_command(fake):
+    """#5068: where the repository names ``test_command``, the deck's own run at an untested
+    reviewed head (a base update) is that command, and the chat hears nothing."""
+    reruns = []
+
+    async def rerun(work_id, repository, head, command=None):
+        reruns.append((head, command))
+        return True
+
+    fake.service.ports.rerun_verification = rerun
+    fake.policy = replace(
+        fake.policy, test_commands=(("eerovil/agentdeck", ("bin/test.sh", "--fast")),)
+    )
+    fake.green = set()
+    await passed(fake)
+    assert reruns == [(HEAD, ["bin/test.sh", "--fast"])] and fake.told == []
+
+
 async def test_a_pass_nothing_tests_is_run_again_by_the_deck_not_the_agent(fake):
     """#4253: a reviewed head nothing tests (a pass, or the base merged in) has the Work's last
     verification run again there by the deck; the agent hears nothing unless the deck cannot,
@@ -3453,6 +3658,7 @@ async def test_a_verdict_after_a_merge_by_hand_still_reaches_the_work(fake):
     (findings,) = verdict_messages(fake, "changes-needed")
     assert "follow-up pull request" in findings and "mark it ready" not in findings
     assert SIBLING_SWEEP_ASK in findings  # #4430: the sweep before a follow-up's push too
+    assert ACCEPT_OPTION_ASK in findings  # #5121 review: every verdict path offers it
     # So are the deck's own reviewer's findings, which come by ``on_findings`` (#4189 review).
     text = f"Review of {PR} at {HEAD[:12]}: fix x"
     assert await fake.service.stale_findings(WORK, text, "", "r1") == ""
@@ -3476,7 +3682,8 @@ async def test_open_pull_findings_still_ask_for_a_push(fake):
     assert "fix the cause they share, not only the place named" in told
     assert "say in your reply which cause that was" in told
     # A repeat marked as a design finding keeps its redesign rule (#4497 helper checks).
-    assert f'"{DESIGN_FINDING_MARK}" is not fixed this way: it gets a redesign' in told
+    picks = f'"{DESIGN_FINDING_MARK}" is not fixed this way: the owner picks how it is answered'
+    assert picks in told
     # Within it, the outside call's defaults are looked up before a fix relies on them (#4499).
     assert "look up that call's defaults first (timeouts, retries, caching" in told
     assert "which defaults you checked and why each fits" in told
@@ -3485,7 +3692,10 @@ async def test_open_pull_findings_still_ask_for_a_push(fake):
     # So does the reviewer's own changes-needed verdict on an open pull request.
     await fake.service.on_verdict(WORK, "changes-needed", HEAD[:12], "", ())
     (verdict,) = verdict_messages(fake, "changes-needed")
-    assert f"Fix the findings. {SIBLING_SWEEP_ASK} Then push and mark it ready" in verdict
+    assert (
+        f"Fix the findings. {SIBLING_SWEEP_ASK} {ACCEPT_OPTION_ASK} Then push and mark it ready"
+        in verdict
+    )
 
 
 async def test_a_second_copy_of_the_pass_the_deck_merged_on_tells_nothing(fake):
@@ -3751,6 +3961,12 @@ async def test_changes_needed_and_a_refused_pass_are_told(fake):
         f"work-release:{WORK}:verdict:changes-needed:{PR}@{HEAD[:12]}"
     ]
     assert "asks for changes" in fake.told[0][2] and "by the deck's reviewer" in fake.told[0][2]
+    # #5120: the one message that always reaches the agent says to offer and recommend
+    # "Accept as is", as the findings comment's own ask does.
+    assert f"{ACCEPT_OPTION_ASK} Then push" in fake.told[0][2]
+    assert ACCEPT_RECOMMEND in SHIP_ASK and ACCEPT_RECOMMEND in REVIEW_FIX_PRICE_ASK
+    assert ACCEPT_OPTION_ASK in NO_CODE_TEXT
+    assert ACCEPT_RECOMMEND.startswith('Recommend "Accept as is"')  # not Ship now
     # Findings the store would not keep leave the wait, and are told again next time.
     ports = fake.service.ports
     fake.service.ports = replace(ports, tell=lambda chat, message_id, text: False)
@@ -3871,6 +4087,7 @@ async def test_a_minor_verdict_lets_a_small_fix_pass_with_no_review(fake):
     assert "minor fixes" in text and f"at most {MINOR_LINES} lines" in text
     assert "look up that call's defaults first" in text  # #4499: a minor fix can add a call
     assert "look for one the code already has" in text  # #4802 helpers: a minor guard too
+    assert ACCEPT_OPTION_ASK in text  # #5121 review: every verdict path offers it
     assert fake.service.no_code_head(WORK, PR) == (HEAD, frozenset(files), True)
     fake.set(PR, head=OTHER)
     fake.digests[(PR, OTHER)] = "e" * 64
@@ -5029,19 +5246,29 @@ async def test_checks_pending_past_an_hour_say_their_ci_never_reported(fake, che
     """#4328: Drone finished a pull request's build but its push status read pending for good;
     the Work read "its checks are pending, until" its agent's day-long wake-on ran out. Past
     ``CHECKS_STUCK_S`` the hold says the CI never reported, and only a person moves it; a
-    timed look brings that on time, since a lost status sends no delivery."""
+    timed look brings that on time, since a lost status sends no delivery. #4975: first in
+    line it held every merge behind it, so then it leaves the queue and its agent is told."""
     tick, timers = timed(fake)
     fake.policy = Policy(
         auto_release=True, github_checks=frozenset({"eerovil/agentdeck"} if checks_gate else ())
     )
     fake.set(PR, checks="pending", pending_since=fake.now - 600)
+    fake.service._join(WORK, "eerovil/agentdeck", PR)
     await passed(fake)
-    assert await fake.service.evaluate(WORK) == f"{PR}'s checks are pending at {HEAD[:12]}"
+    held = f"{PR}'s checks are pending at {HEAD[:12]} (merge queue 1 of 1)"
+    assert await fake.service.evaluate(WORK) == held
     assert fake.entry["hold"]["person"] is False
     assert [t[0] for t in timers if not t[2]] == [fake.now + CHECKS_STUCK_S - 600 + 1]
     await tick(CHECKS_STUCK_S - 600)
     assert "never reported" not in fake.entry["hold"]["words"], "not due yet"
+    assert [ref for ref, *_rest in fake.service.store.place(WORK)] == [PR]
+    assert not [key for _chat, key, _text in fake.told if "queue-stuck" in key]
     await tick(1)
+    assert fake.service.store.place(WORK) == [], "out of line: the next one goes"
+    told = [text for _chat, key, text in fake.told if key.endswith(f"queue-stuck:{PR}@{HEAD[:12]}")]
+    assert len(told) == 1 and "left the merge queue" in told[0]
+    await fake.service.evaluate(WORK)
+    assert len([key for _chat, key, _text in fake.told if "queue-stuck" in key]) == 1, "once"
     stuck = f"{PR}'s checks are pending at {HEAD[:12]} {CHECKS_NEVER_REPORTED}"
     assert fake.entry["hold"]["why"] == stuck
     assert fake.entry["hold"]["person"] is True
@@ -5053,6 +5280,31 @@ async def test_checks_pending_past_an_hour_say_their_ci_never_reported(fake, che
     fake.set(PR, checks="green", pending_since=None)  # its CI reported after all
     await fake.service.on_status("eerovil/agentdeck", HEAD)
     assert fake.merged == [(PR, "merge")]
+
+
+async def test_stuck_checks_leave_the_queue_only_when_they_are_the_hold(fake):
+    """#4976 helper checks: a Work held by its busy agent keeps its place, even with checks
+    pending past the hour; once the hold is its stuck CI, that pull request leaves. #4976
+    review: so does its sibling first in another repository's line, which the Work's hold on
+    the stuck one would otherwise keep holding that line."""
+    timed(fake)
+    fake.policy = Policy(auto_release=True, github_checks=frozenset({"eerovil/agentdeck"}))
+    fake.set(PR, checks="pending", pending_since=fake.now - CHECKS_STUCK_S - 1)
+    fake.service._join(WORK, "eerovil/agentdeck", PR)
+    sibling = "eerovil/other#10"
+    fake.pulls[sibling] = Pull(sibling, "OPEN", False, HEAD, "MERGEABLE", "CLEAN", "green")
+    fake.digests[(sibling, HEAD)] = DIGEST
+    fake.service._join(WORK, "eerovil/other", sibling)
+    fake.busy = True
+    await passed(fake, targets=[sibling])
+    await passed(fake, targets=[PR])
+    assert fake.entry["hold"]["why"].startswith("the Work's agent is still working")
+    assert [ref for ref, *_rest in fake.service.store.place(WORK)] == [PR, sibling]
+    assert not [key for _chat, key, _text in fake.told if "queue-stuck" in key]
+    fake.busy = False
+    await fake.service.evaluate(WORK)
+    assert fake.service.store.place(WORK) == []
+    assert [key for _chat, key, _text in fake.told if "queue-stuck" in key]
 
 
 @pytest.mark.parametrize("checks_gate", [True, False])
@@ -5215,7 +5467,7 @@ def _light(fake):
     script = {HEAD}
     reruns = []
 
-    async def script_green(work_id):
+    async def script_green(work_id, commands):
         return set(script)
 
     async def rerun(work_id, repository, head, command=None):
@@ -5248,6 +5500,18 @@ async def test_a_light_sibling_is_not_named_as_waiting_for_a_review(fake):
     await fake.service.evaluate(WORK)
     [verify] = [text for _c, m, text in fake.told if ":verify:" in m]
     assert other in verify and "also waits for the review" not in verify
+
+
+@pytest.mark.parametrize("state", ["SUCCESS", "PENDING"])
+async def test_a_drone_promote_alone_never_merges_a_gated_pull_request(fake, state):
+    """#4976 review: a repository whose GitHub checks gate the merge, with only a Drone
+    promote status (green or stuck pending) and no test, holds as on no CI at all."""
+    fake.policy = Policy(auto_release=True, github_checks=frozenset({"eerovil/agentdeck"}))
+    promote = {"context": "continuous-integration/drone/promote/staging", "state": state}
+    fake.set(PR, checks=checks_state([promote]), pending_since=pending_since([promote]))
+    await passed(fake)
+    assert fake.merged == []
+    assert await fake.service.evaluate(WORK) == f"{PR}'s checks are none at {HEAD[:12]}"
 
 
 async def test_a_light_pull_request_waits_for_checks_its_repository_requires(fake):
@@ -5356,8 +5620,36 @@ async def test_a_light_head_with_no_green_bin_test_has_the_deck_run_it_once(fake
     [text] = [t for _c, _m, t in problems(fake)]
     assert '--verification --session-token "$AGENTDECK_SESSION_TOKEN"' in text
     assert "--work eerovil/agentdeck#7" in text
-    assert text.endswith("-- bin/test.sh`, with no arguments and no shell around it.")
+    assert text.endswith("-- bin/test.sh`, with no other arguments and no shell around it.")
     assert await _waits(fake) == [{"pull": PR, "lacks": "bin/test.sh is not green"}]
+
+
+async def test_a_light_head_merges_on_the_repositorys_own_test_command(fake):
+    """#5068: a repository naming ``test_command`` has the deck run that, its text names it,
+    and a green run of it or of plain bin/test.sh (the stronger run) merges."""
+    light, script, reruns = _light(fake)
+    fast = ("bin/test.sh", "--fast")
+    fake.policy = replace(fake.policy, test_commands=(("eerovil/agentdeck", fast),))
+    asked = []
+
+    async def script_green(work_id, commands):
+        asked.append(commands)
+        return set(script)
+
+    fake.service.ports.script_green_heads = script_green
+    script.clear()
+    answer = await fake.service.evaluate(WORK)
+    assert "no green bin/test.sh --fast run" in answer and fake.merged == []
+    assert reruns == [(HEAD, ["bin/test.sh", "--fast"])]
+    assert asked[0] == (fast, ("bin/test.sh",))
+    await fake.service.evaluate(WORK)  # cut off: the chat is told the named command
+    [text] = [t for _c, _m, t in problems(fake)]
+    assert "a run of exactly `bin/test.sh --fast` is green" in text
+    assert text.endswith("-- bin/test.sh --fast`, with no other arguments and no shell around it.")
+    assert await _waits(fake) == [{"pull": PR, "lacks": "bin/test.sh --fast is not green"}]
+    script.add(HEAD)
+    await fake.service.evaluate(WORK)
+    assert fake.merged == [(PR, "merge")]
 
 
 async def test_another_commands_run_does_not_stop_the_bin_test_rerun(fake):
@@ -5370,10 +5662,10 @@ async def test_another_commands_run_does_not_stop_the_bin_test_rerun(fake):
     script_red: set[str] = set()
     script_running = [False]
 
-    async def script_failed(work_id):
+    async def script_failed(work_id, commands):
         return set(script_red)
 
-    async def script_verifying(work_id):
+    async def script_verifying(work_id, commands):
         return script_running[0]
 
     fake.service.ports.script_failed_heads = script_failed
@@ -5531,3 +5823,128 @@ async def test_a_look_queued_by_a_bench_answer_sees_the_answer_written_mid_look(
     go_on.set()
     await asyncio.gather(first, second)
     assert fake.merged == [(PR, "merge")]
+
+
+@pytest.mark.parametrize("doc", [True, False, None])
+async def test_a_doc_only_pull_request_merges_after_its_base_update_with_no_re_test(fake, doc):
+    """#5066, robot 3 Dec: the deck brought a reviewed `AGENTS.md`-only pull request up to its
+    base and it then waited a whole re-test turn first in line. A base update that changed
+    only doc files from the base merges once it lands, its CI still counting; any other (or an
+    unread answer, asked again on the next look) waits for its test run as before."""
+    reruns = []
+
+    async def rerun(work_id, repository, head):
+        reruns.append(head)
+        return True
+
+    fake.service.ports.rerun_verification = rerun
+    fake.set(PR, merge_state="BEHIND", behind_by=1)
+    await passed(fake)
+    assert fake.updated == [PR] and fake.merged == []
+    # GitHub shows the update: the same diff at a new head no job has tested.
+    fake.set(PR, head=OTHER, merge_state="CLEAN", behind_by=0, checks="pending")
+    fake.digests[(PR, OTHER)] = DIGEST
+    fake.doc_update = doc
+    await fake.service.evaluate(WORK)
+    assert fake.merged == [] and fake.doc_asked == [(PR, HEAD, OTHER)]
+    assert reruns == ([] if doc else [OTHER])
+    waits = await fake.service._pull_waits(WORK, fake.policy, fake.pulls, [PR], None, fake.entry)
+    assert ({"pull": PR, "lacks": "tests are not green"} in waits) is (not doc)
+    fake.set(PR, checks="green")  # its CI is what a doc-only head waits on
+    await fake.service.evaluate(WORK)
+    if doc:
+        assert fake.merge_heads == [OTHER] and len(fake.doc_asked) == 1
+        assert reruns == []
+    else:
+        assert fake.merged == []
+        # Proven not doc-only is kept; an unread answer is asked again.
+        assert len(fake.doc_asked) == (2 if doc is None else 1)
+
+
+async def test_a_doc_only_base_update_skips_no_failed_run_and_no_untested_head(fake):
+    """#5067 helpers: the head the deck updated from must have been tested, as a test may
+    read a doc file, and a failed run at the new head still holds it."""
+    fake.green = set()  # the old head was never tested
+    fake.service.store.put(WORK, {"updated": {PR: HEAD}})  # the deck updated it from HEAD
+    fake.set(PR, head=OTHER, merge_state="CLEAN", behind_by=0)
+    fake.digests[(PR, OTHER)] = DIGEST
+    fake.doc_update = True
+    await passed(fake, head=OTHER)
+    assert fake.merged == [] and fake.doc_asked == []
+    # Tested at the old head, but a run failed at the new one.
+    fake.green = {HEAD}
+    fake.red = {OTHER}
+    await fake.service.evaluate(WORK)
+    assert fake.merged == [] and fake.doc_asked == []
+    fake.red = set()
+    await fake.service.evaluate(WORK)
+    assert fake.merge_heads == [OTHER] and fake.doc_asked == [(PR, HEAD, OTHER)]
+
+
+async def test_a_second_base_update_on_a_proven_doc_only_head_needs_no_run_either(fake):
+    """#5067 review: master moved while a proven doc-only head waited on its CI; the deck
+    updates it again, and that head counts as tested, so the next is asked once and merges."""
+    reruns = []
+
+    async def rerun(work_id, repository, head):
+        reruns.append(head)
+        return True
+
+    fake.service.ports.rerun_verification = rerun
+    third = "c" * 40
+    fake.set(PR, merge_state="BEHIND", behind_by=1)
+    await passed(fake)
+    fake.doc_update = True
+    fake.set(PR, head=OTHER, merge_state="CLEAN", behind_by=0, checks="pending")
+    fake.digests[(PR, OTHER)] = DIGEST
+    await fake.service.evaluate(WORK)
+    fake.set(PR, checks="green", merge_state="BEHIND", behind_by=1)
+    await fake.service.evaluate(WORK)
+    assert fake.updated == [PR, PR] and fake.merged == [] and fake.green == {HEAD}
+    fake.set(PR, head=third, merge_state="CLEAN", behind_by=0)
+    fake.digests[(PR, third)] = DIGEST
+    await fake.service.evaluate(WORK)
+    assert fake.doc_asked == [(PR, HEAD, OTHER), (PR, OTHER, third)]
+    assert fake.merge_heads == [third] and reruns == []
+
+
+async def test_a_light_doc_only_base_update_needs_no_new_bin_test_run(fake):
+    """#5067 review: a light pull request's doc-only base update counts as green for the
+    bin/test.sh step, unless that script failed at the new head; the Work page agrees."""
+    light, script, reruns = _light(fake)
+    red: set[str] = set()
+
+    async def script_failed(work_id, commands):
+        return set(red)
+
+    fake.service.ports.script_failed_heads = script_failed
+    fake.green = set()
+    fake.set(PR, merge_state="BEHIND", behind_by=1)
+    await fake.service.evaluate(WORK)
+    assert fake.updated == [PR] and fake.merged == []
+    fake.set(PR, head=OTHER, merge_state="CLEAN", behind_by=0)
+    fake.doc_update = True
+    red.add(OTHER)  # bin/test.sh failed at the new head: held
+    await fake.service.evaluate(WORK)
+    assert fake.merged == [] and fake.doc_asked == []
+    red.clear()
+    await fake.service.evaluate(WORK)
+    assert fake.merge_heads == [OTHER] and fake.doc_asked == [(PR, HEAD, OTHER)]
+    assert reruns == []
+
+
+async def test_a_failed_run_at_a_proven_doc_only_head_shows_on_the_work_page(fake):
+    """#5067 review: proven first, then a run fails there: held, and its stored answer is
+    dropped, so "what it lacks" names the tests again."""
+    fake.service.store.put(WORK, {"updated": {PR: HEAD}})
+    fake.set(PR, head=OTHER, checks="pending")
+    fake.digests[(PR, OTHER)] = DIGEST
+    fake.doc_update = True
+    await passed(fake, head=OTHER)
+    assert fake.entry["doc_updates"] == {PR: [OTHER, True]}
+    fake.red = {OTHER}
+    fake.set(PR, checks="green")
+    await fake.service.evaluate(WORK)
+    assert fake.merged == [] and PR not in fake.entry.get("doc_updates", {})
+    waits = await fake.service._pull_waits(WORK, fake.policy, fake.pulls, [PR], None, fake.entry)
+    assert {"pull": PR, "lacks": "tests are not green"} in waits

@@ -69,7 +69,10 @@ Work's own facts. Nothing here is stored and nothing here asks the agent to call
    step never waits on the agent's waits, so a wait must not hide the Merge. The wait it
    stands over is named after it: **… · also waiting on a deployment, until 14:20**. A
    question in rules 1 and 3 keeps the headline over it but carries its Merge
-   (``DerivedStatus.ready_pr``), offered beside the Answer;
+   (``DerivedStatus.ready_pr``), offered beside the Answer. A Work its agent handed to a person
+   for testing (the project's ``[testing] marker`` on its issue) reads **In testing — Kuutti
+   since 09:12 · reviewed clean 13:26 (…)** instead, and offers no Merge, a question's included
+   (#5109): it is the tester's, not the owner's, until the hand-over is taken back;
 8. a wake-on or a queued test run is open: **Waiting on …, until 14:20**; a wake-on for
    the Work's own pull request merging is left out once rule 7 holds, since that merge is
    what Ready for merge asks a person for (#3003). When the agent's only wait is its own pull
@@ -152,12 +155,16 @@ PR_HELD = "pr_held"  # its own pull request is held by something only a person l
 PR_STUCK = "pr_stuck"  # its own pull request's hold has not moved for ``PR_STALE`` (#3097)
 LIVE_FAILED = "live_failed"  # the agent's live check of its merged change failed (#3141)
 NOT_LIVE = "not_live"  # merged, but part of it is not running yet (#3220)
+#: Merged and checked live, the turn just ended, the issue not seen closed yet (#5033): the
+#: agent's close may reach the deck late, so for ``CLOSE_GRACE`` it is a wait, not an ending.
+LIVE_DONE = "live_done"
 #: Live, and only a person can see whether it works (#4210): it waits for a try, outside
 #: Needs you, and a person's Works, close finishes it.
 TRY_WAIT = "try_wait"
 REVIEW_ESCALATED = "review_escalated"  # the reviewer handed the review to the owner (#3216)
 SPEC_WAIT = "spec_wait"  # a spec-only Work's spec is posted; a person approves it (#3247)
 PARKED = "parked"  # a person asked the agent to leave it until they write (#3560)
+TESTING = "testing"  # Ready for merge, but handed to a person for testing (#5109)
 #: The turn ended on a reply whose last paragraph asks the person something (#3887).
 ASKED_IN_CHAT = "asked_in_chat"
 
@@ -166,10 +173,15 @@ PARKED_LABEL = "parked"
 #: What the label stands over: each only waits on the person who parked it (#3757).
 _PARKED_OVER = frozenset(
     {
-        REVIEW_ESCALATED, READY, PR_HELD, PR_STUCK, SPEC_WAIT, ENDED, NUDGED, UNFINISHED,
-        ASKED_IN_CHAT,
+        REVIEW_ESCALATED, READY, TESTING, PR_HELD, PR_STUCK, SPEC_WAIT, ENDED, NUDGED, UNFINISHED,
+        ASKED_IN_CHAT, LIVE_DONE,
     }
 )
+
+#: How long a merge checked live waits for its issue's close before its ending is asked about
+#: (#5033). GitHub's ``closed`` delivery may come many minutes late or never; the deck re-reads
+#: the issue as the wait starts and again before it asks.
+CLOSE_GRACE = timedelta(minutes=10)
 
 #: How long an asked agent may take to start answering before the Work needs a person.
 NUDGE_GRACE = timedelta(minutes=10)
@@ -213,6 +225,11 @@ _MARKUP_EDGE = re.compile(r"^[\s*_`~]+|[\s*_`~]+$")
 #: What may follow a question's ``?`` and still leave it a question: closing marks, quotes,
 #: brackets and emoji, anything that is neither a letter, a digit nor ``.!?``.
 _TRAILING_DECOR = re.compile(r"(?:[^\w.!?]|_)+$")
+#: A quotation or inline code on one line: a ``?`` inside one is quoted text, not the reply
+#: asking the person (#5060: ``A test chat with "Suosittelisitko …?" is running``).
+_QUOTED = re.compile(
+    r'"[^"\n]*"|“[^”\n]*”|”[^”\n]*”|„[^”“\n]*[”“]|«[^»\n]*»|»[^»\n]*»|‘[^’\n]*’|`[^`\n]*`'
+)
 #: What a provider says while it works, which says nothing about the work (#2944).
 _GENERIC_PROGRESS = frozenset({"using tools", "working", "thinking"})
 
@@ -321,6 +338,11 @@ class DerivedInputs:
     #: (``owner/repo#n``) that passed it, ``""`` when none is known.
     ready_reviewed_at: datetime | None = None
     ready_review_chat: str = ""
+    #: The person the Work is handed to for testing (#5109), as the newest hand-over on its
+    #: issue names them, and when it was posted: a Ready for merge reads **In testing** then,
+    #: and offers no Merge. ``""`` when nobody is testing it.
+    tester: str = ""
+    tester_since: datetime | None = None
     #: The deck's merge queue (#3022): the Work's pull request in it, its repository when it
     #: is not the issue's own, its place (1 is first), the line's length, and how many times
     #: the deck brought it up to its base while first.
@@ -332,6 +354,9 @@ class DerivedInputs:
     #: answered. ``asks`` says the deck asks at all (off on staging).
     nudged_at: datetime | None = None
     nudged_for: datetime | None = None
+    #: The chat's last message is the deck's own next-step request, and no turn moved since it
+    #: landed (#5000): it is stamped after it was asked, and is no ending.
+    unanswered: bool = False
     asks: bool = False
     pr: int | None = None  # the Work's pull request, if any; a line never names it (#3720)
     chat_href: str = ""  # the owning chat's page, where its question is answered
@@ -391,6 +416,9 @@ class DerivedStatus:
     #: the Work was first seen ended, which is later than the turn's end when something else
     #: held it until now. ``None`` reads as the turn's end plus ``ENDING_SETTLE``.
     ask_at: datetime | None = None
+    #: Who tests the Work's pull request now (#5109), whatever the headline: a question or a
+    #: turn on the tester's fault hides **In testing**, and Merge when ready still waits.
+    tester: str = ""
 
 
 def is_mac_pause_link(href: str) -> bool:
@@ -454,11 +482,28 @@ def asked_in_last_paragraph(text: str) -> str:
     if not paragraphs:
         return ""
     paragraph = _LINK.sub(r"\1", paragraphs[-1])
-    for part in _ASKED_SPLIT.split(paragraph):
-        sentence = " ".join(_MARKUP_EDGE.sub("", part).split())
-        if _TRAILING_DECOR.sub("", sentence).endswith("?"):
-            return _cut(sentence)
+    # The same text with every ``.!?`` inside a quotation blanked out, so a quoted question
+    # neither ends a sentence nor makes one a question (#5060).
+    masked = _QUOTED.sub(lambda found: re.sub(r"[.!?]", "\x00", found.group()), paragraph)
+    start = 0
+    for end in [*(found for found in _ASKED_SPLIT.finditer(masked)), None]:
+        stop = end.start() if end is not None else len(masked)
+        bare = " ".join(_MARKUP_EDGE.sub("", masked[start:stop]).split())
+        if _TRAILING_DECOR.sub("", bare).endswith("?"):
+            return _cut(" ".join(_MARKUP_EDGE.sub("", paragraph[start:stop]).split()))
+        start = end.end() if end is not None else stop
     return ""
+
+
+#: How an ``ASKED_IN_CHAT`` summary opens, before the quoted question (#3887).
+ASKED_PREFIX = 'answer in the chat: "'
+
+
+def asked_question(summary: str) -> str:
+    """The question an ``ASKED_IN_CHAT`` summary quotes, else "" (#5060)."""
+    if not summary.startswith(ASKED_PREFIX) or not summary.endswith('"'):
+        return ""
+    return summary[len(ASKED_PREFIX) : -1]
 
 
 def progress_sentence(text: str) -> str:
@@ -529,18 +574,22 @@ def derived_status(
     rules, nudge and bug report are unchanged: they read ``kind``.
     """
     status = _first_rule(inputs, now=now, clock=clock)
+    if inputs.tester:
+        status = replace(status, tester=inputs.tester)
     if inputs.waits:
         status = replace(status, self_waking=True)
     if inputs.handed_over and status.kind not in _HANDED_OVER_KEEPS:
         # Another deck works it now: this deck asks, reviews, retries and reports nothing.
         summary = "its issue went to another deck"
         status = DerivedStatus(
-            PARKED, f"Parked — {summary}", summary=summary, chat_href=inputs.chat_href
+            PARKED, f"Parked — {summary}", summary=summary, chat_href=inputs.chat_href,
+            tester=inputs.tester,
         )
     elif inputs.parked and status.kind in _PARKED_OVER:
         summary = "waits for your message"
         status = DerivedStatus(
-            PARKED, f"Parked — {summary}", summary=summary, chat_href=inputs.chat_href
+            PARKED, f"Parked — {summary}", summary=summary, chat_href=inputs.chat_href,
+            tester=inputs.tester,
         )
     if inputs.closed and inputs.pr_open and status.kind != FINISHED:
         # Its pull request still has a step ahead of it (#3187): say the issue closed after.
@@ -586,7 +635,8 @@ def _first_rule(
     closed = inputs.closed and not inputs.pr_open
     # A question keeps the headline over Ready for merge, but not its Merge (#4294); a question
     # asked while a turn runs or stalls offers none, as the release holds a running turn.
-    ready_pr = None if inputs.running else inputs.ready_pr
+    # Nor while a person tests it (#5109): the tester, not the Merge, is what it waits on.
+    ready_pr = None if inputs.running or inputs.tester else inputs.ready_pr
     if inputs.question:
         summary = question_sentence(inputs.question)
         return DerivedStatus(
@@ -607,6 +657,9 @@ def _first_rule(
             WORKING, line, at=inputs.last_progress, summary=progress, chat_href=href
         )
     if inputs.handed and inputs.handed_until is not None and now < inputs.handed_until:
+        asked = _ended(inputs, now=now, clock=clock)
+        if asked.kind == NUDGED:
+            return asked  # the handed message is the deck's own ask (#5000): say so
         summary = "starting on the message it was just sent"
         return DerivedStatus(
             WORKING, f"Working — {summary}", summary=summary, deadline=inputs.handed_until,
@@ -666,7 +719,7 @@ def _first_rule(
         # The reply ended on a question to the person (#3887). It outranks the agent's own
         # waits, its review and its live check (#3905): the agent waits on the answer, and a
         # wait it registered still wakes it by itself.
-        summary = f'answer in the chat: "{asked}"'
+        summary = f'{ASKED_PREFIX}{asked}"'
         return DerivedStatus(
             ASKED_IN_CHAT, f"Needs you — {summary}", at=inputs.ended_at, summary=summary,
             chat_href=href, ready_pr=ready_pr,
@@ -815,6 +868,18 @@ def _first_rule(
             parts.append(
                 f"also waiting on {what}" + (f", until {clock(deadline)}" if deadline else "")
             )
+        if inputs.tester:
+            # Handed to a person for testing (#5109): not the owner's Merge until they are done,
+            # so it leaves Needs you, and turns Ready for merge again (one notice) once the
+            # hand-over is taken back.
+            since = clock(inputs.tester_since)
+            parts.insert(0, inputs.tester + (f" since {since}" if since else ""))
+            summary = " · ".join(parts)
+            return DerivedStatus(
+                TESTING, _headed("In testing", summary), at=inputs.tester_since,
+                summary=summary, pr=inputs.ready_pr, chat_href=href,
+                review_ref=inputs.ready_review_chat, deadline=deadline,
+            )
         summary = " · ".join(parts)
         return DerivedStatus(
             READY, _headed("Ready for merge", summary), summary=summary, pr=inputs.ready_pr,
@@ -839,7 +904,39 @@ def _first_rule(
         return DerivedStatus(
             SCHEDULED, f"Scheduled — {summary}", summary=summary, chat_href=href
         )
+    ended = _aware(inputs.ended_at)
+    if (
+        ended is not None
+        and now < ended + CLOSE_GRACE
+        and _asked_before(inputs, ended)
+        and inputs.merged
+        and not inputs.pr_open
+        and not inputs.closed
+        and not inputs.live_pending
+        and inputs.live_result in _LIVE_DONE_RESULTS
+    ):
+        # Its merge is checked live, and closing the issue is the agent's last act (#5033).
+        # GitHub's ``closed`` delivery can come many minutes late or not at all, so the deck
+        # re-reads the issue and waits a little before it asks the agent for a next step.
+        until = ended + CLOSE_GRACE
+        summary = f"the issue to close, until {clock(until)}"
+        return DerivedStatus(
+            LIVE_DONE, f"Waiting on {summary}", at=ended, deadline=until, summary=summary,
+            chat_href=href,
+        )
     return _ended(inputs, now=now, clock=clock)
+
+
+def _asked_before(inputs: DerivedInputs, ended: datetime) -> bool:
+    """No ask for a next step stands over this ending (#5033): none, or one an earlier turn
+    answered. The deck's ledger keeps its last ask until the Work rests, so an ask from before
+    the turn that merged and checked live does not count against that turn's ending."""
+    nudged = _aware(inputs.nudged_at)
+    return nudged is None or (nudged < ended and not inputs.unanswered)
+
+
+#: The live-check results that leave nothing to check (#5033).
+_LIVE_DONE_RESULTS = frozenset({"verified", "nothing_to_check"})
 
 
 def _soonest(
@@ -919,7 +1016,7 @@ def _ended(
     href = inputs.chat_href
     ended = _aware(inputs.ended_at)
     nudged = _aware(inputs.nudged_at)
-    if nudged is not None and (ended is None or ended <= nudged):
+    if nudged is not None and (ended is None or ended <= nudged or inputs.unanswered):
         if now < nudged + NUDGE_GRACE:
             when = clock(nudged)
             summary = "asked the agent for its next step" + (f" · {when}" if when else "")

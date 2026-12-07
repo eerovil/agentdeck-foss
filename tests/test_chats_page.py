@@ -419,5 +419,7 @@ async def test_a_desktop_chat_page_mounts_the_works_beside_it_and_back_is_the_wo
         await desk.go_back()
         await desk.wait_for_function("!document.body.classList.contains('session-page')")
         assert urlparse(desk.url).path == "/"
-        assert await desk.locator("#front-needs").is_visible()
+        # A wide front page is columns (#5131): Needs you's groups are lanes of the board.
+        await desk.locator("main > .front-cols #works-needs_answer").wait_for(state="attached")
+        assert await desk.locator("main > .front-cols").count() == 1
         await browser.close()

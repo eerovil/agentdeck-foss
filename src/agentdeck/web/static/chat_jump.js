@@ -26,6 +26,9 @@
     try { jump = el ? JSON.parse(el.getAttribute('data-chat-jump')) : null; } catch (_) { jump = null; }
     if (!jump || !jump.id || jump.id === last) return;
     last = jump.id;
+    // Voice mode kept on the deck chat (#4959): the chat opens in a frame over it at once.
+    var hold = window.AgentDeckDeckVoiceHold;
+    if (hold && hold.take(jump.path)) return;
     var voice = window.AgentDeckVoiceJump;
     if (voice && voice(jump, function () { go(jump.path); })) return;
     go(jump.path);

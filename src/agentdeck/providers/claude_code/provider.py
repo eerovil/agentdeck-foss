@@ -35,9 +35,11 @@ from ... import questions as questions_mod
 from ...action_context import current_client_action_id
 from ...chat_cwd import cwd_exists
 from ...models import (
+    ANSWER_NOT_WRITTEN,
     BACKGROUND_AGENT_ACTIVITY,
     BACKGROUND_TASK_ACTIVITY,
     CONTROL_CAPABILITIES,
+    SNAPSHOT_VOICE_DENY_V1,
     STALL_S,
     Account,
     Capability,
@@ -81,6 +83,8 @@ if TYPE_CHECKING:
 DETAIL_WINDOW = 400
 
 log = logging.getLogger(__name__)
+# How many question request ids an account remembers having seen (#4927).
+QUESTIONS_SEEN_MAX = 500
 
 # Upper bound on idle sessions surfaced per account in v0.1 — the projects/ dir
 # can hold thousands of transcripts; show the most recently active.
@@ -555,6 +559,12 @@ class ClaudeCodeProvider(SessionProvider):
         # The 🔊 replies being written, by account and chat session id (#4543).
         self._drafts: dict[str, dict[str, dict]] = {}
         self._draft_tasks: dict[str, asyncio.Task] = {}
+        # The questions each account's chats were seen asking, by request id (#4927): only
+        # one first seen while its chat's page has voice mode on is turned down. None
+        # until the first snapshot, which marks every question already open as seen, so
+        # a web restart never turns down a box the person may be reading.
+        self._questions_seen: dict[str, dict[str, None]] = {}
+        self._voice_denials: set[asyncio.Task] = set()
 
     # --- deck-owned workers (optional; runtime-gated) ------------------
 
@@ -843,6 +853,64 @@ class ClaudeCodeProvider(SessionProvider):
         # sweep_liveness applies the refresh and publishes once through AppState
         # if any owned worker's projection changed.
         self.sweep_liveness(account, sessions, state)
+        self._deny_voice_questions(account, state)
+
+    def _deny_voice_questions(self, account: Account, state) -> None:
+        """Turn down a question a chat asks while its page has voice mode on (#4927).
+
+        The person is listening, not reading, so the agent is told to ask it in speech.
+        Only a question first seen while voice mode is on: one already open when voice
+        mode turned on stays, and the page reads it aloud. The runtime answers a request
+        id once (``interaction_not_pending`` after that), so a second try is refused; one
+        that never reached the runtime is forgotten and tried on the next snapshot.
+        """
+        workers = self._workers.get(account.key)
+        if workers is None:
+            return
+        # An older runtime shows no questions; its empty list is no baseline (#4927).
+        if not workers.supports(SNAPSHOT_VOICE_DENY_V1):
+            return
+        asked = workers.live_questions()
+        seen = self._questions_seen.get(account.key)
+        if seen is None:
+            self._questions_seen[account.key] = dict.fromkeys(asked.values())
+            return
+        # Imported here: the providers do not import the web package at load time.
+        from ...web.work_view import voice_mode_on
+
+        for session_id, request_id in asked.items():
+            if request_id in seen:
+                continue
+            seen[request_id] = None
+            if voice_mode_on(state, (f"{account.key}:{session_id}",)):
+                task = asyncio.create_task(
+                    self._deny_voice_question(workers, session_id, request_id, seen),
+                    name=f"claude-voice-deny:{session_id}",
+                )
+                self._voice_denials.add(task)
+                task.add_done_callback(self._voice_denials.discard)
+        # A question still open is kept: forgetting it would read it as new next time.
+        live = set(asked.values())
+        stale = [request_id for request_id in seen if request_id not in live]
+        for request_id in stale[: max(0, len(seen) - QUESTIONS_SEEN_MAX)]:
+            del seen[request_id]
+
+    @staticmethod
+    async def _deny_voice_question(
+        workers: ClaudeWorkerClient, session_id: str, request_id: str, seen: dict[str, None]
+    ) -> None:
+        result = await workers.answer(session_id, request_id, answers={}, decision="voice")
+        # Not answered and no byte written: the next snapshot tries again. A write that
+        # began may have reached the CLI, so it is never sent twice.
+        not_written = (result.reason or "").startswith(ANSWER_NOT_WRITTEN)
+        if not result.accepted and not result.write_uncertain and (
+            result.runtime_unreachable or not_written
+        ):
+            seen.pop(request_id, None)
+        if not result.accepted:
+            log.info(
+                "voice mode could not turn down a question in %s: %s", session_id, result.reason
+            )
 
     def _project_owned_worker(
         self,

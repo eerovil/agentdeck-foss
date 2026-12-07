@@ -145,8 +145,15 @@
   {%- endif %}
   {%- with diagram = tree.diagram, key = detail.card.work_id %}{% include "partials/wayfinder_map.html" %}{% endwith %}
   {%- elif tree.children %}
+  {#- Finished sub-issues (their Work in the front page's Finished section, else a closed issue
+      with no row) fold shut under the open ones (#4990); one that needs the owner stays out. #}
+  {%- for children, folded in ((tree.unfinished, False), (tree.finished, True)) if children %}
+  {%- if folded %}
+  <details class="wd-tree-finished" data-work-tree-finished data-keep-open="work-tree-finished:{{ detail.card.work_id }}">
+  <summary>{{ children|length }} finished</summary>
+  {%- endif %}
   <ul class="wd-tree-list">
-    {%- for child in tree.children %}
+    {%- for child in children %}
     <li class="wd-tree-item{% if child.needs_you %} is-needs-you{% endif %}{% if child.closed %} is-closed{% endif %}" data-work-tree-child="{{ child.work_id }}">
       <a href="{{ child.href }}"><span class="wd-tree-ref">{{ child.label }}</span> {{ child.title }}</a>
       <span class="wd-tree-status">{% if child.needs_you %}Needs you · {% endif %}{{ child.status }}</span>
@@ -157,6 +164,10 @@
     </li>
     {%- endfor %}
   </ul>
+  {%- if folded %}
+  </details>
+  {%- endif %}
+  {%- endfor %}
   {%- endif %}
   {%- endif %}
 </section>
@@ -220,6 +231,19 @@
   </details>
   {%- endif %}
 </section>
+{%- elif section == "screenshots" and detail.screenshots %}
+{#- The agent's screenshots of the change (#4992), from its newest issue comment showing any,
+    through the deck's image route: the evidence repository is private. One row of small
+    pictures that scrolls sideways, so the page grows by one row however many there are; a
+    tap opens the picture whole. #}
+<section class="wd-section wd-shots" id="work-screenshots" data-work-screenshots>
+  <h3 class="wd-title-sm">Screenshots <a class="wd-shots-src" href="{{ detail.screenshots.url }}" target="_blank" rel="noopener">on GitHub ↗</a></h3>
+  <div class="wd-shots-row">
+    {%- for src, alt in detail.screenshots.images %}
+    <a href="{{ src }}" target="_blank" rel="noopener" data-work-shot><img src="{{ src }}" alt="{{ alt }}" title="{{ alt }}" loading="lazy" decoding="async"></a>
+    {%- endfor %}
+  </div>
+</section>
 {%- elif section == "issue" %}
 {#- The issue's own text (#4101), which the page's markdown pass formats. A long one shows its
     first lines shut, in the summary because a shut <details> hides all the rest; a short one
@@ -264,6 +288,37 @@
   {%- if behind %} · <span class="wd-resolution-behind" data-wd-resolution-behind>written before the latest commit (<time datetime="{{ behind.isoformat() }}" title="{{ behind | chat_time_title }}">{{ behind | chat_time }}</time>)</span>{% endif %}</p>
   {%- endif %}
 </section>
+{%- endif %}
+{%- elif section == "review" %}
+{#- Every review finding and what became of it (#5049): shut by default with only a count, so
+    a phone page gets no taller; each finding's first line opens its whole text. Nothing
+    shows while the Work has had none. #}
+{%- set review = detail.review %}
+{%- if review.count %}
+<details class="wd-section wd-fold wd-review" id="work-review" data-work-review data-keep-open="work-review:{{ card.work_id }}">
+  <summary>Review findings <span class="rt-count">{{ review.count }}</span></summary>
+  {%- for heading, kind, rows in (("Code review", "code", review.code), ("Design review", "design", review.design)) if rows %}
+  <h4 class="wd-title-sm">{{ heading }}</h4>
+  <ul class="wd-rows wd-review-list" data-wd-review="{{ kind }}">
+    {%- for finding in rows %}
+    {%- set where = finding.pull.rsplit("#", 1) %}
+    <li class="wd-row wd-review-item is-{{ finding.outcome }}" data-wd-finding="{{ finding.outcome }}">
+      <details data-keep-open="work-review:{{ card.work_id }}:{{ kind }}:{{ finding.pull }}:{{ finding.head }}:{{ loop.index }}">
+        <summary><span class="rt-note">{% if kind == "code" %}#{{ where[1] }} · {% endif %}round {{ finding.round }} · {{ finding.label }}</span> {{ finding.first }}</summary>
+        <div class="wd-issue-text wd-review-text">{{ finding.text }}</div>
+        <p class="rt-note wd-review-outcome">
+          {{- finding.label | capitalize }}
+          {%- if finding.commit and kind == "code" %} in <a href="https://github.com/{{ where[0] }}/pull/{{ where[1] }}/commits/{{ finding.commit }}" target="_blank" rel="noopener"><code>{{ finding.commit[:12] }}</code></a>
+          {%- elif finding.commit %}: <a href="https://github.com/{{ where[0] }}/issues/{{ where[1] }}#issuecomment-{{ finding.commit }}" target="_blank" rel="noopener">design comment {{ finding.commit }}</a>{% endif %}
+          {%- if finding.note %}: {{ finding.note }}{% endif %}</p>
+      </details>
+    </li>
+    {%- endfor %}
+  </ul>
+  {%- endfor %}
+</details>
+{%- else %}
+<div id="work-review" hidden></div>
 {%- endif %}
 {%- elif section == "workspace" %}
 <section class="wd-section wd-workspace" id="work-workspace-summary" data-work-id="{{ card.work_id }}">

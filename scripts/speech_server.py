@@ -10,7 +10,8 @@ disk. Speech to text is one of two engines, chosen by the deck config's
   turbo with beam 1 and ``language = "fi"`` since #3517). A phrase it
   cannot transcribe there (the card missing, out of memory, a CUDA error) is
   transcribed with the Parakeet model below instead, so voice mode keeps hearing;
-- ``parakeet``: an NVIDIA Parakeet TDT model on the CPU through ``transformers``,
+- ``parakeet``: an NVIDIA Parakeet TDT model through ``transformers``, on the
+  graphics card beside Whisper when ``--device cuda`` and the CPU otherwise (#4885),
   from the folder ``[speech] parakeet_model`` (Orukeet, picked in #3509). It writes
   each word in the language spoken, so a Finnish phrase keeps its English tech
   words, and it reports the language the deck asked for or heard last.
@@ -25,6 +26,11 @@ once, so the model stays on the card (about 1.1 GB). ``/warm``, which the deck
 posts as voice mode turns on, loads it again should a start have failed to.
 ``--idle-exit`` (0, never, by default) still exits after that many idle seconds,
 which frees every byte of graphics memory the model and the CUDA context held.
+After the warm-up, and once it has been quiet a few seconds after a request, it
+hands the memory its C heap holds freed back to the system (#4885): Whisper's load
+alone leaves about 740 MB of it. On the CPU, Parakeet's weights are a 2.4 GB file
+the kernel maps in and keeps while voice mode is in use; on the card they leave host
+memory (#4885). ``/status``'s ``host_mib`` is the service's own memory.
 
 Recognition and Piper each have their own lock (#3766): one model call at a time
 per engine, and a phrase heard while the deck reads a reply aloud is not held
@@ -36,6 +42,8 @@ after a break can take long, and a phrase Whisper hears does not wait for it.
                        snr_db: speech against the rest of the phrase in dB, or
                        null when either is too short to measure (#3934)
                        engine: the one that heard it, ``parakeet`` after a fallback
+                       whisper: Whisper's words when Parakeet's won a short phrase
+                       (#5134), kept beside the phrase for the bench
                        speech_s: seconds of speech Silero found in it (#3934)
                        segments: ``text`` in its parts, in order, each
                        ``{"text", "unsure"}``: whether Whisper doubted it (#3817);
@@ -43,6 +51,13 @@ after a break can take long, and a phrase Whisper hears does not wait for it.
                        ?language=en|fi  the language heard last (a hint)
                        ?only=en|fi      the one language to transcribe as (#3417)
                        ?hint=Alexa      a word Whisper is told to expect
+                       ?owner=1         drop speech that is not the owner's (#5126)
+                       ?mic=NAME        the microphone that heard it, for ``owner``
+                       dropped_voice: with ``owner``, the stretches dropped as
+                       someone else's, each ``{"start", "end", "level_db",
+                       "score"}`` (seconds; score null for a short one
+                       judged by loudness, the joined score for short ones
+                       judged together, #5129)
     POST /say          {"text", "language", "voice", "speed"} -> audio/wav
                        voice: a Piper voice name, ``[speech] voice_en|fi`` (#3455)
                        speed: how much faster than the voice's own pace (#3543)
@@ -122,6 +137,21 @@ FOREIGN_LETTER = re.compile(r"[^\W\d_a-zA-ZåäöÅÄÖéÉšŠžŽüÜ]")
 # writes in another language ("Ningún.") is noise, dropped rather than heard again,
 # which once cost 32 s of Parakeet on a busy CPU (#3934).
 SHORT_SPEECH_S = 1.0
+# With Finnish pinned, a phrase with less speech than this gets Parakeet's words too
+# (#5134). Of 1,410 such phrases the engines wrote different words for 801; of 40 of
+# those the owner listened to, where Whisper was unsure (`UNSURE_LOGPROB`) or wrote
+# more words that are not Finnish than Parakeet did, Parakeet was right 12 times and
+# Whisper once ("Maha Guruya." for "Vähän kurjaa."). Elsewhere Whisper was right 7 to
+# 3, so it keeps those. Parakeet adds 0.05 s on the card; on the CPU (over 1 s) it is
+# asked only when Whisper is unsure.
+SECOND_OPINION_S = 3.0
+# A word counts as not Finnish below this Zipf frequency in Finnish (`wordfreq`: 3 is
+# once per million words), or when English uses it more and Finnish under
+# `COMMON_FINNISH`: Finnish web text holds English too, so "now" and "then" have
+# Finnish odds. Words of the Whisper prompt count as Finnish, their endings too
+# ("issuen").
+FINNISH_WORD = 2.5
+COMMON_FINNISH = 4.0
 # With Finnish pinned, a fragment whose every kept segment Whisper heard only on a
 # retry (its sure first try failed, so it sampled again at a higher temperature) is
 # noise too. On the owner's 200 kept phrases (#4020) all 7 such were noise ("Let's
@@ -137,9 +167,10 @@ WRITE_TOKENS = 20
 WRITE_TOKENS_PER_S = 10
 WRITE_TOKENS_MAX = 190
 PROMPT_TOKENS_MAX = 223
-# Silero VAD closes a stretch of speech after this much quiet. It must be shorter
-# than the page's own pause (`HOST_PAUSE_MS` in voice_mode.js, 800 ms), or the
-# quiet tail every phrase ends with is kept for Whisper to make words of.
+# Silero VAD closes a stretch of speech after this much quiet, ending it where the
+# quiet began plus `VAD_PAD_MS`. Each must be shorter than the page's own pause
+# (`HOST_PAUSE_MS` in voice_mode.js, 800 ms, #4923), or the quiet tail every
+# phrase ends with is kept for Whisper to make words of.
 VAD_SILENCE_MS = 400
 VAD_PAD_MS = 200
 # Silero's own odds reject noise and clicks (measured: none kept even with no
@@ -171,6 +202,44 @@ COMPUTE_TYPES = ("int8_float32", "float32")
 PARAKEET_MODEL = "~/.local/share/agentdeck/speech/models/orukeet"
 # The CPU threads Parakeet runs on; measured at about 0.7 s a phrase on this host.
 PARAKEET_THREADS = 4
+# Parakeet hears only the phrases Whisper writes in another language, so it can sit
+# unused for hours, and the pages of the CPU code it runs on leave the page cache on
+# this busy host: its first phrase after a break took 12.4 s and the one after it
+# 0.54 s (#4874), and Whisper's own phrase waited 21-46 s for it. While voice mode is
+# in use, a run on a second of quiet every this many seconds keeps those pages warm.
+KEEP_WARM_EVERY_S = 120
+# Voice mode is in use for this long after its last request to the service; quiet
+# longer, the keep-warm runs stop, so a host with voice mode off pays nothing (#4874).
+KEEP_WARM_SPELL_S = 30 * 60
+# The keep-warm loop's shortest sleep, so a run that keeps failing is not retried in a
+# tight loop (#4874).
+KEEP_WARM_RETRY_S = 10
+# Memory a model's load or a phrase frees stays in the C heap, counted against the
+# service, until it is handed back: loading Whisper on the card left 740 MB of its
+# 1014 MB of host memory freed but held, and the service grew from 1.2 GB to 2.3 GB
+# of it in four days (#4885). Once the service has been quiet this long after a
+# request, it hands that memory back.
+GIVE_BACK_AFTER_S = 5
+# The C library's heaps are limited to two by the unit's MALLOC_ARENA_MAX (#4885).
+
+
+def piper_voice(path: str):
+    """A Piper voice whose ONNX Runtime session keeps no memory pool (#4885).
+
+    The pool holds on to the most a sentence ever needed, about 100-200 MiB more
+    per voice once long replies were read, and gives none back: a replay of 300
+    phrases and 80 long replies took the service to 2229 MiB of its own memory with
+    it, 557 MiB without, and reading was no slower."""
+    import onnxruntime
+    from piper import PiperVoice
+
+    voice = PiperVoice.load(path)
+    options = onnxruntime.SessionOptions()
+    options.enable_cpu_mem_arena = False
+    voice.session = onnxruntime.InferenceSession(
+        path, sess_options=options, providers=["CPUExecutionProvider"]
+    )
+    return voice
 
 
 def preload_cuda_libraries() -> None:
@@ -187,6 +256,37 @@ def preload_cuda_libraries() -> None:
                 ctypes.CDLL(path, mode=ctypes.RTLD_GLOBAL)
             except OSError as exc:  # pragma: no cover - only on a broken venv
                 log.warning("could not load %s: %s", path, exc)
+
+
+def host_mib() -> int | None:
+    """This process's own host memory in MiB: what it allocated, not the model
+    files the kernel maps in and may drop again (#4885)."""
+    try:
+        with open("/proc/self/status") as status:
+            for line in status:
+                if line.startswith("RssAnon:"):
+                    return int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def give_back_memory() -> None:
+    """Hand the memory the C heap holds freed back to the system (#4885)."""
+    try:
+        trim = ctypes.CDLL("libc.so.6").malloc_trim
+    except (OSError, AttributeError):  # not glibc
+        return
+    before, started = host_mib(), time.monotonic()
+    trim(0)
+    after = host_mib()
+    if before is not None and after is not None and before - after >= 16:
+        log.info(
+            "gave back %d MiB of freed memory in %.2fs, %d MiB left",
+            before - after,
+            time.monotonic() - started,
+            after,
+        )
 
 
 def gpu_mib() -> int | None:
@@ -285,6 +385,306 @@ def snr_db(samples, spans: list[dict]) -> float | None:
     return round(10 * math.log10(ratio), 1)
 
 
+# The owner's voice (#5126): a stretch of speech that is someone else's (a child
+# across the room, the television) is silenced before speech recognition hears it.
+# WeSpeaker's ECAPA-TDNN512 (VoxCeleb, cc-by-4.0) turns a stretch into a voice
+# vector; ``scripts/owner_voice_enroll.py`` writes the owner's from the kept phrases.
+# On the owner's kept phrases, 3 of 714 of the owner's own headset stretches of
+# 1.5 s or more scored under 0.2 against it, and 1 of 633 on the laptop's mic.
+# With the Hamming-window features, the owner's headset stretches scored a median
+# of 0.72 (1st percentile 0.26); the one other speaker on record scored 0.19.
+# A microphone away from the mouth hears the room too: the MacBook's built-in one
+# put the owner's own stretches as low as 0.13 in a quiet room (#5130), so the
+# voiceprint also holds the owner's voice as each named microphone hears it, and a
+# stretch counts as the owner's when it is close to either. Against the laptop's
+# own, the owner's 665 stretches there scored 0.35 and up; a video's voice, 0.12.
+OWNER_VOICE = "~/.local/share/agentdeck/speech/owner-voice.json"
+VOICE_MODEL = "~/.local/share/agentdeck/speech/models/wespeaker-ecapa512/voxceleb_ECAPA512_LM.onnx"
+VOICE_MODEL_REPO = "Wespeaker/wespeaker-ecapa-tdnn512-LM"
+VOICE_MODEL_FILE = "voxceleb_ECAPA512_LM.onnx"
+# Shorter stretches are judged by loudness instead: 13-17 % of the owner's own under
+# 1.5 s scored under 0.2, as low as strangers.
+VOICE_MIN_S = 1.5
+VOICE_MIN_SCORE = 0.2
+# The short stretches kept are then scored once, joined, when they hold this much
+# speech (#5129): the television in short bits ("Thank you.", "Cheers!", "Oh, my
+# God.") passed the stretch check above. A phrase with a long stretch of the owner's
+# keeps its short ones: joining only them cut the owner's own "Hei Jarvis" from 8
+# long phrases of a month, and judging them with the long one overturned its verdict.
+# Measured with the whole phrase's speech joined: the owner's 40 clean test phrases
+# scored 0.43 at the lowest; with the television mixed 10, 5 and 0 dB under them,
+# 0, 0 and 2 of 40 fell under 0.2; 4 of 5 television-only clips scored under 0.2.
+# On a month of kept phrases it silenced 28 more, by their words ~22 television,
+# other people or made-up text and ~6 short phrases of the owner's: a cost taken,
+# as under a second of speech is too little to judge.
+WHOLE_MIN_S = 1.0
+# A short stretch this much quieter than the owner's usual level on a close
+# microphone is someone else's: the owner's headset speech sat at -16 to -12 dB
+# (p10-p90 of 509 phrases), and headset phrases under -24 dB were nearly all noise.
+QUIETER_DB = 12.0
+# A microphone at the owner's mouth, as the page names it: a headset or AirPods,
+# opened in call mode. Only on these is loudness a sign of who spoke.
+CLOSE_MIC = re.compile(r"headset|airpods|· call", re.I)
+# The browser's marks for a phrase not heard on the close microphone alone: the
+# default microphone opened when the headset asked for would not, and a change of
+# microphone during the phrase (``composer_speech.js``).
+NOT_CLOSE_MIC = ("not the headset asked for", "→")
+
+
+def close_mic(mic: str) -> bool:
+    """Whether ``mic`` (a phrase's ``?mic=`` label) is at the owner's mouth: a
+    headset or AirPods heard alone, never the default microphone standing in."""
+    mic = mic or ""
+    return bool(CLOSE_MIC.search(mic)) and not any(mark in mic for mark in NOT_CLOSE_MIC)
+VOICE_THREADS = 2
+# A voice model that failed to load is tried again this often.
+VOICE_RETRY_S = 300
+
+
+def level_db(part) -> float:
+    """A stretch's mean power in dB under full scale."""
+    if not len(part):
+        return -120.0
+    power = math.fsum(float(x) * float(x) for x in part) / len(part)
+    return round(10 * math.log10(max(power, 1e-12)), 1)
+
+
+def dot(a, b) -> float:
+    return math.fsum(float(x) * float(y) for x, y in zip(a, b, strict=True))
+
+
+class Voiceprint:
+    """The owner's voice as one read-only snapshot: the vector, the owner's usual
+    level per close microphone, the owner's voice as each named microphone hears it
+    (#5130), and the file's modified time it was read at."""
+
+    __slots__ = ("vector", "levels", "mtime", "mics")
+
+    def __init__(self, vector, levels: dict, mtime: float, mics: dict | None = None) -> None:
+        self.vector = vector
+        self.levels = levels
+        self.mtime = mtime
+        self.mics = mics or {}
+
+
+def unit_vector(values) -> tuple:
+    """``values``, a JSON list of numbers, scaled to length one; ValueError for
+    anything else (a string, a mapping, a number too large for a float, all zeros)."""
+    if not isinstance(values, list) or not all(
+        isinstance(x, (int, float)) and not isinstance(x, bool) for x in values
+    ):
+        raise ValueError("not a voice vector")
+    try:
+        vector = [float(x) for x in values]
+        norm = math.sqrt(dot(vector, vector))
+    except OverflowError:
+        norm = math.inf
+    if not norm or not math.isfinite(norm):
+        raise ValueError("not a voice vector")
+    return tuple(x / norm for x in vector)
+
+
+def mapping(value) -> dict:
+    """A voiceprint part that should be a JSON object, or nothing."""
+    return value if isinstance(value, dict) else {}
+
+
+def read_voiceprint(path: Path) -> Voiceprint:
+    mtime = path.stat().st_mtime
+    data = json.loads(path.read_text())
+    vector = unit_vector(data["vector"])
+    mics = {}
+    for mic, values in mapping(data.get("mics")).items():
+        try:
+            own = unit_vector(values)
+        except ValueError:
+            own = ()
+        if len(own) == len(vector):
+            mics[str(mic)] = own
+        else:
+            log.warning("owner voiceprint: no usable voice for %r", mic)
+    levels = {
+        str(mic): float(db)
+        for mic, db in mapping(data.get("levels")).items()
+        if isinstance(db, (int, float)) and not isinstance(db, bool) and abs(db) < 1000
+    }
+    return Voiceprint(vector, levels, mtime, mics)
+
+
+def others_spans(samples, spans: list[dict], mic: str, voice: Voiceprint, embed) -> list[dict]:
+    """The stretches of ``spans`` that are not the owner's (#5126), each
+    ``{"start", "end", "level_db", "score"}`` in samples. A stretch of
+    ``VOICE_MIN_S`` or more is judged by ``embed``'s voice vector, against the
+    owner's and the owner's as ``mic`` hears it (#5130), the closer of the two; a
+    shorter one only on a close microphone whose usual level is known, by its
+    loudness; anything else is kept. The short stretches kept, when they hold
+    ``WHOLE_MIN_S`` of speech, are then judged once more joined (#5129): under
+    ``VOICE_MIN_SCORE`` every one of them is dropped too, with the joined score. A
+    phrase with a long stretch that passed as the owner's keeps its short ones."""
+    usual = voice.levels.get(mic) if close_mic(mic) else None
+    own = voice.mics.get(mic)
+
+    def owners(part) -> float:
+        vector = embed(part)
+        score = dot(vector, voice.vector)
+        if own is not None:
+            score = max(score, dot(vector, own))
+        return round(score, 3)
+
+    dropped, kept, owner = [], [], False
+    for span in spans:
+        part = samples[span["start"] : span["end"]]
+        level = level_db(part)
+        score = None
+        if len(part) >= VOICE_MIN_S * SAMPLE_RATE:
+            score = owners(part)
+            other = score < VOICE_MIN_SCORE
+        else:
+            other = usual is not None and level < usual - QUIETER_DB
+        if other:
+            dropped.append({**span, "level_db": level, "score": score})
+        elif score is None:
+            kept.append((span, level, part))
+        else:
+            owner = True
+    said = sum(len(part) for _, _, part in kept)
+    if kept and not owner and said >= WHOLE_MIN_S * SAMPLE_RATE:
+        parts = [part for _, _, part in kept]
+        if hasattr(samples, "dtype"):
+            import numpy as np
+
+            joined = np.concatenate(parts)
+        else:
+            joined = [x for part in parts for x in part]
+        score = owners(joined)
+        if score < VOICE_MIN_SCORE:
+            dropped += [{**span, "level_db": level, "score": score} for span, level, _ in kept]
+            dropped.sort(key=lambda span: span["start"])
+    return dropped
+
+
+def silenced(samples, dropped: list[dict]):
+    """``samples`` with each dropped stretch made silent, the length unchanged, so
+    any time measured in the phrase still holds."""
+    quiet = samples.copy()
+    for span in dropped:
+        start, end = max(0, span["start"]), min(len(quiet), span["end"])
+        quiet[start:end] = [0.0] * max(0, end - start)
+    return quiet
+
+
+def wav_bytes(samples) -> bytes:
+    """16 kHz 16-bit mono WAV of float samples."""
+    import numpy as np
+
+    pcm = (np.clip(samples, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+    out = io.BytesIO()
+    with wave.open(out, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SAMPLE_RATE)
+        w.writeframes(pcm)
+    return out.getvalue()
+
+
+class OwnerVoice:
+    """The voice model and the owner's voiceprint, shared by every request thread.
+
+    The model is loaded once; its ONNX Runtime session may be run from several
+    threads. The voiceprint is reread when its file's modified time changes, as a
+    new snapshot swapped in by one assignment: a request takes the snapshot once and
+    uses only it, so a reload never changes one already running. Both are made under
+    ``lock``, which nothing else holds and which guards no recognition. No file, no
+    model or a failed load leaves the check off (every stretch kept), logged once."""
+
+    def __init__(self, path: str = OWNER_VOICE, model: str = VOICE_MODEL) -> None:
+        self.path = Path(path).expanduser()
+        self.model_path = Path(model).expanduser()
+        self.lock = threading.Lock()
+        self.session = None
+        self.model_failed = ""
+        self.retry_at = 0.0
+        self.voice: Voiceprint | None = None
+        self.missing_logged = False
+
+    def snapshot(self) -> Voiceprint | None:
+        try:
+            mtime = self.path.stat().st_mtime
+        except OSError:
+            if not self.missing_logged:
+                self.missing_logged = True
+                log.info("no owner voiceprint at %s: every voice is heard", self.path)
+            return None
+        voice = self.voice
+        if voice is not None and voice.mtime == mtime:
+            return voice
+        with self.lock:
+            if self.voice is not None and self.voice.mtime == mtime:
+                return self.voice
+            try:
+                self.voice = read_voiceprint(self.path)
+                log.info(
+                    "read the owner voiceprint (%d close mics, %d mics' own)",
+                    len(self.voice.levels),
+                    len(self.voice.mics),
+                )
+            except (OSError, ValueError, KeyError, TypeError):
+                log.exception("unreadable owner voiceprint: the last one is kept")
+            return self.voice
+
+    def loaded(self):
+        """The model's session, or None; a failed load is tried again after
+        ``VOICE_RETRY_S``, so a model downloaded later turns the check on."""
+        if self.session is not None or time.monotonic() < self.retry_at:
+            return self.session
+        with self.lock:
+            if self.session is None and time.monotonic() >= self.retry_at:
+                try:
+                    import onnxruntime
+
+                    options = onnxruntime.SessionOptions()
+                    options.enable_cpu_mem_arena = False
+                    options.intra_op_num_threads = VOICE_THREADS
+                    self.session = onnxruntime.InferenceSession(
+                        str(self.model_path),
+                        sess_options=options,
+                        providers=["CPUExecutionProvider"],
+                    )
+                except Exception as exc:  # noqa: BLE001 - the check is off, never the words
+                    self.model_failed = str(exc) or type(exc).__name__
+                    self.retry_at = time.monotonic() + VOICE_RETRY_S
+                    log.warning("no voice model (%s): every voice is heard", self.model_failed)
+            return self.session
+
+    def embed(self, part):
+        """The stretch's voice vector, of length one."""
+        import kaldi_native_fbank as knf
+        import numpy as np
+
+        options = knf.FbankOptions()
+        # WeSpeaker's own features: Hamming window, no dither (its compute_fbank).
+        options.frame_opts.dither = 0
+        options.frame_opts.window_type = "hamming"
+        options.frame_opts.samp_freq = SAMPLE_RATE
+        options.mel_opts.num_bins = 80
+        fbank = knf.OnlineFbank(options)
+        fbank.accept_waveform(SAMPLE_RATE, (part * 32768).tolist())
+        fbank.input_finished()
+        frames = np.stack([fbank.get_frame(i) for i in range(fbank.num_frames_ready)])
+        frames -= frames.mean(axis=0)
+        session = self.session
+        name = session.get_inputs()[0].name
+        vector = session.run(None, {name: frames[None].astype(np.float32)})[0][0]
+        return vector / max(float(np.linalg.norm(vector)), 1e-12)
+
+    def others(self, samples, spans: list[dict], mic: str) -> list[dict] | None:
+        """The stretches that are someone else's, or None when the check is off."""
+        voice = self.snapshot()
+        if voice is None or self.loaded() is None:
+            return None
+        return others_spans(samples, spans, mic, voice, self.embed)
+
+
 def choose_language(scores: dict, previous: str = "") -> tuple[str, float]:
     """English or Finnish for a phrase, and the winner's share of the two.
 
@@ -304,6 +704,49 @@ def choose_language(scores: dict, previous: str = "") -> tuple[str, float]:
 def _said(text: str) -> str:
     words = "".join(ch for ch in text.lower() if ch.isalnum() or ch == " ")
     return " ".join(words.split())
+
+
+_FREQUENCY: dict = {}
+
+
+def word_frequency():
+    """``wordfreq``'s Zipf frequency as ``(word, language) -> float``, loaded once, or
+    None without the package: the second opinion then trusts Whisper's doubt alone."""
+    if "zipf" not in _FREQUENCY:
+        try:
+            from wordfreq import zipf_frequency
+        except ImportError:
+            log.warning("no wordfreq: short phrases are checked by Whisper's doubt only")
+            zipf_frequency = None
+        _FREQUENCY["zipf"] = zipf_frequency
+    return _FREQUENCY["zipf"]
+
+
+def prompt_terms(prompt: str) -> tuple[str, ...]:
+    """The prompt's words and terms, lower case: "AgentDeck, pull request" is
+    ``("agentdeck", "pull request")``."""
+    return tuple(_said(term) for term in (prompt or "").split(",") if _said(term))
+
+
+def not_finnish(text: str, frequency, terms: tuple[str, ...] = ()) -> int:
+    """How many of ``text``'s words are not Finnish, by ``FINNISH_WORD`` and
+    ``COMMON_FINNISH``. A word starting with one of ``terms`` is Finnish, a term said
+    as two words ("pull requestin") as one."""
+    said = _said(text.replace("-", " "))
+    for term in terms:
+        if " " in term:
+            spaced = r"\b" + r"\s*".join(map(re.escape, term.split()))
+            said = re.sub(spaced, term.replace(" ", ""), said)
+    joined = tuple(term.replace(" ", "") for term in terms)
+    count = 0
+    for word in said.split():
+        if word.startswith(joined):
+            continue
+        finnish = frequency(word, "fi")
+        english_more = frequency(word, "en") > finnish and finnish < COMMON_FINNISH
+        if finnish < FINNISH_WORD or english_more:
+            count += 1
+    return count
 
 
 def is_phantom_text(text: str) -> bool:
@@ -401,6 +844,8 @@ class Speech:
         self.args = args
         self.whisper = None
         self.parakeet = None
+        # Where Parakeet runs once loaded: ``cuda`` or ``cpu`` (#4885).
+        self.parakeet_device = ""
         # Why Whisper could not load, once it failed: Parakeet hears every phrase
         # until the service exits and the next start tries the card again.
         self.whisper_failed = ""
@@ -417,6 +862,79 @@ class Speech:
         # inside it.
         self.parakeet_lock = threading.Lock()
         self.warming: threading.Thread | None = None
+        # When voice mode last asked anything of the service, or None until it first
+        # does: starting the service at login is no voice mode spell (#4874).
+        self.voice_at: float | None = None
+        # When Parakeet last ran, a phrase or a keep-warm run; set under its run lock.
+        # Never, at first: the monotonic clock counts from boot, so 0.0 would read as
+        # a run just now on a host up under two minutes.
+        self.parakeet_ran_at = float("-inf")
+        # Set by voice mode turning on (`/warm`): a keep-warm run is due at once.
+        self.keep_warm_now = threading.Event()
+        # The owner's voice (#5126), checked before either engine hears a phrase.
+        self.owner_voice = OwnerVoice(
+            getattr(args, "owner_voice", OWNER_VOICE), getattr(args, "voice_model", VOICE_MODEL)
+        )
+
+    def voice_request(self, starting: bool = False) -> None:
+        """A request from voice mode: it is in use. ``starting`` (``/warm``) also
+        wakes the keep-warm loop, so a model left cold during a break warms before
+        voice mode's first phrase needs it (#4874)."""
+        self.voice_at = time.monotonic()
+        if starting:
+            self.keep_warm_now.set()
+
+    def keep_warm_due(self, now: float) -> bool:
+        return (
+            self.voice_at is not None
+            and now - self.voice_at < KEEP_WARM_SPELL_S
+            and self.parakeet is not None
+            and now - self.parakeet_ran_at >= KEEP_WARM_EVERY_S
+        )
+
+    def keep_warm_wait(self, now: float) -> float:
+        """How long the keep-warm loop sleeps: until the next run falls due, so a
+        phrase heard just before a tick moves the next run to 120 s after that
+        phrase rather than skipping a whole tick to about 240 s. Outside a spell it
+        ticks every ``KEEP_WARM_EVERY_S``; it never ticks faster than every
+        ``KEEP_WARM_RETRY_S``, so a failing run is not retried in a tight loop."""
+        if self.voice_at is None or now - self.voice_at >= KEEP_WARM_SPELL_S:
+            return KEEP_WARM_EVERY_S
+        due_in = KEEP_WARM_EVERY_S - (now - self.parakeet_ran_at)
+        return max(KEEP_WARM_RETRY_S, min(KEEP_WARM_EVERY_S, due_in))
+
+    def keep_warm(self) -> bool:
+        """Run Parakeet on a second of quiet when a run is due (#4874), and say
+        whether it ran. A phrase Parakeet is hearing warms it anyway, so a busy run
+        lock skips this one rather than make that phrase wait behind it."""
+        if not self.keep_warm_due(time.monotonic()):
+            return False
+        if not self.parakeet_run_lock.acquire(blocking=False):
+            return False
+        try:
+            if not self.keep_warm_due(time.monotonic()):
+                return False
+            started = time.monotonic()
+            # A second of quiet; Parakeet's own run joins it to its lead as an array.
+            self.parakeet([0.0] * SAMPLE_RATE)
+            self.parakeet_ran_at = time.monotonic()
+            log.info("kept Parakeet warm in %.2fs", self.parakeet_ran_at - started)
+            return True
+        finally:
+            self.parakeet_run_lock.release()
+
+    def keep_warm_loop(self) -> None:
+        """When the next run falls due, or at once when voice mode turns on: a
+        keep-warm run if one is due. One failed run is logged and the next tick tries
+        again; the loop itself never ends. A `/warm` landing between the wait and the
+        clear is not lost: the run it asks for follows at once."""
+        while True:
+            self.keep_warm_now.wait(self.keep_warm_wait(time.monotonic()))
+            self.keep_warm_now.clear()
+            try:
+                self.keep_warm()
+            except Exception:  # noqa: BLE001 - a phrase that needs Parakeet reports it
+                log.exception("keeping Parakeet warm failed")
 
     def transcribe(
         self,
@@ -425,12 +943,19 @@ class Speech:
         only: str = "",
         early_s: float | None = None,
         hint: str = "",
+        owner: bool = False,
+        mic: str = "",
     ) -> dict:
         """The phrase's words. With ``early_s``, the length of a clip of this phrase the
         page already asked about (its early pass, #4540): a phrase with no new speech
         past it answers ``{"reuse": true}`` at once, outside the recognition lock, so
         it never waits for the early pass still on the card; else it is heard whole, and
-        a check that fails is doubt, so heard whole too."""
+        a check that fails is doubt, so heard whole too.
+
+        With ``owner`` (#5126), the stretches of speech that are someone else's are
+        silenced first, here, before an engine is chosen: Whisper, Parakeet and both
+        of Parakeet's fallbacks hear the same filtered audio. No recognition lock is
+        held for it. A check that fails keeps every stretch, as before."""
         spans = None
         if early_s is not None:
             started = time.monotonic()
@@ -447,7 +972,31 @@ class Speech:
                     "language": only or previous or "en",
                     "seconds": round(time.monotonic() - started, 2),
                 }
-        heard = self.recognize(data, previous, only, hint)
+        dropped = None
+        heard_data = data
+        if owner:
+            try:
+                samples = read_wav(data)
+                if spans is None:
+                    spans = speech_spans(samples)
+                dropped = self.owner_voice.others(samples, spans, mic)
+                if dropped:
+                    heard_data = wav_bytes(silenced(samples, dropped))
+                    log.info("silenced %d stretch(es) of another voice", len(dropped))
+            except Exception:  # noqa: BLE001 - the check is off, never the words
+                log.exception("owner voice check failed: every voice is heard")
+                dropped, heard_data = None, data
+        heard = self.recognize(heard_data, previous, only, hint)
+        if dropped is not None:
+            heard["dropped_voice"] = [
+                {
+                    "start": round(span["start"] / SAMPLE_RATE, 2),
+                    "end": round(span["end"] / SAMPLE_RATE, 2),
+                    "level_db": span["level_db"],
+                    "score": span["score"],
+                }
+                for span in dropped
+            ]
         try:
             samples = read_wav(data)
             # The tail check's spans serve the noise reading too: Silero runs once.
@@ -477,7 +1026,38 @@ class Speech:
         if FOREIGN_LETTER.search(heard["text"]):
             log.warning("Whisper wrote another language; Parakeet hears this phrase")
             return self.transcribe_parakeet(data, previous, only or heard["language"])
+        # A wake check keeps Whisper's words: only Whisper was told the word to expect.
+        short = heard.get("speech_s", 0.0) < SECOND_OPINION_S
+        if only == "fi" and heard["text"] and short and not hint:
+            return self.second_opinion(heard, data, previous)
         return heard
+
+    def second_opinion(self, heard: dict, data: bytes, previous: str) -> dict:
+        """A short pinned-Finnish phrase heard by Parakeet too (#5134): its words win
+        when Whisper was unsure, or wrote more words that are not Finnish."""
+        unsure = any(part.get("unsure") for part in heard.get("segments", []))
+        frequency = word_frequency()
+        if not unsure and (frequency is None or self.parakeet_device == "cpu"):
+            return heard
+        try:
+            other = self.transcribe_parakeet(data, previous, "fi")
+        except Exception as exc:  # noqa: BLE001 - Whisper's words still stand
+            log.warning("Parakeet failed on a second opinion (%s)", exc)
+            return heard
+        if not unsure:
+            terms = prompt_terms(self.args.prompt)
+            mine = not_finnish(heard["text"], frequency, terms)
+            if mine <= not_finnish(other["text"], frequency, terms):
+                return heard
+        log.info(
+            "Parakeet's %r over Whisper's %r (%s)",
+            other["text"],
+            heard["text"],
+            "unsure" if unsure else "not Finnish",
+        )
+        # Parakeet writing nothing wins too: of 21 such among the owner's short phrases,
+        # Whisper wrote English filler or noise for 19 ("Thank you." 7 times, "Peace.").
+        return {**other, "whisper": heard["text"]}
 
     def warm(self) -> None:
         """Load the speech-to-text model behind the request, so the first phrase
@@ -502,8 +1082,16 @@ class Speech:
             # language (#3925), loaded outside the recognition lock: its first load
             # took a minute here.
             self.loaded_parakeet()
+            # Its word lists load on first use: a second opinion should not wait.
+            frequency = word_frequency()
+            if frequency is not None:
+                frequency("hei", "fi")
+                frequency("hei", "en")
         except Exception:  # noqa: BLE001 - the phrase that needs it reports it
             log.exception("speech model warm-up failed")
+        finally:
+            # Whisper's load copies the model to the card and frees the host copy.
+            give_back_memory()
 
     def load_whisper(self) -> None:
         started = time.monotonic()
@@ -623,6 +1211,7 @@ class Speech:
                     "engine": "parakeet",
                 }
             text = parakeet(speech)
+            self.parakeet_ran_at = time.monotonic()
             phantom = is_phantom_text(text)
             log.info("%s %r", "dropped" if phantom else "kept", text)
         seconds = round(time.monotonic() - started, 2)
@@ -643,27 +1232,69 @@ class Speech:
             return self.parakeet
 
     def load_parakeet(self):
-        """Samples to text with the Parakeet model in ``--parakeet-model``, on the CPU."""
+        """Samples to text with the Parakeet model in ``--parakeet-model``: on the card
+        with ``--device cuda``, else, or when the card cannot load or run it, the CPU."""
         import numpy as np
         import torch
         from transformers import AutoProcessor, ParakeetForTDT
 
-        started = time.monotonic()
         folder = Path(self.args.parakeet_model).expanduser()
         torch.set_num_threads(PARAKEET_THREADS)
-        model = ParakeetForTDT.from_pretrained(folder).eval()
         processor = AutoProcessor.from_pretrained(folder)
-        log.info("loaded %s on the CPU in %.1fs", folder.name, time.monotonic() - started)
         lead = np.zeros(SAMPLE_RATE // 4, np.float32)
+        held = {}
+
+        def load(device: str) -> None:
+            started = time.monotonic()
+            held["model"] = None
+            model = ParakeetForTDT.from_pretrained(folder).eval()
+            # On the card the weights leave host memory: on the CPU they are a 2.4 GB
+            # file kept in RAM while voice mode is in use (#4885). Full precision there
+            # heard 80 of 80 kept phrases as the CPU did, in 0.06 s instead of 1.1 s;
+            # half precision changed one.
+            held["model"], held["device"] = model.to(device), device
+            self.parakeet_device = device
+            log.info("loaded %s on %s in %.1fs", folder.name, device, time.monotonic() - started)
+
+        def free_card() -> None:
+            # Outside the except block, so its traceback no longer holds the model; a
+            # card in a lasting CUDA error may refuse even this, and the CPU still loads.
+            held["model"] = None
+            try:
+                torch.cuda.empty_cache()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("could not free the card's cache (%s)", exc)
+
+        # The bench builds its own arguments without a device (scripts/speech_bench.py).
+        if getattr(self.args, "device", "cpu") == "cuda" and torch.cuda.is_available():
+            try:
+                load("cuda")
+            except Exception as exc:  # noqa: BLE001 - the CPU still hears
+                log.warning("Parakeet could not load on the card (%s); the CPU hears", exc)
+        if held.get("model") is None:
+            free_card()
+            load("cpu")
+
+        def hear(speech) -> str:
+            # The quarter second of leading quiet the model was compared with (#3499).
+            clip = np.concatenate([lead, np.asarray(speech, np.float32)])
+            inputs = processor([clip], sampling_rate=SAMPLE_RATE, return_tensors="pt")
+            with torch.inference_mode():
+                found = held["model"].generate(**inputs.to(held["device"]))
+            return processor.batch_decode(found.sequences, skip_special_tokens=True)[0].strip()
 
         def run(speech) -> str:
-            # The quarter second of leading quiet the model was compared with (#3499).
-            inputs = processor(
-                [np.concatenate([lead, speech])], sampling_rate=SAMPLE_RATE, return_tensors="pt"
-            )
-            with torch.inference_mode():
-                found = model.generate(**inputs)
-            return processor.batch_decode(found.sequences, skip_special_tokens=True)[0].strip()
+            if held["device"] == "cpu":
+                return hear(speech)
+            try:
+                return hear(speech)
+            except Exception as exc:  # noqa: BLE001 - Parakeet is the fallback; keep hearing
+                # A card out of memory or in a CUDA error fails Whisper too, and Parakeet
+                # is what hears then: move to the CPU for good and hear this phrase there.
+                log.warning("Parakeet failed on the card (%s); the CPU hears from now on", exc)
+            free_card()
+            load("cpu")
+            return hear(speech)
 
         return run
 
@@ -675,10 +1306,8 @@ class Speech:
         with self.voice_lock:
             voice = self.voices.get(name)
             if voice is None:
-                from piper import PiperVoice
-
                 path = Path(self.args.voices).expanduser() / f"{name}.onnx"
-                voice = self.voices[name] = PiperVoice.load(str(path))
+                voice = self.voices[name] = piper_voice(str(path))
             from piper import SynthesisConfig
 
             # A shorter phoneme length is a faster voice; scale the voice's own.
@@ -700,16 +1329,23 @@ class Speech:
             "engine": self.args.engine,
             "whisper_failed": self.whisper_failed,
             "model": self.args.parakeet_model if parakeet else self.args.model,
-            "device": "cpu" if parakeet else self.args.device,
+            # Before Parakeet loads, the device it is meant for.
+            "device": (self.parakeet_device or getattr(self.args, "device", "cpu"))
+            if parakeet
+            else self.args.device,
+            "parakeet_device": self.parakeet_device,
             "loaded": self.loaded(),
             "voices_loaded": sorted(self.voices),
             "gpu_mib": gpu_mib(),
+            "host_mib": host_mib(),
             "idle_exit_seconds": self.args.idle_exit,
         }
 
 
 # A word Whisper may be told to expect.
 HINT = re.compile(r"[A-Za-z]{1,20}")
+# The longest microphone name the deck sends (``MIC_CHARS`` in routes_speech.py).
+MIC_CHARS = 80
 
 
 def early_seconds(value: str) -> float | None:
@@ -759,6 +1395,11 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body = self._body()
             path, _, query = self.path.partition("?")
+            if path in ("/transcribe", "/talk", "/warm"):
+                # Voice mode, dictation and the mic check post these; each can fall
+                # back to Parakeet, so each opens a keep-warm spell. `/status` is
+                # read by anything and opens none (#4874).
+                self.server.speech.voice_request(starting=path == "/warm")
             if path == "/transcribe":
                 params = parse_qs(query)
                 previous = params.get("language", [""])[0]
@@ -767,7 +1408,13 @@ class Handler(BaseHTTPRequestHandler):
                 hint = params.get("hint", [""])[0]
                 hint = hint if HINT.fullmatch(hint) else ""
                 heard = self.server.speech.transcribe(
-                    body, previous, only, early_s=early, hint=hint
+                    body,
+                    previous,
+                    only,
+                    early_s=early,
+                    hint=hint,
+                    owner=params.get("owner", [""])[0] == "1",
+                    mic=params.get("mic", [""])[0][:MIC_CHARS],
                 )
                 self._json(200, heard)
             elif path == "/talk":
@@ -808,6 +1455,38 @@ class SpeechServer(socketserver.ThreadingMixIn, HTTPServer):
         self.socket = sock
         self.speech = speech
         self.last_used = time.monotonic()
+        # The last use whose freed memory was handed back (#4885), and the requests
+        # still being answered: none is trimmed under, however long it runs.
+        self.given_back = self.last_used
+        self.in_flight = 0
+        self.in_flight_lock = threading.Lock()
+
+    def process_request(self, request, client_address) -> None:
+        # Counted here, on the loop's own thread, before the request's thread starts:
+        # the give-back right after never misses a phrase that just arrived.
+        with self.in_flight_lock:
+            self.in_flight += 1
+        self.touch()
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self.in_flight_lock:
+                self.in_flight -= 1
+            self.touch()
+
+    def give_back_when_quiet(self, now: float) -> bool:
+        """Hand back what the requests and keep-warm runs since the last time freed,
+        once nothing has run for a while and no request is being answered, so no
+        phrase waits for it; say whether it did."""
+        used = max(self.last_used, self.speech.parakeet_ran_at)
+        if self.in_flight or self.given_back == used or now - used < GIVE_BACK_AFTER_S:
+            return False
+        self.given_back = used
+        give_back_memory()
+        return True
 
     def server_bind(self) -> None:  # the socket arrives bound
         pass
@@ -837,11 +1516,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--engine", choices=ENGINES, default=None, help="default [speech] engine")
     parser.add_argument("--parakeet-model", default=None, help="default [speech] parakeet_model")
     parser.add_argument("--model", default=None, help="default [speech] whisper_model")
-    parser.add_argument("--device", default="cuda", help="Whisper's device")
+    parser.add_argument("--device", default="cuda", help="Whisper's and Parakeet's device")
     parser.add_argument(
         "--voices", default="~/.local/share/agentdeck/speech/voices", help="Piper voice files"
     )
     parser.add_argument("--idle-exit", type=int, default=0, help="seconds; 0 never exits")
+    parser.add_argument("--owner-voice", default=OWNER_VOICE, help="the owner's voiceprint")
+    parser.add_argument("--voice-model", default=VOICE_MODEL, help="the voice vector model")
     args = parser.parse_args(argv)
     # The unit names only the device; the engine and models come from the deck
     # config, Parakeet unless it names Whisper (#3509, #3517).
@@ -866,13 +1547,15 @@ def main(argv: list[str] | None = None) -> int:
     server = SpeechServer(listening_socket(args.socket), Speech(args))
     server.timeout = 5
     if args.engine == "parakeet":
-        log.info("speech service ready (Parakeet %s on the CPU)", args.parakeet_model)
+        log.info("speech service ready (Parakeet %s on %s)", args.parakeet_model, args.device)
     else:
         log.info("speech service ready (Whisper %s on %s)", args.model, args.device)
     # Loaded now, not on the first phrase, so that phrase never waits for it (#3766).
     server.speech.warm()
+    threading.Thread(target=server.speech.keep_warm_loop, daemon=True).start()
     while True:
         server.handle_request()
+        server.give_back_when_quiet(time.monotonic())
         idle = time.monotonic() - server.last_used
         if args.idle_exit and idle >= args.idle_exit:
             log.info("idle for %ds; exiting to free the models", int(idle))

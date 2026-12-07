@@ -39,8 +39,9 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from .design_review import NOT_FOR_REVIEW_NOTE
 from .review_refs import DIAGRAM_NOTE, ReviewBusy, ReviewError, _read_json
-from .work_release import MINOR_LINES, MINOR_TEST, TEST_FILES_TEXT
+from .work_release import EDGE_CASE_NOTE, MINOR_LINES, MINOR_TEST, TEST_FILES_TEXT
 from .work_signals import MARKER as START_MARKER
 
 log = logging.getLogger(__name__)
@@ -231,10 +232,12 @@ check the code against that design (#4332): a design finding names the line of t
 breaks, or says the design missed the case. A design passed with notes (#4463) when the \
 deck's comment after it quotes `/claude Design review of <owner/repo#n>: notes <id>`: read \
 that design too, and each line after that verdict line is a gap still open, which the code \
-must answer; check the code for each and send a finding for any it leaves open.
+must answer; check the code for each and send a finding for any it leaves open. \
+{NOT_FOR_REVIEW_NOTE}
 - Start a finding with `Design finding:` only for a problem an earlier review of this Work \
 raised that came back after its fix: quote that earlier finding and say why it is the same \
 flaw, not just the same file or feature (#4763). Any other finding is an ordinary one.
+- {EDGE_CASE_NOTE}
 {lanes}- Then report through the deck, which hands it to the Work's agent and to its release. \
 Write each message to a new file of its own, `/var/tmp/review-{(token or head)[:12]}-1.md`, \
 `-2.md` and so on, and send it with

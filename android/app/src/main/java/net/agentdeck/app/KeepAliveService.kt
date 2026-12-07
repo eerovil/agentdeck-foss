@@ -41,6 +41,30 @@ class KeepAliveService : Service() {
     /** Asked to close the app from the notification; [MainActivity] does it in order. */
     var onCloseRequested: (() -> Unit)? = null
 
+    /** Whether the app is on screen; the deck's notes are not shown then (#4900). */
+    @Volatile var appInFront = false
+
+    /** The deck's notifications while the app is open (#4900). */
+    private val notes by lazy { NotePoller(this) { appInFront } }
+
+    /**
+     * An AirPods press, its record's number and whether it was a call-link drop, handed
+     * to the page by [MainActivity] (#5003).
+     */
+    var onPress: ((Int, Boolean) -> Unit)? = null
+
+    private val press: AirPodsPress by lazy {
+        AirPodsPress(this) { n, call -> onPress?.invoke(n, call) ?: press.note("key not passed on: no app screen") }
+    }
+
+    /** Whether the current page wants AirPods presses; [MainActivity] owns the answer. */
+    fun wantPresses(wanted: Boolean) = press.want(wanted)
+
+    /** What happened to presses, for the deck's voice log (#5003). */
+    fun notePress(what: String) = press.note(what)
+    fun takePressLog(): List<PressLog.Record> = press.take()
+    fun pressSnapshot(): PressLog.Record = press.snapshot()
+
     private var applied = -1
     private var appliedMic = false
 
@@ -54,6 +78,16 @@ class KeepAliveService : Service() {
                 .apply { setShowBadge(false) },
         )
         apply()
+        notes.start()
+    }
+
+    /** The deck's address changed: its notifications come from the new one. */
+    fun addressChanged() = notes.addressChanged()
+
+    override fun onDestroy() {
+        notes.stop()
+        press.close()
+        super.onDestroy()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

@@ -704,7 +704,7 @@ def test_launcher_forwards_external_interrupt_to_the_command_group(tmp_path):
             "hook_event_name": "PreToolUse",
             "tool_name": "Bash",
             "tool_input": {
-                "command": f"echo $$ > {child_pid}; sleep 30",
+                "command": f"echo $$ > {child_pid}; sleep 120",
             },
         },
         mode="enforce",
@@ -725,19 +725,38 @@ def test_launcher_forwards_external_interrupt_to_the_command_group(tmp_path):
     # content we can actually parse, not merely for the path to exist. The
     # deadline is generous because a loaded host can be slow to start the
     # command at all; the loop leaves as soon as the pid is readable, and the
-    # command sleeps for 30s, so the wait cannot outlive what it waits for.
+    # command sleeps for 120s, so the wait cannot outlive what it waits for.
     deadline = time.monotonic() + 10
     command_pid = None
     while command_pid is None and time.monotonic() < deadline:
         try:
-            command_pid = int(child_pid.read_text().strip())
+            # `echo` ends the pid with a newline; without it the read may be torn.
+            written = child_pid.read_text()
+            if written.endswith("\n"):
+                command_pid = int(written.strip())
         except (FileNotFoundError, ValueError):
+            pass
+        if command_pid is None:
             time.sleep(0.01)
     written = child_pid.read_text() if child_pid.exists() else None
     assert command_pid is not None, f"no readable pid at {child_pid}: {written!r}"
 
+    # After the signal the launcher still has to reap the command and fsync
+    # three files before it re-raises, and on a host short of memory and disk
+    # that took longer than 3s (#4944). The command sleeps for 120s, so a
+    # launcher that failed to forward the signal still runs out this wait.
     launcher.send_signal(signal.SIGTERM)
-    launcher.communicate(timeout=3)
+    try:
+        launcher.communicate(timeout=30)
+    except subprocess.TimeoutExpired:
+        # The command first: while it lives it holds the launcher's pipes open.
+        try:
+            os.killpg(command_pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass  # forwarding worked; only the launcher was slow
+        launcher.kill()
+        launcher.communicate()
+        raise
 
     assert launcher.returncode == -signal.SIGTERM
     with pytest.raises(ProcessLookupError):

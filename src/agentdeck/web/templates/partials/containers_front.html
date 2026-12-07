@@ -1,0 +1,29 @@
+{# The front page's containers no chat owns (#4884): one folded row, "N containers with no
+   owner · X G"; open, each one's name, age, memory, a hint of where it came from, and Stop.
+   It comes with the page and no stream replaces it, so a background push never shuts it or
+   drops a press; a Stop answer replaces it, open, with what the press did. Nothing renders
+   when none is listed. `report` is a web.container_sweep.Report or None. #}
+{% from "partials/container_macros.html" import size, ran %}
+{%- if report is not none and report.unowned %}
+{%- set n = report.unowned | length %}
+<details class="work-other-fold front-containers" id="front-containers"{% if notice %} open{% endif %}>
+  <summary class="work-other-title">{{ n }} container{{ "" if n == 1 else "s" }} with no owner
+    {%- if report.unowned_bytes %} · {{ size(report.unowned_bytes) }}{% endif %}</summary>
+  {%- if notice %}<p class="small" role="status">{{ notice }}</p>{% endif %}
+  <ul class="work-other-rows">
+    {%- for c in report.unowned %}
+    <li class="work-other-row front-container">
+      <span class="fc-name" title="{{ c.name }}">{{ c.name }}</span>
+      <span class="wo-age">{{ ran(c, now) }} · {{ size(c.memory_bytes) }}</span>
+      <code class="fc-hint" title="{{ c.hint }}">{{ c.hint_short or "—" }}</code>
+      <button type="button" hx-post="/processes/containers/{{ c.id }}/stop?view=front"
+              hx-target="#front-containers" hx-swap="outerHTML" hx-disabled-elt="this"
+              hx-confirm="Stop {{ c.name }}? One started with --rm is removed when it stops.">Stop</button>
+    </li>
+    {%- endfor %}
+  </ul>
+  <p class="work-more"><a href="/processes#containers">Every container &rarr;</a></p>
+</details>
+{%- elif notice %}
+<p class="small front-containers" id="front-containers" role="status">{{ notice }}</p>
+{%- endif %}

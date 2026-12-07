@@ -420,6 +420,17 @@ def test_usage_history_roundtrip(tmp_path):
             db.record_usage(_snap(pct))
         recent = db.recent_five_hour("claude_code:main", limit=10)
         assert recent == [10.0, 20.0, 30.0]  # chronological
+        # #5167: the week meter's readings since a time, oldest first.
+        week = db.week_usage_since("claude_code:main", datetime.now(UTC) - timedelta(hours=1))
+        assert [pct for _, pct in week] == [1.0, 1.0, 1.0]
+        assert all(ts.tzinfo is not None for ts, _ in week)
+        assert db.week_usage_since("claude_code:main", datetime.now(UTC) + timedelta(hours=1)) == []
+        hour_ago = datetime.now(UTC) - timedelta(hours=1)
+        assert db.week_usage_since("claude_code:main", hour_ago, hour_ago) == []
+        assert db.oldest_week_usage("claude_code:main") == week[0][0]
+        assert db.oldest_week_usage("claude_code:nobody") is None
+        assert db.week_usage_before("claude_code:main", datetime.now(UTC)) == 1.0
+        assert db.week_usage_before("claude_code:main", hour_ago) is None
     finally:
         db.close()
 
@@ -1107,6 +1118,58 @@ def test_write_and_query_degrade_on_sqlite_error(tmp_path):
     db._conn = _Boom()
     db.record_usage(_snap(1.0))  # a write must degrade (not raise)
     assert db.recent_five_hour("claude_code:main") == []  # a query returns its default
+
+
+def test_a_plain_read_never_waits_on_the_write_lock(tmp_path):
+    """#4881: a slow read held every other thread's read, the event loop's included, behind
+    the one lock. A plain read now uses its thread's own connection: it answers while the lock
+    is held, and still sees a write that committed before it."""
+    db = Db(tmp_path / "readers.db")
+    assert db.set_work_title("github_issue:o/r#1", "First")
+    with db._lock, ThreadPoolExecutor(max_workers=1) as pool:
+        titles = pool.submit(db.work_titles).result(timeout=5)
+        rows = pool.submit(db._query, "SELECT title FROM work_metadata").result(timeout=5)
+    assert titles == {"github_issue:o/r#1": "First"}
+    assert rows == [("First",)]
+    # #4894: a commit does not wait on a disk sync; 1 is NORMAL, where 2 (FULL) synced each.
+    assert db._conn.execute("PRAGMA synchronous").fetchone() == (1,)
+    with pytest.raises(sqlite3.OperationalError):
+        db._reader().execute("DELETE FROM work_metadata")  # a read connection cannot write
+
+
+def test_a_failed_read_drops_its_connection_and_close_ends_them_all(tmp_path):
+    db = Db(tmp_path / "readers.db")
+    first = db._reader()
+    assert db._query("SELECT nothing FROM no_such_table") == []
+    assert db._reader() is not first  # the failure dropped it; this read reopened
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        other = pool.submit(db._reader).result()
+    assert other is not db._reader()
+    db.close()
+    for conn in (db._reader(), other):
+        with pytest.raises(sqlite3.ProgrammingError):
+            conn.execute("SELECT 1")
+    assert db.work_titles() == {}  # a closed store reads as empty, as it did before
+
+
+def test_a_threads_read_connection_closes_when_the_thread_ends(tmp_path):
+    """Not at the next cycle collection: threads come and go, and their files piled up."""
+    db = Db(tmp_path / "readers.db")
+    conns = []
+
+    def read() -> None:
+        db.work_titles()
+        conns.append(db._reader())
+
+    threads = [threading.Thread(target=read) for _ in range(5)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(conns) == 5
+    for conn in conns:
+        with pytest.raises(sqlite3.ProgrammingError):
+            conn.execute("SELECT 1")
 
 
 def test_usage_history_pruned_on_open(tmp_path):

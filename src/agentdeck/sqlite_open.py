@@ -36,6 +36,35 @@ def use_wal(conn: sqlite3.Connection) -> None:
             time.sleep(0.01)
 
 
+def sync_by_journal_mode(conn: sqlite3.Connection) -> bool:
+    """Commit without a disk sync each time on a WAL file, as before on any other (#4894).
+
+    Under WAL, ``NORMAL`` syncs at checkpoints only: a process crash loses nothing, a power
+    cut may lose the last commits. In the old rollback-journal mode ``NORMAL`` could leave
+    the file damaged after a power cut, so a connection to a file not yet in WAL keeps
+    SQLite's ``FULL``. Returns whether the file is in WAL.
+    """
+    wal = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal"
+    conn.execute(f"PRAGMA synchronous = {'NORMAL' if wal else 'FULL'}")
+    return wal
+
+
+def try_wal_once(conn: sqlite3.Connection, restore_wait_ms: int) -> bool:
+    """One try at switching a shared file to WAL, without waiting on another process (#4894).
+
+    The switch needs the file to itself for a moment. ``use_wal`` waits up to 30 s for that,
+    which is fine for a process opening its store and not on the event loop, so this makes a
+    single try with no busy wait and says whether the file is now in WAL. The caller tries
+    again later. ``restore_wait_ms`` is the connection's busy timeout to put back.
+    """
+    conn.execute("PRAGMA busy_timeout = 0")
+    try:
+        mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+        return str(mode).lower() == "wal"
+    finally:
+        conn.execute(f"PRAGMA busy_timeout = {restore_wait_ms}")
+
+
 def create_schema(conn: sqlite3.Connection, schema: str) -> None:
     # One transaction rather than a disk sync per statement (#3052, #3066).
     conn.executescript(f"BEGIN IMMEDIATE;\n{schema}\nCOMMIT;")

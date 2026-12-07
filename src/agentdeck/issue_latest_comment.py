@@ -29,9 +29,9 @@ import os
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
-from .github_cache import GitHubMetadata, GitHubMetadataCache
+from .github_cache import GitHubMetadata, GitHubMetadataCache, Offer
 from .kanban import card_ref
-from .webhook_tailer import Delivery, WebhookTailer, WebhookWatcher
+from .webhook_tailer import Delivery, WebhookTailer, WebhookWatcher, apply_off_loop
 
 log = logging.getLogger(__name__)
 
@@ -74,6 +74,9 @@ class LatestCommentService:
         self._watcher = watcher
         self._task: asyncio.Task | None = None
         self._stop = asyncio.Event()
+        # A change an applied delivery reported that ``on_change`` has not heard yet. It
+        # outlives a pass that failed part way, whose replay finds its rows already stored.
+        self._unsaid = False
 
     def start(self) -> None:
         if not self._enabled or self._task is not None:
@@ -94,8 +97,14 @@ class LatestCommentService:
         while True:
             try:
                 async for batch in self._tailer.watch(stop_event=self._stop, watcher=self._watcher):
-                    if self.apply_batch(batch) and self.on_change is not None:
-                        self.on_change()
+                    # In a thread: its cache reads and writes stalled every page on a slow
+                    # disk (#4876). A write that fails raises, so the batch is not committed
+                    # and the next pass reads it again.
+                    await apply_off_loop(self.apply_batch, batch)
+                    if self._unsaid:
+                        self._unsaid = False
+                        if self.on_change is not None:
+                            self.on_change()
                     await self._tailer.commit_off_loop()
                 return  # the stop event ended the watch
             except asyncio.CancelledError:
@@ -106,10 +115,13 @@ class LatestCommentService:
                 await asyncio.sleep(5)
 
     def apply_batch(self, batch: Iterable[Delivery]) -> bool:
-        """Apply every delivery; True when any ``apply`` reported a change worth a look."""
+        """Apply every delivery; True when any ``apply`` reported a change worth a look.
+
+        Worker threads only (``GitHubMetadataCache.update``); a write that fails raises."""
         changed = False
         for delivery in batch:
-            changed = bool(self.apply(delivery)) or changed
+            if self.apply(delivery):
+                changed = self._unsaid = True
         return changed
 
     def apply(self, delivery: Delivery) -> None:
@@ -127,24 +139,27 @@ class LatestCommentService:
         comment_id = _comment_id(comment.get("id"))
         if not isinstance(number, int) or isinstance(number, bool) or comment_id is None:
             return
-        key = cache_key(f"{delivery.stream}#{number}")
-        held = self._cache.peek(key).value
-        held = held if isinstance(held, dict) else {}
-        newest = _comment_id(held.get("id"))
-        seen = _comment_id(held.get("seen")) or 0
         action = payload.get("action")
-        if action == "created":
-            if comment_id <= seen:
-                return
-            value = {"id": comment_id, "seen": comment_id}
-        elif action == "deleted":
-            if comment_id != newest:
-                return
-            value = {"id": None, "seen": seen}
-        else:
+        if action not in {"created", "deleted"}:
             return
-        # Terminal: nothing ages this out, and no fetch exists to refresh it.
-        self._cache.offer(key, GitHubMetadata(value, terminal=True))
+
+        def decide(held: object) -> Offer | None:
+            held = held if isinstance(held, dict) else {}
+            newest = _comment_id(held.get("id"))
+            seen = _comment_id(held.get("seen")) or 0
+            if action == "created":
+                if comment_id <= seen:
+                    return None
+                value = {"id": comment_id, "seen": comment_id}
+            elif comment_id != newest:
+                return None
+            else:
+                value = {"id": None, "seen": seen}
+            # Terminal: nothing ages this out, and no fetch exists to refresh it.
+            return Offer(GitHubMetadata(value, terminal=True))
+
+        # Read and write in one transaction, so a newer id never gives way to an older one.
+        self._cache.update(cache_key(f"{delivery.stream}#{number}"), decide)
 
 
 # One cache handle per cache file, so a render does not re-open the file per link and a

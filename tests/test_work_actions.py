@@ -32,6 +32,7 @@ from agentdeck.work_actions import (
     Refused,
     WorkActionPress,
     buttons,
+    merge_approval_control,
     plan,
     recent_press,
     tried_buttons,
@@ -176,6 +177,16 @@ def test_merge_when_ready_and_withdraw_follow_the_releases_press():
     assert plan("merge", asked, attention, deck_release=True).kind == "deck_merge"
     with pytest.raises(Refused, match="Merge is offered instead"):
         plan("approve_merge", asked, attention, approval="offered")
+    # #5109: a Work a person tests offers no Merge when ready either: it would merge under them.
+    # Nor under a headline that hides In testing: a question, or a turn on the tester's fault.
+    # A press made before the hand-over can still be withdrawn.
+    for kind in ("testing", "question", "working", "review"):
+        tested = _work_of(derived=_derived(kind, "x", tester="Kuutti"))
+        with pytest.raises(Refused, match="a person is testing it"):
+            plan("approve_merge", tested, operator_attention(tested, work_status(tested)),
+                 approval="offered")
+        assert merge_approval_control(tested, None, "offered") is None, kind
+        assert merge_approval_control(tested, None, "approved").label == "Withdraw", kind
 
 
 @pytest.mark.parametrize(
@@ -899,6 +910,7 @@ def test_a_spoken_merge_needs_the_owners_own_words_for_that_work(tmp_path, monke
         _hear(state, words)
         answer = _say(client)
         assert answer.status_code == 403 and "say: merge agentdeck 5" in answer.text, words
+        assert "Yhdistänkö työn 5?" in answer.text, words
     _hear(state, "merge agentdeck 5")
     state.person_words.clear()
     assert _say(client).status_code == 403, "a restart forgot the words"
@@ -1099,6 +1111,23 @@ def test_a_spoken_merge_of_a_number_two_projects_have_names_the_project(tmp_path
         ("mergeä työ #390:n", True),
         ("Merge eerovil/big-shop#390", True),
         (f"Merge 390\n\n{VOICE_LINE}", True),
+        # #4956: Finnish said aloud, as the speech recognition wrote it.
+        ("yhdistää 390.", True),
+        ("Okay. Yhdistä merketä 390.", True),
+        ("Yhdistä työ 390, merge.", True),
+        ("Yhdistetään 390", True),
+        ("yhdista 390", True),
+        ("pitäisikö yhdistää 390", False),
+        ("pitäisikö yhdistää 390?", False),
+        ("yhdistetäänkö 390", False),
+        ("älä yhdistä 390", False),
+        ("ei vielä yhdistetä 390", False),
+        ("voisitko yhdistää 390", False),
+        ("yhdistäisitkö 390", False),
+        ("painaisitko mergeä 390", False),
+        ("yhdistä 390 kun testit menee läpi", False),
+        ("yhdistä 390 ja 391", False),
+        ("merkitse 390", False),
         ("Merge 390?", False),
         ("Can you merge 390", False),
         ("Don't merge 390", False),
@@ -1118,6 +1147,331 @@ def test_a_spoken_merge_of_a_number_two_projects_have_names_the_project(tmp_path
 )
 def test_only_a_plain_request_is_the_owners_word_to_merge(message, asked):
     assert spoken_merge.asks(message, "eerovil/big-shop", 390) is asked
+
+
+@pytest.mark.parametrize(
+    ("reply", "message", "asked"),
+    [
+        ("Työ 390, Kassan korjaus, on valmis yhdistettäväksi.", "Yhdistä se", True),
+        ("Työ 390, Kassan korjaus, on valmis yhdistettäväksi.", "joo, yhdistä", True),
+        ("Work 390 is Ready for merge (PR #4012, reviewed 13:26).", "merge", True),
+        ("Big-shop 390 is Ready for merge.", "merge it now", True),
+        ("Yhdistänkö työn 390, Kassan korjaus?", "kyllä", True),
+        ("Yhdistänkö työn 390?", "Joo.", True),
+        # The reply names no Work, or two: the number is needed.
+        ("", "Yhdistä se", False),
+        ("Kaksi työtä odottaa.", "yhdistä se", False),
+        ("Työt 390 ja 391 ovat valmiita.", "yhdistä se", False),
+        ("Työ 391 on valmis.", "yhdistä se", False),
+        # Not a plain yes to merging it.
+        ("Työ 390 on valmis yhdistettäväksi. Avaanko sen?", "kyllä", False),
+        ("Työ 390 on valmis yhdistettäväksi.", "kyllä", False),
+        ("Työ 390 on valmis yhdistettäväksi.", "pitäisikö yhdistää se", False),
+        ("Työ 390 on valmis yhdistettäväksi.", "yhdistänkö sen?", False),
+        ("Työ 390 on valmis yhdistettäväksi.", "älä yhdistä sitä", False),
+        ("Työ 390 on valmis yhdistettäväksi.", "ei", False),
+        ("Työ 390 on valmis yhdistettäväksi.", "avaa se", False),
+        ("Yhdistänkö työn 390?", "kyllä 391", False),
+        # #4956 review: a count or a pull request is no Work; a polite question is a question.
+        ("Työ 390 on valmis, 2 testiä ja 4 tarkistusta läpäisty.", "yhdistä se", True),
+        ("Työ 390 on valmis. Yhdistänkö PR:n 4012?", "kyllä", False),
+        ("Työ 390 on valmis. Yhdistänkö sen?", "kyllä", False),
+        ("Työt 390, 391 ja 4 ovat valmiita.", "yhdistä se", False),
+        ("Työ 390 on valmis.", "painaisitko mergeä", False),
+        ("Työ 390 on valmis.", "yhdistetäänkö se", False),
+        ("390 on valmis.", "yhdistä se", False),
+        ("Yhdistänkö työn 390? Sano kyllä.", "kyllä", True),
+        ("**Yhdistänkö työn 390, valmis klo 13.26?**", "kyllä", True),
+        ("Shall I merge big-shop 390?", "yes", True),
+        ("Yhdistänkö työn 390 vai odotanko testejä?", "kyllä", False),
+        ("Onko työ 390 valmis mergeen?", "kyllä", False),
+        ("Työ 390 on valmis. Ajanko testit ennen yhdistämistä?", "kyllä", False),
+        ("Yhdistänkö työn 390?", "ok", False),
+        ("Yhdistänkö työn 390?", "selvä", False),
+    ],
+)
+def test_a_merge_naming_no_number_means_the_one_work_the_reply_named(reply, message, asked):
+    """#4956: the owner answers the chat's reply without saying the number again."""
+    works = {390, 391, 4}
+    assert (
+        spoken_merge.asks(message, "eerovil/big-shop", 390, reply=reply, work_numbers=works)
+        is asked
+    )
+
+
+STOCK_REPLY = (
+    "Muutos on Acme/varasto#261, ja työ on acme/issues#1829."
+)
+TWO_WORKS = (
+    "Hakuajon työ 1841 kysyy sinulta. Lisäksi Varasto-työn 1829 yhdistäminen odottaa yhä"
+    " sinun kyllä-vastaustasi."
+)
+
+
+@pytest.mark.parametrize(
+    ("reply", "message", "twin", "asked"),
+    [
+        # #5113 as it happened: a garbled verb, "you may", the title as heard.
+        (STOCK_REPLY, "voit merkittää se varastomuutoksen.", False, True),
+        (TWO_WORKS, "yhdistä se varastatyö.", False, True),
+        (STOCK_REPLY, "mergettää varaston", False, True),
+        (STOCK_REPLY, "yhdistä varasto-työ", False, True),
+        # The reply named several Works: a title word must pick this one alone (review 3).
+        (TWO_WORKS, "yhdistä se", False, False),
+        (TWO_WORKS, "yhdistä se varastatyö", True, False),
+        (TWO_WORKS, "kyllä", False, False),
+        # A word of no title, one that changes the ask, or the title before the verb.
+        (STOCK_REPLY, "yhdistä se kassatyö", False, False),
+        (STOCK_REPLY, "yhdistä varasto kun testit menee läpi", False, False),
+        (STOCK_REPLY, "merkitse varasto", False, False),
+        (STOCK_REPLY, "voisitko yhdistää varaston", False, False),
+        (STOCK_REPLY, "varasto yhdistä", False, False),
+    ],
+)
+def test_a_garbled_merge_of_the_work_by_its_title_is_heard(reply, message, twin, asked):
+    """#5113: a product-import merge took four tries; these are its words. ``twin``: another
+    Work the reply named has "Varasto" in its title too."""
+    said = spoken_merge.asks(
+        message,
+        "acme/issues",
+        1829,
+        reply=reply,
+        work_numbers={1829, 1841, 261},
+        projects={"acme/issues", "eerovil/agentdeck"},
+        title="Varasto: import products from another purchase order",
+        titles={
+            261: ["Kassa: refunds"],
+            1841: ["Varasto: nightly search" if twin else "Hakuajo: nightly search"],
+        },
+    )
+    assert said is asked
+
+
+def test_a_title_word_that_stops_the_ask_counts_for_nothing():
+    """#5113 helper checks: "Stop" in a title is no stand-in, and a reply naming two Works
+    needs a title word that picks this one."""
+
+    def why(message, title="Varasto: stop the import"):
+        return spoken_merge.refusal(
+            message, "eerovil/shop", 390, reply="Työ 390 ja työ 391 odottavat.",
+            work_numbers={390, 391}, title=title, titles={391: ["Kassa refunds"]},
+        )
+
+    assert why("yhdistä se varasto") == ""
+    assert "'stop'" in why("yhdistä se varasto stop")
+    assert "'sitten'" in why("yhdistä se varasto sitten")
+    assert "named several Works" in why("yhdistä se")
+    # Second helper run: inflected stop words, a stop word said, "voisit", look-alike words.
+    assert "'stopping'" in why("yhdistä se stopping varasto", "Varasto: stopping import")
+    assert "'ilman'" in why("yhdistä se ilman varasto", "Varasto ilma: x")
+    assert "'voisit'" in why("voisit yhdistää se varasto")
+    for word in ("varastoitu", "varastotoimitus"):
+        assert repr(word) in why(f"yhdistä se varasto {word}"), word
+    assert why("yhdistä se varastoa") == ""
+    # A word both a filler and a title's ("Work", "Button") picks nothing.
+    assert "named several Works" in why("yhdistä se work", "Work button")
+    # A one-shot ``others`` is read as often as a list.
+    assert spoken_merge.refusal(
+        "yhdistä se", "eerovil/shop", 390, others=iter(["acme/shop"]), reply="Työ 390 valmis."
+    )
+
+
+def test_a_title_word_never_turns_a_no_or_a_maybe_into_a_yes():
+    """#5113 review: a negation, a modal, an "if", a time or any word before the word for
+    merge refuses even when the title has it (review 3: "Avoid duplicate imports"); with a
+    number said no title word counts (review 4: "merge 390 tomorrow")."""
+    for title, message in [
+        ("Cannot merge pending changes", "cannot merge 390"),
+        ("Voisit lisätä haun", "voisit yhdistää 390"),
+        ("Älä tallenna tyhjää", "älä yhdistä 390"),
+        ("Ei tuplatilauksia", "ei yhdistä 390"),
+        ("If stock runs out", "merge 390 if stock"),
+        ("Should retry imports", "should merge 390"),
+        ("Avoid duplicate imports", "avoid merge 390"),
+        ("Avoid duplicate imports", "avoid duplicate merge 390"),
+        ("Avoid duplicate imports", "ok voit merge 390 duplicate imports"),
+        ("Tomorrow reminders", "merge 390 tomorrow"),
+        ("Huomenna: muistutukset", "yhdistä 390 huomenna"),
+        ("Varasto: import", "merge 390 varasto"),
+    ]:
+        assert spoken_merge.refusal(message, "eerovil/shop", 390, title=title), message
+
+    def alone(message, title):
+        return spoken_merge.refusal(
+            message, "eerovil/shop", 390, reply="Työ 390 on valmis.", work_numbers={390},
+            title=title,
+        )
+
+    # Without a number: one word of the title's lead name, ending the message.
+    assert alone("ok voit merge varasto", "Varasto: duplicate imports") == ""
+    assert alone("yhdistä se varastotyö", "Varasto: duplicate imports") == ""
+    assert alone("merge varasto", "Varasto import") == ""
+    for message, title in [
+        ("merge tomorrow", "Tomorrow reminders"),
+        ("yhdistä huomenna", "Huomenna: muistutukset"),
+        ("merge varasto import", "Varasto import"),
+        ("merge import", "Varasto import"),
+        ("merge duplicate", "Varasto: duplicate imports"),
+        ("merge imports", "Avoid duplicate imports"),
+        ("merge varasto tomorrow", "Varasto: tomorrow reminders"),
+        ("merge varasto varasto", "Varasto: x"),
+        ("varasto merge", "Varasto: x"),
+    ]:
+        assert alone(message, title), message
+
+
+def test_every_work_the_reply_named_counts_with_its_title():
+    """#5113 review 3: "acme/issues#391 ja 392" names 392 too, and a number said once with a
+    project may still be any project's Work of it, so a title word that fits any of theirs
+    picks nothing."""
+
+    def asks(message, titles):
+        return spoken_merge.asks(
+            message,
+            "acme/shop",
+            390,
+            reply="Valmiina acme/shop#390, acme/issues#391 ja 392.",
+            work_numbers={390, 391, 392},
+            projects={"acme/shop", "acme/issues", "acme/robot"},
+            title="Varasto sync",
+            titles=titles,
+        )
+
+    assert not asks("yhdistä se", {391: ["Kassa"], 392: ["Haku"]})
+    assert asks("yhdistä se varasto", {391: ["Kassa"], 392: ["Haku"]})
+    assert not asks("yhdistä se varasto", {391: ["Kassa"], 392: ["Varasto import"]})
+    assert not asks("yhdistä se varasto", {391: ["Kassa", "Varasto robot"], 392: ["Haku"]})
+
+
+def test_lost_umlauts_count():
+    """Second helper run: speech recognition's "kylla" and "tyon" are the same words."""
+    reply = "Yhdistänkö työn 390?"
+    assert spoken_merge.asks("kylla", "eerovil/shop", 390, reply=reply)
+    assert spoken_merge.asks("yhdista se tyon", "eerovil/shop", 390, reply=reply)
+
+
+def test_a_refusal_says_why():
+    def why(message, reply=""):
+        return spoken_merge.refusal(message, "eerovil/big-shop", 390, reply=reply)
+
+    assert why("merge 390") == ""
+    assert "question" in why("Merge 390?") and "'voisitko'" in why("voisitko yhdistää 390")
+    assert "no reply in the 15 minutes" in why("yhdistä se")
+    assert "named no such Work" in why("yhdistä se", reply="Työ 391 on valmis.")
+    assert "another number (391)" in why("merge 390 ja 391")
+    assert "no word for merge" in why("390")
+    assert "'kun', 'testit'" in why("yhdistä 390 kun testit")
+
+
+def test_a_reply_naming_a_number_two_projects_have_names_the_project():
+    def asks(reply):
+        return spoken_merge.asks(
+            "yhdistä se", "eerovil/shop", 390, others=["eerovil/games"], reply=reply
+        )
+
+    assert not asks("Work 390 is ready for merge") and asks("shop 390 is ready for merge")
+    assert not asks("shop 390 ja games 390 ovat valmiita.")
+
+
+def test_a_spoken_merge_naming_no_number_needs_the_chats_recent_reply(tmp_path, monkeypatch):
+    """#4956: "yhdistä se" presses the Work the deck chat's reply just before it named."""
+    from types import SimpleNamespace
+
+    app, presses = _spoken_app(tmp_path, monkeypatch, _ready)
+    state, client = app.state.app_state, _client(app)
+
+    def replied(text, ago=timedelta(seconds=30)):
+        state.sessions["deck-key"] = SimpleNamespace(
+            last_role="agent", last_text=text, last_message_at=datetime.now(UTC) - ago
+        )
+
+    replied("Työ 5 on valmis yhdistettäväksi.", ago=timedelta(minutes=20))
+    _hear(state, "yhdistä se")
+    assert _say(client).status_code == 403, "an old reply names nothing"
+    replied("Työ 6 on valmis yhdistettäväksi.")
+    _hear(state, "yhdistä se")
+    assert _say(client).status_code == 403, "the reply named another Work"
+    state.sessions["deck-key"] = SimpleNamespace(
+        last_role="user", last_text="Työ 5 on valmis.", last_message_at=datetime.now(UTC)
+    )
+    _hear(state, "yhdistä se")
+    assert _say(client).status_code == 403, "the newest message was not the reply"
+    assert presses == []
+    replied("Työ 5 on valmis yhdistettäväksi.")
+    _hear(state, "yhdistä se kassatyö")
+    refused = _say(client)
+    assert refused.status_code == 403 and "'kassatyö'" in refused.text, "names no title word"
+    assert "title in Finnish" in refused.text
+    replied("Työ 5 on valmis yhdistettäväksi.")
+    # #5113: the Work's title as heard, and speech recognition's "mergettää".
+    holder_title = _say(client).json()["title"]
+    _hear(state, f"voit merkittää se {holder_title.casefold()}työ")
+    assert _say(client).json()["state"] == "sent"
+    assert presses == [(WORK.work_id, False)]
+
+
+def _two_named(app, titles):
+    """The overview lists Work 5 and Work 6 under ``titles`` (a dict the test may change),
+    and the deck chat's reply just before names both."""
+    from types import SimpleNamespace
+
+    from agentdeck.web import routes_works
+    from agentdeck.web.work_view import WorkDetail
+
+    current = app.state.work_overview.current
+
+    async def two(*, wait=0.0):
+        cards = (await current(wait=wait)).cards
+        five = replace(cards[0], title=titles[5])
+        six = replace(cards[0], work_id=cards[0].work_id.replace("#5", "#6"), title=titles[6])
+        return SimpleNamespace(cards=(five, six))
+
+    async def detail(_app, ref, **_kw):
+        card = (await two()).cards[ref.number - 5]
+        return WorkDetail(card=card, workspace=None, chats=(), verifications=())
+
+    app.state.work_overview.current = two
+    app.state.app_state.sessions["deck-key"] = SimpleNamespace(
+        last_role="agent",
+        last_text="Työ 6 kysyy sinulta. Työ 5 odottaa yhdistämistä.",
+        last_message_at=datetime.now(UTC) - timedelta(seconds=30),
+    )
+    return detail, routes_works
+
+
+def test_yhdista_se_after_a_reply_naming_two_works_needs_a_title_word(tmp_path, monkeypatch):
+    """#5113 review 3: after a reply naming two Works, a bare "yhdistä se" presses nothing and
+    says why; a word of this Work's title alone picks it, and the route's check and the
+    press's second check agree on it (helper check: the second once crashed)."""
+    app, presses = _spoken_app(tmp_path, monkeypatch, _ready)
+    state, client = app.state.app_state, _client(app)
+    detail, routes_works = _two_named(app, {5: "Varasto import", 6: "Kassa refunds"})
+    monkeypatch.setattr(routes_works, "load_work_detail", detail)
+    _hear(state, "yhdistä se")
+    refused = _say(client)
+    assert refused.status_code == 403 and "named several Works" in refused.text
+    _hear(state, "yhdistä se varastatyö")
+    assert _say(client).json()["state"] == "sent"
+    assert presses == [(WORK.work_id, False)]
+
+
+def test_one_spoken_message_presses_one_work(tmp_path, monkeypatch):
+    """#5113 review: the same message, read again after the titles moved, presses no second
+    Work; nor does a title word that fits both Works the reply named."""
+    app, presses = _spoken_app(tmp_path, monkeypatch, _ready)
+    state, client = app.state.app_state, _client(app)
+    titles = {5: "Varasto import", 6: "Varasto sync"}
+    detail, routes_works = _two_named(app, titles)
+    monkeypatch.setattr(routes_works, "load_work_detail", detail)
+    _hear(state, "yhdistä se varasto")
+    assert _say(client).status_code == 403, "the title word fits both"
+    titles[6] = "Kassa refunds"
+    _hear(state, "yhdistä se varasto")
+    assert _say(client).json()["state"] == "sent"
+    titles.update({5: "Kassa refunds", 6: "Varasto sync"})
+    again = _say(client, work="agentdeck#6")
+    assert again.status_code == 409 and "already pressed" in again.text, again.text
+    assert presses == [(WORK.work_id, False)]
 
 
 def test_a_project_with_a_namesake_is_named_with_its_owner():
@@ -1468,9 +1822,15 @@ def _retry_app(tmp_path, monkeypatch):
 
 async def _no_overflow(page, width: int, scope: str = "main") -> None:
     overflow = await page.evaluate(
-        """([w, scope]) => [...document.querySelectorAll(scope + ' *')].filter(
-            node => node.getClientRects().length && node.getBoundingClientRect().right > w + 1
-        ).map(node => node.className || node.tagName)""",
+        # A wide front page's board scrolls sideways (#5131): a column's content is held to its
+        # column, and a column to the screen only through the board, which must fit.
+        """([w, scope]) => [...document.querySelectorAll(scope + ' *')].filter(node => {
+            if (!node.getClientRects().length) return false;
+            const lane = node.closest('.front-lane');
+            if (lane === node) return false;
+            const edge = lane ? lane.getBoundingClientRect().right : w;
+            return node.getBoundingClientRect().right > edge + 1;
+        }).map(node => node.className || node.tagName)""",
         [width, scope],
     )
     assert overflow == []
@@ -1539,12 +1899,12 @@ async def test_a_needs_you_row_carries_no_action_and_swaps_in_place(
             "document.addEventListener('htmx:sseOpen', () => { window.__sseOpen = true; }, true)"
         )
         await page.goto(base + "/")
-        row = page.locator(f'#works-stuck [data-work-id="{UI_WORK.work_id}"]')
+        row = page.locator(f'#works-needs_retry [data-work-id="{UI_WORK.work_id}"]')
         await row.wait_for()
         await page.wait_for_function("() => window.__sseOpen === true")
         assert await row.locator("[data-front-action], form").count() == 0
         assert await row.get_attribute("data-op-category") == "needs_retry"
-        group = page.locator('#works-stuck [data-front-group="needs_retry"]')
+        group = page.locator('#works-needs_retry [data-front-group="needs_retry"]')
         assert "Needs retry" in await group.text_content()
         assert await row.locator(".fr-body").get_attribute("href") == work_href(UI_WORK.work_id)
         await _no_overflow(page, width)
@@ -1558,11 +1918,12 @@ async def test_a_needs_you_row_carries_no_action_and_swaps_in_place(
         await app.state.work_overview.refresh()
         await page.wait_for_function(
             "([id, rev]) => { const el = document.querySelector("
-            "`#works-stuck [data-work-id=\"${id}\"]`);"
+            "`#works-needs_retry [data-work-id=\"${id}\"]`);"
             " return el && !el.__before && el.dataset.workRev !== rev; }",
             arg=[UI_WORK.work_id, before],
         )
-        assert await page.locator('#works-stuck [data-front-group="needs_retry"]').count() == 1
+        group = page.locator('#works-needs_retry [data-front-group="needs_retry"]')
+        assert await group.count() == 1
         assert gh.calls == []
         await browser.close()
 

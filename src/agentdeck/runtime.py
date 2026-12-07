@@ -18,7 +18,7 @@ from typing import Any, Literal
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from . import run_execution, runtime_feed
+from . import chat_scopes, containers, live_prototype, run_execution, runtime_feed
 from . import work_workspace_claims as work_claims
 from .command_artifacts import ArtifactError, ArtifactStore
 from .config import AppConfig, owned_session_base_url
@@ -30,13 +30,16 @@ from .host_slots import MemoryGate, describe_heavy_slots, heavy_slot_paths
 from .jobs import LOCAL as JOB_LANE_LOCAL
 from .jobs import QUEUED as JOB_QUEUED
 from .jobs import RUNNING as JOB_RUNNING
+from .jobs import VERIFICATION as JOB_VERIFICATION
 from .jobs import (
     Job,
     JobError,
     JobQueue,
     NotifyOutcome,
     awaits_ready,
+    checkout_at,
     configure_jobs_slice,
+    deck_head_run,
     rows_for_work,
 )
 from .models import (
@@ -207,7 +210,8 @@ class VerificationRerunRequest(BaseModel):
     repository: str
     head: str
     #: Run this instead of the last verification's command: only ``["bin/test.sh"]``, the
-    #: green run a light pull request merges on (#4399).
+    #: green run a light pull request merges on (#4399), or the command the manifest names as
+    #: the repository's ``test_command`` (#5068).
     command: list[str] | None = None
 
 
@@ -381,6 +385,137 @@ class KeepWarmRequest(ActionRequest):
     expected_last_result_at: float = Field(gt=0)
 
 
+class ContainerStopRequest(BaseModel):
+    """Stop one container a chat left running (#4884), after checking again here."""
+
+    container_id: str = Field(min_length=12, max_length=64, pattern=r"^[0-9a-f]+$")
+    # The chats that own it; their runtime workers must all be quiet. Empty for a
+    # person's press on an unowned one. Not capped: every chat ever saved in a worktree
+    # can own its mounts, and dropping one would skip its check (review of 6967b3f).
+    session_keys: list[str] = Field(default_factory=list)
+    # The ``agentdeck.owner`` annotation the web saw on it ("" for none).
+    expect_owner: str = Field(default="", max_length=64)
+    # For an idle stop, how long each chat must have been quiet; None for any other.
+    idle_after_s: float | None = Field(default=None, ge=0)
+    reason: str = Field(max_length=200)
+    actor: str = Field(default="sweep", pattern=r"^(sweep|person)$")
+
+
+def container_stop_route(
+    deliveries: Any, *, enabled: bool
+) -> Callable[[ContainerStopRequest], Awaitable[dict]]:
+    """``POST /containers/stop`` (#4884), run under the shared delivery lock.
+
+    No send, spawn or release of any chat runs between the last look at its workers and the
+    stop, and web processes overlapping in a deploy reach this one runtime, so a repeated
+    request finds the container already stopped."""
+
+    async def containers_stop(body: ContainerStopRequest) -> dict[str, Any]:
+        if not enabled:  # canary and staging: their own config keeps it off
+            return {"stopped": False, "reason": "container stops are off on this deck"}
+        outcome: dict[str, Any] = {}
+
+        async def stop_one() -> DeliverResult:
+            outcome.update(
+                await containers.runtime_stop(
+                    deliveries.hosts(),
+                    container_id=body.container_id,
+                    session_keys=body.session_keys,
+                    expect_owner=body.expect_owner,
+                    idle_after_s=body.idle_after_s,
+                    reason=body.reason,
+                    actor=body.actor,
+                )
+            )
+            return DeliverResult(bool(outcome.get("stopped")), "container")
+
+        await deliveries.serialized(stop_one)
+        return outcome
+
+    return containers_stop
+
+
+class ChatScopeStopRequest(BaseModel):
+    """Stop the programs a chat left in one worker scope (#4926), after checking again."""
+
+    unit: str = Field(
+        min_length=len(chat_scopes.SCOPE_PREFIX) + 7,
+        max_length=200,
+        pattern=r"^agentdeck-worker-[A-Za-z0-9_.-]+\.scope$",
+    )
+    # The chat's token hash the web saw on it: a scope now owned otherwise is not this one.
+    owner: str = Field(min_length=1, max_length=64, pattern=r"^[0-9a-f]+$")
+    # Each program the web saw, as ``[pid, start]``: only those get a signal, and a scope
+    # that started another since is left for the next pass.
+    pids: list[tuple[int, str]] = Field(min_length=1, max_length=500)
+    session_keys: list[str] = Field(default_factory=list, max_length=50)
+    idle_after_s: float | None = Field(default=None, ge=0)
+    reason: str = Field(max_length=200)
+    # A live prototype page of these chats viewed after this time keeps the programs.
+    chat_ids: list[str] = Field(default_factory=list, max_length=50)
+    keep_if_viewed_after: float | None = None
+    # When the web read the chats: activity since then refuses, whatever the reason.
+    looked_at: float | None = None
+
+
+class LivePageViewRequest(BaseModel):
+    """A live prototype page is open (#4926)."""
+
+    chat_key: str = Field(min_length=1, max_length=400)
+
+
+def chat_scope_routes(
+    app: FastAPI, deliveries: Any, *, ledger: Path | None, base: Callable[[], Path | None]
+) -> None:
+    """``GET /chat-scopes`` and ``POST /chat-scopes/stop`` (#4926). Off (``ledger`` None)
+    unless ``containers.enabled``: canary and staging share this host's systemd user manager
+    but not its chats."""
+
+    @app.get("/chat-scopes")
+    async def chat_scopes_list() -> dict[str, Any]:
+        if ledger is None:
+            return {"enabled": False, "scopes": []}
+        try:
+            # The workers are read here, on the loop that changes them; /proc in a thread.
+            held = chat_scopes.claims(deliveries.hosts())
+            found = await asyncio.to_thread(chat_scopes.list_scopes, held, ledger, base=base())
+        except RuntimeError as exc:
+            return {"enabled": True, "error": str(exc), "scopes": []}
+        return {"enabled": True, "scopes": [scope.payload() for scope in found]}
+
+    views = live_prototype.Views()
+
+    @app.post("/live-prototypes/viewed")
+    async def live_prototype_viewed(body: LivePageViewRequest) -> dict[str, Any]:
+        async with views.lock:
+            kept = views.record(body.chat_key)
+        # Not kept: the web writes the marker itself, so a restart cannot lose the view.
+        return {"recorded": kept}
+
+    @app.post("/chat-scopes/stop")
+    async def chat_scopes_stop(body: ChatScopeStopRequest) -> dict[str, Any]:
+        if ledger is None:
+            return {"stopped": False, "reason": "chat scope stops are off on this deck"}
+        return await chat_scopes.runtime_stop(
+            deliveries.hosts(),
+            ledger,
+            chat_scopes.StopRequest(
+                unit=body.unit,
+                owner=body.owner,
+                pids=body.pids,
+                idle_after_s=body.idle_after_s,
+                reason=body.reason,
+                session_keys=body.session_keys,
+                chat_ids=body.chat_ids,
+                keep_if_viewed_after=body.keep_if_viewed_after,
+                looked_at=body.looked_at,
+            ),
+            serialized=deliveries.serialized,
+            base=base(),
+            views=views,
+        )
+
+
 class WorkerKeyRequest(ActionRequest):
     # Keys are opaque and may contain '#' or '/' (e.g. "owner/repo#12"), which
     # are unsafe in a URL path — always carry the key in the body.
@@ -434,6 +569,20 @@ class ClaudeWorkerRuntime:
         self._base_url = owned_session_base_url(config)
         self._artifact_root = config.keyed_workers.state_path / "command-artifacts"
         self._usage_cache_dir = shared_cache_dir(config.usage.shared_cache_dir)
+        # Each chat's podman tag file (#4884): beside this deck's worker state, so a canary
+        # with its own state folder writes its own, under its own deck name.
+        self._container_tags = (
+            (
+                self.settings.state_path / "container-tags",
+                containers.deck_id(self.settings.state_path),
+            )
+            if config.containers.enabled
+            else None
+        )
+        # Which chat runs in which worker scope (#4926), for stopping what it leaves behind.
+        self.scope_ledger = (
+            self.settings.state_path / chat_scopes.LEDGER_DIR if config.containers.enabled else None
+        )
         self._budget_db = budget_db
         self.accounts = {
             account.label: account
@@ -517,6 +666,8 @@ class ClaudeWorkerRuntime:
                 base_url=self._base_url,
                 bind_session_token=self._budget_db.record_session_token,
                 artifact_root=self._artifact_root,
+                container_tags=self._container_tags,
+                scope_ledger=self.scope_ledger,
             )
             self.hosts[label] = host
             self.on_host(label, host)
@@ -1945,9 +2096,13 @@ def chat_waits_on_proof(budget_db: Db, job: Job, cache: GitHubMetadataCache) -> 
             elif ref.work_id.strip().casefold() == work:
                 named[ref.identity] = ref
 
+    # The deck's own run at a head trusts an older row: it often outlasts the row's freshness,
+    # and the webhooks keep its draft flag current (#5068).
+    held = deck_head_run(job)
+
     def read(refs: Iterable[PullRequestRef]) -> list[tuple[Any, bool]]:
         lookups = [cache.peek(_pull_cache_key(ref.repository, ref.number)) for ref in refs]
-        return [(lookup.value, lookup.complete) for lookup in lookups]
+        return [(lookup.value, lookup.complete or held) for lookup in lookups]
 
     return awaits_ready(
         read(named.values()),
@@ -2293,8 +2448,16 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
 
     @app.post("/jobs")
     async def submit_job(body: JobSubmitRequest) -> dict[str, Any]:
+        queue = _require_jobs()
+        # Where a verification's checkout is now says which head it will test, before it
+        # starts (#5186): a queued run of a new head already supersedes the old one's.
+        submitted_workspace = (
+            await asyncio.to_thread(checkout_at, body.cwd)
+            if body.purpose == JOB_VERIFICATION
+            else None
+        )
         try:
-            job = _require_jobs().submit(
+            job = queue.submit(
                 command=body.command,
                 cwd=body.cwd,
                 lane=body.lane,
@@ -2307,6 +2470,7 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
                 workspaces=body.workspaces,
                 max_minutes=body.max_minutes,
                 progress=body.progress,
+                submitted_workspace=submitted_workspace,
             )
         except JobError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
@@ -2319,10 +2483,27 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
         ``{"job": null}`` when there is nothing it can run again, so the caller tells the
         Work's chat to run it instead.
         """
-        if body.command is not None and body.command != ["bin/test.sh"]:
-            raise HTTPException(status_code=400, detail="only bin/test.sh is run again")
+        allowed: list[list[str]] = [["bin/test.sh"]]
+        if body.command is not None and body.command not in allowed:
+            # Read at request time (#5068): an HTTP body never names a command the manifest
+            # does not, and a manifest that cannot be read allows only bin/test.sh.
+            from .poller_ops import release_policies
+
+            try:
+                policy = release_policies(config.poller.root).get(body.repository.lower())
+            except Exception:  # noqa: BLE001 - unread: only bin/test.sh is allowed
+                log.warning("runtime: manifests unread for a rerun", exc_info=True)
+                policy = None
+            named = policy.test_command(body.repository) if policy is not None else ()
+            if named:
+                allowed.append(list(named))
+            if body.command not in allowed:
+                raise HTTPException(
+                    status_code=400,
+                    detail="only bin/test.sh or the repository's test_command is run again",
+                )
         job = await _require_jobs().rerun_verification(
-            body.work_id, body.repository, body.head, command=body.command
+            body.work_id, body.repository, body.head, command=body.command, allowed=allowed
         )
         return {"job": job.to_dict() if job is not None else None}
 
@@ -2975,6 +3156,16 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
             lambda: claude_workers.host(label).park_worker(body.key)
         )
         return _deliver_result(result)
+
+    app.post("/containers/stop")(
+        container_stop_route(deliveries, enabled=config.containers.enabled)
+    )
+    chat_scope_routes(
+        app, deliveries, ledger=claude_workers.scope_ledger, base=chat_scopes.own_user_root
+    )
+    if claude_workers.scope_ledger is not None:
+        # A stop a restart cut short still gets its result line (#4926).
+        chat_scopes.reconcile(chat_scopes.STOP_LOG, chat_scopes.own_user_root())
 
     @app.post("/claude/accounts/{label}/release")
     async def claude_release(label: str, body: WorkerKeyRequest) -> dict[str, Any]:

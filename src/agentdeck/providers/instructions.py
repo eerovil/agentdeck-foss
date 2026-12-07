@@ -13,10 +13,13 @@ from ..public_origin import public_origin
 # servers, started without this guide (``providers/claude_code/locked.py``). Claude only.
 # ``deck``: the deck chat (#3403), a primary chat with a shorter guide that leaves out the
 # Work, pull request and delegation text it never acts on (#4831).
-SessionRole = Literal["primary", "delegated", "work", "locked", "deck"]
+SessionRole = Literal["primary", "delegated", "work", "locked", "deck", "keeper"]
 SESSION_ROLES: frozenset[str] = frozenset(get_args(SessionRole))
 # The roles that get AgentDeck's session guide: every one but ``locked``, whose
 # prompt is ``LOCKED_SYSTEM_PROMPT`` and its folder's guide, so it learns nothing about the deck.
+# The roles that are a Work's own chat (#4865): a leg of the old keeper chat mode is its
+# Work's chat; since #5092 it reads the Work guide.
+WORK_ROLES: frozenset[str] = frozenset({"work", "keeper"})
 GUIDED_ROLES: tuple[str, ...] = tuple(role for role in get_args(SessionRole) if role != "locked")
 # The provider a guide is assembled for (#1548). The conventions block is built
 # per provider so a provider-specific paragraph reaches only the sessions it is
@@ -71,10 +74,22 @@ the user needs to scan.
 
 In chat, never cite a decision or question by its number alone ("D2", "Q1"):
 restate it in a few words. When you need an answer, write the question into the
-reply itself, not only on an issue. When you offer choices, recommend one and
-give the fact that decides it. Give times as clock times in the user's time
-zone, not "after it resets". When the user must act, end with a numbered list of
-their steps in the reply, not in a file.
+reply itself, not only on an issue. When you offer choices, recommend one that
+the data you have shows reaches the goal (else measure first), never the
+smallest one when it cannot (say so in its cons), and give the fact that
+decides it. Write the question for someone who has not followed the work: one
+plain sentence on what the thing is and why the choice matters, and say which
+part is a guess or a figure they cannot check. When the case for a fix, a limit
+or a close-out rests on a guessed cause, frequency or cost, recommend measuring
+first and bring numbers, not the fix.
+Offer the broader option that serves the same goal; a separate Work only for
+independent work. Recommend accepting a rare finding (under about once a year)
+whose fix needs a redesign or a lot of code, with its frequency, never one about
+data, security or money; review, tests and merging stay, and the user decides.
+Beside a fixed capacity, price a dynamic one; spend still needs the user's yes.
+Give times as clock times in the user's time zone, not "after it resets". When
+the user must act, end with a numbered list of their steps in the reply, not in a
+file.
 """.strip()
 
 RULE_QUESTIONING_INSTRUCTIONS = """
@@ -329,6 +344,15 @@ names another call.
   worktree (`.worktrees/`): it is removed a few days after the issue closes, so
   use the main checkout (reading files at `origin/HEAD`) or home. A chat in
   several Works names the issue to reopen with `"work_id"`.
+- When you end a turn on a wait and also leave the person steps only they can
+  do (a root command, a login) or a yes/no question in the reply, list them too:
+  `PUT $AGENTDECK_URL/api/sessions/<session-key>/person-steps` with
+  `{"steps": ["<one step>", ...], "questions": ["<one question>", ...]}`
+  (`"work_id"` in a chat in several Works). The Work's front-page row then shows
+  a ✋ count beside the wait. Each `PUT` replaces the list; send it again with
+  what is left, or `DELETE` the same path (`?work_id=` in a chat in several
+  Works) once nothing is. A person's own message to this chat clears it too;
+  after reading it, `PUT` again whatever is still left.
 - To hear when any Work starts needing the person, register
   `{"needs_you": "all"}` (or `"<owner/repo>"`) on the same path, optionally with
   `"only": "answer"` or `"merge"`. It sends one message per Work that moves into
@@ -390,23 +414,49 @@ MERGE_QUEUE_GUIDE = """
 
 # #4865's spec built its own table of steps beside the deck's sub-issue tree (#3622), and no
 # watched repository's guide said the tree existed (#4869). The session guide is at its budget
-# (#4459), so it points here.
+# (#4459), so it points here. #5030: a step's Work filed its follow-ups as loose issues, so
+# the epic's tree missed them; every issue tied to an epic now goes under it. #5092: the keeper's
+# own step route went; parts are filed unlabelled and found again by their `Part of` line.
 EPICS_GUIDE = """
+- Every new issue tied to an epic is its sub-issue, whoever files it: a step,
+  a follow-up, a bug found on the way, work left for later. Link it right after
+  `gh issue create`; never leave it a loose issue. In the epic's own chat, link
+  it under your issue. In a step's Work, link it under your issue's parent
+  (`gh api repos/<owner>/<repo>/issues/<n>/parent -q .html_url`, which may be in
+  another repository); a 404 there means no epic, so link nothing. Never link
+  it under your own issue: sub-issues are never nested, and the deck's `gh`
+  refuses such a link.
 - When work splits into several Works, make each part a GitHub sub-issue of the
-  Work's issue. The deck folds sub-issues under their parent on the front page
+  Work's issue when it is the top one; in a step's Work, of its parent, the
+  epic. The deck folds sub-issues under their parent on the front page
   and lists them on its Work page, so do not invent a separate list or table of
   steps. Linking takes the child's database id, not its number:
   `id=$(gh api repos/<owner>/<repo>/issues/<child> -q .id)`, then
   `gh api -X POST repos/<owner>/<repo>/issues/<parent>/sub_issues -F sub_issue_id="$id"`.
-- A part that can start now: create it with `gh issue create`, which adds the
-  owner label, so its Work starts, then link it.
-- A part that waits on another: create it with `AGENTDECK_NO_OWNER_LABEL=1`
-  set, link it, mark it blocked by the part it waits on (`gh api -X POST
+- File each part unlabelled, so a part filed twice starts nothing: give its body
+  the line `Part of #<epic>: <short key>`, create it with
+  `AGENTDECK_NO_OWNER_LABEL=1` set, link it, mark it blocked by any part it
+  waits on (`gh api -X POST
   repos/<owner>/<repo>/issues/<child>/dependencies/blocked_by -F issue_id=<id>`,
-  the blocker's database id),
-  then start it with `POST $AGENTDECK_URL/api/works/<owner>/<repo>/<child>/start`.
-  The deck holds it until its last blocker closes. Linking first keeps it from
-  starting early.
+  the blocker's database id), then start it with
+  `POST $AGENTDECK_URL/api/works/<owner>/<repo>/<child>/start`. The deck holds
+  it until its last blocker closes. Linking first keeps it from starting early.
+- After an error or a restart midway, find what you already filed before you
+  file again: list the epic's sub-issues and `gh issue list --state all --limit
+  50 --json number,body,state` (a list, not a search, so a new issue shows at
+  once) and look for the part's `Part of #<epic>: <short key>` line. Use the one
+  you find and add only what it lacks (a link GitHub says exists is done);
+  close all but the oldest of a part filed twice before you start it. File again
+  only a part neither list shows.
+- In the epic's own chat, when a part asks the person in a question box and you
+  know which option serves the epic's goal, show your pick in that box: read
+  the part's `GET $AGENTDECK_URL/api/works/<owner>/<repo>/<part>/question` for
+  its `question_keys`, then `PUT
+  $AGENTDECK_URL/api/works/<owner>/<repo>/<epic>/keeper/advice` with
+  `{"step": "<owner>/<repo>#<part>", "question_key": "<key>", "option": "<label>",
+  "why": "<one line>", "from": "<your session token>"}`. It answers nothing; the
+  person still picks, and you do not ask them again. Close the epic only once
+  its goal is met live.
 """.strip()
 
 OPEN_CHAT_GUIDE = """
@@ -660,7 +710,8 @@ AgentDeck conventions:{identity}
   given in your task; never invent one, and never guess an endpoint path.
 {register_issues_bullet}- `gh issue create` in a repository a poller manages adds that project's
   ownership label by itself (`agent` in some projects, `claude` in others), so
-  the deck starts a Work on it; the shim says which on stderr. Leave the label
+  the deck starts a Work on it; the shim says which on stderr. An issue tied to
+  an epic is its sub-issue: `GET $AGENTDECK_URL/api/guide/epics`. Leave the label
   on: it is the owner's default. Opt out with `AGENTDECK_NO_OWNER_LABEL=1` only
   when the person asked for an issue nobody works yet, and check the issue's
   labels before you report either way. To start an issue filed without it, make
@@ -706,7 +757,7 @@ AgentDeck conventions:{identity}
 {chat_bullets}- Before you list a step as the person's, check what this host already has for
   the owner's own accounts (credential files, CLIs already logged in) and say
   what you checked. Hand over only what needs their login, a payment or their
-  judgment.
+  judgment; do the rest yourself, a Mac step too where the Mac tool is offered.
 - When someone asks you to prototype a design or try options, says "live
   prototype" in any wording, or asks for a diagram, read
   `GET $AGENTDECK_URL/api/guide/prototype` first and follow it.
@@ -721,9 +772,10 @@ AgentDeck conventions:{identity}
   the facts and decisions the options rested on they doubt, check it again, and
   only then ask again with options that fit.
 {choice_bullets}- Go wide before you narrow: when you plan or spec, look for other ways to the
-  goal, not doing it too, and take in the person's ideas. Note an idea in
+  goal, not doing it too, prior art, and the person's ideas. Note an idea in
   one line with its source; act on it only once the person keeps it. Reuse what
-  exists or say why not; steps: `GET $AGENTDECK_URL/api/guide/epics`.
+  exists or say why not, and derive a new table, guard or check from it if it can;
+  steps: `GET $AGENTDECK_URL/api/guide/epics`.
 - Never infer approval from silence or from a pending interaction; wait for the
   user's explicit answer.
 - Put material findings, caveats, completion status, and blockers in the assistant response;
@@ -866,7 +918,8 @@ terminal report to file.
   double what you told them (else your first estimate), or when one of several
   wishes is most of it and they were never told: keep or leave out the dearest
   wish (a lone one: go on, or a smaller form), what each costs and what they
-  lose. Their answer is the new price told.
+  lose, and recommend rethinking a change grown well past it. Their answer is the
+  new price told. Keep each pull request small enough to review.
 - Open each pull request as a draft (`gh pr create --draft`) and register it for
   this chat at once. Post the use-case walkthrough, then start its helper checks
   beside the first full test run: `~/agentdeck/.venv/bin/agentdeck job
@@ -1094,12 +1147,14 @@ def agentdeck_session_instructions(
         "delegated": DELEGATED_SESSION_ROLE_INSTRUCTIONS,
         "work": WORK_SESSION_ROLE_INSTRUCTIONS,
         "deck": DECK_SESSION_ROLE_INSTRUCTIONS,
+        # A leg of the old keeper chat mode (#4865) reads the Work guide (#5092).
+        "keeper": WORK_SESSION_ROLE_INSTRUCTIONS,
     }[stored_role]
     token_in_env = provider in TOKEN_IN_ENV_PROVIDERS
     named_token = "$AGENTDECK_SESSION_TOKEN" if token_in_env else session_token
     identity_text = (
         WORK_SESSION_TOKEN_INSTRUCTIONS
-        if stored_role == "work" and token_in_env
+        if stored_role in WORK_ROLES and token_in_env
         else SESSION_TOKEN_INSTRUCTIONS
     )
     identity = "\n" + identity_text.format(token=named_token) if session_token else ""

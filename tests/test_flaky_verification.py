@@ -497,6 +497,65 @@ def test_nothing_more_is_run_once_the_verification_is_forgiven():
     assert flaky.follow_up(rerun, [_verif(), rerun]) is None
 
 
+WORK = "github_issue:eerovil/agentdeck#1"
+
+
+def _later(job_id="n", *, head="h2", **extra) -> dict:
+    """A verification of the same Work queued after ``_verif``'s, at another head unless said."""
+    row = _verif(job_id, head=head, state="running", failures=(), run_id="", work_id=WORK)
+    return {**row, "submitted_at": 2.0, **extra}
+
+
+def _queued(head: str, **extra) -> dict:
+    """A verification still queued: no tested head yet, only the one it was submitted at."""
+    row = {**_later(), "state": "queued", "tested_workspace": None, "verified_workspace": None}
+    return {**row, "submitted_workspace": {"head": head, "repository": REPO}, **extra}
+
+
+@pytest.mark.parametrize(
+    ("later", "followed"),
+    [
+        (_later(), False),
+        (_queued("h2"), False),
+        # A resubmission of the same head is not a move (#5186).
+        (_later(head="h"), True),
+        (_queued("h"), True),
+        (_queued(""), True),
+        (_later(work_id="github_issue:eerovil/agentdeck#2"), True),
+        # The same Work however its owner and repository are cased (#5187 review).
+        (_later(work_id=" GitHub_Issue:Eerovil/AgentDeck#1"), False),
+        (_later(tested_workspace={**_tested("h2"), "repository": "eerovil/other"}), True),
+        (_later(submitted_at=0.5), True),
+        ({**_later(), "purpose": ""}, True),
+    ],
+)
+def test_no_follow_up_once_the_work_verified_a_newer_head(later, followed):
+    """#5186: a rerun and a merge-base run of a head the pull request had moved past spent a
+    lane and woke the chat that had already queued a verification of its new head."""
+    verification = _verif(work_id=WORK, run_id="", submitted_at=1.0)
+    rerun = _follow("r1", flaky.RERUN, [FLAKE], failures=[FLAKE])
+
+    assert (flaky.follow_up(verification, [verification, later]) is not None) is followed
+    assert (flaky.follow_up(rerun, [verification, later, rerun]) is not None) is followed
+
+
+def test_a_poller_runs_verification_is_followed_up_whatever_its_work_queues_next():
+    """Its card waits on every follow-up's message (``awaited_run_job``, #5187 review)."""
+    verification = _verif(work_id=WORK, run_id="gen-1", submitted_at=1.0)
+
+    assert flaky.superseded_by(verification, [verification, _later()]) is None
+    assert flaky.follow_up(verification, [verification, _later()]) is not None
+
+
+def test_a_cut_verification_of_an_old_head_is_not_resubmitted_once_the_work_moved_on():
+    cut = {"id": "v", "purpose": VERIFICATION, "failures_complete": False, "state": "failed",
+           "exit_code": 143, "work_id": WORK, "submitted_at": 1.0,
+           "submitted_workspace": {"head": "h", "repository": REPO}}
+
+    assert flaky.follow_up(cut, [cut, _queued("h2")]) is None
+    assert flaky.follow_up(cut, [cut]) == flaky.FollowUp(flaky.RESUBMIT, "v")
+
+
 def test_one_follow_up_at_a_time():
     running = _follow("r1", flaky.RERUN, [FLAKE], state="running")
 
@@ -797,6 +856,26 @@ async def test_the_deck_runs_a_works_last_verification_again_at_a_new_head(
     jobs._remove_pinned_checkout(third.cwd)
     script = await queue.rerun_verification(WORK, REPO, second, command=["bin/test.sh"])
     assert script is not None and script.command == ["bin/test.sh"]
+
+    # #5068: the repository's own test_command runs as named, only when the caller allows it.
+    queue._jobs[script.id] = replace(script, state=jobs.DONE, tested_workspace=_tested(second))
+    jobs._remove_pinned_checkout(script.cwd)
+    fast = ["bin/test.sh", "--fast"]
+    with pytest.raises(jobs.JobError, match="test_command"):
+        await queue.rerun_verification(WORK, REPO, second, command=fast)
+    named = await queue.rerun_verification(
+        WORK, REPO, second, command=fast, allowed=[["bin/test.sh"], fast]
+    )
+    assert named is not None and named.command == fast and named.purpose == VERIFICATION
+    # Not the last command's limit or lane (#5068 helpers), and a bare pytest still goes
+    # through uv run in a fresh checkout.
+    assert named.max_minutes is None and named.lane_defaulted
+    queue._jobs[named.id] = replace(named, state=jobs.DONE, tested_workspace=_tested(second))
+    jobs._remove_pinned_checkout(named.cwd)
+    bare = await queue.rerun_verification(
+        WORK, REPO, second, command=["pytest", "-q"], allowed=[["pytest", "-q"]]
+    )
+    assert bare is not None and bare.command == [*jobs._checkout_pytest(), "-q"]
 
 
 def test_only_what_a_fresh_checkout_can_run_is_run_again_there():

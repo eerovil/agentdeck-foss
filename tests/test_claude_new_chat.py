@@ -323,8 +323,14 @@ class _FakeWorkerClient:
         self.bypass_on = enabled
         return InjectResult(True, "updated")
 
-    def supports(self, _capability):
-        return False
+    def supports(self, capability):
+        return capability in getattr(self, "capabilities", ())
+
+    def live_questions(self):
+        # As the real client: nothing from a runtime that cannot turn one down.
+        if not self.supports("voice_deny_v1"):
+            return {}
+        return dict(getattr(self, "asked", {}))
 
     def turn_active(self, sid):
         return self._active and sid in self._owned
@@ -447,7 +453,8 @@ class _FakeWorkerClient:
         if key is None:
             return InjectResult(False, "this session is not a deck-owned worker")
         self.calls.append(("answer", key, interaction_id, answers, decision))
-        return InjectResult(True)
+        failures = getattr(self, "failures", [])
+        return failures.pop(0) if failures else InjectResult(True)
 
 
 async def test_provider_supports_new_session():
@@ -1319,6 +1326,67 @@ async def test_control_actions_suppressed_when_runtime_unreachable():
     assert Capability.INJECT in session.capabilities
     assert Capability.INTERACT in session.capabilities
     assert provider.pending_interaction(_account(), session) is not None
+
+
+async def test_a_question_asked_while_voice_mode_is_on_is_turned_down(monkeypatch):
+    """#4927: a question a chat asks while its page has voice mode on is turned down once,
+    through the raw worker answer with the live request id, so the agent asks in speech.
+    Questions open before the first snapshot, or first seen with voice mode off, stay.
+    The first snapshot from a runtime that can turn one down is the baseline, not one
+    from an older runtime (#4927 review). One the runtime never got, or got and wrote
+    nothing of, is tried again on the next snapshot; one whose write began is not. A
+    question still open is never forgotten, however many others come and go."""
+    from agentdeck.models import ANSWER_NOT_WRITTEN, InjectResult
+    from agentdeck.providers.claude_code import provider as provider_module
+    from agentdeck.web import work_view
+
+    provider = ClaudeCodeProvider()
+    fake = _FakeWorkerClient()
+    fake._owned = {"sid-1": "chat-1", "sid-2": "chat-2"}
+    account = _account()
+    provider._workers[account.key] = fake
+    state = AppState()
+    voice_on: set[str] = set()
+    monkeypatch.setattr(
+        work_view, "voice_mode_on", lambda _state, keys: any(k in voice_on for k in keys)
+    )
+
+    async def settle():
+        provider._runtime_changed(account, state)
+        await asyncio.gather(*provider._voice_denials)
+
+    voice_on.add(f"{account.key}:sid-1")
+    fake.asked = {"sid-1": "req-open"}
+    await settle()  # an old runtime: nothing seen, nothing turned down
+    fake.capabilities = {"voice_deny_v1"}
+    await settle()  # first snapshot from one that can: already open, never turned down
+    fake.asked = {"sid-1": "req-open", "sid-2": "req-quiet"}
+    await settle()  # sid-2 has no voice mode
+    voice_on.add(f"{account.key}:sid-2")
+    await settle()  # seen with voice off: voice turning on later leaves it
+    fake.asked = {"sid-1": "req-new", "sid-2": "req-quiet"}
+    fake.failures = [
+        InjectResult(False, "runtime down", runtime_unreachable=True),
+        InjectResult(False, f"{ANSWER_NOT_WRITTEN}: broken pipe"),
+    ]
+    await settle()  # the runtime was away: tried again below
+    await settle()  # it wrote nothing: tried again below
+    await settle()
+    await settle()  # the same snapshot again asks nothing twice
+    answers = [call for call in fake.calls if call[0] == "answer"]
+    assert answers == [("answer", "chat-1", "req-new", {}, "voice")] * 3
+    fake.calls.clear()
+    fake.asked = {"sid-1": "req-maybe", "sid-2": "req-quiet"}
+    fake.failures = [InjectResult(False, "could not flush", write_uncertain=True)]
+    await settle()
+    await settle()  # a write that began is never sent again
+    # Many questions come and go; the one open since voice mode was off stays seen.
+    monkeypatch.setattr(provider_module, "QUESTIONS_SEEN_MAX", 1)
+    for n in range(3):
+        fake.asked = {"sid-1": f"req-{n}", "sid-2": "req-quiet"}
+        await settle()
+    answers = [call for call in fake.calls if call[0] == "answer"]
+    assert [call[2] for call in answers] == ["req-maybe", "req-0", "req-1", "req-2"]
 
 
 def test_runtime_availability_change_reprojects_cached_capabilities():

@@ -198,8 +198,10 @@ class InjectConfig(BaseModel):
     # path (overriding the remembered last-used cwd). Empty = remember last-used.
     new_chat_default_cwd: str = ""
     # A Work chat waiting on the deck is sent one short ping before its one-hour prompt
-    # cache runs out, for up to four hours (#4737, ``keep_warm``). Set false to stop them.
-    keep_warm_pings: bool = True
+    # cache runs out, for up to four hours (#4737, ``keep_warm``). Off by default: in the
+    # first week live (26 Nov to 3 Dec 2026) the pings cost 0.5 units and the cold wakes
+    # they were to prevent did not fall (11.2 units the week before, 13.3 with them).
+    keep_warm_pings: bool = False
 
     @field_validator("timeout_s", "delegation_timeout_s")
     @classmethod
@@ -786,6 +788,14 @@ class SpeechConfig(BaseModel):
     ``idle_listen_seconds`` is how long voice mode listens with no words heard
     before it waits for "Hey Jarvis" (#3424, #3425, #3476).
 
+    ``skip_helper_when_clear`` sends a voice-mode phrase as heard, without waiting
+    for the fast agent's cleanup, when speech recognition doubted none of its words
+    (#4924, the owner's choice): the fast agent took 2.1 s a phrase (median), most of
+    the wait before a message reached the chat. The fast agent is still asked, but
+    such a phrase is not fixed, held for the rest of a thought, or dropped as noise.
+    Only with ``engine = "whisper"``: Parakeet scores no words, so none are known
+    to be clear.
+
     ``wake_socket`` is the wake word detector's socket (``agentdeck-wake.socket``,
     #3476): openWakeWord's "hey jarvis" on the CPU. ``wake`` says who decides a
     waiting phrase woke voice mode: ``"detector"`` asks it first and runs Whisper
@@ -812,6 +822,12 @@ class SpeechConfig(BaseModel):
     a day. A word left out beeps only once confirmed.
     The wake log's ``sure`` says it was told to the page, which at night or when
     hushed does not beep; a score at or under the wake threshold beeps on every one.
+    ``wake_speech`` names the wake words a detector wake counts for only when the
+    speech service's Silero hears speech in the clip (#5001): "Hey Jarvis" woke on
+    sound with no words at 0.80 and sent "[unsure: Bye.]", while real wakes scored
+    as low as 0.55, so no threshold told them apart; Silero heard no speech in 2 of
+    244 kept Jarvis wakes, both false. A check that fails or takes over 1 s lets the
+    wake count, logged ``speech: null``.
 
     ``voice_en`` and ``voice_fi`` are the Piper voices the host reads replies with
     (#3455); ``scripts/speech_setup.sh`` downloads the ones named here, so a new
@@ -845,6 +861,7 @@ class SpeechConfig(BaseModel):
     socket: str = ""
     language: Literal["en", "fi", "auto"] = "auto"
     idle_listen_seconds: int = Field(default=15, ge=3, le=600)
+    skip_helper_when_clear: bool = True
     wake_socket: str = ""
     wake: Literal["shadow", "detector", "whisper"] = "shadow"
     wake_threshold: float = Field(default=0.5, gt=0, lt=1)
@@ -855,6 +872,7 @@ class SpeechConfig(BaseModel):
     wake_sure: dict[Literal["jarvis", "alexa"], Annotated[float, Field(gt=0, lt=1)]] = Field(
         default_factory=dict
     )
+    wake_speech: list[Literal["jarvis", "alexa"]] = Field(default_factory=lambda: ["jarvis"])
     wake_log_dir: str = "~/.local/share/agentdeck/speech/wake"
     voice_en: str = Field(default="en_US-ryan-high", pattern=r"^[A-Za-z0-9_-]+$")
     voice_fi: str = Field(default="fi_FI-harri-medium", pattern=r"^[A-Za-z0-9_-]+$")
@@ -875,6 +893,12 @@ class SpeechConfig(BaseModel):
         max_length=1000,
     )
 
+    @property
+    def sends_clear_words(self) -> bool:
+        """Whether voice mode sends clear words without the fast agent (#4924): only
+        Whisper scores its words, so only with it are any known to be clear."""
+        return self.skip_helper_when_clear and self.engine == "whisper"
+
 
 class MetaChatConfig(BaseModel):
     """The deck chat: one always-on chat for steering the deck itself (#3403).
@@ -894,6 +918,30 @@ class MetaChatConfig(BaseModel):
         if value <= 0:
             raise ValueError("meta_chat.idle_reset_minutes must be positive")
         return value
+
+
+class ContainersConfig(BaseModel):
+    """Stopping the podman containers agent chats leave running (#4884, ``containers``).
+
+    Every ``sweep_minutes`` the web reads the running containers. One an owning chat of
+    this deck made is stopped once every Work it belongs to is finished, or its chats were
+    idle ``idle_hours``; one nobody owns is listed after ``unowned_hours`` for a person to
+    stop. ``keep`` (name or compose-project patterns) is never stopped or listed.
+
+    Off unless the host's config turns it on: canary and staging share production's podman
+    host but not its chats, so only production's config sets ``enabled = true``, and the
+    staging fence refuses it on (``staging.check_isolation``). Off, nothing is tagged, swept
+    or stopped, by the sweep, the web's Stop button or the runtime's stop route alike.
+    """
+
+    enabled: bool = False
+    sweep_minutes: float = Field(default=10.0, ge=1.0)
+    idle_hours: float = Field(default=24.0, gt=0)
+    min_age_hours: float = Field(default=1.0, ge=0)
+    unowned_hours: float = Field(default=24.0, ge=0)
+    # Empty by default: which stacks are a host owner's own long-running ones is for the
+    # owner to say, in the host's config file.
+    keep: list[str] = []
 
 
 class AppConfig(BaseModel):
@@ -918,6 +966,7 @@ class AppConfig(BaseModel):
     auto_dream: AutoDreamConfig = AutoDreamConfig()
     meta_chat: MetaChatConfig = MetaChatConfig()
     speech: SpeechConfig = SpeechConfig()
+    containers: ContainersConfig = Field(default_factory=ContainersConfig)
     accounts: list[AccountConfig] = []
 
     @field_validator("accounts", mode="before")

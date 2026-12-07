@@ -7,8 +7,10 @@ not a hand-built delivery.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
+import threading
 
 import pytest
 
@@ -831,6 +833,26 @@ def test_a_push_to_the_branch_wakes_the_reader(root, signalling, looks):
     assert looks == [1]
 
 
+def test_a_size_change_under_the_same_head_wakes_the_reader(root, signalling, looks):
+    """#4967: the chat page's PR chip shows the size, which a base branch moving under an
+    unchanged head changes alone."""
+    deliver(root, pull_body(additions=10, deletions=2, changed_files=1), event="pull_request",
+            delivery="d-1")
+    batch(root, signalling)
+    looks.clear()
+
+    deliver(
+        root,
+        pull_body(action="edited", additions=4, deletions=2, changed_files=1,
+                  updated_at="2026-09-07T10:30:00Z"),
+        event="pull_request",
+        delivery="d-2",
+    )
+    batch(root, signalling)
+
+    assert looks == [1]
+
+
 def test_a_burst_wakes_the_reader_once(root, signalling, looks):
     """A merge lands beside its own review and label events; one sweep covers all."""
     deliver(root, pull_body(), event="pull_request", delivery="d-1")
@@ -944,3 +966,57 @@ def test_an_issue_row_carries_its_label_names_when_the_payload_has_them():
     assert value({**base, "assignee": {"login": "coworker"}})["assignee"] == "coworker"
     assert value({**base, "assignee": None})["assignee"] is None
     assert "assignee" not in value(base)
+
+
+def test_a_write_that_did_not_land_is_read_again_and_never_on_the_event_loop(
+    root, cache, monkeypatch
+):
+    """#4876: the batch runs in a thread, and a cache write that fails (here a busy file)
+    leaves the batch uncommitted, so the next pass reads it again rather than losing it.
+    The pull request the failed pass did store still wakes its reader (#4883 helper checks),
+    though the replay finds it stored already."""
+    from agentdeck import webhook_status_cache, webhook_tailer
+
+    monkeypatch.setattr(webhook_tailer, "_WATCH_DEBOUNCE_MS", 20)
+    monkeypatch.setattr(webhook_tailer, "_WATCH_STEP_MS", 10)
+    monkeypatch.setattr(webhook_status_cache, "RETRY_S", 0.01)
+    threads: list[bool] = []
+    update = cache.update
+
+    def busy_once(key, decide):
+        threads.append(threading.current_thread() is threading.main_thread())
+        if key == ISSUE_LIST_KEY and threads.count(False) == 2:
+            raise sqlite3.OperationalError("database is locked")
+        return update(key, decide)
+
+    monkeypatch.setattr(cache, "update", busy_once)
+    looks: list[int] = []
+    # Waited on, not polled for a fixed time (#4910): six threaded writes can outlast one.
+    looked = asyncio.Event()
+
+    def look() -> None:
+        looks.append(1)
+        looked.set()
+
+    service = WebhookStatusCacheService(root, cache=cache, on_pull_change=look)
+    cache.offer(ISSUE_LIST_KEY, GitHubMetadata([_listed(4, "Other")]))
+    deliver(root, pull_body(), event="pull_request", delivery="d-1")
+    # A malformed label list neither fails the batch nor stalls the consumer on it.
+    malformed = json.loads(_issue_event(3, state="open", title="Odd labels"))
+    malformed["issue"]["labels"] = 5
+    deliver(root, json.dumps(malformed).encode(), event="issues", delivery="d-2")
+
+    async def run() -> None:
+        service.start()
+        try:
+            await asyncio.wait_for(looked.wait(), timeout=30)
+        finally:
+            await service.stop()
+
+    asyncio.run(run())
+    # pull, list (busy); pull, list, issue row, issue text: all off the event loop
+    assert threads == [False] * 6
+    assert looks == [1]  # and the subscriber, on the loop, heard of it once
+    assert _pull_request("eerovil/agentdeck", cache.peek(PR_KEY).value).status == "open"
+    assert [row["number"] for row in cache.peek(ISSUE_LIST_KEY).value] == [4, 3]
+    assert cache.peek(ISSUE_LIST_KEY).value[1]["labels"] == []

@@ -17,12 +17,16 @@ deck restart midway loses nothing.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import os
 import subprocess
 import time
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
+
+log = logging.getLogger(__name__)
 
 LIVE_DIR = Path("~/.local/share/agentdeck/live-prototypes")
 MAX_STEPS = 200
@@ -155,6 +159,83 @@ def read(chat_key: str) -> dict | None:
     except (OSError, ValueError):
         return None
     return record if isinstance(record, dict) else None
+
+
+def _viewed_path(chat_key: str) -> Path:
+    return LIVE_DIR.expanduser() / f"{quote(chat_key, safe='')}.viewed"
+
+
+def has_record(chat_key: str) -> bool:
+    """Whether the chat has a live prototype: only a record known missing says no."""
+    try:
+        _path(chat_key).stat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def mark_viewed(chat_key: str) -> bool:
+    """The live page is open now (#4926): the programs serving the prototype stay running
+    while a person watches it, even when the chat itself is quiet. A file, so a restart
+    forgets nothing. The web writes it only when the runtime (``Views``) cannot be
+    reached. Answers whether the marker was written."""
+    if not has_record(chat_key):
+        return False
+    return _touch_viewed(chat_key)
+
+
+def _touch_viewed(chat_key: str) -> bool:
+    try:
+        _viewed_path(chat_key).touch()
+    except OSError as exc:
+        log.warning("could not mark the live page of %s viewed: %s", chat_key, exc)
+        return False
+    return True
+
+
+def viewed_at(chat_key: str) -> float | None:
+    """When the chat's live prototype page was last open, in epoch seconds; None when it
+    never was. Raises ``OSError`` when the marker cannot be read: that is not "never"."""
+    try:
+        return _viewed_path(chat_key).stat().st_mtime
+    except FileNotFoundError:
+        return None
+
+
+class Views:
+    """The runtime's record of live page views (#4926). A page's connect and heartbeat
+    record here, under ``lock``; a scope stop holds the same lock from its viewed check
+    through its signals, so a view lands either before the check or after the signals.
+    Kept in memory, so a marker that cannot be written still counts, and in the marker
+    file, so a restart forgets nothing. A marker this could not write is reported back, so
+    the web writes it; and for ``SETTLE_S`` after a start, before an open page's heartbeat
+    has come again, a chat with a prototype counts as maybe viewed."""
+
+    SETTLE_S = 120.0
+
+    def __init__(self, now: float | None = None) -> None:
+        self.lock = asyncio.Lock()
+        self._seen: dict[str, float] = {}
+        self._started = time.monotonic() if now is None else now
+
+    def record(self, chat_key: str, now: float | None = None) -> bool:
+        """Answers whether the marker file holds it, so it outlives a restart."""
+        self._seen[chat_key] = time.time() if now is None else now
+        return _touch_viewed(chat_key)
+
+    def settling(self, chat_key: str, now: float | None = None) -> bool:
+        """Whether an open page may not have told this runtime yet: too soon after its
+        start, for a chat with a prototype (or one whose record cannot be read)."""
+        elapsed = (time.monotonic() if now is None else now) - self._started
+        return elapsed < self.SETTLE_S and has_record(chat_key)
+
+    def at(self, chat_key: str) -> float | None:
+        """The latest view, from memory or the marker; raises ``OSError`` when the marker
+        cannot be read."""
+        stamps = [self._seen.get(chat_key), viewed_at(chat_key)]
+        return max((stamp for stamp in stamps if stamp is not None), default=None)
 
 
 def _write(chat_key: str, record: dict) -> None:

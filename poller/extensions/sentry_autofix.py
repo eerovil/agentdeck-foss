@@ -47,6 +47,10 @@ DEFAULT_WINDOW = "24h"
 DEFAULT_QUERY = "is:unresolved"
 DEFAULT_BURST_WINDOW_MINUTES = 15
 DEFAULT_TITLE_SIMILARITY = 0.8
+# How many bytes of grouped-member -> leader pairs memory keeps, least recently seen dropped
+# first. The engine refuses a whole observe answer whose memory passes 64 KiB, so this is a byte
+# bound with room to spare, not a count that only fits short ids.
+MAX_REMEMBERED_BYTES = 48 * 1024
 _TIMEOUT_S = 10
 
 
@@ -440,6 +444,69 @@ def _settled(context: dict | None) -> frozenset[str]:
     return frozenset(item.strip() for item in raw if isinstance(item, str) and item.strip())
 
 
+def _remembered(context: dict | None) -> dict[str, str]:
+    """Each grouped Sentry issue's leader, from the last wake's memory (#5070).
+
+    Only the leader's short id becomes the proposal key, so the engine settles that one alone.
+    When the leader later leaves the search (resolved, or aged out of the window) and a member
+    stays unresolved, the member forms a group of its own; without this map it would look new
+    and open a second card for an incident a card already covered.
+    """
+    memory = (context or {}).get("memory")
+    grouped = memory.get("grouped") if isinstance(memory, dict) else None
+    if not isinstance(grouped, dict):
+        return {}
+    return {
+        str(member): leader
+        for member, leader in grouped.items()
+        if isinstance(leader, str) and leader and str(member)
+    }
+
+
+def _card(group: list[dict], grouped: dict[str, str], settled: frozenset[str]) -> str:
+    """The settled key whose card covers ``group``, or "" when none does (#5070).
+
+    A member covers the group when its own key is settled, or when memory links it straight to
+    a settled key. Links never chain: each points at the key that got or is getting the card.
+    """
+    for item in group:
+        if item["short_id"] in settled:
+            return item["short_id"]
+    for item in group:
+        if grouped.get(item["short_id"]) in settled:
+            return grouped[item["short_id"]]
+    return ""
+
+
+def _remember(remembered: dict[str, str], groups: list[list[dict]], settled: frozenset[str]):
+    """The member -> card key map to hand back, least recently seen first and bounded.
+
+    Each wake, every member of a group links straight to the group's card when one covers it,
+    else to the group's leader, whose key is the one proposed. When a card covers a group, any
+    remembered link to one of its members moves to the card too, so a member seen in an
+    earlier wake without its old leader still finds the card. Every link touched this wake
+    moves to the end, so the byte bound drops links nobody has seen for longest.
+    """
+    grouped = dict(remembered)
+    for group in groups:
+        card = _card(group, grouped, settled)
+        target = card or group[0]["short_id"]
+        keys = {item["short_id"] for item in group}
+        if card:
+            for member, key in list(grouped.items()):
+                if key in keys and key != card:
+                    grouped[member] = card
+        for item in group:
+            member = item["short_id"]
+            grouped.pop(member, None)
+            if member != target:
+                grouped[member] = target
+    pairs = list(grouped.items())
+    while pairs and len(json.dumps({"grouped": dict(pairs)})) > MAX_REMEMBERED_BYTES:
+        pairs = pairs[max(1, len(pairs) // 10) :]
+    return {"grouped": dict(pairs)}
+
+
 def _newest_first(group: list[dict]) -> tuple[int, float, int]:
     """Sort key putting the most recent incident first, and undated ones last.
 
@@ -453,9 +520,12 @@ def _newest_first(group: list[dict]) -> tuple[int, float, int]:
     return (0, -max(times), group[0]["index"])
 
 
-def _observe(config: dict, context: dict | None = None) -> tuple[list[dict], list[dict], dict]:
+def _observe(
+    config: dict, context: dict | None = None
+) -> tuple[list[dict], list[dict], dict, dict]:
     """Propose work for new incidents, bounded, filtered, and routable only."""
     settled = _settled(context)
+    remembered = _remembered(context)
     entries, problems = _projects(config)
     issue_repo = str(config.get("issue_repo") or "")
     cap = int(config.get("max_proposals", DEFAULT_MAX_PROPOSALS) or DEFAULT_MAX_PROPOSALS)
@@ -503,9 +573,9 @@ def _observe(config: dict, context: dict | None = None) -> tuple[list[dict], lis
     groups = _burst_groups(candidates, config)
     # Grouping runs over every candidate, settled or not, so an incident keeps the same leader
     # and the same key from wake to wake; only then is a whole already-decided incident dropped.
-    fresh = [
-        group for group in groups if not any(item["short_id"] in settled for item in group)
-    ]
+    # A member linked to a key whose card already opened counts as settled too, so the leader
+    # leaving the search does not turn its old members into a new card (#5070).
+    fresh = [group for group in groups if not _card(group, remembered, settled)]
     fresh.sort(key=_newest_first)
     requests: list[dict] = []
     for group in fresh[:cap]:
@@ -551,7 +621,7 @@ def _observe(config: dict, context: dict | None = None) -> tuple[list[dict], lis
         health["suppressed"] = suppressed
     if unreadable:
         health["unreadable"] = unreadable
-    return requests, problems, health
+    return requests, problems, health, _remember(remembered, groups, settled)
 
 
 HOOKS = ['health', 'observe', 'propose', 'validate-config']
@@ -569,8 +639,8 @@ def main(argv: list[str]) -> int:
     if hook == "validate-config":
         return _answer(problems=_validate(config))
     if hook == "observe":
-        requests, problems, health = _observe(config, payload.get("context") or {})
-        return _answer(requests=requests, problems=problems, health=health)
+        requests, problems, health, memory = _observe(config, payload.get("context") or {})
+        return _answer(requests=requests, problems=problems, health=health, memory=memory)
     if hook == "propose":
         reference = str((payload.get("context") or {}).get("reference") or "").strip()
         issue = _issue(config, reference)

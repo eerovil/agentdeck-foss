@@ -19,7 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from markupsafe import escape
 
-from .. import mac_runner, work_counter
+from .. import mac_runner, step_questions, work_counter
 from ..board_watch import BOARD_TOPIC
 from ..chat_board import TOPIC as CHAT_BOARD_TOPIC
 from ..chat_jump import JUMP_TOPIC, jump_topic
@@ -76,6 +76,7 @@ from .work_view import (
     WORKS_INDEX_VIEW,
     WORKS_VIEWS,
     SentRows,
+    opened_rows,
     render_work_front,
     render_work_other,
     render_work_other_decks,
@@ -385,6 +386,11 @@ async def _stream(request: Request) -> AsyncIterator[str]:
             # is this stream's own: each row is rendered once for every tab (``rows``), and
             # one this stream already sent at its revision goes as a placeholder (#3228).
             def part_html(part: str) -> str:
+                if part == "opened":
+                    return render_work_front(
+                        templates, overview, part, renders=rows, sent=sent,
+                        opened=opened_rows(request.app, overview),
+                    )
                 if part in FRONT_ROW_PARTS:
                     return render_work_front(templates, overview, part, renders=rows, sent=sent)
                 return shared.get(
@@ -1117,14 +1123,16 @@ async def _tail_session(
             _pending = connect_interaction[1]
         else:
             _pending = provider.pending_interaction(account, session)
-        interaction_fragment = SESSION_FRAGMENTS_BY_NAME["interaction"]
-        last_fragment_signatures[interaction_fragment.name] = interaction_fragment.signature(
-            SessionView(
-                current=session,
-                effective=presentation.display(session),
-                interaction=_pending,
-            )
+        # The page drew the epic's step questions too (#4980): seed both from one view.
+        connect_view = SessionView(
+            current=session,
+            effective=presentation.display(session),
+            interaction=_pending,
+            **step_questions.view_parts(request.app, session, _pending),
         )
+        for name in ("interaction", "step-questions"):
+            fragment = SESSION_FRAGMENTS_BY_NAME[name]
+            last_fragment_signatures[name] = fragment.signature(connect_view)
         last_usage_sig = _usage_sig(accounts, state)
         last_usage_push = loop.time()
         forced_sidebar: set[str] = set()
@@ -1312,6 +1320,7 @@ async def _tail_session(
                     head_review=session_head_review_chip(
                         current, assistant.contexts.get(leg_key), state
                     ),
+                    **step_questions.view_parts(request.app, current, interaction),
                 )
                 # The revisions every input of the view moves with: a tab woken by the
                 # same change gets the HTML the first one built (#2865).

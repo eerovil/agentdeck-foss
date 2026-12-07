@@ -320,6 +320,9 @@ async def test_a_stopped_chat_waits_when_it_cannot_usefully_move(tmp_path, monke
         service, started = _moves(tmp_path, session, accounts)
         assert await service.reconcile(now=now) == 0
         assert started == []
+    # A Work keeper (#4865) is still its Work's chat, so it moves too.
+    service, started = _moves(tmp_path, replace(far, owned_role="keeper"), both)
+    assert await service.reconcile(now=now) == 1
     service, started = _moves(tmp_path, far, both, repository=None)
     assert await service.reconcile(now=now) == 0
     # #4181: an account picked in New work is waited for, never left; a picked model is
@@ -420,6 +423,10 @@ async def test_a_moved_leg_starts_as_the_same_chat_with_the_work_role(tmp_path):
     calls.clear()
     assert await start_moved_leg(app, replace(move, model="opus", effort="high")) == STARTED
     assert (calls[-1][3]["model"], calls[-1][3]["effort"]) == ("opus", "high")
+    # A leg of the old keeper chat mode moves on as a Work chat (#4865, #5092).
+    keeper = replace(move, session=replace(session, owned_role="keeper"))
+    assert await start_moved_leg(app, keeper) == STARTED
+    assert calls[-1][3]["role"] == "work"
     calls.clear()
     # The reason comes first; the note says to read how the old part ended in full.
     assert starter.message.startswith("carry on\n\n")

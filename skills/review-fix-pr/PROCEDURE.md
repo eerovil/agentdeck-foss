@@ -56,6 +56,11 @@ on the remote, including a merge the poller added (#2675). The review pins one s
 lanes have run throws the whole pass away and buys a second one. Doing it here
 costs nothing (#1002).
 
+**Commit the uncommitted change set too, before the review** (a local commit; it
+is pushed in step 3 with the rest). The review then pins one sha that holds the
+whole change, staged, unstaged and untracked alike, and step 2.5's diff against
+that sha is the fixes and nothing else.
+
 ### What earlier passes already decided
 
 This branch may have been through here before. Every pass writes a Review note
@@ -95,7 +100,15 @@ procedure is available; if it genuinely is not installed, review the diff
 directly under those same evidence rules.
 
 Collect the findings as a numbered list: file:line, one-line description,
-severity (bug / cleanup), confidence.
+kind, confidence and the gate that kept it. The kind is the review's own:
+`bug`, `edge case` or `cosmetic` for a correctness finding, and for an
+architecture item its prefix (`Simplify:`, `Design finding:` or
+`Design question:`). Keep the review's order: `bug`, then `edge case`, then
+`cosmetic`, then the architecture items. Every finding on the list already
+passed the review's gates — evidence first, then confidence ≥ 70, agreement
+between lanes, or ≥ 35 when only one correctness judgment came back — so do not
+gate it again here. The report's sub-threshold notes and its beyond-the-ask line
+are not findings and stay off the list.
 
 ### Reconcile against the prior record
 
@@ -131,16 +144,32 @@ only check the fixes get, and it is deliberately small (#1002).
 
 Present the findings, then apply fixes without waiting for confirmation.
 
-- Fix the high-confidence bugs and the clear cleanups. Skip anything uncertain
-  rather than guessing, and say which findings were skipped and why.
+- Fix every finding on the list, in its order: `bug`, `edge case`, `cosmetic`,
+  then the architecture items. The kinds set the order of work, not a filter: a
+  `cosmetic` finding or one kept at confidence 35–69 is still a finding to fix
+  (`REVIEW.md`, *The first review reports everything at once*). Skip one only
+  with a reason you record in the Review note: the code at the reviewed sha
+  shows the finding is wrong (quote the line), it matches an earlier skip whose
+  reason still holds, or a fix would need a decision that is not yours. The
+  instructions this session runs under come first: where they say a rare case
+  is listed rather than fixed, or that a fix needs the owner's word first (an
+  AgentDeck Work's do), follow them and record that as the reason. Never
+  skip one merely for being uncertain or small.
 - Keep each fix minimal and in the style of the surrounding code.
 - Run the repository's fast check for the touched area (its root guide names the
   validation tiers). Report failures with their output — never paper over them.
-- A gated *Over-engineering* item is a finding like any other. Remove what a
-  `Simplify:` item names, along the simpler path it gives. Never act on a
+- A gated *Over-engineering* item is a finding like any other. Remove or merge
+  what a `Simplify:` item names, along the simpler path it gives: a reuse item
+  often names two paths that do one thing, and its fix is to merge them into
+  one. Never act on a
   `Design question:` item: it asks the requester whether to drop something they
   asked for. Record it in the Review note, do not call the head clean, and stop:
   report `needs_more_info` with the question quoted, so the requester answers it.
+- A `Design finding:` item names one problem that earlier rounds patched and that
+  came back, the patches that answered it, and the one rule that replaces them.
+  Build that rule in place of those patches; do not patch the new case. It does
+  not wait for the requester, unless the instructions this session runs under
+  say a design finding goes to them first (an AgentDeck Work's do): follow those.
 - No actionable findings: continue to step 3 with the change as-is.
 
 **Work that went beyond the card is not a finding to fix.** Do not delete or
@@ -156,10 +185,14 @@ review again.
 Skip this entirely when step 2 changed nothing. Otherwise spawn **exactly one**
 lane, whatever the effort level, with the same *Evidence rules*. Which lane
 depends on what the fixes did — see *When a fix adds a new entry point* below;
-by default it is `SPAWN_SUBREVIEWER(prompt, "cheap")` with this brief:
+by default it is `SPAWN_SUBREVIEWER(prompt, "cheap")` with this brief. That diff
+leaves out a file a fix created, so name every one
+(`git ls-files --others --exclude-standard`, which lists only the fixes' new files
+since step 0 committed the rest) in the brief for the lane to read whole:
 
 > Here is a diff of fixes applied in response to a code review that has already
-> run: `git diff <sha reviewed in step 1>..HEAD`. Review ONLY these fix lines,
+> run: `git diff <sha reviewed in step 1>` (the working tree, since the fixes
+> are not committed until step 3). Review ONLY these fix lines,
 > and only for whether the fix itself is broken — wrong condition, wrong
 > variable, missing case the old code handled, a fix that does not actually
 > address the finding it names. Do not review anything the fixes did not touch,
@@ -195,7 +228,8 @@ one — even a small one, even one whose whole purpose is to close the finding �
 is. Its brief:
 
 > A code review has already run on this branch. In response, these fixes were
-> applied: `git diff <sha reviewed in step 1>..HEAD`. One of them adds a new
+> applied: `git diff <sha reviewed in step 1>` (the working tree, since the
+> fixes are not committed until step 3). One of them adds a new
 > entry point: <name it, with its file>. Review that new entry point as new
 > code, not as a fix — what selects the rows or events it acts on, what it does
 > to each, what state it assumes, what happens when it runs twice, runs late, or

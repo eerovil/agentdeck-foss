@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from .models import Account, Session
+from .providers.instructions import WORK_ROLES
 from .quota_retry import message_id_for
 
 log = logging.getLogger(__name__)
@@ -139,7 +140,7 @@ class UsageMoveService:
             return None
         if now < self._retry_after.get(token, now):
             return None
-        if session.owned_role != "work" or session.cwd is None or not session.cwd.is_dir():
+        if session.owned_role not in WORK_ROLES or session.cwd is None or not session.cwd.is_dir():
             return None
         if self._current_key(session.key) != session.key:
             return None

@@ -459,9 +459,16 @@ async def test_a_hidden_project_stays_hidden_through_a_push_and_a_reload(tmp_pat
         await page.set_viewport_size({"width": 1440, "height": 900})
         await page.goto(base + work_href(DECK.work_id))
         side = page.locator(".front-columns > .session-sidebar")
-        bazaar_row = side.locator(f'[data-work-id="{BAZAAR.work_id}"]')
-        await side.locator(f'[data-work-id="{DECK.work_id}"]').wait_for()
-        assert not await bazaar_row.is_visible()
+        # Opening the Work lists it again under Recently opened (#4962), and the Recently created
+        # group at the bottom lists every Work again (#5064); read each row in its own group.
+        own = ':not([data-front-in="opened"]):not([data-front-in="created"])'
+        bazaar_row = side.locator(f'[data-work-id="{BAZAAR.work_id}"]{own}')
+        await side.locator(f'[data-work-id="{DECK.work_id}"]{own}').wait_for()
+        # Once Recently created has loaded its rows, a bazaar row leaking into any group shows.
+        await side.locator(f'[data-front-in="created"][data-work-id="{DECK.work_id}"]').wait_for(
+            state="attached")
+        assert await side.locator(
+            f'[data-work-id="{BAZAAR.work_id}"]').filter(visible=True).count() == 0
         await page.wait_for_function(
             "() => document.querySelector('.session-sidebar [data-front-group=\"working\"]"
             " .fr-group-count')?.textContent === '1'"

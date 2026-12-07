@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess
 import time
 import tomllib
@@ -475,6 +476,9 @@ class _ManifestFacts:
     # The repositories with lighter review outside their guarded code (``[[repos]]
     # light_review = "guarded.json"``, ``light_review_limit``, #4399): ``(id, path, limit)``.
     light_review_repos: tuple[tuple[str, str, int], ...] = ()
+    # The repositories that name their pull-request test command (``[[repos]] test_command``,
+    # #5068): ``(id, command)``. The deck runs it itself after a base update.
+    test_command_repos: tuple[tuple[str, tuple[str, ...]], ...] = ()
     # The repositories whose GitHub checks are the verification (``verification =
     # "github_checks"``, #2364), as the manifest names them.
     ci_repos: tuple[str, ...] = ()
@@ -505,6 +509,10 @@ class _ManifestFacts:
     # repositories deploy into them. ``None`` when the manifest declares none.
     staging: Any = None
     staging_repos: tuple[str, ...] = ()
+    # ``[testing] marker`` (#5109): the HTML comment name (``<!-- <marker>=<email> -->``) the
+    # project's agent posts on an issue to hand its Work to a person for testing; empty when
+    # the project hands nothing over.
+    testing_marker: str = ""
     # ``[decks] main`` (#3755): the login of the deck that takes the unassigned issues of a
     # project several decks share, lowercased; empty when one deck alone watches it.
     main_deck: str = ""
@@ -573,6 +581,7 @@ def _manifest_facts(raw: dict) -> _ManifestFacts:
         ),
         authorization=_authorization(authorization),
         **_staging(raw.get("staging")),
+        testing_marker=_testing_marker(raw.get("testing")),
         ci_repos=tuple(
             str(entry.get("id")).strip()
             for entry in (repos if isinstance(repos, list) else [])
@@ -644,6 +653,13 @@ def _manifest_facts(raw: dict) -> _ManifestFacts:
             and entry.get("id")
             and isinstance(entry.get("light_review"), str)
             and entry["light_review"].strip()
+        ),
+        test_command_repos=tuple(
+            (str(entry.get("id")).strip(), command)
+            for entry in (repos if isinstance(repos, list) else [])
+            if isinstance(entry, dict)
+            and entry.get("id")
+            and (command := _test_command(entry.get("test_command")))
         ),
         borrowed=tuple(
             (str(entry.get("id")).strip(), entry["workspace"].strip())
@@ -719,6 +735,19 @@ def work_repositories(root: str | Path) -> frozenset[str]:
         facts = _manifest(base_root / instance / "poller.toml")
         if facts.readable and facts.org:
             found.update(_qualified(facts.org, repo).lower() for repo in facts.repos)
+    return frozenset(found)
+
+
+def work_code_repositories(root: str | Path) -> frozenset[str]:
+    """Lowercased ``owner/repo`` of every repository a project's manifest says ``holds_code``
+    (#5098). Manifest-only, as ``work_repositories`` is: whether a Work's own repository
+    holds code never depends on which clones this host's overlay names."""
+    base_root = Path(root).expanduser() / "instances"
+    found: set[str] = set()
+    for instance in _instance_names(root):
+        facts = _manifest(base_root / instance / "poller.toml")
+        if facts.readable and facts.org:
+            found.update(_qualified(facts.org, repo).lower() for repo in facts.code_repos)
     return frozenset(found)
 
 
@@ -813,6 +842,15 @@ def _light_limit(value: object) -> int:
     if isinstance(value, int) and not isinstance(value, bool) and value > 0:
         return value
     return 15
+
+
+def _test_command(value: object) -> tuple[str, ...]:
+    """``test_command`` (#5068): a list of words, or a string split as a shell would; empty
+    when absent or malformed, so a bad entry reads as none rather than a guessed command.
+    The engine's manifest check reads it the same way."""
+    from .poller_engine.config import _command_words
+
+    return _command_words(value)
 
 
 def _overlay_checkouts(instance_dir: Path) -> dict[str, str]:
@@ -969,6 +1007,15 @@ def work_models(root: str | Path, today: date | None = None) -> dict[str, str]:
     return found
 
 
+def _testing_marker(raw: object) -> str:
+    """The manifest's ``[testing] marker`` (#5109), or ``""`` when absent or unusable: a
+    name that could not stand inside ``<!-- …= -->`` hands nothing over."""
+    marker = raw.get("marker") if isinstance(raw, dict) else None
+    if not isinstance(marker, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]+", marker.strip()):
+        return ""
+    return marker.strip()
+
+
 def _staging(raw: object) -> dict[str, Any]:
     """The manifest's ``[staging]`` table (#3180), or nothing when it is absent or unusable.
 
@@ -1051,6 +1098,7 @@ def release_policies(root: str | Path) -> dict[str, object]:
             staging_repos=frozenset(
                 _qualified(facts.org, repo).lower() for repo in facts.staging_repos
             ),
+            testing_marker=facts.testing_marker,
             auto_release_repos=frozenset(
                 _qualified(facts.org, repo).lower() for repo in facts.releasing_repos
             ),
@@ -1069,6 +1117,10 @@ def release_policies(root: str | Path) -> dict[str, object]:
                     _overlay_checkouts(base_root / instance).get(repo.lower(), ""),
                 )
                 for repo, path, limit in facts.light_review_repos
+            ),
+            test_commands=tuple(
+                (_qualified(facts.org, repo).lower(), command)
+                for repo, command in facts.test_command_repos
             ),
         )
         for repo in facts.repos:

@@ -1304,6 +1304,11 @@ async def test_a_live_read_says_what_the_commit_checks_finished_with():
         id="w", session_key="k", chat_id="k", kind="commit", repository="o/r", sha=SHA, name="pr"
     )
     assert (await read_live(named, reading([], both))).statuses == ("drone/pr",)
+    # #5105: a named wait's check run read beside its statuses is told apart, so it wakes.
+    assert green.runs and not (await read_live(named, reading([], both))).runs
+    image = [{**done, "name": "drone image", "conclusion": "success"}]
+    mixed = await read_live(replace(named, name="drone"), reading(image, both))
+    assert mixed.runs and mixed.statuses == ("drone/pr",)
     # A skipped job says nothing; a failing status is the result.
     red = await read_live(
         request,
@@ -1513,6 +1518,9 @@ async def test_a_review_chat_closed_on_github_with_no_verdict_is_asked_again(
     waiting = register(service, review="eerovil/agentdeck#12")
     answered = register(service, "claude_code:alt:two", review="eerovil/agentdeck#14")
     background = register(service, "claude_code:alt:three", review="eerovil/agentdeck#16")
+    replaced = register(service, "claude_code:alt:four", review="eerovil/agentdeck#20")
+    late = register(service, "claude_code:alt:five", review="eerovil/agentdeck#22")
+    late_merge = register(service, "claude_code:alt:five", pull_request="eerovil/agentdeck#22")
 
     def chat(number, pull, body=""):
         return {
@@ -1546,8 +1554,47 @@ async def test_a_review_chat_closed_on_github_with_no_verdict_is_asked_again(
             root, event="issues", delivery=f"x{number}", repository=chats, action="closed",
             issue=chat(number, pull),
         )
+    # A chat the deck retired for a new one (#5026), as `open_review` and `close_duplicate`
+    # word it: the review goes on in the new chat, so its wait is not cut and nothing is
+    # asked again. Asked again, it retired the new chat, cutting another pull request's wait.
+    for number, why in (
+        (73, "This chat no longer names the Work's current commits: `eerovil/agentdeck#21`"
+         " (not in this chat). A new review chat that names each pull request's current"
+         " commit replaces it."),
+        (74, "The Work asked for a fresh review of the same commits. A new review chat that"
+         " names each pull request's current commit replaces it."),
+        (75, "Opened at the same moment as #74, which is the same review. Closing this one."),
+    ):
+        deliver(
+            root, event="issue_comment", delivery=f"c{number}", repository=chats,
+            action="created", issue=chat(number, "eerovil/agentdeck#20"), comment={"body": why},
+        )
+        deliver(
+            root, event="issues", delivery=f"x{number}", repository=chats, action="closed",
+            issue=chat(number, "eerovil/agentdeck#20"),
+        )
+    # The other order (#5026 review): the close lands first and cuts #22's waits; the deck's
+    # replacement comment after it gives them back, so the settle window asks nothing.
+    deliver(
+        root, event="issues", delivery="x76", repository=chats, action="closed",
+        issue=chat(76, "eerovil/agentdeck#22"),
+    )
+    drain(service)
+    cut = {item.id: item for item in service.registry.all()}
+    assert "closed its review: it was closed" in cut[late.id].stopped
+    assert cut[late_merge.id].cut_from == late_merge.deadline
+    deliver(
+        root, event="issue_comment", delivery="c76", repository=chats, action="created",
+        issue=chat(76, "eerovil/agentdeck#22"),
+        comment={"body": "The Work asked for a fresh review of the same commits. A new review"
+                 " chat that names each pull request's current commit replaces it."},
+    )
     drain(service)
     held = {item.id: item for item in service.registry.all()}
+    assert not held[late.id].stopped and held[late.id].deadline > cut[late.id].deadline
+    assert (held[late_merge.id].stopped, held[late_merge.id].cut_from) == ("", 0.0)
+    assert held[late_merge.id].deadline == late_merge.deadline
+    assert not held[replaced.id].stopped
     assert "closed its review: it was closed" in held[waiting.id].stopped
     assert "Ran out of time." in held[waiting.id].stopped
     assert not held[background.id].stopped
@@ -1676,8 +1723,15 @@ def test_green_ci_on_a_ready_head_and_an_already_told_merge_end_without_a_messag
         drain(service)
 
     commit_status("d1", drone + "pr")
-    commit_status("d2", drone + "push", name="drone/push")
+    commit_status("d1b", drone + "pr", name="continuous-integration/drone/pr")
+    commit_status("d1c", drone + "push")  # a wait naming no check waited for CI as a whole
     assert len(scheduled) == 3 and service.registry.all() == ()
+    # #5105: a wait naming the push build waits for the image a preview or a tester needs,
+    # which the merge does not do: its green result wakes the chat, ready head or not.
+    commit_status("d2", drone + "push", name="continuous-integration/drone/push")
+    assert len(scheduled) == 4 and service.registry.all() == ()
+    assert "commit status continuous-integration/drone/push" in scheduled[3].text
+    del scheduled[3:]
     commit_status("d3", drone + "promote/production")
     commit_status("d4", drone + "promote/staging")
     commit_status("d5", drone + "pr", state="failure")
@@ -1694,6 +1748,27 @@ def test_green_ci_on_a_ready_head_and_an_already_told_merge_end_without_a_messag
     commit_status("d7", drone + "pr")
     assert len(scheduled) == 8, "a draft's green status still wakes"
     del scheduled[3:]
+    ready[0] = True
+    # A named check suite or check run is no pull request's build either: it wakes.
+    register(service, commit=f"eerovil/agentdeck@{SHA}", name="ci")
+    status("g1d", "success")
+    register(service, commit=f"eerovil/agentdeck@{SHA}", name="build image")
+    deliver(
+        root,
+        event="check_run",
+        delivery="g1e",
+        action="completed",
+        check_run={"head_sha": SHA, "name": "build image", "conclusion": "success"},
+    )
+    drain(service)
+    assert len(scheduled) == 5 and service.registry.all() == ()
+    assert "build image" in scheduled[4].text
+    del scheduled[3:]
+    # A read at the timeout finding a named wait's check run beside a pull request's build.
+    pr_build = (drone + "pr",)
+    assert wake_on.merge_test_wait("drone", pr_build)
+    assert not wake_on.merge_test_wait("drone", pr_build, runs=True)
+    assert wake_on.merge_test_wait("", (), runs=True)
     ready[0] = True
     service._deploy_name = lambda repository: ""
     ready[0] = False  # a draft, or a head the cache does not know
@@ -2053,6 +2128,13 @@ def test_registering_again_keeps_a_delivery_that_landed_in_between(root, service
 def test_registrations_survive_a_restart(root, service):
     request = register(service, deployment="eerovil/agentdeck@abc1234")
     assert WakeOnRegistry(registry_path(root)).all() == (request,)
+    # The stop sweep's read (#4926): no file is no waits, a broken file is an error.
+    fresh = WakeOnRegistry(registry_path(root))
+    assert fresh.open_chat_ids() == frozenset({request.chat_id})
+    assert WakeOnRegistry(root / "missing.json").open_chat_ids() == frozenset()
+    registry_path(root).write_text("{broken")
+    with pytest.raises(ValueError):
+        fresh.open_chat_ids()
 
 
 def test_a_wait_a_newer_deck_wrote_survives_the_older_code(root, service):
@@ -2330,6 +2412,8 @@ def test_a_needs_you_wait_tells_each_new_stop_once_and_stays_registered(
     assert "GET $AGENTDECK_URL/api/works/eerovil/agentdeck/2/question" in text
     assert "/question" not in scheduled[1].text
     assert 'where it says "message", send it to that chat as a message' in text
+    # #4922: a question that takes several picks gets each one.
+    assert 'each option they picked where the question says "multiselect": true' in text
     # Not spent: the wait stays, remembering only the stops still listed.
     [held] = service.registry.all()
     assert held.id == request.id and len(held.told) == 2
@@ -2512,6 +2596,14 @@ def test_a_needs_you_wait_notes_a_told_work_that_no_longer_needs_the_owner(root,
     assert service.needs_you([merge]) == 0 and len(notes) == 2
     service.needs_you([])
     assert len(notes) == 3 and list(notes.values())[-1][1].startswith("eerovil/agentdeck#8")
+    # #5110: a told Work that its epic's chat now asks for is quiet: no new wake for it,
+    # and no "no longer needs" note while it still asks; one once it leaves.
+    told = needs_you_stop(9, at=clock.now + 5)
+    assert service.needs_you([told]) == 1
+    anew = needs_you_stop(9, at=clock.now + 7)
+    assert service.needs_you([anew], quiet={anew.work_id}) == 0 and len(notes) == 3
+    service.needs_you([], quiet={anew.work_id})
+    assert len(notes) == 4
 
 
 def test_a_time_wait_check_stays_silent_until_it_says_it_happened(root, service, scheduled, clock):

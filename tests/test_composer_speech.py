@@ -10,11 +10,15 @@ import re
 import struct
 import time
 from pathlib import Path
-from urllib.parse import unquote_plus
+from urllib.parse import quote, unquote_plus
 
 import httpx
 import pytest
 from public_copy import shipped
+
+# How long a test waits on a thread it started. A passing run never waits this long; a
+# loaded test host can stall one for seconds, and a shorter wait failed there (#5118).
+THREAD_WAIT_S = 30
 
 # A stand-in for the browser's speech recognition. Tests drive it through
 # `window.__speech`: `emit([[text, isFinal], ...])` delivers every result so far,
@@ -98,6 +102,14 @@ async def test_both_composers_and_the_settings_page_offer_dictation(tmp_path):
         dropped = await client.post("/api/voice/sent", json={
             "session_key": "codex:test:sid", "id": "d", "dropped": "Harvest.",
             "why": "the name alone, misheard"})
+        # AirPods press records from the Android app and the page (#5003); a row
+        # without words, and one from a day away, are skipped or timed now.
+        pressed = await client.post("/api/voice/sent", json={
+            "session_key": "codex:test:sid", "id": "p", "press": [
+                {"source": "app", "n": 3, "at": 0, "what": "key received",
+                 "audio": "in communication", "route": "AirPods Pro (8)"},
+                {"source": "page", "n": 3, "what": "finished the message"},
+                {"source": "app", "n": 4}, "junk"]})
         voiced = (await client.get("/sessions/codex:test:sid")).text
         log_page = (await client.get("/sessions/codex:test:sid/voice-log")).text
         front = (await client.get("/")).text
@@ -117,6 +129,14 @@ async def test_both_composers_and_the_settings_page_offer_dictation(tmp_path):
 
     assert "voice-log" not in chat
     assert dropped.status_code == 204
+    assert pressed.status_code == 204
+    presses = re.findall(r'<section class="voice-log-phrase voice-log-press".*?</section>',
+                         log_page, re.S)
+    presses = [re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", p)).strip() for p in presses]
+    assert len(presses) == 2, presses
+    assert any("press 3 · app: key received" in p
+               and "Audio in communication · AirPods Pro (8)" in p for p in presses), presses
+    assert any("press 3 · page: finished the message" in p for p in presses), presses
     lost = re.findall(r'<section class="voice-log-phrase voice-log-dropped".*?</section>',
                       log_page, re.S)
     assert len(lost) == 1 and "Harvest." in lost[0]
@@ -208,13 +228,17 @@ def test_the_chat_view_shows_a_mark_instead_of_the_voice_line():
     assert "at most 6 short spoken sentences" in VOICE_LINE
     # The note comes before any tool call (#4544); a 5-second line is still hidden.
     assert "before your first tool call, send one short sentence" in VOICE_LINE
+    # Voice mode asks in speech, not in a question box (#4927).
+    assert "Do not use your question tool" in VOICE_LINE
     five = (
         "(Voice mode: if this will take more than about 5 seconds, first send one short "
         'sentence starting "🔊" saying what you are starting, then work. Open your final '
         'reply with one paragraph starting "🔊" — at most 6 short spoken sentences, no '
         "code, paths or links; put everything else after it.)"
     )
-    five_fi = five[:-2] + VOICE_LINE_FI[len(VOICE_LINE) - 2 :]
+    from agentdeck.voice_mode import _FINNISH
+
+    five_fi = five[:-2] + "." + _FINNISH
     for old in (five, five_fi):
         assert old in OLD_VOICE_LINES
         assert old.replace("at most 6", "at most 3") in OLD_VOICE_LINES
@@ -224,6 +248,10 @@ def test_the_chat_view_shows_a_mark_instead_of_the_voice_line():
     # It overrides a standing English rule (#3824) and covers question boxes (#3884).
     assert VOICE_LINE_FI.endswith("instruction to answer or write in English.)")
     assert "question tool" in VOICE_LINE_FI
+    # It no longer asks to write the tool's boxes in Finnish (#4927); the line that did
+    # is still hidden.
+    assert "in your question tool" not in VOICE_LINE_FI
+    assert VOICE_LINE[:-2] + "." + _FINNISH in OLD_VOICE_LINES
     for old_fi in OLD_VOICE_LINES[1:]:
         assert display_chat_message(f"Lisää testi\n\n{old_fi}") == "Lisää testi 🎧"
     assert display_chat_message(f"Lisää testi\n\n{VOICE_LINE_FI}") == "Lisää testi 🎧"
@@ -242,6 +270,15 @@ def test_the_chat_view_shows_a_mark_instead_of_the_voice_line():
         "one, ask them first.)"
     )
     assert display_chat_message(f"Yes\n\n{old}\n\n{VOICE_LINE}") == "Yes 🎧"
+    # A line from before #5139, which asked to say again all they needed, still hides.
+    asked_again = unheard.split(". Do not take")[0] + (
+        ". Do not take it as an answer to a question they have not heard; if it could be "
+        "one, ask them first. What they have not heard is not read aloud to them later, so "
+        "say again in your spoken opening what they need of it.)"
+    )
+    assert display_chat_message(f"Yes\n\n{asked_again}\n\n{VOICE_LINE}") == "Yes 🎧"
+    # It now asks for no repeat but of what truly matters, even after a move on (#5139).
+    assert "even when they heard most of it or their new words move on" in UNHEARD_LINE
     both = f"Yes\n\n{unheard}\n\n{SHORT_ANSWER_LINE}\n\n{VOICE_LINE_FI}"
     assert display_chat_message(both) == "Yes 🎧"
     # With 🎧 off a spoken yes or no carries the short-answer line alone (#3540).
@@ -262,6 +299,16 @@ def test_the_chat_view_shows_a_mark_instead_of_the_voice_line():
             "what they actually say."
         )
         assert display_chat_message(_askuserquestion_answer(result)) == "Ship it?: Yes 🎧"
+    # Spoken words that picked no option (#4927) fit the same envelope, quotes and all.
+    from agentdeck.voice_mode import free_answer
+
+    said = free_answer('What do you "think"?')
+    result = (
+        f'The user answered: "Ship it?"="{said}". Read the answers carefully — they may '
+        "request clarification, changes, or that you not proceed — and follow what they "
+        "actually say."
+    )
+    assert _askuserquestion_answer(result) == f"Ship it?: {said}"
 
 
 async def test_the_decks_own_messages_ask_for_a_spoken_answer_in_voice_mode(monkeypatch):
@@ -333,9 +380,12 @@ def _speech_server(socket_path):
         previous = []
         early = []
         hints = []
+        owners = []
 
-        def transcribe(self, data, previous="", only="", early_s=None, hint=""):
+        def transcribe(self, data, previous="", only="", early_s=None, hint="", owner=False,
+                       mic=""):
             self.hints.append(hint)
+            self.owners.append((owner, mic))
             if not data.startswith(b"RIFF"):
                 raise ValueError("expected 16-bit PCM")
             if early_s is not None:
@@ -347,7 +397,7 @@ def _speech_server(socket_path):
             # Audio ending in ``A`` says "Alexa" (#4372).
             text = "Alexa, uuni pois." if data.endswith(b"A") else "hei maailma"
             return {"text": text, "language": "fi", "seconds": 0.1, "snr_db": 21.5,
-                    "engine": "whisper", "speech_s": 0.84,
+                    "engine": "whisper", "speech_s": 0.84, "whisper": "hei maa ilma",
                     "segments": [{"text": "hei", "unsure": False},
                                  {"text": "maailma", "unsure": True}, "x", {"text": 3}]}
 
@@ -361,7 +411,11 @@ def _speech_server(socket_path):
         def warm(self):
             self.warmed += 1
 
+        def voice_request(self, starting=False):
+            self.voiced.append(starting)
+
     FakeSpeech.warmed = 0
+    FakeSpeech.voiced = []
 
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.bind(str(socket_path))
@@ -376,7 +430,8 @@ def _speech_server(socket_path):
 
 def _wake_server(socket_path):
     """``scripts/wake_server.py``'s HTTP side on ``socket_path``, with a stand-in
-    detector: a phrase whose audio ends in ``J`` wakes it (#3476)."""
+    detector: a phrase whose audio ends in ``J`` wakes it (#3476), and so does one
+    ending ``JT``, the name with speech for the speech service's ``/talk`` (#5001)."""
     import array
     import importlib.util
     import socket
@@ -400,7 +455,7 @@ def _wake_server(socket_path):
         def wake(self, data, threshold, word="jarvis"):
             self.thresholds.append(threshold)
             self.words.append(word)
-            woken = data.endswith((b"J", b"A"))
+            woken = data.rstrip(b"T").endswith((b"J", b"A"))
             return {"woken": woken, "score": 0.9 if woken else 0.05,
                     "speech_after": data.endswith(b"AA")}
 
@@ -517,6 +572,35 @@ async def test_speech_routes_pass_audio_to_the_host_service_and_back(tmp_path):
                 "/api/speech/transcribe?language=fi", content=b"RIFF....WAVE"
             )
             app.state.config.speech.language = "auto"
+            # A voice request long on its way is logged with how long (#4981): its id
+            # starts with the page's clock in base-36 ms. A fresh one, an id of
+            # another shape, or a wrong phone clock days off log nothing.
+            def page_id(seconds_ago):
+                ms = int((time.time() - seconds_ago) * 1000)
+                digits = ""
+                while ms:
+                    ms, digit = divmod(ms, 36)
+                    digits = "0123456789abcdefghijklmnopqrstuvwxyz"[digit] + digits
+                return digits + "x1y2z3"
+
+            sent = [page_id(72), page_id(2), page_id(3 * 86400), "k1", "zzzzzzzzzz"]
+            with mock.patch.object(routes_speech.log, "warning") as warned:
+                for made in sent:
+                    routes_speech._log_late(
+                        SimpleNamespace(query_params={"made": made}), "transcribe"
+                    )
+                routes_speech._log_late(
+                    SimpleNamespace(query_params={"made": page_id(40)[:8]}), "transcribe"
+                )
+                # A phrase's id is named as its recording starts: a long wake phrase
+                # sent at once is not late (#4981 review).
+                routes_speech._log_late(
+                    SimpleNamespace(query_params={"id": page_id(30), "made": page_id(0)}),
+                    "wake",
+                )
+            lates = [(call.args[1], round(call.args[3])) for call in warned.call_args_list]
+            assert [route for route, _ in lates] == ["transcribe"] * 2
+            assert 71 < lates[0][1] < 80 and 39 < lates[1][1] < 48
             # Kept phrases for the speech bench (#3499, #3934): off keeps nothing above;
             # on keeps the audio, words, source and noise reading, drops audio past its
             # days, and never keeps a probe of a phrase still being said.
@@ -570,8 +654,9 @@ async def test_speech_routes_pass_audio_to_the_host_service_and_back(tmp_path):
             alexa_window = await client.post(
                 "/api/speech/wake?window=1&word=alexa", content=b"RIFF..AA"
             )
-            # "Hey Jarvis" is not confirmed by default; any word can be.
-            jarvis_as_was = await client.post("/api/speech/wake?id=n4", content=b"RIFF..J")
+            # "Hey Jarvis" is not confirmed by default; any word can be. Its wake
+            # needs speech heard in the clip instead (#5001).
+            jarvis_as_was = await client.post("/api/speech/wake?id=n4", content=b"RIFF..JT")
             app.state.config.speech.wake_confirm = ["jarvis", "alexa"]
             jarvis_noise = await client.post("/api/speech/wake?id=n5", content=b"RIFF..J")
             # An "Alexa" nothing confirms is heard whole as before: only "Hey Jarvis"
@@ -611,10 +696,46 @@ async def test_speech_routes_pass_audio_to_the_host_service_and_back(tmp_path):
             cross = await client.post(
                 "/api/speech/say", json={"text": "hi"}, headers={"sec-fetch-site": "cross-site"}
             )
+            # "Hey Jarvis" woke on sound with no speech in it (#5001): not woken, and
+            # the line and the audio are kept to look at.
+            app.state.config.speech.wake_confirm = ["alexa"]
+            # The check's 1 s bound, widened: a loaded test host can stall the fake
+            # service past it, and the wake would then count unchecked (#5118).
+            with mock.patch.object(routes_speech, "WAKE_SPEECH_TIMEOUT_S", THREAD_WAIT_S):
+                jarvis_silent = await client.post("/api/speech/wake?id=n7", content=b"RIFF..J")
+                jarvis_silent_window = await client.post(
+                    "/api/speech/wake?window=1", content=b"RIFF..J"
+                )
             app.state.config.speech.socket = str(tmp_path / "gone.sock")
             dead = await client.post("/api/speech/transcribe", content=b"RIFF....WAVE")
             # A speech service that cannot be reached confirms no "Alexa" (#4372).
             dead_alexa = await client.post("/api/speech/wake?word=alexa", content=b"RIFF..A")
+            # ...but lets "Hey Jarvis" wake unchecked (#5001), as does one too slow.
+            dead_jarvis = await client.post("/api/speech/wake?id=n8", content=b"RIFF..J")
+
+            async def stuck(*args, **kwargs):
+                await asyncio.sleep(5)
+
+            with (
+                mock.patch.object(routes_speech, "_forward", stuck),
+                mock.patch.object(routes_speech, "WAKE_SPEECH_TIMEOUT_S", 0.01),
+            ):
+                slow_check = await routes_speech._speech_in(None, b"RIFF..J")
+
+            async def a_list(*args, **kwargs):
+                return httpx.Response(200, json=["speech"])
+
+            async def no_field(*args, **kwargs):
+                return httpx.Response(200, json={})
+
+            async def a_null(*args, **kwargs):
+                return httpx.Response(200, json={"speech": None})
+
+            # A reply that is not an object, or has no yes or no in it, is no answer.
+            odd_checks = []
+            for odd in (a_list, no_field, a_null):
+                with mock.patch.object(routes_speech, "_forward", odd):
+                    odd_checks.append(await routes_speech._speech_in(None, b"RIFF..J"))
             dead_status = await client.get("/api/speech/status")
     finally:
         server.shutdown()
@@ -631,8 +752,11 @@ async def test_speech_routes_pass_audio_to_the_host_service_and_back(tmp_path):
         "woken": True, "score": 0.9, "speech_after": False, "name_only": True
     }
     assert missed.json()["woken"] is False
-    assert waker.detector.thresholds == [0.6] * 5 + [0.9] * 5 + [0.6] * 2 + [0.9] * 2
-    assert waker.detector.words == ["jarvis"] * 5 + ["alexa"] * 5 + ["jarvis"] * 2 + ["alexa"] * 2
+    later = [0.9, 0.6, 0.6, 0.9, 0.6]
+    assert waker.detector.thresholds == [0.6] * 5 + [0.9] * 5 + [0.6] * 2 + later
+    assert waker.detector.words == ["jarvis"] * 5 + ["alexa"] * 5 + ["jarvis"] * 2 + [
+        "alexa" if threshold == 0.9 else "jarvis" for threshold in later
+    ]
     # With no speech service to ask, nothing heard the name: no wake (#4372).
     assert alexa.json()["woken"] is False and unknown.status_code == 400
     # Only a confirm whose words are not sent on is told to expect the name.
@@ -653,6 +777,9 @@ async def test_speech_routes_pass_audio_to_the_host_service_and_back(tmp_path):
     assert alexa_more.json()["woken"] is True and alexa_more.json()["speech_after"] is True
     assert alexa_window.json() == {"woken": True, "score": 0.9, "speech_after": True}
     assert jarvis_as_was.json()["woken"] is True and jarvis_noise.json()["woken"] is False
+    assert jarvis_silent.json() == {"woken": False, "score": 0.9, "speech_after": False}
+    assert jarvis_silent_window.json()["woken"] is False
+    assert dead_jarvis.json()["woken"] is True and slow_check is None and odd_checks == [None] * 3
     assert alexa_unconfirmed.json()["woken"] is True
     assert "name_only" not in alexa_unconfirmed.json()
     assert window_woke.json()["woken"] is True
@@ -671,7 +798,8 @@ async def test_speech_routes_pass_audio_to_the_host_service_and_back(tmp_path):
         ("s1", "waiting"), ("a1", "detector"), ("b2", "detector"), (None, "detector"),
         (None, "window"), (None, "detector"), ("b2", "whisper"), ("s1", "waiting"),
         ("n1", "detector"), ("n2", "detector"), ("n3", "detector"), (None, "window"),
-        ("n4", "detector"), ("n5", "detector"), ("n6", "detector"), (None, "detector"),
+        ("n4", "detector"), ("n5", "detector"), ("n6", "detector"), ("n7", "detector"),
+        (None, "window"), (None, "detector"), ("n8", "detector"),
     ]
     # The log says what was heard, and a wake turned away keeps its audio to look at.
     assert (lines[5]["confirmed"], lines[5]["heard"], lines[5]["woken"]) == (False, None, False)
@@ -681,8 +809,12 @@ async def test_speech_routes_pass_audio_to_the_host_service_and_back(tmp_path):
     ]
     assert all(isinstance(line["confirm_ms"], int) for line in lines[8:12])
     assert "confirmed" not in lines[12] and lines[13]["confirmed"] is False
+    assert lines[12]["speech"] is True and "speech" not in lines[13]
     assert "confirmed" not in lines[14] and lines[14]["woken"] is True
-    assert (lines[15]["woken"], lines[15]["confirmed"], lines[15]["heard"]) == (False, False, None)
+    assert (lines[15]["woken"], lines[15]["speech"]) == (False, False)
+    assert (lines[16]["woken"], lines[16]["speech"]) == (False, False)
+    assert (lines[17]["woken"], lines[17]["confirmed"], lines[17]["heard"]) == (False, False, None)
+    assert (lines[18]["woken"], lines[18]["speech"], lines[18]["name_only"]) == (True, None, True)
     assert lines[5]["word"] == "alexa" and lines[1]["word"] == "jarvis"
     assert lines[6]["matched"] is True and lines[6]["ms"] == 812
     assert (lines[1]["mic"], lines[2]["mic"]) == ("AirPods Pro · call", "")
@@ -719,7 +851,8 @@ async def test_speech_routes_pass_audio_to_the_host_service_and_back(tmp_path):
         assert "Switch verdict withheld: 1 shadow phrases" in printed
         assert "Caught" not in printed
     assert sorted(path.name for path in (tmp_path / "wake").glob("*.wav")) == [
-        "a1.wav", "b2.wav", "n1.wav", "n2.wav", "n3.wav", "n4.wav", "n5.wav", "n6.wav"
+        "a1.wav", "b2.wav", "n1.wav", "n2.wav", "n3.wav", "n4.wav", "n5.wav", "n6.wav",
+        "n7.wav", "n8.wav",
     ]
     # Only the phrase that goes on after the name is kept for the bench, as voice
     # mode's, since the page does not send it again.
@@ -743,8 +876,11 @@ async def test_speech_routes_pass_audio_to_the_host_service_and_back(tmp_path):
     assert [(k["id"], k.get("source"), k.get("engine"), k.get("snr_db")) for k in kept] == [
         ("stays", None, None, None), ("k1", "voice", "whisper", 21.5)
     ]
-    assert kept[1]["mic"] == "m" * 80
+    assert kept[1]["mic"] == "m" * 80 and kept[1]["whisper"] == "hei maa ilma"
     assert (warm.status_code, server.speech.warmed) == (204, 1)
+    # Voice mode's requests open its spell, and only `/warm` wakes the keep-warm
+    # loop at once (#4874).
+    assert server.speech.voiced.count(True) == 1 and False in server.speech.voiced
     # A wake is heard with the page's language hint, as a phrase is (#4372).
     assert server.speech.previous == (
         ["EN", "", "", "", "fi", ""] + ["", "fi", "", "", ""] + ["", "", "", ""]
@@ -857,6 +993,8 @@ async def test_speech_routes_pass_audio_to_the_host_service_and_back(tmp_path):
         assert (host.status()["engine"], host.status()["loaded"]) == ("parakeet", True)
         # Whisper names the parts it doubted, so voice mode can mark them (#3817).
         host.args.engine, host.args.beam, host.args.prompt = "whisper", 1, ""
+        # Parakeet's second opinion on short phrases has its own part below (#5134).
+        module.SECOND_OPINION_S = 0.0
 
         def said(text, logprob, temperature=0.0):
             return SimpleNamespace(
@@ -969,6 +1107,95 @@ async def test_speech_routes_pass_audio_to_the_host_service_and_back(tmp_path):
         host.transcribe([1], "", "fi", hint="Alexa")
         host.transcribe([1], "", "fi")
         assert told == ["Alexa", None]
+        # A short pinned-Finnish phrase gets Parakeet's words too (#5134): they win when
+        # Whisper was unsure, or wrote more words that are not Finnish. Odds as wordfreq
+        # gives them: Finnish text holds English, so "then" has Finnish odds too.
+        module.SECOND_OPINION_S = 3.0
+        odds = {("guruya", "fi"): 0.0, ("then", "fi"): 3.51, ("then", "en"): 6.07,
+                ("data", "fi"): 4.47, ("data", "en"): 5.34, ("issuen", "fi"): 0.0}
+        module._FREQUENCY["zipf"] = lambda word, lang: odds.get(
+            (word, lang), 5.0 if lang == "fi" else 0.0
+        )
+        asked_parakeet = []
+        hears = host.parakeet
+        parakeet_empty = []
+
+        def parakeet_asked(speech):
+            asked_parakeet.append(1)
+            return "" if parakeet_empty else hears(speech if len(speech) < 3 else [1])
+
+        host.parakeet = parakeet_asked
+        parakeet_says = "Tee siitä commit ja pushaa se."
+        heard_segments = [said(" Maha Guruya.", -0.45)]
+        second = host.transcribe([1], "", "fi")
+        assert (second["text"], second["whisper"], len(asked_parakeet)) == (
+            parakeet_says, "Maha Guruya.", 1
+        )
+        # A wake check keeps Whisper's words: Parakeet is not told the word to expect.
+        assert host.transcribe([1], "", "fi", hint="Alexa")["text"] == "Maha Guruya."
+        assert len(asked_parakeet) == 1
+        heard_segments = [said(" Now then.", -0.3)]
+        assert host.transcribe([1], "", "fi")["engine"] == "parakeet"
+        heard_segments = [said(" Niinku.", -0.69)]
+        assert host.transcribe([1], "", "fi")["text"] == parakeet_says
+        # Finnish words stand, a common one English uses more too, and a prompt term
+        # with a Finnish ending; Parakeet was asked and lost.
+        host.args.prompt = "pull request, issue"
+        terms = module.prompt_terms(host.args.prompt)
+        assert terms == ("pull request", "issue")
+        assert module.not_finnish("Pull-requestin issuen", module._FREQUENCY["zipf"]) == 1
+        assert module.not_finnish("Pull requestin issuen", module._FREQUENCY["zipf"], terms) == 0
+        heard_segments = [said(" Data muuten.", -0.2), said(" Tee issuen.", -0.1)]
+        kept_whisper = host.transcribe([1], "", "fi")
+        assert (kept_whisper["text"], kept_whisper["engine"]) == (
+            "Data muuten. Tee issuen.", "whisper"
+        )
+        assert len(asked_parakeet) == 4
+        # Asked just under 3 s of speech; not at 3 s, nor with English pinned or auto.
+        heard_segments = [said(" Maha Guruya.", -0.45)]
+        under = host.transcribe([1] * 47840, "", "fi")
+        assert (under["speech_s"], under["text"]) == (2.99, parakeet_says)
+        assert len(asked_parakeet) == 5
+        at_limit = host.transcribe([1] * 48000, "", "fi")
+        assert (at_limit["speech_s"], at_limit["text"]) == (3.0, "Maha Guruya.")
+        assert host.transcribe([1], "", "en")["text"] == "Maha Guruya."
+        host.whisper.detect_language = lambda speech: (None, None, [("fi", 0.9), ("en", 0.1)])
+        auto = host.transcribe([1], "")
+        assert (auto["text"], auto["engine"]) == ("Maha Guruya.", "whisper")
+        assert len(asked_parakeet) == 5
+        # Parakeet hearing nothing wins too, Whisper's words kept beside it, whether
+        # Whisper was unsure or wrote words that are not Finnish.
+        parakeet_empty.append(1)
+        for words in (" Niinku.", " Now then."):
+            heard_segments = [said(words, -0.69 if words == " Niinku." else -0.3)]
+            nothing = host.transcribe([1], "", "fi")
+            assert (nothing["text"], nothing["engine"], nothing["whisper"]) == (
+                "", "parakeet", words.strip()
+            )
+        parakeet_empty.clear()
+        assert len(asked_parakeet) == 7
+        heard_segments = [said(" Maha Guruya.", -0.45)]
+        # Parakeet on the CPU takes over a second: asked only when Whisper is unsure.
+        host.parakeet_device = "cpu"
+        assert host.transcribe([1], "", "fi")["text"] == "Maha Guruya."
+        heard_segments = [said(" Niinku.", -0.69)]
+        assert host.transcribe([1], "", "fi")["text"] == parakeet_says
+        host.parakeet_device = ""
+        # Without wordfreq, Whisper's doubt alone decides.
+        module._FREQUENCY["zipf"] = None
+        heard_segments = [said(" Maha Guruya.", -0.45)]
+        assert host.transcribe([1], "", "fi")["text"] == "Maha Guruya."
+        assert len(asked_parakeet) == 8
+
+        # Parakeet failing leaves Whisper's words.
+        def parakeet_breaks(speech):
+            raise RuntimeError("CUDA failed")
+
+        host.parakeet = parakeet_breaks
+        heard_segments = [said(" Niinku.", -0.69)]
+        assert host.transcribe([1], "", "fi")["text"] == "Niinku."
+        host.parakeet, host.args.prompt = hears, ""
+        del module._FREQUENCY["zipf"]
         # Whisper on the card falls back to Parakeet for a phrase it cannot hear, and
         # for every phrase once it failed to load (#3517).
         host.args.engine = "whisper"
@@ -984,6 +1211,8 @@ async def test_speech_routes_pass_audio_to_the_host_service_and_back(tmp_path):
         assert host.status()["whisper_failed"] == "no CUDA-capable device is detected"
     finally:
         module.read_wav, module.speech_only, module.speech_spans = real
+        module.SECOND_OPINION_S = 3.0
+        module._FREQUENCY.pop("zipf", None)
     # The noise reading kept beside each phrase (#3934): loud speech over quiet room
     # reads high, speech as loud as the room about 0 dB, too little room none.
     quarter = module.SAMPLE_RATE // 4
@@ -1031,7 +1260,7 @@ async def test_speech_routes_pass_audio_to_the_host_service_and_back(tmp_path):
             piper = SimpleNamespace(SynthesisConfig=lambda length_scale: None)
             with mock.patch.dict(sys.modules, {"piper": piper}):
                 assert cold.say("Hei.", "fi").startswith(b"RIFF")
-        first.join(2)
+        first.join(THREAD_WAIT_S)
     assert loads == ["whisper", "parakeet"] and cold.parakeet is not None
     assert cold.whisper_failed == "no CUDA-capable device is detected"
     cold.warm()
@@ -1047,7 +1276,7 @@ async def test_speech_routes_pass_audio_to_the_host_service_and_back(tmp_path):
     def slow_parakeet():
         spares.append(1)
         loading.set()
-        finish.wait(2)
+        finish.wait(2 * THREAD_WAIT_S)
         return lambda speech: "Tee siitä issue."
 
     warm.load_parakeet = slow_parakeet
@@ -1067,7 +1296,7 @@ async def test_speech_routes_pass_audio_to_the_host_service_and_back(tmp_path):
     warm.parakeet_lock = Watched()
     warm.transcribe_whisper = lambda *_: {"text": "Njóti, þetta.", "language": "fi"}
     warm.warm()
-    assert loading.wait(2)
+    assert loading.wait(THREAD_WAIT_S)
     heard = {}
     with (
         mock.patch.object(module, "read_wav", lambda data: data),
@@ -1075,13 +1304,14 @@ async def test_speech_routes_pass_audio_to_the_host_service_and_back(tmp_path):
     ):
         phrase = threading.Thread(target=lambda: heard.update(warm.transcribe([1], "", "fi")))
         phrase.start()
-        deadline = time.monotonic() + 2
+        deadline = time.monotonic() + THREAD_WAIT_S
         while not warm.parakeet_lock.contended.is_set() and len(spares) < 2:
             assert time.monotonic() < deadline
             time.sleep(0.005)
         finish.set()
-        phrase.join(2)
-    warm.warming.join(2)
+        phrase.join(THREAD_WAIT_S)
+        assert not phrase.is_alive()
+    warm.warming.join(THREAD_WAIT_S)
     assert heard["text"] == "Tee siitä issue." and spares == [1] and not warm.whisper_failed
     # While Parakeet hears one phrase, another is heard by Whisper at once, and a second
     # for Parakeet waits its turn (#4668).
@@ -1092,7 +1322,7 @@ async def test_speech_routes_pass_audio_to_the_host_service_and_back(tmp_path):
         running.append(1)
         most.append(len(running))
         hearing.set()
-        finish.wait(2)
+        finish.wait(2 * THREAD_WAIT_S)
         running.pop()
         return "Tee siitä issue."
 
@@ -1120,21 +1350,134 @@ async def test_speech_routes_pass_audio_to_the_host_service_and_back(tmp_path):
         phrases = [threading.Thread(target=drifted_phrase) for _ in range(2)]
         for phrase in phrases:
             phrase.start()
-        assert hearing.wait(2)
+        assert hearing.wait(THREAD_WAIT_S)
         quick = {}
         other = threading.Thread(target=lambda: quick.update(both.recognize([1], "", "fi")))
         other.start()
-        other.join(1)
+        other.join(THREAD_WAIT_S)
         assert quick.get("text") == "Hei." and spare_heard == []
-        assert both.parakeet_run_lock.contended.wait(2)
+        assert both.parakeet_run_lock.contended.wait(THREAD_WAIT_S)
         finish.set()
         for phrase in phrases:
-            phrase.join(2)
+            phrase.join(THREAD_WAIT_S)
     assert spare_heard == ["parakeet", "parakeet"] and most == [1, 1]
+    # Parakeet kept warm while voice mode is in use (#4874): a run on quiet once it
+    # has sat KEEP_WARM_EVERY_S, none before voice mode asks anything (a service
+    # started at login), none once voice mode has been quiet KEEP_WARM_SPELL_S, and
+    # none while a phrase holds the run lock.
+    idle = module.Speech(args)
+    runs = []
+    idle.parakeet = lambda speech: runs.append(len(speech)) or ""
+    every, spell = module.KEEP_WARM_EVERY_S, module.KEEP_WARM_SPELL_S
+    assert not idle.keep_warm() and runs == []  # never asked: no spell
+    idle.voice_request()
+    assert idle.keep_warm() and runs == [module.SAMPLE_RATE]
+    idle.parakeet_ran_at -= every - 5
+    assert not idle.keep_warm() and len(runs) == 1  # warm enough
+    idle.parakeet_ran_at -= 5
+    with idle.parakeet_run_lock:  # a phrase being heard warms it itself
+        assert not idle.keep_warm()
+    assert idle.keep_warm() and len(runs) == 2
+    # A phrase Parakeet heard counts as a run.
+    idle.parakeet_ran_at -= every
+    with (
+        mock.patch.object(module, "read_wav", lambda data: data),
+        mock.patch.object(module, "speech_only", lambda samples: samples),
+    ):
+        assert idle.transcribe_parakeet([1], "", "fi")["engine"] == "parakeet"
+    assert not idle.keep_warm() and len(runs) == 3
+    # Quiet past the spell: no more runs until voice mode asks again.
+    idle.parakeet_ran_at -= every
+    idle.voice_at -= spell
+    assert not idle.keep_warm() and len(runs) == 3
+    assert not idle.keep_warm_now.is_set()
+    idle.voice_request(starting=True)
+    assert idle.keep_warm_now.is_set() and idle.keep_warm() and len(runs) == 4
+    # Not loaded yet: the keep-warm run loads nothing; the warm-up does.
+    unloaded = module.Speech(args)
+    unloaded.voice_request()
+    assert unloaded.parakeet is None and not unloaded.keep_warm() and unloaded.parakeet is None
+    # One failing run is logged and the loop goes on to the next tick.
+    failing = module.Speech(args)
+    failing.voice_request(starting=True)
+    failing.parakeet = mock.Mock(side_effect=[RuntimeError("bad"), ""])
+    ticks = []
+
+    def tick(timeout):
+        ticks.append(timeout)
+        if len(ticks) > 2:
+            raise SystemExit
+        failing.parakeet_ran_at = -module.KEEP_WARM_EVERY_S  # due again
+        return True
+
+    failing.keep_warm_now.wait = tick
+    with pytest.raises(SystemExit):
+        failing.keep_warm_loop()
+    assert failing.parakeet.call_count == 2 and ticks[:2] == [module.KEEP_WARM_RETRY_S] * 2
+    assert every - 1 < ticks[2] <= every  # after the run that worked: a full wait
+    # The loop sleeps until the next run is due: a phrase heard just before a tick
+    # moves the next run to 120 s after it, not about 240 s (#4874 helper checks).
+    # Outside a spell it ticks every KEEP_WARM_EVERY_S; never faster than the retry.
+    sleepy = module.Speech(args)
+    assert sleepy.parakeet_ran_at == float("-inf")  # a host up under 120 s still runs
+    assert sleepy.keep_warm_wait(5.0) == every  # no spell yet
+    sleepy.voice_at, sleepy.parakeet_ran_at = 1000.0, 1000.0
+    assert sleepy.keep_warm_wait(1000.0) == every
+    assert sleepy.keep_warm_wait(1100.0) == 20.0
+    assert sleepy.keep_warm_wait(1118.0) == module.KEEP_WARM_RETRY_S
+    assert sleepy.keep_warm_wait(1000.0 + spell) == every  # the spell is over
+    assert "threading.Thread(target=server.speech.keep_warm_loop" in (
+        Path(__file__).resolve().parents[1] / "scripts/speech_server.py"
+    ).read_text()
+    # Freed memory handed back (#4885): once after the requests and keep-warm runs
+    # since the last time, only when nothing ran for GIVE_BACK_AFTER_S and no
+    # request is being answered, however long it runs.
+    quiet = SimpleNamespace(
+        last_used=100.0, given_back=100.0, in_flight=0, speech=module.Speech(args)
+    )
+    give_back = module.SpeechServer.give_back_when_quiet
+    after = module.GIVE_BACK_AFTER_S
+    given = []
+    with mock.patch.object(module, "give_back_memory", lambda: given.append(1)):
+        assert not give_back(quiet, 500.0)  # nothing since
+        quiet.last_used = 200.0
+        assert not give_back(quiet, 201.0)  # not quiet yet
+        quiet.in_flight = 1  # a long phrase, or one just accepted
+        assert not give_back(quiet, 900.0)
+        quiet.in_flight = 0
+        assert give_back(quiet, 200.0 + after)
+        assert not give_back(quiet, 900.0) and given == [1]
+        quiet.speech.parakeet_ran_at = 950.0  # a keep-warm run, no request
+        assert not give_back(quiet, 951.0) and give_back(quiet, 950.0 + after)
+        assert given == [1, 1]
+    assert isinstance(module.host_mib(), int)
+    module.give_back_memory()  # the real call, on this host's C library
+    # Piper's voices keep no ONNX Runtime memory pool (#4885): the pool kept the most
+    # a long reply ever needed, and the service grew by it for good.
+    sessions = []
+    runtime = SimpleNamespace(
+        SessionOptions=lambda: SimpleNamespace(enable_cpu_mem_arena=True),
+        InferenceSession=lambda path, sess_options, providers: sessions.append(
+            (path, sess_options.enable_cpu_mem_arena, providers)
+        )
+        or "pool-less",
+    )
+    loaded = SimpleNamespace(session="pooled")
+    piper = SimpleNamespace(PiperVoice=SimpleNamespace(load=lambda path: loaded))
+    with mock.patch.dict(sys.modules, {"onnxruntime": runtime, "piper": piper}):
+        assert module.piper_voice("/v/fi.onnx").session == "pool-less"
+    assert sessions == [("/v/fi.onnx", False, ["CPUExecutionProvider"])]
+    source = (Path(__file__).resolve().parents[1] / "scripts/speech_server.py").read_text()
+    assert "PiperVoice.load(str(path))" not in source
+    assert "server.give_back_when_quiet(time.monotonic())" in (
+        Path(__file__).resolve().parents[1] / "scripts/speech_server.py"
+    ).read_text()
     # The owner's decision on #3766: the model stays loaded, from login on.
     unit = (Path(__file__).resolve().parents[1] / "systemd/agentdeck-speech.service").read_text()
     assert "--idle-exit 0" in unit and "WantedBy=default.target" in unit
     assert "Restart=on-failure" in unit
+    # The C library keeps two heaps, set before the process starts (#4885).
+    assert "Environment=MALLOC_ARENA_MAX=2" in unit
     # So does the wake word detector, warmed at start (#3793).
     root = Path(__file__).resolve().parents[1]
     wake_unit = (root / "systemd/agentdeck-wake.service").read_text()
@@ -1153,7 +1496,8 @@ async def test_speech_routes_pass_audio_to_the_host_service_and_back(tmp_path):
     # Silero closes speech well inside the page's pause, so the quiet tail is cut.
     script = Path(__file__).resolve().parents[1] / "src/agentdeck/web/static/voice_mode.js"
     pause = int(re.search(r"HOST_PAUSE_MS = (\d+)", script.read_text()).group(1))
-    assert server.module.VAD_SILENCE_MS + server.module.VAD_PAD_MS < pause
+    # faster-whisper ends a span where the quiet began, plus the pad (#4901 helpers).
+    assert server.module.VAD_SILENCE_MS < pause and server.module.VAD_PAD_MS < pause
     # A one-word answer the page started a phrase for (3 chunks of 4096 samples at
     # 48 kHz, about 255 ms) is never too short for the VAD to keep.
     assert server.module.VAD_MIN_SPEECH_MS < 3 * 4096 * 1000 // 48000
@@ -1172,6 +1516,388 @@ async def test_speech_routes_pass_audio_to_the_host_service_and_back(tmp_path):
     }
     assert cross.status_code == 403
     assert dead.status_code == 503
+    # Parakeet runs on the card with --device cuda, so its weights leave host memory
+    # (#4885); a card that cannot load or run it leaves it to the CPU.
+    module = server.module
+    moved, runs, failing = [], [], set()
+
+    class Inputs(dict):
+        def to(self, device):
+            runs.append(device)
+            return self
+
+    class Model:
+        def eval(self):
+            return self
+
+        def to(self, device):
+            if ("load", device) in failing:
+                raise RuntimeError("CUDA out of memory")
+            moved.append(device)
+            self.device = device
+            return self
+
+        def generate(self, **inputs):
+            if ("run", self.device) in failing:
+                raise RuntimeError("CUDA error: an illegal memory access")
+            return SimpleNamespace(sequences=[self.device])
+
+    class Processor:
+        def __call__(self, clips, sampling_rate, return_tensors):
+            return Inputs()
+
+        def batch_decode(self, found, skip_special_tokens):
+            return [f" heard on {found[0]} "]
+
+    def empty_cache():
+        if ("free", "cuda") in failing:
+            raise RuntimeError("CUDA error: an illegal memory access")
+
+    fakes = {
+        "numpy": SimpleNamespace(
+            float32="float32",
+            zeros=lambda n, kind: [0.0] * n,
+            asarray=lambda samples, kind: list(samples),
+            concatenate=lambda parts: [x for part in parts for x in part],
+        ),
+        "torch": SimpleNamespace(
+            set_num_threads=lambda n: None,
+            inference_mode=contextlib.nullcontext,
+            cuda=SimpleNamespace(is_available=lambda: True, empty_cache=empty_cache),
+        ),
+        "transformers": SimpleNamespace(
+            AutoProcessor=SimpleNamespace(from_pretrained=lambda folder: Processor()),
+            ParakeetForTDT=SimpleNamespace(from_pretrained=lambda folder: Model()),
+        ),
+    }
+
+    args = SimpleNamespace(parakeet_model="/m/orukeet", device="cuda")
+    with mock.patch.dict(sys.modules, fakes):
+        card = module.Speech.__new__(module.Speech)
+        card.args, card.parakeet_device = args, ""
+        hear = card.load_parakeet()
+        assert (hear([0.0]), card.parakeet_device, moved, runs) == (
+            "heard on cuda", "cuda", ["cuda"], ["cuda"]
+        )
+        failing.add(("run", "cuda"))  # the card breaks: this phrase and the rest on the CPU
+        assert hear([0.0]) == "heard on cpu" and hear([0.0]) == "heard on cpu"
+        assert (card.parakeet_device, moved) == ("cpu", ["cuda", "cpu"])
+        moved.clear()
+        failing |= {("load", "cuda"), ("free", "cuda")}  # no room, and a card in error
+        assert card.load_parakeet()([0.0]) == "heard on cpu" and moved == ["cpu"]
+        moved.clear()
+        args.device = "cpu"  # no card asked for
+        assert card.load_parakeet()([0.0]) == "heard on cpu" and moved == ["cpu"]
+    card.whisper_failed, card.args = "no card", SimpleNamespace(
+        engine="whisper", parakeet_model="/m/orukeet", model="m", device="cuda", idle_exit=0
+    )
+    card.parakeet, card.whisper, card.voices = None, None, {}
+    card.parakeet_device = ""  # before Parakeet loads: the device it is meant for
+    assert card.status()["device"] == "cuda" and card.status()["parakeet_device"] == ""
+    card.parakeet_device = "cpu"
+    assert card.status()["device"] == "cpu" and card.status()["parakeet_device"] == "cpu"
+    # The setup takes the card build of torch where an NVIDIA card answers.
+    setup = (Path(__file__).resolve().parents[1] / "scripts/speech_setup.sh").read_text()
+    assert "TORCH_BUILD=cu126" in setup and '"torch==2.8.0+$TORCH_BUILD"' in setup
+
+
+@shipped("scripts/speech_server.py", "scripts/wake_server.py")
+async def test_words_that_go_on_are_heard_with_the_owner_check_except_at_a_kiosk(tmp_path):
+    """The deck asks for the owner check (#5126) on every phrase whose words go on,
+    🎤, voice mode and an "Alexa" wake with words after it alike, with the mic that
+    heard it; never on a kiosk page, which the family talks to, nor on a clip heard
+    only to confirm the name."""
+    from fastapi import FastAPI
+
+    from agentdeck.config import AppConfig
+    from agentdeck.web.routes_speech import router
+
+    app = FastAPI()
+    app.include_router(router)
+    app.state.config = AppConfig()
+    app.state.config.speech.socket = str(tmp_path / "s.sock")
+    app.state.config.speech.wake_socket = str(tmp_path / "w.sock")
+    app.state.config.speech.wake_log_dir = str(tmp_path / "wake")
+    server = _speech_server(tmp_path / "s.sock")
+    waker = _wake_server(tmp_path / "w.sock")
+    headset = "&mic=" + quote("Bluetooth headset · call")
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://deck") as client:
+            for url in (
+                "/api/speech/transcribe?source=voice" + headset,
+                "/api/speech/transcribe?source=dictation&kiosk=1" + headset,
+                "/api/speech/transcribe?source=probe",
+                "/api/speech/wake?id=o1&word=alexa" + headset,  # words go on
+                "/api/speech/wake?id=o2&word=alexa&kiosk=1",
+                "/api/speech/wake?id=o3&word=alexa",  # the name alone
+            ):
+                body = b"RIFF..A" if "o3" in url else b"RIFF..AA"
+                assert (await client.post(url, content=body)).status_code == 200
+    finally:
+        server.shutdown()
+        waker.shutdown()
+    assert server.speech.owners == [
+        (True, "Bluetooth headset · call"), (False, ""), (True, ""),
+        (True, "Bluetooth headset · call"), (False, ""), (False, ""),
+    ]
+
+
+@shipped("scripts/speech_server.py", "scripts/owner_voice_enroll.py")
+def test_speech_not_the_owners_is_silenced_before_either_engine_hears_it(tmp_path):
+    """The owner check (#5126): a long stretch whose voice is not the owner's, or a
+    short one far quieter than the owner on a close mic, or short ones that joined
+    are not the owner's (#5129), is silenced before Whisper,
+    Parakeet or Parakeet as Whisper's fallback hears the phrase; a check that cannot
+    run hears every voice; a new voiceprint is a new snapshot, never a change to one
+    in use; and the enrolment script writes one from the owner's close-mic phrases.
+    A named microphone's own voice of the owner keeps the owner's quiet speech on a
+    laptop's built-in mic (#5130)."""
+    import importlib.util
+    import sys
+    import types
+    import wave
+    from unittest import mock
+
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    if "speech_server" not in sys.modules:
+        spec = importlib.util.spec_from_file_location("speech_server", scripts / "speech_server.py")
+        sys.modules["speech_server"] = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sys.modules["speech_server"])
+    module = sys.modules["speech_server"]
+    rate = module.SAMPLE_RATE
+    print_file = tmp_path / "owner-voice.json"
+    headset = "Bluetooth headset · call"
+    laptop = "MacBook Air Microphone (Built-in)"
+    print_file.write_text(json.dumps({
+        "vector": [3.0, 0.0], "levels": {headset: -13.0},
+        "mics": {laptop: [0.0, 2.0], "Webcam": [0.0, 0.0], "Old": [1.0], "Bad": "xy",
+                 "Map": {"1": 0, "2": 1}, "Huge": [10**400, 1], "Flag": [True, 0]},
+    }))
+    # A stretch's samples carry who said it: 0.5 is the owner at -6 dB, 0.1 someone
+    # else at -20 dB, 0.01 someone far away at -40 dB.
+    owner_vector, other_vector = [1.0, 0.0], [0.1, 0.99]
+
+    def embed(part):
+        return owner_vector if part[0] == 0.5 else other_vector
+
+    owner_long = [0.5] * (2 * rate)
+    other_long = [0.1] * (2 * rate)
+    far_short = [0.01] * (rate // 2)
+    loud_short = [0.1] * (rate // 2)
+    samples = owner_long + other_long + far_short + loud_short
+    spans, start = [], 0
+    for part in (owner_long, other_long, far_short, loud_short):
+        spans.append({"start": start, "end": start + len(part)})
+        start += len(part)
+    voice = module.read_voiceprint(print_file)
+    assert voice.vector == (1.0, 0.0) and voice.mics == {laptop: (0.0, 1.0)}
+    # A ``mics`` that is not a mapping is ignored, never the whole voiceprint.
+    odd = tmp_path / "odd.json"
+    odd.write_text(json.dumps({"vector": [3.0, 0.0], "mics": ["x"], "levels": "x"}))
+    assert module.read_voiceprint(odd).mics == {} and module.read_voiceprint(odd).levels == {}
+    odd.write_text('{"vector": [1e400, 0], "levels": {"a": 1e400}}')
+    with pytest.raises(ValueError):
+        module.read_voiceprint(odd)
+    dropped = module.others_spans(samples, spans, headset, voice, embed)
+    assert dropped == [
+        {**spans[1], "level_db": -20.0, "score": 0.1},
+        {**spans[2], "level_db": -40.0, "score": None},
+    ]
+    # Short stretches are kept on a mic not at the mouth, or one whose level is unknown.
+    assert module.others_spans(samples, spans, "Default", voice, embed) == dropped[:1]
+    assert module.others_spans(samples, spans, "AirPods · call", voice, embed) == dropped[:1]
+    # The default mic standing in for a headset the browser could not open is not at
+    # the mouth, even under a baseline an older voiceprint learnt for that label.
+    fallback = "Default · call · not the headset asked for"
+    stale = module.Voiceprint(voice.vector, {fallback: -13.0, headset: -13.0}, 0.0)
+    assert module.others_spans(samples, spans, fallback, stale, embed) == dropped[:1]
+    assert module.others_spans(samples, spans, headset, stale, embed) == dropped
+    # The owner's quiet speech on the laptop's mic scores low against the owner's
+    # voice, high against the owner's as that mic hears it; someone else stays low.
+    voices = {0.5: (1.0, 0.0, 0.0), 0.2: (0.1, 0.995, 0.0), 0.1: (0.1, 0.0, 0.995)}
+    room = module.Voiceprint((1.0, 0.0, 0.0), {}, 0.0, {laptop: (0.0, 1.0, 0.0)})
+    owner_far = [0.2] * (2 * rate)
+    heard_far = owner_long + owner_far + other_long
+    far_spans = [{"start": i * 2 * rate, "end": (i + 1) * 2 * rate} for i in range(3)]
+    far = module.others_spans(heard_far, far_spans, laptop, room, lambda p: voices[p[0]])
+    assert far == [{**far_spans[2], "level_db": -20.0, "score": 0.1}]
+    other_mic = module.others_spans(heard_far, far_spans, "Default", room, lambda p: voices[p[0]])
+    assert [span["score"] for span in other_mic] == [0.1, 0.1]
+    # Short bits of a television (#5129), each kept on its own, are judged once more
+    # joined when they hold a second of speech; under a second, or the owner's own
+    # short bits, they stay.
+    bits = [{"start": n * rate // 2, "end": (n + 1) * rate // 2} for n in range(3)]
+    tv = [0.1] * (3 * rate // 2)
+    assert module.others_spans(tv, bits, "Default", voice, embed) == [
+        {**bit, "level_db": -20.0, "score": 0.1} for bit in bits
+    ]
+    assert module.others_spans(tv, bits[:1], "Default", voice, embed) == []
+    assert module.others_spans([0.5] * len(tv), bits, "Default", voice, embed) == []
+    # A phrase with a long stretch of the owner's keeps its short ones, and the long
+    # one its own verdict.
+    mixed = tv + [0.5] * (2 * rate)
+    mixed_spans = bits + [{"start": len(tv), "end": len(mixed)}]
+    assert module.others_spans(mixed, mixed_spans, "Default", voice, embed) == []
+    # A span reaching past the audio counts only the audio it holds.
+    past_end = [bits[0], {"start": rate // 2, "end": rate}]
+    assert module.others_spans(tv[: rate // 2], past_end, "Default", voice, embed) == []
+    # Joined, the owner's short bits on the laptop are judged against its own voice too.
+    far_bits = [0.2] * (3 * rate // 2)
+    assert module.others_spans(far_bits, bits, laptop, room, lambda p: voices[p[0]]) == []
+    assert len(module.others_spans(far_bits, bits, "Default", room, lambda p: voices[p[0]])) == 3
+    quiet = module.silenced(samples, dropped)
+    assert quiet[: 2 * rate] == owner_long
+    assert set(quiet[2 * rate :][: 2 * rate + rate // 2]) == {0.0}
+    assert quiet[-1] == 0.1 and len(quiet) == len(samples) and samples[2 * rate] == 0.1
+
+    args = type("A", (), {"engine": "parakeet", "owner_voice": str(print_file),
+                          "voice_model": str(tmp_path / "none.onnx")})
+    host = module.Speech(args)
+    host.owner_voice.session = object()  # the model, loaded
+    host.owner_voice.embed = embed
+    heard_audio = []
+
+    def parakeet_hears(data, previous="", only=""):
+        heard_audio.append(data)
+        return {"text": "kerro tilanne", "language": "fi", "engine": "parakeet"}
+
+    host.transcribe_parakeet = parakeet_hears
+    with (
+        mock.patch.object(module, "read_wav", lambda data: list(data)),
+        mock.patch.object(module, "speech_spans", lambda _: spans),
+        mock.patch.object(module, "wav_bytes", tuple),
+    ):
+        heard = host.transcribe(samples, "fi", owner=True, mic=headset)
+        assert heard_audio[-1] == tuple(quiet)
+        assert heard["dropped_voice"] == [
+            {"start": 2.0, "end": 4.0, "level_db": -20.0, "score": 0.1},
+            {"start": 4.0, "end": 4.5, "level_db": -40.0, "score": None},
+        ]
+        # Without the check, or a kiosk's phrase, the audio is heard as it came.
+        assert "dropped_voice" not in host.transcribe(samples, "fi", mic=headset)
+        assert heard_audio[-1] == samples
+        # Whisper's own failure and its foreign-letter fallback hear the filtered audio.
+        host.args.engine = "whisper"
+
+        def whisper_fails(*_):
+            raise RuntimeError("CUDA failed")
+
+        host.transcribe_whisper = whisper_fails
+        host.transcribe(samples, "fi", owner=True, mic=headset)
+        assert heard_audio[-1] == tuple(quiet)
+        host.transcribe_whisper = lambda data, *_: heard_audio.append(data) or {
+            "text": "Þetta", "language": "fi", "speech_s": 4.5}
+        host.transcribe(samples, "fi", "fi", owner=True, mic=headset)
+        assert heard_audio[-2:] == [tuple(quiet)] * 2
+        host.args.engine = "parakeet"
+        # A check that fails hears every voice, and says nothing was dropped.
+
+        def broken(part):
+            raise RuntimeError("bad fbank")
+
+        host.owner_voice.embed = broken
+        assert "dropped_voice" not in host.transcribe(samples, "fi", owner=True, mic=headset)
+        assert heard_audio[-1] == samples
+        host.owner_voice.embed = embed
+        # No voiceprint, or no model: every voice is heard.
+        missing = module.OwnerVoice(str(tmp_path / "none.json"), str(tmp_path / "none.onnx"))
+        assert missing.snapshot() is None and missing.others(samples, spans, headset) is None
+        unloaded = module.OwnerVoice(str(print_file), str(tmp_path / "none.onnx"))
+        with mock.patch.dict(sys.modules, {"onnxruntime": None}):
+            assert unloaded.others(samples, spans, headset) is None
+        assert unloaded.model_failed and unloaded.loaded() is None
+        # It is tried again later, so a model downloaded after the start is used.
+        unloaded.retry_at = 0.0
+        fake_onnx = types.SimpleNamespace(
+            SessionOptions=types.SimpleNamespace, InferenceSession=lambda *a, **k: "session"
+        )
+        with mock.patch.dict(sys.modules, {"onnxruntime": fake_onnx}):
+            assert unloaded.loaded() == "session"
+    # A new voiceprint is a new snapshot; the one a request holds is unchanged.
+    first = host.owner_voice.snapshot()
+    assert host.owner_voice.snapshot() is first
+    print_file.write_text(json.dumps({"vector": [0.0, 2.0], "levels": {}}))
+    os.utime(print_file, (first.mtime + 5, first.mtime + 5))
+    second = host.owner_voice.snapshot()
+    assert second is not first and second.vector == (0.0, 1.0) and first.vector == (1.0, 0.0)
+    # One that cannot be read keeps the last.
+    print_file.write_text("{")
+    os.utime(print_file, (first.mtime + 9, first.mtime + 9))
+    assert host.owner_voice.snapshot() is second
+
+    # The enrolment: close-mic phrases only, at the owner's usual level, and the
+    # stretches that agree on one voice.
+    enroll_path = scripts / "owner_voice_enroll.py"
+    spec = importlib.util.spec_from_file_location("owner_voice_enroll", enroll_path)
+    enroll = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(enroll)
+    kept = tmp_path / "kept"
+    kept.mkdir()
+    rows = [{"id": "a", "text": "kerro tilanne", "mic": headset},
+            {"id": "b", "text": "joo", "mic": "Default"},
+            {"id": "c", "text": "", "mic": headset},
+            {"id": "d", "text": "hei", "mic": "unnamed → " + headset},
+            {"id": "e", "text": "hei", "mic": "Default · call · not the headset asked for"},
+            {"id": "f", "text": "hei", "mic": laptop},
+            {"id": "g", "text": "hei", "mic": "unnamed"},
+            {"id": "h", "text": "hei", "mic": "Oletus"}]
+    (kept / "kept.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\nnot json\n")
+    assert [r["id"] for r in enroll.kept_rows(kept)] == ["a", "f"]
+    # The kept folder is the deck config's ``[speech] keep_audio_dir``, unless given.
+    config = tmp_path / "config.toml"
+    assert enroll.kept_dir(str(config)) == enroll.KEPT_DIR
+    config.write_text(f'[speech]\nkeep_audio_dir = "{kept}"\n')
+    assert enroll.kept_dir(str(config)) == str(kept)
+    config.write_text("[speech\n")
+    assert enroll.kept_dir(str(config)) == enroll.KEPT_DIR
+    config.write_text(f'[speech]\nkeep_audio_dir = "{kept}"\n')
+    out = ["--out", str(tmp_path / "unused.json")]
+    with (
+        mock.patch.object(enroll.speech.OwnerVoice, "loaded", return_value="session"),
+        mock.patch.object(enroll, "stretches", side_effect=SystemExit("read")) as read,
+    ):
+        for given in ([], ["--kept", str(tmp_path / "other")]):
+            with pytest.raises(SystemExit):
+                enroll.main(["--config", str(config), *out, *given])
+        # Without --config, the deck's AGENTDECK_CONFIG names the config.
+        with mock.patch.dict(os.environ, {"AGENTDECK_CONFIG": str(config)}):
+            with pytest.raises(SystemExit):
+                enroll.main(out)
+            with pytest.raises(SystemExit):
+                enroll.main(["--config", str(tmp_path / "none.toml"), *out])
+    assert [c.args[0] for c in read.call_args_list] == [
+        kept, tmp_path / "other", kept, Path(enroll.KEPT_DIR).expanduser()
+    ]
+    (kept / "a.wav").write_bytes(b"not a wav")
+    with mock.patch.object(enroll.speech, "read_wav", side_effect=wave.Error("bad header")):
+        assert enroll.stretches(kept, enroll.kept_rows(kept)) == []
+    found = [(headset, -13.0, owner_long)] * 12 + [(headset, -13.5, other_long)] * 2
+    found += [(headset, -30.0, other_long)] * 3
+    # The laptop's own voice of the owner: its stretches that agree with the owner's.
+    # A generic label gets none, nor a mic with too few.
+    found += [(laptop, -36.0, owner_long)] * 10 + [(laptop, -36.0, other_long)] * 3
+    found += [("Default", -30.0, owner_long)] * 12 + [("Webcam", -30.0, owner_long)] * 9
+    made = enroll.voiceprint(found, embed)
+    assert made["vector"] == [1.0, 0.0] and made["stretches"] == 12
+    assert made["levels"] == {headset: -13.0}
+    assert made["mics"] == {headset: [1.0, 0.0], laptop: [1.0, 0.0]}
+    assert made["too_few"] == {"Webcam": 9}
+    # A named mic with no long stretch at all is reported too.
+    rows = [{"mic": "USB mic"}, {"mic": "Default"}, {"mic": laptop}, {"mic": "Webcam"}]
+    assert enroll.with_unheard_mics(made, rows)["too_few"] == {"Webcam": 9, "USB mic": 0}
+    with pytest.raises(SystemExit):
+        enroll.voiceprint(found[:5], embed)
+    # A refresh after many newer headset stretches keeps the older AirPods' level.
+    airpods = "AirPods · call"
+    busy = [(airpods, -10.0, owner_long)] * 5 + [(headset, -13.0, owner_long)] * 25
+    with mock.patch.object(enroll, "MOST_SPANS", 20):
+        refreshed = enroll.voiceprint(busy, embed)
+    assert refreshed["levels"] == {airpods: -10.0, headset: -13.0}
+    assert refreshed["stretches"] == 25 and list(refreshed["mics"]) == [headset]
+    out = tmp_path / "print" / "owner-voice.json"
+    enroll.write(out, made)
+    assert json.loads(out.read_text()) == made and len(list(out.parent.iterdir())) == 1
 
 
 @shipped("scripts/speech_server.py", "scripts/wake_server.py")
@@ -1212,6 +1938,15 @@ def test_the_waiting_microphone_streams_to_the_detector_and_each_phrase_is_answe
     # 80 ms frames: quiet, and loud (scored 0.95 by the stand-in model).
     quiet, loud = b"\x10\x00" * 1280, b"\x00\x60" * 1280
     very = b"\x00\x7d" * 1280
+    # As loud to the detector, but Silero hears no speech in it (#5001).
+    noise = b"\x01\x60" * 1280
+    # Silero's stand-in hears speech in the loud and very loud frames, and in audio
+    # ending in ``T`` as before.
+    server.module.speech_spans = lambda data: (
+        [{"start": 0, "end": 9}]
+        if data.endswith(b"T") or loud[:4] in data or very[:4] in data
+        else []
+    )
 
     def say(socket, phrase, *chunks, language=None):
         mark = {"phrase": phrase, "mic": "Pixel\n"}
@@ -1263,9 +1998,15 @@ def test_the_waiting_microphone_streams_to_the_detector_and_each_phrase_is_answe
                 page.send_bytes(loud)
                 say(page, "q2", quiet)
                 started_over = answers(page, "q2")
+                # "Hey Jarvis" crossed on sound with no speech in it is not woken
+                # (#5001); speech heard by the phrase's end still wakes it.
+                say(page, "n1", quiet * 3, noise, quiet * 10)
+                silent = answers(page, "n1")
+                say(page, "l1", quiet * 3, noise, quiet * 2, loud, quiet * 2)
+                late_speech = answers(page, "l1")
             # The page also sent j1 as a clip (its done came late): answered, not
             # logged twice.
-            clip = client.post("/api/speech/wake?id=j1", content=b"RIFF..J")
+            clip = client.post("/api/speech/wake?id=j1", content=b"RIFF..JT")
             with client.websocket_connect("/api/speech/wake-stream?page=p2&word=alexa") as page:
                 # Whisper's stand-in hears "Alexa" in audio ending in "A".
                 # The language the page heard last goes with each phrase to Whisper.
@@ -1325,10 +2066,16 @@ def test_the_waiting_microphone_streams_to_the_detector_and_each_phrase_is_answe
     # (#4804).
     assert jarvis == [
         {"woken": "j1", "score": 0.95, "name_only": True, "at": 0.32},
-        {"done": "j1", "woken": True, "score": 0.95, "name_only": True},
+        {"done": "j1", "woken": True, "score": 0.95, "name_only": True, "at": 0.32},
     ]
+    assert silent == [{"done": "n1", "woken": False, "score": 0.95}]
+    assert late_speech[-1] == {
+        "done": "l1", "woken": True, "score": 0.95, "name_only": True, "at": 0.32
+    }
     assert nothing == [{"done": "q1", "woken": False, "score": 0.01}]
-    assert tail[-1] == {"done": "t1", "woken": True, "score": 0.95, "name_only": True}
+    assert tail[-1] == {
+        "done": "t1", "woken": True, "score": 0.95, "name_only": True, "at": 0.24
+    }
     assert unconfirmed == [
         {"woken": "a5", "score": 0.95},
         {"done": "a5", "woken": True, "score": 0.95},
@@ -1365,6 +2112,9 @@ def test_the_waiting_microphone_streams_to_the_detector_and_each_phrase_is_answe
     assert server.speech.previous[-5:] == ["fi", "", "", "", ""]
     # Each confirm told Whisper the name; a hint that is not one word is not passed on.
     assert server.speech.hints == ["", "Alexa", "Alexa", "Alexa", "Alexa", "Alexa"]
+    # A streamed confirm sends no words on, so it is never judged by voice (#5126):
+    # a kiosk's ordinary "Alexa" wakes it whoever says it.
+    assert server.speech.owners[1:] == [(False, "")] * 5
     assert renewed == [{"done": "r1", "woken": False, "score": 0.01}]
     assert replaced["type"] == "websocket.close"
     assert busy == {"fallback": "detector busy"}
@@ -1378,16 +2128,19 @@ def test_the_waiting_microphone_streams_to_the_detector_and_each_phrase_is_answe
     lines = [json.loads(line) for line in log.splitlines()]
     assert [(x["id"], x["woken"], x.get("confirmed")) for x in lines] == [
         ("j1", True, None), ("q1", False, None), ("t1", True, None), ("q2", False, None),
-        ("a1", True, True), ("a2", False, False), ("a0", True, True),
+        ("n1", False, None), ("l1", True, None), ("a1", True, True), ("a2", False, False),
+        ("a0", True, True),
         ("a3", True, True), ("a4", False, False), ("a5", True, None),
         ("r1", False, None),
     ]
     assert [x["id"] for x in lines if x.get("sure")] == ["a3", "a4"]
     assert lines[0]["stream"] is True and lines[0]["mic"] == "Pixel"
     assert lines[0]["crossed_at"] == 0.32 and lines[0]["seconds"] == 1.12
+    assert [x.get("speech") for x in lines[:6]] == [True, None, True, None, False, True]
     # A wake and a near miss keep their audio; the phrase joins Whisper's log line.
     assert sorted(p.name for p in (tmp_path / "wake").glob("*.wav")) == [
-        "a0.wav", "a1.wav", "a2.wav", "a3.wav", "a4.wav", "a5.wav", "j1.wav", "t1.wav"
+        "a0.wav", "a1.wav", "a2.wav", "a3.wav", "a4.wav", "a5.wav", "j1.wav", "l1.wav",
+        "n1.wav", "t1.wav",
     ]
     assert routes_speech._recent_audio["j1"].startswith(b"RIFF")
 
@@ -1798,6 +2551,11 @@ async def test_the_fast_agent_answers_at_once_and_relays_what_was_meant(monkeypa
         session_key_for_token={"deck-token": "claude_code:main:deck"}.get,
         chat_identity_key=lambda key: key, chat_path_for_session=lambda key: f"/chats/{key}")
     monkeypatch.setattr(voice_helper, "start_process", start)
+    # This part tests no timeout, so both are loosened far past any slow run: the short
+    # ones above would close the deck chat's agent between phrases and start one no
+    # script is left for (#4914).
+    monkeypatch.setattr(voice_helper, "IDLE_S", 600)
+    monkeypatch.setattr(voice_helper, "TURN_TIMEOUT_S", 60)
     scripts.extend([["BACK"], ["BACK", "SAY: Kolme.\nRELAY: Kolme vaihtoehtoa.\nMORE",
                                "SAY:\nRELAY: NONE", "SAY:\nRELAY: NONE",
                                "SAY:\nRELAY: NONE", "SAY:\nRELAY: NONE"]])
@@ -2774,7 +3532,8 @@ class _HostVoice:
     seconds), and `hang`
     never answers a reading, as a browser that will not play in the background.
     `wait`, an event, holds each transcription until it is set. A phrase in `doubted`
-    comes back as wholly unsure (#3817)."""
+    comes back as wholly unsure (#3817). A text holding a piece in `held` reads for
+    20 s alone, so a reading can be stopped in its second sentence (#5139)."""
 
     def __init__(self, page):
         self.page = page
@@ -2783,6 +3542,7 @@ class _HostVoice:
         self.languages, self.narrated, self.doubted = [], [], set()
         self.narration = ""
         self.hold = self.hang = False
+        self.held = set()
         self.wait = None
 
     async def install(self):
@@ -2808,6 +3568,8 @@ class _HostVoice:
             self.hung.append(route)
             return
         hold = 20 if self.hold is True else self.hold
+        if any(piece in body["text"] for piece in self.held):
+            hold = 20
         body = _silent_wav(seconds=hold or 0.2)
         await route.fulfill(status=200, body=body, content_type="audio/wav")
 
@@ -2838,12 +3600,18 @@ class _HostVoice:
         raise AssertionError(f"the host was never asked for {text!r}")
 
 
-async def _voice_page(playwright, base_url, *, phone=True, scripts=()):
-    """A page on the test chat with a fake microphone and the fake speech service."""
+async def _voice_page(playwright, base_url, *, phone=True, scripts=(), agent_suffix=""):
+    """A page on the test chat with a fake microphone and the fake speech service.
+    `agent_suffix` is added to the browser's user agent, as the Android app adds its
+    marker (#4860)."""
     browser = await playwright.chromium.launch(args=["--autoplay-policy=no-user-gesture-required"])
     # A phone: a wide page mounts the front list beside the chat after load, and
     # that navigation turns voice mode off if the tap came first.
     sizes = {"viewport": {"width": 360, "height": 780}} if phone else {}
+    if agent_suffix:
+        probe = await browser.new_page()
+        sizes["user_agent"] = await probe.evaluate("navigator.userAgent") + agent_suffix
+        await probe.close()
     context = await browser.new_context(service_workers="block", **sizes)
     await context.add_init_script(_FAKE_MICROPHONE)
     for script in scripts:
@@ -2924,6 +3692,44 @@ async def _slide(page, share):
     await page.mouse.down()
     await page.mouse.move(x + (track["width"] - knob["width"]) * share, y, steps=8)
     await page.mouse.up()
+
+
+@pytest.mark.browser
+async def test_voice_mode_says_again_it_is_on_when_its_stream_reopens(tmp_path):
+    """A web restart forgets which chats have voice mode on, so wake-ons lost their voice
+    line until the next phrase (#5009): the page warms again each time its event stream
+    opens while voice mode is on, once for streams opening together, and not while off."""
+    from conftest import async_playwright, wait_until
+    from test_inject import _live_server
+
+    app = _host_voice_app(tmp_path, max_message_chars=1000)
+    async with _live_server(app) as base_url, async_playwright() as playwright:
+        browser, page, _host = await _voice_page(playwright, base_url)
+        warmed = []
+
+        async def warm(route):
+            warmed.append(json.loads(route.request.post_data))
+            await route.fulfill(status=204)
+
+        await page.route("**/api/voice/warm", warm)
+        await page.goto(f"{base_url}/sessions/codex:test:sid")
+        await page.locator("form.inject-form [data-voice-button]").wait_for(state="visible")
+        reopen = "document.body.dispatchEvent(new CustomEvent('htmx:sseOpen', {bubbles: true}))"
+        await page.evaluate(reopen)
+        await page.wait_for_timeout(200)
+        assert warmed == []  # voice mode off: nothing to say
+        await _voice_on(page)
+        await wait_until(page, "listening", _LISTENING)
+        before = len(warmed)
+        # Every stream on the page reopens after a restart: one warm for them all.
+        await page.evaluate(f"{reopen}; {reopen}; {reopen}")
+        for _ in range(50):
+            if len(warmed) > before:
+                break
+            await page.wait_for_timeout(100)
+        await page.wait_for_timeout(300)
+        assert len(warmed) == before + 1 and warmed[-1]["session_key"] == "codex:test:sid"
+        await browser.close()
 
 
 @pytest.mark.browser
@@ -3124,7 +3930,7 @@ async def test_voice_mode_speaks_the_marked_paragraph_and_sends_what_it_hears(tm
 
     app = _host_voice_app(tmp_path, max_message_chars=1000)
     async with _live_server(app) as base_url, async_playwright() as playwright:
-        browser, page, host = await _voice_page(playwright, base_url)
+        browser, page, host = await _voice_page(playwright, base_url, scripts=(_TONES,))
         said = host.said
         sent, stops = [], []
         # A script error, such as a call to a removed helper (#3780), fails the test.
@@ -3177,11 +3983,14 @@ async def test_voice_mode_speaks_the_marked_paragraph_and_sends_what_it_hears(tm
         # Each command is waited on, not a fixed time: the host is asked 0.3 s into the
         # pause (#3765), so its send lands later after `hear` returns than it used to,
         # and the next phrase starting first would join it ("cancel stop").
+        tones_cancel = await page.evaluate("__tones.length")
         await host.hear("cancel")
         await wait_until(page, "cancel is done", """() => document.querySelector(
             'form.inject-form .voice-control .speech-status').textContent
             .startsWith('Cancelled')""")
         after_cancel = len(sent)
+        # A command gets its own tone, never the "heard" beep first (#4901).
+        cancel_tones = await page.evaluate(f"__tones.slice({tones_cancel})")
 
         # The agent works: "stop" presses Stop, other words go as a follow-up.
         await page.evaluate(_TURN + "(['thinking', null])")
@@ -3646,6 +4455,7 @@ async def test_voice_mode_speaks_the_marked_paragraph_and_sends_what_it_hears(tm
     assert mid_turn == ["Checking the logs."]
     assert started == [["Voice mode on."], "true"]
     assert after_cancel == 1
+    assert 660 not in cancel_tones and 330 in cancel_tones, cancel_tones
     assert "add+a+test+for+it" in sent[0] or "add a test for it" in sent[0]
     assert VOICE_LINE.split(" ")[0] in sent[0]
     assert len(stops) == 1
@@ -3846,6 +4656,37 @@ async def test_voice_mode_reads_the_first_note_while_it_is_written(tmp_path):
         await page.wait_for_timeout(1500)
         last = said[said_before:]
 
+        # A later 🔊 paragraph with more text after it is the final answer: it is read
+        # while the agent still writes the rest (#4924), and not again at the turn's
+        # end. One whose message ended in a tool call is not, even with more text.
+        await page.evaluate(_TURN + "(['thinking', null])")
+        await wait_until(page, "it listens on the answer turn", _LISTENING)
+        await page.evaluate(
+            _DRAFT + "({message_id: 'f1', complete: true, text: '🔊 Checking it.'})")
+        await _until(page, "the answer turn's note was read", lambda: "Checking it." in said)
+        await wait_until(page, "it listens after the answer turn's note", _LISTENING)
+        said_before = len(said)
+        # In the runtime's order: the block's end, then the message's stop reason.
+        for reason in ("", "tool_use"):
+            await page.evaluate(_DRAFT + "({message_id: 'f2', voice: 'later', complete: true,"
+                                f" stop_reason: {json.dumps(reason)},"
+                                " text: '🔊 One more look.\\n\\nDetail here.'})")
+            await page.wait_for_timeout(200)
+        await page.evaluate(_DRAFT + """({message_id: 'f3', voice: 'later',
+            text: '🔊 It is fixed. The test passes.\\n\\n'})""")
+        await page.wait_for_timeout(600)
+        undone = said[said_before:]
+        await page.evaluate(_DRAFT + """({message_id: 'f3', voice: 'later',
+            text: '🔊 It is fixed. The test passes.\\n\\nThe cause was a typo.\\n'})""")
+        await _until(page, "the answer was read before the turn ended",
+                     lambda: len(said) > said_before)
+        await wait_until(page, "it listens after the answer", _LISTENING)
+        await page.evaluate(_LINE + """(['f3',
+            '<p>🔊 It is fixed. The test passes.</p><p>The cause was a typo.</p>'])""")
+        await page.evaluate(_TURN + "(['idle', null])")
+        await page.wait_for_timeout(1500)
+        answer = said[said_before:]
+
         # A finished line that says something else than what was read: the reading
         # stops and the line is read from its start.
         await page.evaluate(_TURN + "(['thinking', null])")
@@ -3927,15 +4768,18 @@ async def test_voice_mode_reads_the_first_note_while_it_is_written(tmp_path):
         await page.wait_for_timeout(1500)
         stalled = said[said_before:]
 
-        # Talked over: the reading stops, the words go, and its line, landing later,
-        # is not read again.
+        # Talked over in its second sentence: the reading stops, the words go saying
+        # the first of its two sentences was heard (#5139), and its line, landing
+        # later, is not read again.
         await page.evaluate(_TURN + "(['thinking', null])")
         await wait_until(page, "it listens on the seventh turn", _LISTENING)
         said_before = len(said)
-        host.hold = True
-        await page.evaluate(_DRAFT + "({message_id: 't1', text: '🔊 Talked over here.'})")
-        await _until(page, "the talked-over note started", lambda: len(said) > said_before)
-        await page.wait_for_timeout(300)
+        host.held = {"Talked over"}
+        await page.evaluate(
+            _DRAFT + "({message_id: 't1', text: '🔊 Heard first. Talked over here.'})")
+        await _until(page, "the talked-over sentence started",
+                     lambda: any("Talked over" in text for text in said[said_before:]))
+        await page.wait_for_timeout(600)
         # Its check of the sound so far, then the whole phrase, both words.
         host.queue.extend(["wait a moment", "wait a moment"])
         await host.sound(1200)
@@ -3943,8 +4787,8 @@ async def test_voice_mode_reads_the_first_note_while_it_is_written(tmp_path):
         talk_state = await page.evaluate(f"({_VOICE_STATE})()")
         await _until(page, "the words over the reading were sent", lambda: len(sent) > 1)
         talked_sent = sent[-1]
-        host.hold = False
-        await page.evaluate(_LINE + "(['t1', '🔊 Talked over here. And more.'])")
+        host.held = set()
+        await page.evaluate(_LINE + "(['t1', '🔊 Heard first. Talked over here. And more.'])")
         await page.evaluate(_TURN + "(['idle', null])")
         await page.wait_for_timeout(1500)
         talked = said[said_before:]
@@ -4024,24 +4868,134 @@ async def test_voice_mode_reads_the_first_note_while_it_is_written(tmp_path):
     assert first == ["On it, checking the logs.", "Then the docs."]
     assert early == []
     assert last == ["All done here."]
+    assert undone == []
+    assert answer == ["It is fixed.", "The test passes."]
     assert changed[0] == "Looking at it."
     assert " ".join(changed[1:]) == "Found it instead. All good."
     assert listed == ["Two things."]
     assert tapped == ["Long one here."]
     assert stalled[0] == "Stalled one." and stalled_state != "speaking", stalled_state
     assert " ".join(stalled[1:]) == "Stalled one. Then more.", stalled
-    assert talked == ["Talked over here."], (talked, talk_state)
+    assert talked == ["Heard first.", "Talked over here."], (talked, talk_state)
     # Heard whole or not at all: a paragraph cut short is never the one named.
     assert "what was that" in stalled_sent and "they had not heard everything" in stalled_sent
     assert "which was: “Two things.”" in stalled_sent, stalled_sent
+    # Stalled after its only sentence, waiting for more: that sentence was heard, and
+    # the line says so rather than "the first 1 of the 1" (#5139).
+    assert "“Two things.”, and then every sentence written so far of the next reading, " \
+        "stopped while more was still being written: “Stalled one.”." in stalled_sent, \
+        stalled_sent
     assert "wait a moment" in talked_sent and "they had not heard everything" in talked_sent
-    assert "which was: “Stalled one. Then more.”" in talked_sent, talked_sent
+    # Its draft was still being written, so the count is of what it had then.
+    assert "which was: “Stalled one. Then more.”, and then the first 1 of the 2 sentences " \
+        "written so far of the next reading, which was cut off: “Heard first.”. Do not take" \
+        in talked_sent, talked_sent
+    # It asks for no repeat of the whole, only of what truly matters (#5139).
+    assert "do not repeat it by default" in talked_sent
     voiced = [r["timing"] for r in drafted if "voice" in r.get("timing", {})]
     assert voiced and all(t.get("draft") is True for t in voiced), drafted
     lined_timing = [r["timing"] for r in lined if "timing" in r]
     assert lined_timing and not any("draft" in t for t in lined_timing), lined
     late_timing = [r["timing"] for r in late if "voice" in r.get("timing", {})]
     assert late_timing and not any("draft" in t for t in late_timing), late
+
+
+def test_clear_words_skip_the_fast_agent_only_with_whisper():
+    """#4924: only Whisper scores its words, so with Parakeet no words are known to be
+    clear and every phrase waits for the fast agent."""
+    from agentdeck.config import SpeechConfig
+
+    assert SpeechConfig(engine="whisper").sends_clear_words is True
+    assert SpeechConfig(engine="parakeet").sends_clear_words is False
+    assert SpeechConfig(engine="whisper", skip_helper_when_clear=False).sends_clear_words is False
+
+
+@pytest.mark.browser
+async def test_voice_mode_sends_clear_words_without_the_fast_agent(tmp_path):
+    """#4924: with `skip_helper_when_clear` on, words with nothing doubted go to the
+    chat at once, as heard, while the fast agent is still asked for the voice log;
+    words Whisper doubted, or an ask to go back to the deck chat, still wait for it."""
+    from conftest import async_playwright, wait_until
+    from test_inject import _live_server
+
+    app = _host_voice_app(tmp_path, max_message_chars=1000)
+    app.state.templates.env.globals["voice_skip_clear"] = True
+    async with _live_server(app) as base_url, async_playwright() as playwright:
+        browser, page, host = await _voice_page(playwright, base_url)
+        sent, asks, reports = [], [], []
+        release = asyncio.Event()
+
+        async def inject(route):
+            sent.append(route.request.post_data or "")
+            await route.fulfill(
+                status=202, body='<div id="inject-result" class="inject-result"></div>',
+                content_type="text/html", headers={"X-AgentDeck-Action-State": "accepted"})
+
+        async def heard(route):
+            # The fast agent answers only once let go.
+            asks.append(json.loads(route.request.post_data)["text"])
+            await release.wait()
+            with contextlib.suppress(Exception):
+                await route.fulfill(status=200, content_type="application/json",
+                                    body=json.dumps({"say": "", "relay": asks[-1]}))
+
+        async def report(route):
+            body = json.loads(route.request.post_data)
+            if body.get("how"):
+                reports.append((body.get("text"), body["how"]))
+            await route.fulfill(status=204)
+
+        await page.route("**/sessions/codex:test:sid/inject", inject)
+        await page.route("**/api/voice/heard", heard)
+        await page.route("**/api/voice/sent", report)
+        await page.goto(f"{base_url}/sessions/codex:test:sid")
+        await _voice_on(page)
+        await wait_until(page, "it listens", _LISTENING)
+
+        # Clear words: sent while the fast agent has not answered.
+        await host.hear("check the build")
+        await _until(page, "clear words were sent", lambda: sent)
+        clear = [len(sent), list(asks), release.is_set()]
+        await wait_until(page, "it listens after the send", _LISTENING, timeout=6000)
+
+        # Doubted words wait for it.
+        host.doubted.add("fix the log in bag")
+        await host.hear("fix the log in bag")
+        await _until(page, "the fast agent was asked", lambda: len(asks) == 2)
+        await page.wait_for_timeout(1500)
+        doubted_waited = len(sent)
+        release.set()
+        await _until(page, "the doubted words were sent", lambda: len(sent) == 2)
+        await wait_until(page, "it listens again", _LISTENING, timeout=6000)
+
+        # So does an ask to go back to the deck chat.
+        release.clear()
+        await host.hear("go back to the deck chat")
+        await _until(page, "the fast agent was asked again", lambda: len(asks) == 3)
+        await page.wait_for_timeout(1500)
+        back_waited = len(sent)
+        release.set()
+        await _until(page, "the deck chat ask was sent", lambda: len(sent) == 3)
+        await wait_until(page, "it listens once more", _LISTENING, timeout=6000)
+
+        # The deck by its full name waits too (#4924 review: "AgentDeck" hid "deck").
+        release.clear()
+        await host.hear("go to the AgentDeck chat")
+        await _until(page, "the fast agent was asked a fourth time", lambda: len(asks) == 4)
+        await page.wait_for_timeout(1500)
+        named_waited = len(sent)
+        release.set()
+        await _until(page, "the named ask was sent", lambda: len(sent) == 4)
+        await _until(page, "every send was reported", lambda: len(reports) == 4)
+        await browser.close()
+
+    assert clear == [1, ["check the build"], False]
+    assert "check+the+build" in sent[0] or "check the build" in sent[0]
+    assert doubted_waited == 1
+    assert back_waited == 2
+    assert named_waited == 3
+    assert [how for _, how in reports] == [
+        "sent as heard: clear words", "sent", "sent", "sent"]
 
 
 @pytest.mark.browser
@@ -4368,7 +5322,7 @@ async def test_voice_mode_goes_on_in_a_hidden_tab_and_says_what_the_browser_refu
 @pytest.mark.parametrize(
     "kind",
     ["question", "mcp_form", "secret", "mic", "jarvis", "finnish", "refreshed", "midway",
-     "mic_midway"])
+     "mic_midway", "named", "free", "closed", "multi", "twins", "closed_form"])
 async def test_voice_mode_answers_a_question_box_by_number(tmp_path, monkeypatch, kind):
     """A question box is read with numbered options, "option two" ticks the second,
     and the box's own Submit sends it through the real route. An English box is read
@@ -4381,7 +5335,12 @@ async def test_voice_mode_answers_a_question_box_by_number(tmp_path, monkeypatch
     between two questions keeps the answer already given (#3799). An answer Whisper
     doubted picks nothing and is asked for again (#3817). With 🎧 off, a tap that ends
     the first answer of two turns 🎤 off, and the second question rests on "tap 🎤 to
-    answer" until the next tap answers it (#4201 review)."""
+    answer" until the next tap answers it (#4201 review). An option's own words pick it,
+    and other words pick nothing: they are sent marked, and reach the agent as no
+    choice (#4927), even from a box that takes no typed answer; an MCP form's options
+    are data for a server, so there they are asked for again. A multi-select takes
+    several names joined by "and"; words that name two options alike pick neither
+    (#4927 review)."""
     from dataclasses import replace
 
     from conftest import async_playwright, wait_until
@@ -4404,6 +5363,13 @@ async def test_voice_mode_answers_a_question_box_by_number(tmp_path, monkeypatch
         # A secret choice: options only, so no password field gives it away (#3401 review).
         secret = replace(question.questions[0], secret=True, allow_other=False)
         box = {"pending": replace(question, questions=(secret,))}
+    elif kind in ("closed", "multi", "closed_form"):
+        closed = replace(question.questions[0], allow_other=False, multiselect=kind == "multi")
+        form_kind = "mcp_form" if kind == "closed_form" else "question"
+        box = {"pending": replace(question, kind=form_kind, questions=(closed,))}
+    elif kind == "twins":
+        box = {"pending": _question_interaction(
+            "tok-1", "Database", "Which database should we use?", "C++", "C#")}
     elif kind in ("midway", "mic_midway"):
         second = _question_interaction("tok-1", "Cache", "Which cache?", "Redis", "None")
         box = {"pending": replace(question, questions=question.questions + second.questions)}
@@ -4515,7 +5481,13 @@ async def test_voice_mode_answers_a_question_box_by_number(tmp_path, monkeypatch
             await wait_until(page, "a tap listens for the second answer", _LISTENING)
             await host.hear("option one")
         elif kind != "jarvis":
-            await host.hear("option two")
+            if kind == "free":
+                # An option ticked before the words is not sent beside them (#4927 review).
+                await page.locator("#pending-interaction input[value='Postgres']").check()
+            await host.hear({"named": "SQLite", "free": "What do you think",
+                             "closed": "What do you think", "multi": "Postgres and SQLite",
+                             "closed_form": "What do you think",
+                             "twins": "C"}.get(kind, "option two"))
         if kind == "midway":
             # The same box swapped in again while the second question is asked.
             await _until(page, "the second question was read",
@@ -4525,6 +5497,12 @@ async def test_voice_mode_answers_a_question_box_by_number(tmp_path, monkeypatch
                 { target: '#pending-interaction-slot', swap: 'innerHTML' })""")
             await wait_until(page, "it listens for the second answer", _LISTENING)
             await host.hear("option one")
+        if kind == "closed_form":
+            # An MCP form's options are data: words that pick none are asked again.
+            await _until(page, "it asked for a number",
+                         lambda: "Please say an option number." in host.said[-1])
+            await wait_until(page, "it listens again", _LISTENING)
+            await host.hear("option two")
         await wait_until(page, "the answer reached the route",
                          "() => !document.querySelector('#pending-interaction form')",
                          timeout=8000)
@@ -4536,6 +5514,8 @@ async def test_voice_mode_answers_a_question_box_by_number(tmp_path, monkeypatch
         assert rested == ["Answer on screen · tap 🎤 to answer", 1]
     if kind in ("mic", "mic_midway"):
         assert asked == "" and sent == []
+    elif kind == "twins":
+        assert "Option 1, C++." in asked or "Option 1, C" in asked
     else:
         assert "Which database should we use?" in asked
         assert "Option 1, Postgres." in asked and "Option 2, SQLite." in asked
@@ -4544,10 +5524,20 @@ async def test_voice_mode_answers_a_question_box_by_number(tmp_path, monkeypatch
     # While 🎧 reads aloud a question's last answer asks for a spoken reply (#3876).
     from agentdeck.voice_mode import ANSWER_LINE, ANSWER_LINE_FI
 
-    line = {"mic": "", "mic_midway": "", "mcp_form": "", "finnish": f"\n\n{ANSWER_LINE_FI}"}.get(
-        kind, f"\n\n{ANSWER_LINE}")
+    line = {"mic": "", "mic_midway": "", "mcp_form": "", "closed_form": "",
+            "finnish": f"\n\n{ANSWER_LINE_FI}"}.get(kind, f"\n\n{ANSWER_LINE}")
     if kind in ("midway", "mic_midway"):
         assert captured == {"answers": {"database": ["SQLite"], "cache": [f"Redis{line}"]},
+                            "decision": "accept"}
+        return
+    if kind in ("free", "closed", "twins"):
+        from agentdeck.voice_mode import free_answer
+
+        said = free_answer("C" if kind == "twins" else "What do you think")
+        assert captured == {"answers": {"database": [f"{said}{line}"]}, "decision": "accept"}
+        return
+    if kind == "multi":
+        assert captured == {"answers": {"database": ["Postgres", f"SQLite{line}"]},
                             "decision": "accept"}
         return
     assert captured == {"answers": {"database": [f"SQLite{line}"]}, "decision": "accept"}
@@ -4741,6 +5731,232 @@ async def test_voice_mode_keeps_typing_and_stops_dictation(tmp_path):
     assert jumped_mic_only == [["/chats/deck"], [False, False, ["ended"], True, None, None]]
 
 
+async def _diff_back_and_close(page):
+    """Open the chat's diff pane and close it by Back, then again by its ×: both close it,
+    and the deck voice frame claims neither step (it would stop the pane's own listener
+    where capture listeners run first)."""
+    await page.evaluate("""() => { if (!window.__claimed) window.addEventListener('popstate',
+        (e) => window.__claimed.push(window.AgentDeckDeckVoiceHold.claims(e)));
+        window.__claimed = []; }""")
+    seen = []
+    for how in ("back", "close"):
+        await page.locator("[data-session-diff-open]").click()
+        await page.wait_for_function("document.body.classList.contains('diff-open')")
+        if how == "back":
+            await page.go_back()
+        else:
+            await page.locator("#session-diff [data-session-diff-close]").first.click()
+        await page.wait_for_timeout(300)
+        seen.append(await page.evaluate("document.body.classList.contains('diff-open')"))
+    return seen + [await page.evaluate("window.__claimed")]
+
+
+@pytest.mark.browser
+async def test_voice_mode_stays_on_the_deck_chat_while_another_page_is_open_over_it(tmp_path):
+    """"Stay on deck chat" in the deck chat's 🎤 menu (#4959): with it ticked, a jump the
+    deck chat asks for, or a link tapped there, opens over the deck chat in a frame, where
+    voice mode never starts; the deck chat keeps listening, and what is heard still goes to
+    it. Back or × closes the frame and leaves voice mode as it was; "Talk here" opens the
+    framed chat in the deck chat's place, and voice mode carries on into it (#3548)."""
+    from dataclasses import replace
+
+    from conftest import async_playwright, wait_until
+    from test_inject import _live_server
+
+    from agentdeck import meta_chat
+
+    app = _host_voice_app(tmp_path, max_message_chars=1000)
+    state = app.state.app_state
+    state.update_session(replace(state.sessions["codex:test:sid"], key="codex:test:other",
+                                 session_id="other"))
+    app.state.db.record_deck_chat_start("deck-token", meta_chat.FIRST)
+    state.budget_db.record_session_token("deck-token", "codex:test:sid")
+    async with _live_server(app) as base_url, async_playwright() as playwright:
+        browser, page, host = await _voice_page(playwright, base_url)
+        sent = []
+
+        async def fulfil(route):
+            sent.append(route.request.url)
+            await route.fulfill(
+                status=202, body='<div id="inject-result" class="inject-result"></div>',
+                content_type="text/html", headers={"X-AgentDeck-Action-State": "accepted"},
+            )
+
+        await page.route("**/sessions/*/inject", fulfil)
+        await page.goto(f"{base_url}/sessions/codex:test:sid")
+        hold = page.locator("form.inject-form [data-deck-voice-hold]")
+        unticked = await hold.get_attribute("aria-checked")
+        # The deck chat's diff pane closes by Back and by its × with the option off.
+        diff_off = await _diff_back_and_close(page)
+        await _voice_on(page)
+        await wait_until(page, "voice mode listens", _LISTENING)
+        await _hold(page, page.locator("form.inject-form [data-voice-mic]"))
+        await hold.click()
+        ticked = [await hold.get_attribute("aria-checked"), await hold.is_visible(),
+                  await page.evaluate("localStorage.getItem('agentdeck:deck-voice-hold')")]
+
+        jump = """(n) => { const slot = document.getElementById('chat-jump-slot');
+            slot.innerHTML = '<span data-chat-jump=\\'{"id": "j' + n + '",'
+              + ' "path": "/sessions/codex:test:other", "title": "Other"}\\'></span>';
+            slot.dispatchEvent(new CustomEvent('htmx:sseMessage', {bubbles: true})); }"""
+        await page.evaluate("window.__deckMic = window.__mic")
+        await page.evaluate(jump, 1)
+        frame_el = page.locator("[data-deck-voice-frame] iframe")
+        await frame_el.wait_for()
+        frame = await (await frame_el.element_handle()).content_frame()
+        await frame.wait_for_load_state()
+        await page.wait_for_timeout(300)
+        framed = [
+            await frame_el.get_attribute("src"),
+            await frame.evaluate("""() => [
+                document.documentElement.classList.contains('voice-held-above'),
+                document.documentElement.classList.contains('voice-on'),
+                getComputedStyle(document.querySelector('.voice-control')).display]"""),
+            await page.evaluate("""() => [document.querySelector('.transcript').dataset.sessionKey,
+                __mic === __deckMic, __mic.stream.getTracks().map((t) => t.readyState)]"""),
+            await page.locator(".deck-voice-frame-who").text_content(),
+        ]
+        still_listening = await page.evaluate(_LISTENING)
+        # 🎤 switched off (🎧 still reads replies): the head no longer says it listens. The
+        # frame covers 🎤's menu, so it steps aside while the test picks from it.
+        aside = "(d) => { document.querySelector('[data-deck-voice-frame]').style.display = d; }"
+        await page.evaluate(aside, "none")
+        await _pick(page, "off")
+        await page.evaluate(aside, "")
+        await wait_until(page, "the head says 🎤 is off", """() => document.querySelector(
+            '.deck-voice-frame-who').textContent.includes('🎤 off')""")
+        reading_only = await page.locator(".deck-voice-frame-who").text_content()
+        # Its longest wording still leaves ← "Talk here" and × whole on a 360px phone (#5008).
+        head_fits = await page.evaluate("""() => [...document.querySelectorAll(
+            '.deck-voice-frame-head button')].map((b) => b.getBoundingClientRect())
+            .every((r) => r.width > 0 && r.left >= 0 && r.right <= innerWidth)""")
+        await page.evaluate(aside, "none")
+        await _pick(page, "open")
+        await page.evaluate(aside, "")
+        await wait_until(page, "voice mode listens again", _LISTENING)
+        listening_again = await page.locator(".deck-voice-frame-who").text_content()
+        await host.hear("what is on the other chat")
+        await _until(page, "the words went to the deck chat", lambda: sent)
+
+        # Back closes the frame alone: the deck chat stays, listening as it was, never
+        # opened again in place.
+        await page.evaluate("""() => { window.__deckMic = window.__mic;
+            document.querySelector('.session-detail').__kept = true; }""")
+        await page.go_back()
+        await wait_until(page, "the frame closed",
+                         "() => !document.querySelector('[data-deck-voice-frame]')")
+        await page.wait_for_timeout(300)
+        after_back = [page.url.endswith("/sessions/codex:test:sid"),
+                      await page.evaluate("""() => [__mic === __deckMic,
+                          !!document.querySelector('.session-detail').__kept]"""),
+                      await page.evaluate(_LISTENING)]
+        # Forward onto the frame's entry leaves the deck chat as it is too.
+        await page.go_forward()
+        await page.wait_for_timeout(300)
+        after_forward = await page.evaluate("""() => [__mic === __deckMic,
+            !!document.querySelector('.session-detail').__kept,
+            !!document.querySelector('[data-deck-voice-frame]')]""")
+        # Back off that now-empty entry again: still the same deck chat and microphone.
+        await page.go_back()
+        await page.wait_for_timeout(300)
+        after_back_again = [page.url.endswith("/sessions/codex:test:sid"),
+                            await page.evaluate("""() => [__mic === __deckMic,
+                                !!document.querySelector('.session-detail').__kept]"""),
+                            await page.evaluate(_LISTENING)]
+
+        # A link tapped on the deck chat opens over it too; × closes it.
+        await page.locator("a.back").click()
+        await page.locator("[data-deck-voice-frame]").wait_for()
+        tapped = await frame_el.get_attribute("src")
+        # The new-chat form's plain Dictate 🎤 is hidden in the frame too: one microphone.
+        front = await (await frame_el.element_handle()).content_frame()
+        await front.wait_for_load_state()
+        dictate = await front.evaluate("""() => [...document.querySelectorAll(
+            '[data-speech-button]')].filter((b) => b.offsetParent !== null).length""")
+        await page.locator("[data-deck-voice-close]").click()
+        await page.wait_for_timeout(300)
+        after_close = [await page.locator("[data-deck-voice-frame]").count(),
+                       page.url.endswith("/sessions/codex:test:sid"),
+                       await page.evaluate("__mic === __deckMic"),
+                       await page.evaluate(_LISTENING)]
+
+        # ...and with it on, after the frame came and went: the pane's own Back steps stay
+        # its own. (Back off the pane reloads the chat in place, as on master; voice mode
+        # carries on into it.)
+        diff_on = await _diff_back_and_close(page)
+        await wait_until(page, "voice mode listens again", _LISTENING)
+
+        # A chat in the frame is a bare pane with no top bar: the head's ← opens the front
+        # page in its place there (#5008), the deck chat listening on; × still closes it.
+        await page.evaluate("window.__deckMic = window.__mic")
+        await page.evaluate(jump, 3)
+        await frame_el.wait_for()
+        await page.locator("[data-deck-voice-front]").click()
+        await wait_until(page, "the front page opened in the frame", """() => document
+            .querySelector('[data-deck-voice-frame] iframe').contentWindow.location.pathname
+            === '/'""")
+        front_page = await (await frame_el.element_handle()).content_frame()
+        await front_page.wait_for_load_state()
+        # The front page whole, with its own top bar and links on.
+        on_front = [
+            await front_page.evaluate("""() => [
+                document.body.classList.contains('front-page'),
+                document.querySelector('.topbar').offsetParent !== null]"""),
+            await page.evaluate("__mic === __deckMic"),
+            await page.evaluate(_LISTENING),
+            # No chat to talk in on the front page: "Talk here" goes until one opens.
+            await page.locator("[data-deck-voice-here]").is_visible(),
+        ]
+        # A chat the front page opens in place there brings it back, with no page load;
+        # Back inside the frame to the front page hides it again.
+        here_shown = "() => !document.querySelector('[data-deck-voice-here]').hidden"
+        await front_page.evaluate("AgentDeckSessionNavigation.open('/sessions/codex:test:other')")
+        await wait_until(page, "Talk here came back over the chat", here_shown)
+        await front_page.evaluate("history.back()")
+        await wait_until(page, "Talk here went on the front page",
+                         "() => document.querySelector('[data-deck-voice-here]').hidden")
+        await page.locator("[data-deck-voice-close]").click()
+        await wait_until(page, "the frame closed",
+                         "() => !document.querySelector('[data-deck-voice-frame]')")
+
+        # "Talk here": the chat in the frame takes the deck chat's place, with voice mode.
+        await page.evaluate(jump, 2)
+        await frame_el.wait_for()
+        await page.locator("[data-deck-voice-here]").click()
+        await wait_until(page, "the other chat opened in place",
+                         "() => document.querySelector('.transcript').dataset.sessionKey"
+                         " === 'codex:test:other'")
+        await wait_until(page, "voice mode listens in the chat opened", _LISTENING)
+        talked_here = [page.url.endswith("/sessions/codex:test:other"),
+                       await page.locator("[data-deck-voice-frame]").count(),
+                       await page.locator("[data-deck-voice-hold]").count()]
+        await browser.close()
+
+    assert unticked == "false"
+    assert ticked == ["true", False, "1"]
+    assert on_front == [[True, True], True, True, False]
+    assert framed == [
+        "/sessions/codex:test:other?pane=extra",
+        [True, False, "none"],
+        ["codex:test:sid", True, ["live"]],
+        "🎧 Deck chat listens",
+    ]
+    assert still_listening
+    assert reading_only == "🎧 Deck chat reads replies, 🎤 off"
+    assert head_fits
+    assert listening_again == "🎧 Deck chat listens"
+    assert all("/sessions/codex:test:sid/inject" in url for url in sent)
+    assert after_back == [True, [True, True], True]
+    assert after_forward == [True, True, False]
+    assert after_back_again == [True, [True, True], True]
+    assert diff_off == [False, False, [False, False]]
+    assert diff_on == [False, False, [False, False]]
+    assert dictate == 0
+    assert tapped == "/"
+    assert after_close == [0, True, True, True]
+    assert talked_here == [True, 0, 0]
+
+
 # The frequency of every tone the page starts, the fake microphone's own included.
 _TONES = """
 (() => {
@@ -4757,6 +5973,45 @@ _TONES = """
 # `__asked` keeps the audio settings of each open, `__liveAtOpen` how many streams
 # it gave were still open then, and `__devices` is what the page sees connected
 # (#3842).
+# Sound arriving between two listeners (#5161 review): once a listener ends with held
+# audio left over and no next one has started, a chunk of silence is handed to the
+# capture as the microphone would, and counted as kept or lost.
+_HANDOFF_PROBE = """
+(() => {
+  let shared;
+  Object.defineProperty(window, 'AgentDeckDictation', {
+    configurable: true,
+    get() { return shared; },
+    set(value) {
+      const Capture = value.Capture;
+      value.Capture = function (ctx, opened) {
+        const cap = new Capture(ctx, opened);
+        let sink = cap.sink;
+        Object.defineProperty(cap, 'sink', {
+          get() { return sink; },
+          set(next) {
+            sink = next;
+            if (next || !window.__handoff) return;
+            queueMicrotask(() => {
+              if (cap.sink || !cap.carry.length) return;
+              const chunk = new Float32Array(4096);
+              chunk.level = 0;
+              chunk.mic = cap.micName;
+              if (cap.keep) { cap.carry.push(chunk); window.__handoff.kept += 1; }
+              else window.__handoff.lost += 1;
+            });
+          },
+        });
+        return cap;
+      };
+      value.Capture.prototype = Capture.prototype;
+      shared = value;
+    },
+  });
+})();
+"""
+
+
 _FAKE_MICROPHONE = """
 (() => {
   window.__asked = [];
@@ -4851,6 +6106,244 @@ def _silent_wav(seconds=0.2, rate=16000):
 
 
 @pytest.mark.browser
+async def test_voice_mode_keeps_every_phrase_said_while_a_slow_host_hears_one(tmp_path):
+    """Words said while a slow host hears a phrase reach the next listener all at
+    once. A phrase ending inside them leaves the rest for the one after it, so a
+    clause in the middle of a message is not dropped (#5161: three phrases said while
+    the speech service loaded after a restart; the middle one never arrived). Each
+    phrase is said at its own level, and the host names it by that level. Four 8 s
+    quiet stretches inside the held audio are no broken microphone, sound that comes
+    between two listeners then joins the rest, and words said while the fast agent
+    answers are heard after it (#5161 review). A question box asked during that wait
+    sends nothing said to it as a message, and is listened to once the wait is over,
+    with 🎧 off too (#5161 review 3)."""
+    import asyncio
+    import json
+    import re
+    import struct
+
+    from conftest import async_playwright, wait_until
+    from test_inject import _live_server, _web_app
+
+    app = _web_app(tmp_path, max_message_chars=1000)
+    app.state.templates.env.globals["host_speech"] = True
+    app.state.templates.env.globals["speech_language"] = "auto"
+    # A minute of held quiet must not hand listening to "Hey Jarvis" first.
+    app.state.templates.env.globals["voice_idle_seconds"] = 300
+    async with _live_server(app) as base_url, async_playwright() as playwright:
+        browser = await playwright.chromium.launch(
+            args=["--autoplay-policy=no-user-gesture-required"]
+        )
+        context = await browser.new_context(
+            viewport={"width": 360, "height": 780}, service_workers="block"
+        )
+        await context.add_init_script(_NO_RECOGNITION)
+        await context.add_init_script(_FAKE_MICROPHONE)
+        await context.add_init_script(_TONES)
+        await context.add_init_script(_HANDOFF_PROBE)
+        page = await context.new_page()
+        sent, heard = [], []
+        host = {"slow": 0.0, "agent": 0.0}
+
+        async def inject(route):
+            sent.append(unquote_plus(route.request.post_data or ""))
+            await route.fulfill(
+                status=202, body='<div id="inject-result" class="inject-result"></div>',
+                content_type="text/html", headers={"X-AgentDeck-Action-State": "accepted"},
+            )
+
+        async def transcribe(route):
+            body = route.request.post_data_buffer[44:]
+            peak = max((abs(s) for (s,) in struct.iter_unpack("<h", body)), default=0)
+            # The levels said below, 0.5, 0.3 and 0.15, as 16-bit peaks.
+            words = ("alpha" if peak > 13000 else "bravo" if peak > 7000
+                     else "charlie" if peak > 1500 else "")
+            if words:
+                heard.append(words)
+            if words == "alpha" and host.get("name"):
+                words = "Hey Jarvis, alpha"
+            wait = host["slow"]
+            if isinstance(wait, list):
+                wait = wait.pop(0) if wait else 0.0
+            else:
+                host["slow"] = 0.0
+            if wait:
+                await asyncio.sleep(wait)
+            await route.fulfill(status=200, content_type="application/json",
+                                body=json.dumps({"text": words, "language": "en"}))
+
+        async def fast_agent(route):
+            if host["agent"]:
+                await asyncio.sleep(host["agent"])
+            await route.fulfill(status=503)
+
+        def said():
+            return re.findall(r"alpha|bravo|charlie", " ".join(sent))
+
+        async def sent_once(last, seconds):
+            for _ in range(seconds * 10):
+                if last in said():
+                    break
+                await page.wait_for_timeout(100)
+            # Nothing more comes after it.
+            await page.wait_for_timeout(2500)
+            return said()
+
+        await page.route("**/sessions/codex:test:sid/inject", inject)
+        await page.route("**/api/speech/transcribe*", transcribe)
+        await page.route("**/api/speech/say", lambda route: route.fulfill(
+            status=200, body=_silent_wav(), content_type="audio/wav"))
+        await page.route("**/api/voice/narrate", lambda route: route.fulfill(status=204))
+        await page.route("**/api/voice/heard", fast_agent)
+        await page.goto(f"{base_url}/sessions/codex:test:sid")
+        await page.locator("form.inject-form [data-voice-button]").wait_for(state="visible")
+        await _voice_on(page)
+        listening = """() => document.querySelector('[data-voice-button]')
+            .getAttribute('data-voice-state') === 'listening'"""
+        await wait_until(page, "it listens after saying it is on", listening)
+        await page.wait_for_timeout(1500)
+
+        # The first phrase waits 4 s on the host; the next two, with a pause between
+        # them, are said meanwhile: one message, each phrase once, in order.
+        host["slow"] = 4.0
+        await page.evaluate("__mic.steps([[0.5, 500], [0, 1200], [0.3, 500], [0, 1200],"
+                            " [0.15, 500]])")
+        assert await sent_once("charlie", 15) == ["alpha", "bravo", "charlie"], (sent, heard)
+        assert len(sent) == 1, sent
+
+        # Two coughs the slow host finds no words in, the second said while the first
+        # is heard, then five stretches of the 8 s with no speech that end a listener,
+        # all in held audio: they end in a moment, yet listening goes on, and the
+        # phrase after them is sent (#5161 helper checks and review). One slow phrase
+        # alone holds under 30 s, its answer's limit: under the four quick ends allowed.
+        await wait_until(page, "it listens again", listening, timeout=15000)
+        await page.wait_for_timeout(1500)
+        sent.clear()
+        heard.clear()
+        await page.evaluate("window.__handoff = {kept: 0, lost: 0}")
+        host["slow"] = [25.0, 29.0]
+        await page.evaluate("__mic.steps([[0.04, 500], [0, 20000], [0.04, 500], [0, 33500],"
+                            " [0.15, 500]])")
+        got = await sent_once("charlie", 75)
+        assert got == ["charlie"], (sent, heard)
+        # Sound that came between two of those listeners joined the held rest.
+        handoff = await page.evaluate("window.__handoff")
+        assert handoff["kept"] >= 1 and handoff["lost"] == 0, handoff
+
+        # "Hey Jarvis, <message>" while it waits for the name stops listening until the
+        # fast agent answers: words said meanwhile are heard after it (#5161 review).
+        async def fresh_page():
+            fresh = await context.new_page()
+            await fresh.route("**/sessions/codex:test:sid/inject", inject)
+            await fresh.route("**/api/speech/transcribe*", transcribe)
+            await fresh.route("**/api/speech/say", lambda route: route.fulfill(
+                status=200, body=_silent_wav(), content_type="audio/wav"))
+            await fresh.route("**/api/voice/narrate", lambda route: route.fulfill(status=204))
+            await fresh.route("**/api/voice/heard", fast_agent)
+            await fresh.goto(f"{base_url}/sessions/codex:test:sid")
+            await fresh.locator("form.inject-form [data-voice-button]").wait_for(state="visible")
+            return fresh
+
+        app.state.templates.env.globals["voice_idle_seconds"] = 2
+        page = await fresh_page()
+        await _voice_on(page)
+        await wait_until(page, "it waits for the name", """() => document.querySelector(
+            '[data-voice-button]').getAttribute('data-voice-state') === 'waiting'""",
+                         timeout=15000)
+        await page.wait_for_timeout(1000)
+        sent.clear()
+        heard.clear()
+        host["name"] = True
+        host["agent"] = 4.0
+        await page.evaluate("__mic.steps([[0.5, 500], [0, 2000], [0.3, 500]])")
+        assert await sent_once("bravo", 20) == ["alpha", "bravo"], (sent, heard)
+
+        # The same wait, left for the side chat, or met by a question box: the words
+        # held during it were for the chat it was in, so they are never heard, nor sent
+        # to the side chat or as the box's answer (#5161 review).
+        waiting = """() => document.querySelector('[data-voice-button]')
+            .getAttribute('data-voice-state') === 'waiting'"""
+        def ask(key, option):
+            return ("""() => { const slot = document.getElementById('pending-interaction-slot');
+            slot.innerHTML = '<div id="pending-interaction"><h2>Pick</h2>'
+              + '<form data-interaction-kind="question">'
+              + '<input type="hidden" name="interaction_id" value="KEY">'
+              + '<fieldset><p class="interaction-prompt">Which one?</p>'
+              + '<label><input type="radio" name="a" value="OPTION"><strong>OPTION</strong>'
+              + '</label></fieldset></form></div>';
+            slot.dispatchEvent(new CustomEvent('htmx:sseMessage', { bubbles: true })); }"""
+                    .replace("KEY", key).replace("OPTION", option))
+
+        box = ask("q-5161", "X")
+        gone = """() => { const slot = document.getElementById('pending-interaction-slot');
+            slot.innerHTML = '';
+            slot.dispatchEvent(new CustomEvent('htmx:sseMessage', { bubbles: true })); }"""
+        side = """() => document.dispatchEvent(new CustomEvent('agentdeck:side-mode',
+            { detail: { mode: 'side' } }))"""
+        for leave in (side, box):
+            await wait_until(page, "it waits for the name again", waiting, timeout=20000)
+            await page.wait_for_timeout(1000)
+            sent.clear()
+            heard.clear()
+            await page.evaluate("__mic.steps([[0.5, 500], [0, 2000], [0.3, 500]])")
+            await page.wait_for_timeout(3500)
+            assert heard == ["alpha"], heard
+            await page.evaluate(leave)
+            await page.wait_for_timeout(6000)
+            assert "bravo" not in heard and "bravo" not in " ".join(sent), (heard, sent)
+            await page.evaluate("""() => document.dispatchEvent(new CustomEvent(
+                'agentdeck:side-mode', { detail: { mode: 'main' } }))""")
+
+        # A box that opens and closes during that wait: what was said to it is not
+        # held for the chat, so it is not sent once the fast agent answers, and
+        # listening goes on (#5161 review 3).
+        await page.evaluate(gone)
+        await wait_until(page, "it waits for the name once more", waiting, timeout=20000)
+        await page.wait_for_timeout(1000)
+        sent.clear()
+        heard.clear()
+        host["agent"] = 7.0
+        await page.evaluate("__mic.steps([[0.5, 500], [0, 4500], [0.3, 500]])")
+        await page.wait_for_timeout(3500)
+        assert heard == ["alpha"], heard
+        await page.evaluate(ask("q-5161-b", "X"))
+        await page.wait_for_timeout(2500)
+        await page.evaluate(gone)
+        assert await sent_once("alpha", 15) == ["alpha"], (sent, heard)
+        assert "bravo" not in heard, heard
+        await wait_until(page, "it waits for the name after the box", waiting, timeout=20000)
+
+        # With 🎧 off, a box asked while the fast agent answers is listened to once that
+        # wait is over, rather than left with nothing listening (#5161 review 3).
+        app.state.templates.env.globals["voice_idle_seconds"] = 300
+        page = await fresh_page()
+        await _pick(page, "open")
+        await wait_until(page, "Always listens with 🎧 off", listening)
+        assert await page.locator("form.inject-form [data-voice-button]").get_attribute(
+            "aria-pressed") != "true"
+        await page.wait_for_timeout(1000)
+        sent.clear()
+        heard.clear()
+        host["name"] = False
+        host["agent"] = 4.0
+        await page.evaluate("__mic.steps([[0.5, 500]])")
+        for _ in range(50):
+            if heard:
+                break
+            await page.wait_for_timeout(100)
+        # Asked once the words went to the fast agent, a second after them.
+        await page.wait_for_timeout(1500)
+        await page.evaluate(ask("q-5161-c", "Bravo"))
+        await page.wait_for_timeout(4000)
+        assert await sent_once("alpha", 5) == ["alpha"], (sent, heard)
+        await page.evaluate("__mic.steps([[0.3, 500]])")
+        await wait_until(page, "the box's answer is picked", """() => !!document.querySelector(
+            '#pending-interaction input[value="Bravo"]:checked')""", timeout=10000)
+        assert "bravo" not in " ".join(sent), sent
+        await browser.close()
+
+
+@pytest.mark.browser
 async def test_voice_mode_listens_and_speaks_through_the_host(tmp_path):
     """With a speech service, in a browser with no speech of its own (Firefox), a phrase
     is cut at its pause, posted to the host and sent; Finnish heard asks for a Finnish
@@ -4884,6 +6377,7 @@ async def test_voice_mode_listens_and_speaks_through_the_host(tmp_path):
         )
         await context.add_init_script(_NO_RECOGNITION)
         await context.add_init_script(_FAKE_MICROPHONE)
+        await context.add_init_script(_TONES)
         page = await context.new_page()
         await page.clock.install()
         sent, said, phrases, seconds = [], [], [], []
@@ -5195,16 +6689,26 @@ async def test_voice_mode_listens_and_speaks_through_the_host(tmp_path):
         stalled = asyncio.Event()
         host["hang"] = stalled
         before_stall = len(sent)
+        tones_stall = await page.evaluate("__tones.length")
         heard.append({"text": "after the stall", "language": "en"})
         bubble = _BUBBLE
         await page.evaluate("__mic.level(0.5)")
         await page.wait_for_timeout(300)
         await page.evaluate("__mic.level(0)")
         await wait_until(page, "it says it waits for the deck",
-                         f"() => {bubble} === 'Waiting for the deck…'", timeout=10000)
-        await page.clock.fast_forward(30000)
+                         f"() => {bubble} === 'Still making out your words…'", timeout=10000)
+        # The wait is heard too (#4981): one low beep for all the requests waiting
+        # (the early pass and the whole phrase), and one more each 15 s it lasts.
+        low_beeps = f"__tones.slice({tones_stall}).filter(f => f === 220).length"
+        beeps = [await page.evaluate(low_beeps)]
+        for step in (8000, 9000, 13000):
+            await page.clock.fast_forward(step)
+            beeps.append(await page.evaluate(low_beeps))
         await wait_until(page, "it says the deck did not answer",
                          f"() => {bubble} === 'No answer from the deck · trying again…'")
+        # Under 15 s after the first, none; past it, one, and none more before the
+        # retry at 30 s.
+        assert beeps == [1, 1, 2, 2], beeps
         stalled.set()
         for _ in range(60):
             if len(sent) > before_stall:
@@ -5224,6 +6728,7 @@ async def test_voice_mode_listens_and_speaks_through_the_host(tmp_path):
             '#composer-controls button[type="submit"]:not(.stop-button)').disabled = true"""
         await page.evaluate(send_off)
         before_off, said_off = len(sent), len(said)
+        tones_off = await page.evaluate("__tones.length")
         heard.append({"text": "while send is off", "language": "en"})
         await page.evaluate("__mic.level(0.5)")
         await page.wait_for_timeout(300)
@@ -5234,6 +6739,8 @@ async def test_voice_mode_listens_and_speaks_through_the_host(tmp_path):
             await page.wait_for_timeout(100)
         await wait_until(page, "it listens after saying it was not sent", listening)
         not_sent = [len(sent) - before_off, [line["text"] for line in said[said_off:]]]
+        # No "heard" beep with Send off: it says "not sent" instead (#4901).
+        beeped_off = await page.evaluate(f"__tones.slice({tones_off})")
         await page.evaluate(send_off.replace("= true", "= false"))
         # Send goes off while the fast agent answers (#4825 review): it is said too.
         async def send_goes_off(route):
@@ -5285,7 +6792,10 @@ async def test_voice_mode_listens_and_speaks_through_the_host(tmp_path):
     # An early pass also names its own id, for its bench line (#4540).
     mic = "MediaStreamAudioDestinationNode"
     assert re.search(r"&id=[0-9a-z]+&", phrases[0][0]), phrases[0]
-    assert [(re.sub(r"&id=[0-9a-z]+", "", query), head) for query, head in phrases[:3]] == [
+    # Each names when the page made it, so the deck logs one long on its way (#4981).
+    assert all(re.search(r"&made=[0-9a-z]{8}&", query) for query, _ in phrases[:3]), phrases
+    assert [(re.sub(r"&(id|made)=[0-9a-z]+", "", query), head)
+            for query, head in phrases[:3]] == [
         ("source=voice&mic=" + mic, b"RIFF"),
         ("source=voice&language=fi&mic=" + mic, b"RIFF"),
         ("source=voice&language=en&mic=" + mic, b"RIFF"),
@@ -5320,6 +6830,7 @@ async def test_voice_mode_listens_and_speaks_through_the_host(tmp_path):
     assert "Jarvis" not in sent[2] and "Hey" not in sent[2]
     assert not_sent == [0, ["Not sent.", "It is on screen."],
                         [0, ["Not sent.", "It is on screen."]]]
+    assert 660 not in beeped_off, beeped_off
     assert status == "Speech service unreachable"
     assert mic_stopped == ["live"] and mic_muted == ["ended"]
 
@@ -5365,7 +6876,7 @@ async def test_voice_mode_answers_sooner_after_the_owner_stops_talking(tmp_path)
         context = await browser.new_context(
             viewport={"width": 360, "height": 780}, service_workers="block"
         )
-        for script in (_NO_RECOGNITION, _FAKE_MICROPHONE, _PLAYED):
+        for script in (_NO_RECOGNITION, _FAKE_MICROPHONE, _PLAYED, _TONES):
             await context.add_init_script(script)
         page = await context.new_page()
         log, words, asks, reports, lengths = [], ["Fix the bug."], [], [], []
@@ -5588,14 +7099,19 @@ async def test_voice_mode_answers_sooner_after_the_owner_stops_talking(tmp_path)
         reported = len(reports)
         pace["seconds"] = 4
         words[0] = "Turn on the lights."
+        tones_from = await page.evaluate("__tones.length")
         await page.evaluate("__mic.pulse(0.5, 500)")
         await until("ask", 1)
+        # The "heard" beep came with the words, not after the slow answer (#4901).
+        heard_beep = [await page.evaluate(f"__tones.slice({tones_from})"),
+                      [name for name, _ in log]]
         await page.wait_for_timeout(2000)
         words[0] = "In the kitchen."
         await page.evaluate("__mic.pulse(0.5, 500)")
         await until("sent", 1, timeout=12.0)
         await page.wait_for_timeout(500)
         slow = list(log)
+        slow_tones = await page.evaluate(f"__tones.slice({tones_from})")
         slow_sent = [r["text"] for r in reports[reported:] if "how" in r and r["text"]]
 
         # Sent by hand while the slow agent thinks (#4541): later words are a phrase
@@ -5721,8 +7237,9 @@ async def test_voice_mode_answers_sooner_after_the_owner_stops_talking(tmp_path)
     times = {name: at for name, at in reversed(first)}
     names = [name for name, _ in first]
     assert names.count("transcribe") == 1 and names.count("ask") == 1
-    # The early pass carries its own id, for the bench line a whole phrase may replace.
-    assert [sorted(q) for q in first_queries] == [["id", "mic", "source"]], first_queries
+    # The early pass carries its own id, for the bench line a whole phrase may replace,
+    # and when the page made it (#4981).
+    assert [sorted(q) for q in first_queries] == [["id", "made", "mic", "source"]], first_queries
     # Asked about a second before the send, with the send's own wait unchanged.
     assert times["sent"] - times["ask"] > 0.7
     assert "filler" not in names and 0.6 not in played_first
@@ -5768,6 +7285,10 @@ async def test_voice_mode_answers_sooner_after_the_owner_stops_talking(tmp_path)
     assert slow_names.count("ask") == 2 and slow_names.count("sent") == 1, slow
     assert slow_names.index("sent") > len(slow_names) - 1 - slow_names[::-1].index("answer"), slow
     assert slow_sent == ["Turn on the lights. In the kitchen."], slow
+    # #4901: a beep as each phrase's words came back, before any answer, and none more
+    # at the send.
+    assert 660 in heard_beep[0] and "answer" not in heard_beep[1], heard_beep
+    assert slow_tones.count(660) == 2, slow_tones
     assert by_hand == [(None, "not sent: sent by hand meanwhile"),
                        ("Close the window.", "sent")], by_hand
     # The soft end: one pass, the whole 1.7 s of sound and the pause after it.
@@ -5786,6 +7307,7 @@ async def test_voice_mode_answers_sooner_after_the_owner_stops_talking(tmp_path)
     assert radio_queries[1]["early"] == [early_id] and "id" not in radio_queries[1]
     assert abs(float(radio_queries[1]["early_s"][0]) - noisy_lengths[0]) < 0.05, (
         radio_queries, noisy_lengths)
+    # The early pass goes at 0.3 s of quiet, the phrase ends at 0.8 s (#4923).
     assert noisy_lengths[1] - noisy_lengths[0] > 0.4, noisy_lengths
     # (The radio playing on after it is a phrase of its own, joined to the send.)
     assert radio_sent and radio_sent.startswith("Done."), reports
@@ -5831,6 +7353,7 @@ async def test_voice_mode_for_an_owner_who_always_speaks_finnish(tmp_path):
         )
         await context.add_init_script(_NO_RECOGNITION)
         await context.add_init_script(_FAKE_MICROPHONE)
+        await context.add_init_script(_TONES)
         page = await context.new_page()
         await page.clock.install()
         sent, said = [], []
@@ -5967,6 +7490,7 @@ async def test_voice_mode_for_an_owner_who_always_speaks_finnish(tmp_path):
         await wait_until(page, "it listens before the cough", listening)
         relays["Toinen asia on."] = True
         before = len(sent)
+        tones_held = await page.evaluate("__tones.length")
         await speak(phrase("Toinen asia on."))
         host["replies"] = []
         await page.evaluate("__mic.level(0.5)")
@@ -5977,13 +7501,18 @@ async def test_voice_mode_for_an_owner_who_always_speaks_finnish(tmp_path):
         await page.clock.run_for(6000)
         await page.wait_for_timeout(500)
         coughed = sent[before:]
+        held_tones = await page.evaluate(f"__tones.slice({tones_held})")
         await wait_until(page, "it listens before the trailing words", listening)
         before = len(sent)
+        tones_trailing = await page.evaluate("__tones.length")
         await speak(phrase("Ja sitten..."))
         trailing_held = len(sent) - before
+        # Words that trail off wait for the rest with no "heard" beep yet (#4901).
+        trailing_tones = [await page.evaluate(f"__tones.slice({tones_trailing})")]
         await page.clock.run_for(6000)
         await page.wait_for_timeout(500)
         trailing = sent[before:]
+        trailing_tones.append(await page.evaluate(f"__tones.slice({tones_trailing})"))
         await browser.close()
 
     assert "Answer in Finnish" in sent[0]
@@ -6006,9 +7535,14 @@ async def test_voice_mode_for_an_owner_who_always_speaks_finnish(tmp_path):
     for message, word in zip(doubted_sent, said_short, strict=True):
         assert word in message
     assert len(coughed) == 1 and "Toinen asia on." in coughed[0]
+    # Held for the rest, its words beeped once as they came back, not again at the
+    # send (#4901 helper checks).
+    assert held_tones.count(660) == 1, held_tones
     assert len(joined) == 1 and "Meillä on kolme vaihtoehtoa. A on isoin." in joined[0]
     assert trailing_held == 0
     assert len(trailing) == 1 and "Ja sitten..." in trailing[0]
+    # Then one beep, at the send.
+    assert 660 not in trailing_tones[0] and trailing_tones[1].count(660) == 1, trailing_tones
 
 
 @pytest.mark.browser
@@ -6292,7 +7826,7 @@ async def test_voice_mode_waits_on_the_wake_word_detector(tmp_path, monkeypatch)
         await page.wait_for_timeout(500)
         await page.evaluate("__mic.level(0)")
         await wait_until(page, "it says it waits for the deck",
-                         f"() => {status} === 'Waiting for the deck…'", timeout=10000)
+                         f"() => {status} === 'Still making out your words…'", timeout=10000)
         await page.clock.fast_forward(30000)
         await wait_until(page, "it says the deck did not answer",
                          f"() => {status} === 'No answer from the deck · trying again…'")
@@ -6871,7 +8405,7 @@ async def test_voice_mode_drops_a_misspelt_name_and_ends_noise(tmp_path):
     assert one_message[0] == 6 and one_message[1] == soft_open[0], (one_message, soft_open)
     assert "Wayfinder kartan tämän päivän tilanne." in sent[5]
     pauses = talks[len(before_pauses):]
-    # A pause check hears the 0.8 s pause and one chunk before it; a tail check 2 s.
+    # A pause check hears the 0.8 s pause (#4923) and one chunk before it; a tail check 2 s.
     assert all(0.8 <= seconds <= 1.0 or 1.9 <= seconds <= 2.2 for seconds in pauses), pauses
     assert rounds == 3 and "Kolme kertaa." in sent[6], rounds
     # The early pass, then the whole phrase heard again: the words, the 0.8 s pause and
@@ -6896,6 +8430,8 @@ async def test_the_waiting_microphone_beeps_on_the_streamed_name(tmp_path):
 
     from conftest import async_playwright, wait_until
     from test_inject import _live_server, _web_app
+
+    from agentdeck.voice_mode import UNHEARD_LINE
 
     app = _web_app(tmp_path, max_message_chars=1000)
     app.state.templates.env.globals["host_speech"] = True
@@ -6985,8 +8521,25 @@ async def test_the_waiting_microphone_beeps_on_the_streamed_name(tmp_path):
             await route.fulfill(status=200, content_type="application/json",
                                 body=json.dumps({"text": texts[-1], "language": "en"}))
 
-        await page.route("**/api/speech/say", lambda route: route.fulfill(
-            status=200, body=wav, content_type="audio/wav"))
+        # What is read aloud, with how many phrases were heard by then.
+        said = []
+
+        async def say(route):
+            said.append((json.loads(route.request.post_data)["text"], len(transcribed)))
+            await route.fulfill(status=200, body=wav, content_type="audio/wav")
+
+        # What reaches the chat, past the stand-in fast agent.
+        sent = []
+
+        async def inject(route):
+            sent.append(route.request.post_data or "")
+            await route.fulfill(
+                status=202, body='<div id="inject-result" class="inject-result"></div>',
+                content_type="text/html", headers={"X-AgentDeck-Action-State": "accepted"},
+            )
+
+        await page.route("**/sessions/codex:test:sid/inject", inject)
+        await page.route("**/api/speech/say", say)
         await page.route("**/api/speech/wake?*", wake)
         await page.route("**/api/speech/wake-log", lambda route: route.fulfill(status=204))
         await page.route("**/api/speech/transcribe*", transcribe)
@@ -7100,7 +8653,7 @@ async def test_the_waiting_microphone_beeps_on_the_streamed_name(tmp_path):
 
         # "Hey Jarvis": the beep while the phrase still goes on, then it listens. Its
         # phrase is never heard as words (#4788), which Whisper wrote as "Hate
-        # armies!": the listening beep comes again after it.
+        # armies!". Its one beep stands for the listening beep: no second (#4902).
         plan.append("woken")
         texts.append("Hate armies!")
         marks.clear()
@@ -7129,6 +8682,31 @@ async def test_the_waiting_microphone_beeps_on_the_streamed_name(tmp_path):
         await settle(lambda: len(transcribed) > kept, "the sentence is heard")
         await page.wait_for_timeout(500)
         sentence = [await page.evaluate(f"__tones.slice({tones})"), len(transcribed) - kept]
+
+        # "Hey Jarvis" said while the chat still works, and the chat's reply lands
+        # while the owner goes on talking (#4960): the phrase stays 'waiting' after the
+        # beep, and the reply is not read over it. The words go with the line saying it
+        # went unheard, so the chat says it again, as for words said while listening.
+        await page.clock.fast_forward(31000)
+        await wait_until(page, "it waits while the chat works", waiting, timeout=8000)
+        await page.evaluate(_TURN + "(['thinking', null])")
+        texts.append("Hey Jarvis, and one more thing about the deck chat.")
+        marks.clear()
+        kept = len(transcribed)
+        tones = await page.evaluate("__tones.length")
+        await page.evaluate("__mic.level(0.5)")
+        await wait_until(page, "it beeps on the name mid-turn", f"""() =>
+            __tones.length > {tones}""", timeout=5000)
+        await page.evaluate(_TURN + "(['idle', 'The earlier answer.'])")
+        await page.wait_for_timeout(2500)
+        over_owner = [text for text, _ in said if text == "The earlier answer."]
+        await page.evaluate("__mic.level(0)")
+        sent_before = len(sent)
+        await settle(lambda: len(transcribed) > kept, "the words after the name are heard")
+        await settle(lambda: len(sent) > sent_before, "the words are sent")
+        await page.wait_for_timeout(2500)
+        mid_turn = [[text for text, _ in said if text == "The earlier answer."],
+                    sent[sent_before:]]
         await browser.close()
 
     assert refused[0] and refused[1] == 1
@@ -7143,9 +8721,13 @@ async def test_the_waiting_microphone_beeps_on_the_streamed_name(tmp_path):
     assert clipped[0] and clipped[1].count(880) == 1
     assert confirmed == [True, 1, 1]
     assert beeped_early
-    assert jarvis == [[880, 880], True, 0]
+    assert jarvis == [[880], True, 0]
     # The wake beep, then the sent one and listening for the answer, as any message.
     assert sentence == [[880, 660, 880], 1]
+    assert over_owner == []
+    assert mid_turn[0] == [], mid_turn
+    tail = UNHEARD_LINE.split("}. ")[1]
+    assert len(mid_turn[1]) == 1 and tail in mid_turn[1][0], mid_turn
 
 
 @pytest.mark.browser
@@ -7540,7 +9122,7 @@ async def test_voice_mode_can_be_talked_over_while_the_host_reads(tmp_path):
             };
         """)
         page = await context.new_page()
-        sent, phrases = [], []
+        sent, phrases, heard_urls = [], [], []
         # What each transcription hears, in turn: a check of the sound so far, then
         # the phrase once it ends. With none left, nothing.
         answers = []
@@ -7565,6 +9147,7 @@ async def test_voice_mode_can_be_talked_over_while_the_host_reads(tmp_path):
         async def transcribe(route):
             text = answers.pop(0) if answers else ""
             phrases.append(text)
+            heard_urls.append(route.request.url)
             await asyncio.sleep(slow["s"])
             await route.fulfill(
                 status=200, content_type="application/json",
@@ -7696,9 +9279,15 @@ async def test_voice_mode_can_be_talked_over_while_the_host_reads(tmp_path):
     assert len(sent) == 1
     assert "branch+is+not+merged" in sent[0] or "branch is not merged" in sent[0]
     # The reply talked over was not heard: the message says so, naming the last line
-    # heard in full, not the one cut off (#3520).
-    assert "which was: “First one. Made later.”." in sent[0]
+    # heard in full, not the one cut off (#3520), and that none of the reading cut off
+    # in its first sentence was heard (#5139).
+    assert "which was: “First one. Made later.”, and none of the next reading, cut off in " \
+        "its first sentence. Do not take" in sent[0], sent[0]
     assert one_word == [False, "speaking"] and len(sent) == 1
+    # The talk-over probe names its microphone, so the owner check can judge a short
+    # bit by its level; off a kiosk it never asks to skip the check (#5126).
+    probes = [url for url in heard_urls if "source=probe" in url]
+    assert probes and all("&mic=" in url and "kiosk=" not in url for url in probes), probes
 
 
 @pytest.mark.browser
@@ -8115,6 +9704,594 @@ async def test_the_deck_chat_loads_and_listens_with_the_browsers_own_speech_api(
         await browser.close()
 
     assert alive == 2
+
+
+# Every audio context the page makes, as `__contexts`; with `holdSound` in the tab's
+# storage, one that never starts, as a page with no tap may get.
+_HELD_SOUND = """
+(() => {
+  const Real = window.AudioContext;
+  const hold = sessionStorage.getItem('holdSound') === '1';
+  sessionStorage.removeItem('holdSound');
+  window.__contexts = [];
+  window.AudioContext = class extends Real {
+    constructor(...a) { super(...a); window.__contexts.push(this); if (hold) this.suspend(); }
+    get state() { return hold ? 'suspended' : super.state; }
+    resume() { return hold ? new Promise(() => {}) : super.resume(); }
+  };
+})();
+"""
+
+
+# How many 30 Hz tones the page plays and has not stopped: the inaudible one that keeps
+# the app's hidden page from being frozen (#4958). Beeps and the fake microphone's own
+# tones are other pitches.
+_AWAKE_TONES = """
+(() => {
+  window.__tones = 0;
+  const make = AudioContext.prototype.createOscillator;
+  AudioContext.prototype.createOscillator = function () {
+    const tone = make.call(this);
+    const start = tone.start.bind(tone);
+    const stop = tone.stop.bind(tone);
+    tone.start = (...a) => {
+      tone.keeps = tone.frequency.value === 30;
+      if (tone.keeps) { window.__tones += 1; window.__toneContext = tone.context; }
+      return start(...a);
+    };
+    tone.stop = (...a) => {
+      if (tone.keeps) window.__tones -= 1;
+      tone.keeps = false;
+      return stop(...a);
+    };
+    return tone;
+  };
+})();
+"""
+
+
+@pytest.mark.browser
+async def test_voice_mode_in_the_android_app_goes_on_in_the_background_only_with_headphones(
+    tmp_path,
+):
+    """Inside the Android app (#4860) the app answers whether voice may go on: in front,
+    or headphones connected. The page says it listens and acknowledges each answer on
+    its console. A `false` pauses voice mode with the microphone closed and keeps a
+    reply that arrives unread; a later `true` resumes it by itself, reading the reply it
+    missed and listening again, as often as headphones come and go. With headphones,
+    the page stopped in the background, or the browser not listening or reading
+    hidden, starts again by itself (#4904), ever more slowly while it keeps being
+    refused, never waiting for a tap; a freeze meanwhile keeps that wait. After a
+    reload, carrying voice mode on waits for the first answer; a `false` one keeps it
+    paused without opening the microphone, and a page whose sound will not start
+    waits for a tap whatever the app says. Hidden with headphones it plays an
+    inaudible tone, so the WebView never freezes it (#4958); shown, or without
+    headphones, it plays none.
+    Outside the app the gate is open (every other voice test)."""
+    from conftest import async_playwright, wait_until
+    from test_inject import _live_server
+
+    def answer(allowed, seq):
+        flag = "true" if allowed else "false"
+        return ("document.dispatchEvent(new CustomEvent('agentdeck-app-background-voice',"
+                f"{{detail: {{allowed: {flag}, seq: {seq}}}}}))")
+
+    live = "() => __streams.filter((s) => s.active).length"
+    app = _host_voice_app(tmp_path, max_message_chars=1000)
+    async with _live_server(app) as base_url, async_playwright() as playwright:
+        browser, page, host = await _voice_page(
+            playwright, base_url, phone=False, scripts=(_VISIBILITY, _HELD_SOUND, _AWAKE_TONES),
+            agent_suffix=" AgentDeckApp")
+        logs = []
+        page.on("console", lambda message: logs.append(message.text))
+        try:
+            await page.goto(f"{base_url}/sessions/codex:test:sid")
+            await _until(page, "the page says it listens",
+                         lambda: "agentdeck-app-voice-ready" in logs)
+            await page.evaluate(answer(True, 1))
+            await _until(page, "answer 1 acknowledged", lambda: "agentdeck-app-ack:1" in logs)
+            await _voice_on(page)
+            await wait_until(page, "voice mode listens", _LISTENING)
+            assert await page.evaluate(live) == 1
+
+            # No headphones with the app in the background: paused, microphone closed.
+            await page.evaluate(_HIDE + "(true)")
+            await page.evaluate(answer(False, 2))
+            await _until(page, "answer 2 acknowledged", lambda: "agentdeck-app-ack:2" in logs)
+            await wait_until(page, "it pauses for headphones", f"""() => ({_BUBBLE}) ===
+                'Paused · no headphones in background'""")
+            assert await page.evaluate(live) == 0
+            assert await page.evaluate("() => __tones") == 0
+
+            # A reply arriving is not read; headphones coming back resume voice mode by
+            # themselves, still in the background: the missed reply, then listening.
+            await page.evaluate(_TURN + "(['thinking', null])")
+            await page.evaluate(_TURN + "(['idle', '🔊 Missed reply.'])")
+            await page.wait_for_timeout(500)
+            assert "Missed reply." not in host.said
+            assert await page.evaluate(_VOICE_STATE) == "resting"
+            assert await page.evaluate(live) == 0
+            await page.evaluate(answer(True, 3))
+            await _until(page, "the missed reply is read", lambda: "Missed reply." in host.said)
+            await wait_until(page, "it listens again", _LISTENING)
+            assert await page.evaluate(live) == 1
+            # Hidden with headphones: the inaudible tone keeps the page from freezing.
+            assert await page.evaluate("() => __tones") == 1
+
+            # And again: a second time headphones go and come back.
+            await page.evaluate(answer(False, 4))
+            await wait_until(page, "it pauses again", f"""() => ({_BUBBLE}) ===
+                'Paused · no headphones in background'""")
+            assert await page.evaluate(live) == 0
+            assert await page.evaluate("() => __tones") == 0
+            await page.evaluate(answer(True, 5))
+            await wait_until(page, "it listens after the second return", _LISTENING)
+            assert await page.evaluate(live) == 1
+
+            # With headphones, the WebView stopping the page in the background is no
+            # pause (#4904): woken, it listens again by itself.
+            logs.clear()
+            await page.evaluate("""() => { document.dispatchEvent(new Event('freeze'));
+                document.dispatchEvent(new Event('resume')); }""")
+            await _until(page, "the stop is logged for the app",
+                         lambda: "agentdeck-voice-frozen" in logs)
+            await wait_until(page, "it listens again after the stop", _LISTENING)
+            assert await page.evaluate(_BUBBLE) != "Paused · tab stopped in background"
+
+            # A reply the browser will not start reading in the background: read again
+            # by itself once it will, then listening (#4904).
+            host.hang = True
+            await page.evaluate(_TURN + "(['thinking', null])")
+            await page.evaluate(_TURN + "(['idle', '🔊 Hung reply.'])")
+            await wait_until(page, "the reading starts again by itself", f"""() => ({_BUBBLE})
+                === 'Background stopped voice · starting again'""", timeout=10000)
+            host.hang = False
+            await _until(page, "the hung reply is read again",
+                         lambda: host.said.count("Hung reply.") >= 2)
+            await wait_until(page, "it listens after the reading", _LISTENING)
+            assert any(line.startswith("agentdeck-voice-retry:speak:") for line in logs)
+
+            # The browser stopping its sound hidden: voice mode starts again by itself,
+            # its sound with it, and the tone plays on a running context (#4958).
+            await page.evaluate("() => __contexts.forEach((ctx) => ctx.suspend())")
+            await wait_until(page, "it starts again by itself", f"""() => ({_BUBBLE}) ===
+                'Background stopped voice · starting again'""", timeout=8000)
+            # (Its wait has grown with the stops before, none followed by a listener
+            # that ran its time.)
+            await wait_until(page, "its sound back, it listens", _LISTENING, timeout=20000)
+            assert await page.evaluate("() => __tones") == 1
+            assert await page.evaluate("() => __toneContext.state") == "running"
+
+            # A browser that will not give the sound back: asked again ever more slowly,
+            # never left paused for a tap. A freeze while it waits keeps that wait.
+            retrying = f"""() => ({_BUBBLE}) === 'Background stopped voice · starting again'"""
+            await page.evaluate("""() => __contexts.forEach((ctx) => {
+                ctx.resume = () => Promise.resolve(); ctx.suspend(); })""")
+            await _until(page, "a third stop in a row starts again too",
+                         lambda: any(line.startswith("agentdeck-voice-retry:listen:3")
+                                     for line in logs), timeout_ms=30000)
+            await wait_until(page, "it waits to start again", retrying)
+            await page.evaluate("""() => { document.dispatchEvent(new Event('freeze'));
+                document.dispatchEvent(new Event('resume')); }""")
+            assert await page.evaluate(retrying)
+            # The app repeating its `true` (any audio-device change) does not cut the
+            # growing wait short: only headphones coming back after a `false` do.
+            await page.evaluate(answer(True, 100))
+            await _until(page, "the repeat acknowledged", lambda: "agentdeck-app-ack:100" in logs)
+            await page.wait_for_timeout(300)
+            assert await page.evaluate(retrying)
+            assert await page.evaluate(_VOICE_STATE) == "resting"
+            # Headphones out close the microphone; back, they start it again themselves.
+            await page.evaluate(answer(False, 6))
+            await _until(page, "answer 6 acknowledged", lambda: "agentdeck-app-ack:6" in logs)
+            await wait_until(page, "it waits for headphones", f"""() => ({_BUBBLE}) ===
+                'Paused · no headphones in background'""")
+            assert await page.evaluate(live) == 0
+            await page.evaluate(
+                "() => __contexts.forEach((ctx) => { delete ctx.resume; ctx.resume(); })")
+            await page.evaluate(answer(True, 7))
+            await wait_until(page, "headphones back, it listens again", _LISTENING)
+            assert await page.evaluate(live) == 1
+            assert await page.evaluate("() => __tones") == 1
+            await page.evaluate(_HIDE + "(false)")
+            assert await page.evaluate("() => __tones") == 0
+
+            # A reload answered `false` stays paused and never opens the microphone.
+            logs.clear()
+            await page.reload()
+            await _until(page, "the reloaded page says it listens",
+                         lambda: "agentdeck-app-voice-ready" in logs)
+            await page.evaluate(answer(False, 8))
+            await _until(page, "answer 8 acknowledged", lambda: "agentdeck-app-ack:8" in logs)
+            await page.wait_for_timeout(1000)
+            assert await page.evaluate("() => __streams.length") == 0
+            assert await page.evaluate(_VOICE_STATE) == "resting"
+            # Headphones back carry it on.
+            await page.evaluate(answer(True, 9))
+            await wait_until(page, "the reload carries on with headphones", _LISTENING)
+
+            # A reload carries voice mode on only once the app has answered.
+            logs.clear()
+            await page.reload()
+            await _until(page, "the reloaded page says it listens",
+                         lambda: "agentdeck-app-voice-ready" in logs)
+            await page.wait_for_timeout(1000)
+            held = await page.evaluate(_VOICE_STATE)
+            await page.evaluate(answer(True, 10))
+            await wait_until(page, "it carries on after the answer", _LISTENING)
+
+            # A reload whose sound will not start waits for a tap, headphones or not.
+            logs.clear()
+            await page.evaluate("() => sessionStorage.setItem('holdSound', '1')")
+            await page.reload()
+            await _until(page, "the soundless page says it listens",
+                         lambda: "agentdeck-app-voice-ready" in logs)
+            await page.evaluate(answer(False, 11))
+            await wait_until(page, "it waits for a tap", f"""() => ({_BUBBLE}) ===
+                'Voice mode paused · tap 🎧 to go on'""")
+            await page.evaluate(answer(True, 12))
+            await _until(page, "answer 12 acknowledged", lambda: "agentdeck-app-ack:12" in logs)
+            await page.wait_for_timeout(1000)
+            assert await page.evaluate(_BUBBLE) == "Voice mode paused · tap 🎧 to go on"
+            assert await page.evaluate("() => __streams.length") == 0
+            # A freeze of a page resting on purpose with headphones leaves that rest as
+            # it was, not a "tab stopped" pause (#4904).
+            await page.evaluate("""() => { document.dispatchEvent(new Event('freeze'));
+                document.dispatchEvent(new Event('resume')); }""")
+            await page.wait_for_timeout(300)
+            assert await page.evaluate(_BUBBLE) == "Voice mode paused · tap 🎧 to go on"
+        finally:
+            await browser.close()
+    assert held not in ("listening", "speaking")
+
+
+@pytest.mark.browser
+async def test_an_airpods_press_in_the_app_listens_once_in_every_state(tmp_path):
+    """An AirPods press in the Android app (#5003): whenever voice mode is on, the page
+    wants presses, and a press (`agentdeck-app-press`) listens for one message, in
+    place of "Hey Jarvis". While 🎤 waits for the name it listens at once; while a reply
+    is read it stops it and listens; with 🎤 off it opens the microphone for that one
+    message and closes it after (sent, silence, a second press, a dead microphone).
+    While it listens, a press ends the message and keeps 🎤's mode: Always stays
+    Always. Once used, voice mode rests for the next press with 🎧 off too, until Off.
+    Each press and the app's own press records go to the voice log, and "Send press
+    log" asks the app for them."""
+    from conftest import async_playwright, wait_until
+    from test_inject import _live_server
+
+    def press(n, call=False):
+        return ("document.dispatchEvent(new CustomEvent('agentdeck-app-press',"
+                f"{{detail: {{n: {n}, call: {str(call).lower()},"
+                f" log: [{{n: {n}, at: Date.now(), what: 'key received',"
+                " audio: 'in communication', route: 'AirPods Pro (8)'}]}}))")
+
+    allowed = ("document.dispatchEvent(new CustomEvent('agentdeck-app-background-voice',"
+               "{detail: {allowed: true, seq: 1}}))")
+    live = "() => __streams.filter((s) => s.active).length"
+    idle = f"() => ({_VOICE_STATE})() === 'idle'"
+    hears = ("() => document.querySelector('form.inject-form [data-voice-mic]')"
+             ".hasAttribute('data-voice-hears')")
+    app = _host_voice_app(tmp_path, max_message_chars=1000)
+    app.state.templates.env.globals["voice_idle_seconds"] = 1
+    async with _live_server(app) as base_url, async_playwright() as playwright:
+        browser, page, host = await _voice_page(
+            playwright, base_url, phone=False, agent_suffix=" AgentDeckApp",
+            scripts=("""(() => {
+              const Real = window.AudioContext;
+              window.__contexts = [];
+              window.AudioContext = class extends Real {
+                constructor(...a) { super(...a); window.__contexts.push(this); }
+              };
+            })();""",))
+        logs, sent, rows, keyed = [], [], [], []
+        page.on("console", lambda message: logs.append(message.text))
+        asked = []
+        page.on("console", lambda message: message.text == "agentdeck-app-press-log"
+                and asked.append(1))
+
+        async def fulfil(route):
+            sent.append(route.request.post_data or "")
+            await route.fulfill(
+                status=202, body='<div id="inject-result" class="inject-result"></div>',
+                content_type="text/html", headers={"X-AgentDeck-Action-State": "accepted"},
+            )
+
+        async def voice_sent(route):
+            body = json.loads(route.request.post_data or "{}")
+            rows.extend(body.get("press") or [])
+            keyed.extend((body.get("session_key"), r.get("what")) for r in body.get("press") or [])
+            await route.fulfill(status=204)
+
+        await page.route("**/sessions/codex:test:sid/inject", fulfil)
+        await page.route("**/api/voice/sent", voice_sent)
+
+        async def says(text):
+            before = len(sent)
+            await host.hear(text)
+            await _until(page, f"{text!r} is sent", lambda: len(sent) > before)
+            return sent[-1]
+
+        try:
+            await page.goto(f"{base_url}/sessions/codex:test:sid")
+            await _until(page, "the page says it listens",
+                         lambda: "agentdeck-app-voice-ready" in logs)
+            await page.evaluate(allowed)
+            # 🎧 on: voice mode on and presses wanted. The app's records come with
+            # each press; nothing is collected on its own (#5122, the owner's choice).
+            await page.locator("form.inject-form [data-voice-button]").click()
+            await _until(page, "the app is asked for presses",
+                         lambda: "agentdeck-app-presses:1" in logs)
+            await _pick(page, "jarvis")
+            await wait_until(page, "it waits for the name",
+                             f"() => ({_VOICE_STATE})() === 'waiting'")
+
+            # Waiting for "Hey Jarvis": a press listens at once, and Jarvis stays.
+            await page.evaluate(press(1, call=True))
+            await wait_until(page, "a press listens with no name", _LISTENING)
+            assert "fix" in await says("fix the login bug")
+            await wait_until(page, "back to waiting for the name",
+                             f"() => ({_VOICE_STATE})() === 'waiting'", timeout=10000)
+            assert await page.evaluate(hears)
+
+            # A reply being read: the press stops it and listens.
+            host.hold = True
+            await page.evaluate(_TURN + "(['thinking', null])")
+            await page.evaluate(_TURN + "(['idle', '🔊 Read this out.'])")
+            await wait_until(page, "it reads the reply",
+                             f"() => ({_VOICE_STATE})() === 'speaking'", timeout=6000)
+            await page.evaluate(press(2))
+            host.hold = False
+            await wait_until(page, "a press over the reading listens", _LISTENING)
+            assert "deploy" in await says("deploy it")
+
+            # Always: a press while it listens ends the message, and Always stays.
+            await _pick(page, "open")
+            await wait_until(page, "Always listens", _LISTENING)
+            await page.evaluate(press(3))
+            await wait_until(page, "it listens again after the press", _LISTENING)
+            await page.wait_for_timeout(300)
+            always = [await page.evaluate(hears), await page.evaluate(f"({_VOICE_STATE})()")]
+
+            # Always, a phrase cut by a press while it is still being said: its words go
+            # once, and a press while they are with the host is ignored, Always kept.
+            host.queue.append("and the release notes")
+            await page.evaluate("__mic.level(0.5)")
+            await page.wait_for_timeout(500)
+            host.wait = asyncio.Event()
+            before = len(sent)
+            await page.evaluate(press(31, call=True))
+            await page.evaluate("__mic.level(0)")
+            await _until(page, "the cut press is logged",
+                         lambda: any(r.get("n") == 31 and r.get("source") == "page"
+                                     for r in rows))
+            await page.evaluate(press(32))
+            await _until(page, "the pending press is logged",
+                         lambda: any(r.get("n") == 32 and r.get("source") == "page"
+                                     for r in rows))
+            pending = [len(sent) - before, await page.evaluate(hears)]
+            host.wait.set()
+            host.wait = None
+            await _until(page, "the cut phrase is sent", lambda: len(sent) > before)
+            await wait_until(page, "Always listens after the send", _LISTENING, timeout=8000)
+            await page.wait_for_timeout(500)
+            cut_sends = [len(sent) - before, "release notes" in sent[-1],
+                         await page.evaluate(hears)]
+
+            # 🎤 off: it rests with the microphone closed, and a press opens it for one
+            # message, which closes it again.
+            await _pick(page, "off")
+            await wait_until(page, "it rests with 🎤 off", idle)
+            await wait_until(page, "no stream with 🎤 off", f"() => ({live})() === 0")
+            # A call-link drop with the deck's microphone closed is another call's:
+            # it opens nothing (#5003 review).
+            await page.evaluate(press(41, call=True))
+            assert await page.evaluate(live) == 0
+            assert await page.evaluate(idle)
+            await page.evaluate(press(4))
+            await wait_until(page, "a press listens for a message", _LISTENING)
+            assert "login" in await says("fix the login bug")
+            await wait_until(page, "no stream after the send", f"() => ({live})() === 0")
+            await wait_until(page, "it rests after the send", idle, timeout=10000)
+            assert not await page.evaluate(hears)
+
+            # Silence gives up and closes the microphone again.
+            await page.evaluate(press(5))
+            await wait_until(page, "a press listens", _LISTENING)
+            assert await page.evaluate(live) == 1
+            await wait_until(page, "silence gives up, not waiting for the name", idle,
+                             timeout=10000)
+            await wait_until(page, "no stream after silence", f"() => ({live})() === 0")
+
+            # A second press while it listens: done, microphone closed, 🎤 still off.
+            await page.evaluate(press(6))
+            await wait_until(page, "a press listens again", _LISTENING)
+            # The second is the earbuds' double press on the open microphone: a
+            # call-link drop, which ends the message as a key does.
+            await page.evaluate(press(7, call=True))
+            await wait_until(page, "the second press ends it", idle)
+            await wait_until(page, "no stream after the second press",
+                             f"() => ({live})() === 0")
+            assert not await page.evaluate(hears)
+
+            # "Send press log" asks the app for its records; a collection with no key
+            # in it is logged with how things stand now.
+            logs.clear()
+            item = page.locator("form.inject-form [data-voice-press-log]")
+            for _ in range(3):
+                await _hold(page, page.locator("form.inject-form [data-voice-mic]"))
+                if await item.is_visible():
+                    break
+            await item.click()
+            await _until(page, "the app is asked for its records",
+                         lambda: "agentdeck-app-press-log" in logs)
+            await page.evaluate("""document.dispatchEvent(new CustomEvent(
+                'agentdeck-app-press-log', {detail: {log: [], now: {at: Date.now(),
+                what: 'collected: session on, presses wanted', audio: 'normal',
+                route: 'AirPods Pro (8)'}}}))""")
+            await _until(page, "the collection is logged",
+                         lambda: any(r.get("what", "").startswith("collected") for r in rows))
+
+            # 🎧 off ends voice mode, and the app is told it wants no presses.
+            await page.locator("form.inject-form [data-voice-button]").click()
+            await wait_until(page, "🎧 off ends it", f"() => !({_VOICE_STATE})()")
+            await _until(page, "the app is told to stop",
+                         lambda: "agentdeck-app-presses:0" in logs)
+            # 🎤 tapped with 🎧 off: a press ends that message, and voice mode then rests
+            # for the next press rather than ending.
+            await page.locator("form.inject-form [data-voice-mic]").click()
+            await wait_until(page, "🎤 listens with 🎧 off", _LISTENING)
+            logs.clear()
+            await page.evaluate(press(8))
+            await wait_until(page, "it rests rather than ending voice mode", idle,
+                             timeout=10000)
+            await page.evaluate(press(9))
+            await wait_until(page, "a press with 🎧 off listens", _LISTENING)
+            await wait_until(page, "silence rests again", idle, timeout=10000)
+            assert "agentdeck-app-presses:0" not in logs
+            # Off in 🎤's menu ends it then.
+            await _pick(page, "off")
+            await wait_until(page, "voice mode is off", f"() => !({_VOICE_STATE})()")
+            await _until(page, "the app is told to stop again",
+                         lambda: "agentdeck-app-presses:0" in logs)
+
+            # A dead microphone, with silence given a minute so the stalled listener
+            # ends it first: it rests, and the microphone is let go of too.
+            await page.evaluate("""() => document.querySelector('form.inject-form .voice-control')
+                .setAttribute('data-voice-idle-seconds', '60')""")
+            await page.locator("form.inject-form [data-voice-button]").click()
+            await _pick(page, "off")
+            await wait_until(page, "it rests with 🎤 off again", idle)
+            await page.evaluate(press(10))
+            await wait_until(page, "a press listens on a dead microphone", _LISTENING)
+            await page.evaluate("""() => __contexts.forEach((ctx) => {
+                ctx.resume = () => Promise.resolve();
+                ctx.suspend();
+            })""")
+            resting = f"() => ({_VOICE_STATE})() === 'resting'"
+            await wait_until(page, "a dead microphone rests", resting, timeout=25000)
+            stalled = await page.evaluate(_BUBBLE)
+            dead_streams = await page.evaluate(live)
+
+            # The first press after that stall listens again, on a working microphone.
+            await page.evaluate("() => __contexts.forEach((ctx) => { delete ctx.resume; })")
+            await page.evaluate(press(11))
+            await wait_until(page, "the first press after a stall listens", _LISTENING)
+            await wait_until(page, "its microphone is open", f"() => ({live})() === 1")
+            assert "tests" in await says("run the tests")
+            await wait_until(page, "no stream after that send", f"() => ({live})() === 0")
+            await _until(page, "the last press is logged",
+                         lambda: any(r.get("n") == 11 and r.get("source") == "page"
+                                     for r in rows))
+
+            # Moved in place to another chat with voice mode on: the app is told again,
+            # and no collection is asked for on its own. Then, with voice mode off,
+            # "Send press log" collects under the chat on screen.
+            logs.clear()
+            await page.evaluate("""() => {
+                document.querySelector('.transcript[data-session-key]')
+                    .dataset.sessionKey = 'codex:test:other';
+                document.dispatchEvent(new Event('agentdeck:session-navigation'));
+            }""")
+            await wait_until(page, "voice mode came along", f"() => !!({_VOICE_STATE})()")
+            await page.locator("form.inject-form [data-voice-button]").click()
+            await wait_until(page, "voice mode is off once more", f"() => !({_VOICE_STATE})()")
+            await _until(page, "the app is told it wants no presses",
+                         lambda: "agentdeck-app-presses:0" in logs)
+            unasked = list(asked)
+            for _ in range(3):
+                await _hold(page, page.locator("form.inject-form [data-voice-mic]"))
+                if await item.is_visible():
+                    break
+            await item.click()
+            await _until(page, "the app is asked once more", lambda: len(asked) == 2)
+            await page.evaluate("""() => document.dispatchEvent(new CustomEvent(
+                'agentdeck-app-press-log', {detail: {log: [], now: {at: Date.now(),
+                what: 'collected: on the other chat', audio: 'normal',
+                route: 'AirPods Pro (8)'}}}))""")
+            await _until(page, "both collections are logged",
+                         lambda: sum(str(w).startswith("collected:") for _k, w in keyed) == 2)
+        finally:
+            await browser.close()
+    assert always == [True, "listening"]
+    assert pending == [0, True]
+    assert cut_sends == [1, True, True]
+    assert stalled == "Listening stopped · tap 🎤"
+    assert dead_streams == 0
+    page_rows = {r["n"]: r["what"] for r in rows if r.get("source") == "page"}
+    assert page_rows.pop(31) == "finished the message"
+    assert page_rows.pop(32) == "ignored: a message is being sent"
+    assert page_rows.pop(41) == "ignored: call link with the microphone closed"
+    assert page_rows[1] == "listening (was waiting)", page_rows
+    assert page_rows[2] == "listening (was speaking)"
+    assert page_rows[3] == "finished the message"
+    assert page_rows[7] == page_rows[8] == "finished the message"
+    assert [r["what"] for r in rows if r.get("source") == "app" and r.get("n") == 1] == [
+        "key received"]
+    assert not any(str(w).startswith("ignored") for w in page_rows.values()), page_rows
+    # A collection's own row carries no press number of its own.
+    assert {r.get("n") for r in rows if r.get("what", "").startswith("collected")} == {None}
+    # Only the two "Send press log" taps asked the app: none on a voice-mode change.
+    assert unasked == [1]
+    assert [(k, w) for k, w in keyed if str(w).startswith("collected: ")] == [
+        ("codex:test:sid", "collected: session on, presses wanted"),
+        ("codex:test:other", "collected: on the other chat")]
+
+
+@pytest.mark.browser
+async def test_the_apps_voice_shortcut_opens_a_chat_with_voice_mode_on(tmp_path):
+    """The Android app's "Deck chat 🎙" shortcut opens the deck chat with `?voice=on`
+    (#4978): once the app has answered, voice mode starts with no tap, 🎧 on and 🎤
+    waiting for "Hey Jarvis", or listening as 🎤 last did in the tab. The flag leaves
+    the address at once, so a reload after 🎧 was turned off leaves it off."""
+    from conftest import async_playwright, wait_until
+    from test_inject import _live_server
+
+    def answer(seq):
+        return ("document.dispatchEvent(new CustomEvent('agentdeck-app-background-voice',"
+                f"{{detail: {{allowed: true, seq: {seq}}}}}))")
+
+    app = _host_voice_app(tmp_path, max_message_chars=1000)
+    async with _live_server(app) as base_url, async_playwright() as playwright:
+        browser, page, _host = await _voice_page(
+            playwright, base_url, phone=False, agent_suffix=" AgentDeckApp")
+        logs = []
+        page.on("console", lambda message: logs.append(message.text))
+        try:
+            await page.goto(f"{base_url}/sessions/codex:test:sid?voice=on")
+            await _until(page, "the page says it listens",
+                         lambda: "agentdeck-app-voice-ready" in logs)
+            assert await page.evaluate("() => location.search") == ""
+            await page.evaluate(answer(1))
+            # 🎧 on, and 🎤 waiting for "Hey Jarvis": nothing heard is sent unasked.
+            await wait_until(page, "voice mode waits for its name with no tap",
+                             f"() => ({_VOICE_STATE})() === 'waiting'")
+            assert await page.locator(
+                "form.inject-form [data-voice-button]").get_attribute("aria-pressed") == "true"
+            assert await page.locator(
+                "form.inject-form [data-voice-mic]").get_attribute("data-voice-hears") == ""
+
+            # Opened again with 🎤 set to Always meanwhile: it keeps Always.
+            await _pick(page, "open")
+            await wait_until(page, "it listens to everything", _LISTENING)
+            logs.clear()
+            await page.goto(f"{base_url}/sessions/codex:test:sid?voice=on")
+            await _until(page, "the page says it listens again",
+                         lambda: "agentdeck-app-voice-ready" in logs)
+            await page.evaluate(answer(2))
+            await wait_until(page, "it listens to everything again", _LISTENING)
+
+            # 🎧 off, then a reload: the flag is gone, so it stays off.
+            await page.locator("form.inject-form [data-voice-button]").click()
+            await wait_until(page, "voice mode is off", f"() => !({_VOICE_STATE})()")
+            logs.clear()
+            await page.reload()
+            await _until(page, "the reloaded page says it listens",
+                         lambda: "agentdeck-app-voice-ready" in logs)
+            await page.evaluate(answer(3))
+            await page.wait_for_timeout(1000)
+            assert not await page.evaluate(_VOICE_STATE)
+        finally:
+            await browser.close()
 
 
 @pytest.mark.browser
@@ -8557,3 +10734,133 @@ def test_status_marks_a_chat_kept_working_only_by_background_work():
     assert [changed for changed, _ in tags] == [True, True, False, False, True, False]
     assert "data-background" not in tags[0][1] + tags[4][1] + tags[5][1]
     assert all('class="status-tag thinking" data-background>' in html for _, html in tags[1:4])
+
+
+@pytest.mark.browser
+async def test_voice_mode_sends_words_heard_just_before_a_question_box(tmp_path):
+    """Words for the chat said just before a question box opens are sent, not let go
+    of, and the box is still asked and answered (#5165: Always with 🎧 off, the words
+    were neither sent nor left in the draft). Two windows: the phrase still with a
+    slow host, whose words the box waits for, and the second before their send."""
+    import asyncio
+    import json
+    import re
+    import struct
+
+    from conftest import async_playwright, wait_until
+    from test_inject import _live_server, _web_app
+
+    app = _web_app(tmp_path, max_message_chars=1000)
+    app.state.templates.env.globals["host_speech"] = True
+    app.state.templates.env.globals["speech_language"] = "auto"
+    app.state.templates.env.globals["voice_idle_seconds"] = 300
+    async with _live_server(app) as base_url, async_playwright() as playwright:
+        browser = await playwright.chromium.launch(
+            args=["--autoplay-policy=no-user-gesture-required"]
+        )
+        context = await browser.new_context(
+            viewport={"width": 360, "height": 780}, service_workers="block"
+        )
+        await context.add_init_script(_NO_RECOGNITION)
+        await context.add_init_script(_FAKE_MICROPHONE)
+        await context.add_init_script(_TONES)
+        page = await context.new_page()
+        sent, heard = [], []
+        host = {"slow": 0.0, "word": ""}
+
+        async def inject(route):
+            sent.append(unquote_plus(route.request.post_data or ""))
+            await route.fulfill(
+                status=202, body='<div id="inject-result" class="inject-result"></div>',
+                content_type="text/html", headers={"X-AgentDeck-Action-State": "accepted"},
+            )
+
+        async def transcribe(route):
+            body = route.request.post_data_buffer[44:]
+            peak = max((abs(s) for (s,) in struct.iter_unpack("<h", body)), default=0)
+            words = "alpha" if peak > 13000 else "bravo" if peak > 7000 else ""
+            if words:
+                heard.append(words)
+            # The noise check (`probe`) is answered at once, so only the phrase the
+            # box waits for is slow.
+            probe = "source=probe" in route.request.url
+            if peak > 500 and (words or "noise") == host["word"] and not probe:
+                await asyncio.sleep(host["slow"])
+            await route.fulfill(status=200, content_type="application/json",
+                                body=json.dumps({"text": words, "language": "en"}))
+
+        await page.route("**/sessions/codex:test:sid/inject", inject)
+        await page.route("**/api/speech/transcribe*", transcribe)
+        await page.route("**/api/speech/say", lambda route: route.fulfill(
+            status=200, body=_silent_wav(), content_type="audio/wav"))
+        await page.route("**/api/voice/narrate", lambda route: route.fulfill(status=204))
+        await page.route("**/api/voice/heard", lambda route: route.fulfill(status=503))
+        await page.goto(f"{base_url}/sessions/codex:test:sid")
+        await page.locator("form.inject-form [data-voice-button]").wait_for(state="visible")
+        await _pick(page, "open")
+        listening = """() => document.querySelector('[data-voice-button]')
+            .getAttribute('data-voice-state') === 'listening'"""
+        await wait_until(page, "Always listens with 🎧 off", listening)
+
+        def said():
+            return re.findall(r"alpha|bravo", " ".join(sent))
+
+        # The words in the second before their send; the phrase still with a slow
+        # host; and noise after the words, slow on the host, whose check for words
+        # (2 s into it, 1 s after the box) finds none before the phrase is back: it
+        # must not send them and stop the phrase the box waits for (#5165 review).
+        rounds = (("q-second", [[0.5, 500]], "", 0),
+                  ("q-host", [[0.5, 500]], "alpha", 300),
+                  ("q-noise", [[0.5, 500], [0, 900], [0.04, 5000]], "noise", 1500))
+        for key, steps, slow, after in rounds:
+            await wait_until(page, f"it listens before {key}", listening, timeout=15000)
+            await page.wait_for_timeout(1000)
+            sent.clear()
+            heard.clear()
+            host["slow"], host["word"] = 3.0, slow
+            await page.evaluate(f"__mic.steps({steps})")
+            for _ in range(50):
+                if heard:
+                    break
+                await page.wait_for_timeout(100)
+            assert heard == ["alpha"], (key, heard)
+            if not after:
+                # Back from the host, inside the second before the send.
+                await wait_until(page, "the words are in the draft", """() =>
+                    document.querySelector('form.inject-form textarea').value
+                      .includes('alpha')""")
+            await page.wait_for_timeout(after or 300)
+            await page.evaluate("""() => { const slot = document.getElementById(
+                  'pending-interaction-slot');
+                slot.innerHTML = '<div id="pending-interaction"><h2>Pick</h2>'
+                  + '<form data-interaction-kind="question">'
+                  + '<input type="hidden" name="interaction_id" value="KEY">'
+                  + '<fieldset><p class="interaction-prompt">Which one?</p>'
+                  + '<label><input type="radio" name="a" value="Bravo">'
+                  + '<strong>Bravo</strong></label></fieldset></form></div>';
+                slot.dispatchEvent(new CustomEvent('htmx:sseMessage', { bubbles: true }));
+                }""".replace("KEY", key))
+            if slow == "noise":
+                # The check for words is back by now; the phrase is not.
+                await page.wait_for_timeout(1500)
+                assert not sent, (key, sent)
+            for _ in range(100):
+                if sent:
+                    break
+                await page.wait_for_timeout(100)
+            assert said() == ["alpha"] and len(sent) == 1, (key, sent, heard)
+            # The box is listened to once the send is through, and its answer is not
+            # sent to the chat.
+            await wait_until(page, "the box is listened to", listening, timeout=10000)
+            await page.wait_for_timeout(1000)
+            await page.evaluate("__mic.steps([[0.3, 500]])")
+            await wait_until(page, "the box's answer is picked", """() => !!document
+                .querySelector('#pending-interaction input[value="Bravo"]:checked')""",
+                             timeout=10000)
+            assert said() == ["alpha"] and len(sent) == 1, (key, sent)
+            await page.evaluate("""() => { const slot = document.getElementById(
+                  'pending-interaction-slot');
+                slot.innerHTML = '';
+                slot.dispatchEvent(new CustomEvent('htmx:sseMessage', { bubbles: true }));
+                }""")
+        await browser.close()

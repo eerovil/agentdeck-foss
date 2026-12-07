@@ -122,3 +122,14 @@ def test_the_first_review_reports_every_finding_sorted_by_kind():
     assert "each\n  architecture lane keeps Step 3's read budget" in review
     assert "Architecture items keep\n  their own prefixes" in review
     assert "1. <bug | edge case | cosmetic> <file:line>" in review
+    # #5191: the fixer reads the same kinds and prefixes the review writes.
+    procedure = (ROOT / "skills" / "review-fix-pr" / "PROCEDURE.md").read_text()
+    assert "bug / cleanup" not in procedure and "Skip anything uncertain" not in procedure
+    assert "`bug`, then `edge case`, then\n`cosmetic`" in procedure
+    assert "Remove or merge\n  what a `Simplify:` item names" in procedure
+    assert "- A `Design finding:` item" in procedure
+    assert "The third prefix is not an *Over-engineering* item. `Design finding:`" in review
+    assert "`git -C <checkout> diff <base>` instead" in review
+    assert "diagram" not in brief.replace("Do not read or report on diagrams", "").replace(
+        "docs/diagrams/", ""
+    )

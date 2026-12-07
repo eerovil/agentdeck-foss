@@ -76,3 +76,149 @@ def test_a_boundary_our_clock_disagrees_with_is_not_paced():
     how far into the window we are — and a guess would flag accounts at random."""
     assert _pace(99.0, remaining=timedelta(hours=-1)) is None
     assert _pace(99.0, remaining=timedelta(hours=6)) is None
+
+
+def test_week_chart_draws_each_hours_rise_and_treats_a_fall_as_a_new_baseline():
+    """#5167: one bar per hour, the points of the week that hour used."""
+    from agentdeck.usage_week_chart import week_chart, week_start
+
+    now = datetime(2026, 12, 6, 12, 30, tzinfo=UTC)
+    start, known = week_start(now + timedelta(days=2, minutes=15), now)
+    assert known and start == now + timedelta(days=2, minutes=15) - timedelta(days=7)
+    # No reset known, or a stale one: the last 7 days, whose first reading is only a baseline.
+    assert week_start(None, now) == (now - timedelta(days=7), False)
+    assert week_start(now - timedelta(hours=1), now)[1] is False
+    # A reset more than a week away is not this week's: no start in the future.
+    assert week_start(now + timedelta(days=7, minutes=1), now) == (now - timedelta(days=7), False)
+    assert week_start(now + timedelta(days=7), now) == (now, True)
+
+    t = start + timedelta(minutes=10)
+    readings = [
+        (start - timedelta(minutes=5), 95.0),  # last week's: left out
+        (t, 2.0),  # the first reading: only the starting point
+        (t + timedelta(minutes=3), 3.0),
+        (t + timedelta(hours=2), 2.0),  # a drop: marked, not negative use
+        (t + timedelta(hours=2, minutes=2), 7.0),
+        (now + timedelta(minutes=1), 50.0),  # after now: left out
+    ]
+    chart = week_chart(readings, start, now)
+    used = {i: b.used for i, b in enumerate(chart.bars) if b.used is not None}
+    first = int((t - chart.bars[0].start) // timedelta(hours=1))
+    assert used == {first: 1.0, first + 2: 5.0}
+    assert chart.peak.used == 5.0 and chart.peak.week_pct == 7.0
+    assert [(i, b.fell) for i, b in enumerate(chart.bars) if b.fell] == [(first + 2, (3.0, 2.0))]
+    assert chart.bar_top == 5.0
+    assert max(b.height for b in chart.bars) == 100
+    assert len(chart.bars) == 169  # the start falls mid-hour: one slot more
+    assert all(d.label for d in chart.days) and len(chart.days) == 7
+    # The week meter's line: one point per hour with a reading, 0-100% top to bottom.
+    assert chart.line == f"{first * 4 + 2:g},97 {(first + 2) * 4 + 2:g},93"
+    assert all(d.label_x is None or d.label_x <= chart.width for d in chart.days)
+    assert 0 < chart.now_x < chart.width
+
+    rolling = week_chart(readings[1:2], now - timedelta(days=7), now, known_start=False)
+    assert [b.used for b in rolling.bars if b.used is not None] == [0.0]
+    assert rolling.bar_top == 1.0  # the bars' scale never goes under 1% per hour
+
+
+def _used(readings, start, now, **kw):
+    from agentdeck.usage_week_chart import week_chart
+
+    return [b.used for b in week_chart(readings, start, now, **kw).bars if b.used is not None]
+
+
+def test_week_chart_baseline_resets_and_dips():
+    """#5167: bars are what the meter showed: the first reading starts, a drop is not counted."""
+    start = datetime(2026, 12, 2, 8, 0, tzinfo=UTC)
+    now = start + timedelta(days=3)
+    before = (start - timedelta(minutes=10), 96.0)  # last week's: left out
+    at = [start + timedelta(hours=h, minutes=5) for h in range(4)]
+    # The first reading is only the starting point, also when history reaches back.
+    assert _used([before, (at[0], 2.0)], start, now) == [0.0]
+    # A database that starts mid-week (or a deck that was down): no hour gets the whole week.
+    assert _used([(at[0], 60.0), (at[1], 61.0)], start, now) == [0.0, 1.0]
+    # A planned reset mid-week: rises after it count from the new reading.
+    planned = [before, (at[0], 90.0), (at[1], 3.0), (at[2], 5.0)]
+    assert _used(planned, start, now) == [0.0, 0.0, 2.0]
+    # Codex switching from a 90% limit to another at 40%: its 40% is not new use.
+    switch = [before, (at[0], 90.0), (at[1], 40.0), (at[2], 45.0)]
+    assert _used(switch, start, now) == [0.0, 0.0, 5.0]
+    # A dip that comes back up shows the rise the meter showed (none in 30 days here).
+    dip = [before, (at[0], 50.0), (at[1], 40.0), (at[2], 50.0)]
+    assert _used(dip, start, now) == [0.0, 0.0, 10.0]
+
+
+def test_week_chart_labels_each_hour_in_its_own_offset_across_dst(monkeypatch):
+    """#5167 helper checks: after a DST switch an hour's label keeps its real local time."""
+    import time
+
+    from agentdeck.usage_week_chart import week_chart
+
+    monkeypatch.setenv("TZ", "Europe/Helsinki")
+    time.tzset()
+    try:
+        start = datetime(2026, 10, 22, 12, 0, tzinfo=UTC)  # DST ends 2026-10-25
+        reading = datetime(2026, 10, 26, 11, 5, tzinfo=UTC)  # 13:05 EET
+        chart = week_chart([(reading, 5.0)], start, start + timedelta(days=6), known_start=False)
+        assert [b.start.strftime("%H:%M") for b in chart.bars if b.used is not None] == ["13:00"]
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+def test_week_chart_counts_a_reading_at_the_windows_end():
+    """#5169 helper: a past week reads up to its end; a reading exactly there counts."""
+    from agentdeck.usage_week_chart import week_chart
+
+    start = datetime(2026, 11, 2, 10, tzinfo=UTC)
+    end = start + timedelta(days=7)
+    readings = [
+        (start + timedelta(hours=1), 10.0),
+        (end - timedelta(minutes=30), 20.0),
+        (end, 30.0),
+    ]
+    chart = week_chart(readings, start, end)
+    assert chart.bars[-1].used == 20.0 and chart.bars[-1].week_pct == 30.0
+    # #5167: even use runs from the week's start to its reset, the chart's full width.
+    assert chart.pace == f"0,100 {chart.width},0"
+    assert week_chart(readings, start, end, known_start=False).pace == ""
+
+
+def test_summed_week_chart_adds_each_accounts_rise_and_meter():
+    """#5167: several accounts summed; a meter holds its last reading between them."""
+    from agentdeck.usage_week_chart import summed_week_chart
+
+    start = datetime(2026, 11, 2, 10, tzinfo=UTC)
+    at = lambda hours: start + timedelta(hours=hours, minutes=10)  # noqa: E731
+    one = [(at(0), 10.0), (at(1), 15.0), (at(3), 20.0)]
+    two = [(at(1), 50.0), (at(2), 60.0), (at(3), 40.0)]
+    chart = summed_week_chart([one, two], start, start + timedelta(days=7))
+    assert [b.used for b in chart.bars[:4]] == [0.0, 5.0, 10.0, 5.0]
+    # Two, first seen at hour 1, joins the sum there: nothing is backdated.
+    assert [b.week_pct for b in chart.bars[:5]] == [10.0, 65.0, 75.0, 60.0, None]
+    assert chart.bars[3].fell == (60.0, 40.0) and chart.line_top == 200.0
+    # #5170 review: an account first read days into the window adds nothing before.
+    late = [(at(100), 70.0)]
+    chart = summed_week_chart([one, late], start, start + timedelta(days=7))
+    assert chart.bars[3].week_pct == 20.0 and chart.bars[100].week_pct == 90.0
+    # A silent account counts at its last reading before the window; one with no
+    # reading at all adds nothing, not even to the scale.
+    week_end = start + timedelta(days=7)
+    chart = summed_week_chart([one, two, [], []], start, week_end, before=[None, None, 30.0])
+    assert chart.line_top == 300.0
+    chart = summed_week_chart([one, two, []], start, week_end, before=[None, 45.0])
+    assert chart.line_top == 200.0 and chart.bars[0].week_pct == 10.0 + 45.0
+    assert summed_week_chart([one, []], start, start + timedelta(days=1)).line_top == 100.0
+    # Even use summed: no line unless every metered account's reset is known.
+    week_end = start + timedelta(days=7)
+    assert summed_week_chart([one], start, week_end).pace == ""
+    resets = [start + timedelta(days=2), start + timedelta(days=12), None]
+    chart = summed_week_chart([one, two, []], start, week_end, resets=resets)
+    # 5/7 + 2/7 of the way at the start: 100 of 200; at day 2 the first account
+    # turns over from 100% to 0% while the second is at 4/7.
+    assert chart.pace == "0,50 192,21.43 192,71.43 480,28.57 480,78.57 672,50"
+    assert summed_week_chart([one, two], start, week_end, resets=resets[:1]).pace == ""
+    # Two meters falling in one hour are one drop of the sum.
+    three = [(at(2), 30.0), (at(3), 10.0)]
+    chart = summed_week_chart([two, three], start, start + timedelta(days=1))
+    assert chart.bars[3].fell == (90.0, 50.0)

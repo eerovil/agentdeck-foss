@@ -61,21 +61,30 @@ def test_gpt6_family_is_selectable_without_becoming_the_fallback_model(tmp_path)
     account = Account("codex:test", "codex", "test", tmp_path)
     provider = CodexProvider()
 
-    for model in (
-        "gpt-6-luna",
-        "gpt-6-sol",
-        "gpt-6-astra",
-        "gpt-6.1-terra",
-        "gpt-6.1-sol",
+    for model, effort in (
+        ("gpt-6-luna", "medium"),
+        ("gpt-6-sol", "medium"),
+        ("gpt-6-astra", "medium"),
+        ("gpt-6.1-terra", "medium"),
+        ("gpt-6.1-sol", "medium"),
+        # GPT-6.2 takes Codex's own bundled default effort (#5089).
+        ("gpt-6.2-sol", "low"),
+        ("gpt-6.2-astra", "low"),
     ):
         assert provider.is_valid_model(model)
         assert provider.new_session_defaults(account, model_override=model) == (
             model,
-            "medium",
+            effort,
         )
+    # The account's own config.toml effort still wins over the per-model default.
+    (tmp_path / "config.toml").write_text('model_reasoning_effort = "high"\n')
+    assert provider.new_session_defaults(
+        account, model_override="gpt-6.2-sol"
+    ) == ("gpt-6.2-sol", "high")
+    (tmp_path / "config.toml").unlink()
     # Listing a pricier model must not silently move every new chat onto it.
     assert provider.new_session_defaults(account).model == "gpt-5.6-sol"
-    # Sol exists in three generations: the picker must tell them apart.
+    # Sol exists in four generations: the picker must tell them apart.
     labels = [choice.label for choice in provider.selectable_models]
     assert len(labels) == len(set(labels))
 

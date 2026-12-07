@@ -55,6 +55,15 @@
     <div class="voice-log-when">{{ phrase.when }} · <strong>not sent</strong>: {{ phrase.why }}</div>
     <p><span class="voice-log-label">Heard</span> {% if phrase.dropped %}{{ phrase.dropped }}{% else %}<em>no words</em>{% endif %}</p>
   </section>
+  {% elif phrase.press is defined %}
+  {# An AirPods press record (#5003): the app's view of the key, or what the page did. #}
+  <section class="voice-log-phrase voice-log-press" data-outcome="press">
+    <div class="voice-log-when">{{ phrase.when }} · <strong>press</strong>
+      {%- if phrase.n is defined %} {{ phrase.n }}{% endif %} · {{ phrase.source or "app" }}: {{ phrase.press }}</div>
+    {%- if phrase.audio or phrase.route %}
+    <p><span class="voice-log-label">Audio</span> {{ phrase.audio }}{% if phrase.route %} · {{ phrase.route }}{% endif %}</p>
+    {%- endif %}
+  </section>
   {% elif phrase.narrated is defined %}
   {# The agent was quiet, so the helper said what it was doing (#3799). #}
   <section class="voice-log-phrase voice-log-narrated" data-outcome="{{ phrase.outcome }}">

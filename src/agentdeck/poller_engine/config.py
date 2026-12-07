@@ -770,6 +770,10 @@ CHECK_TESTS = "check_tests"
 #: (a non-empty string) and the review point's limit (a positive integer, beside it only).
 LIGHT_REVIEW = "light_review"
 LIGHT_REVIEW_LIMIT = "light_review_limit"
+#: A ``[[repos]]`` key the deck alone reads (#5068): the command a pull request there is tested
+#: by, a list of words or a string split as a shell would (``["bin/test.sh", "--fast"]``). The
+#: deck runs it itself after a base update, and a light pull request merges on it.
+TEST_COMMAND = "test_command"
 #: A ``[[repos]]`` key the deck's release alone reads (#4445): the words of the commit status or
 #: deployment environment that is this repository's production deploy, such as Drone's
 #: ``promote/production``. The deploy wait the deck registers on a merge is named by it, so it
@@ -1360,6 +1364,17 @@ def _parse_repos(raw: object, report: Report) -> tuple[Repo, ...]:
                 f"{location}.{LIGHT_REVIEW_LIMIT}",
                 "must be a positive whole number, and only beside light_review",
                 "set it to how many light merges come before the review point (default 15)",
+            )
+        # Read by the deck alone (#5068), as ``check_tests`` is.
+        test_command = entry.get(TEST_COMMAND)
+        if test_command is not None and (
+            not _command_words(test_command) or not flags["holds_code"]
+        ):
+            report.add(
+                f"{location}.{TEST_COMMAND}",
+                "must be a command (a list of words, or a string), and only on a repository"
+                " that holds code",
+                'set it to the pull-request test command, for example ["bin/test.sh", "--fast"]',
             )
         # Read by the deck's release alone (#4445), as ``check_tests`` is.
         deploy_name = entry.get(DEPLOY_NAME)
@@ -2520,3 +2535,21 @@ def _load(
         raise DriftError("the binding predates Manifest hook lists", report)
 
     return PollerConfig(manifest=manifest, overlay=overlay, binding=binding)
+
+
+def _command_words(value: object) -> tuple[str, ...]:
+    """``test_command``'s words (#5068), ``()`` when it is not a usable command: the same
+    reading as the deck's (``poller_ops._test_command``)."""
+    if isinstance(value, str):
+        import shlex
+
+        try:
+            words = shlex.split(value)
+        except ValueError:
+            return ()
+    elif isinstance(value, list) and all(isinstance(word, str) for word in value):
+        words = list(value)
+    else:
+        return ()
+    words = [word.strip() for word in words]
+    return tuple(words) if words and all(words) else ()

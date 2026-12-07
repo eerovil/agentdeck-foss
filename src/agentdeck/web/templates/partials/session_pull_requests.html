@@ -7,10 +7,12 @@
   Issue #{{ issue.number }}{% if issue.status %} · {{ issue.status }}{% endif %}
 </a>
 {% endfor %}
+{# The size is source files only, as the Work row counts it (#4967); its file count goes in
+   the title, so the chip stays short enough not to wrap the row on a phone. #}
 {% macro pull_chip(pull) %}
 <a class="chip pr-link pr-{{ pull.status }}" href="{{ pull.url }}" target="_blank" rel="noopener"
-   title="{{ pull.title }}">
-  PR #{{ pull.number }} · {{ pull.display_status }}
+   title="{{ pull.title }}{% if pull.size_label %} ({{ pull.source_files }} source {{ 'file' if pull.source_files == 1 else 'files' }}; tests, docs and other non-code files left out){% endif %}">
+  PR #{{ pull.number }} · {{ pull.display_status }}{% if pull.size_label %} · <span class="pr-size" data-pr-size>{{ pull.size_label }}</span>{% endif %}
 </a>
 {% endmacro %}
 {% for pull in pull_requests %}{{ pull_chip(pull) }}{% endfor %}

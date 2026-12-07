@@ -1905,6 +1905,9 @@ def _web_app(
         accounts=[AccountConfig(provider="codex", label="test", config_dir=str(tmp_path))],
     )
     app = create_app(config)
+    # Voice mode's words wait for the fast agent, as the tests of its answers need
+    # (#4924); `test_voice_mode_sends_clear_words_without_the_fast_agent` turns it on.
+    app.state.templates.env.globals["voice_skip_clear"] = False
     session = Session(
         "codex:test:sid",
         "codex:test",
@@ -2809,7 +2812,9 @@ async def test_a_costly_chat_whose_cache_has_gone_asks_before_a_message_wakes_it
 @pytest.mark.parametrize(
     "changes, use",
     [
-        ({"cache_expires_at": datetime.now(UTC) + timedelta(minutes=5)}, "expensive"),
+        # A callable, read as the test runs: a time fixed at collection has
+        # passed by the time a long suite reaches this case (#4915).
+        ({"cache_expires_at": lambda: datetime.now(UTC) + timedelta(minutes=5)}, "expensive"),
         ({"cache_expires_at": None}, "expensive"),
         ({}, "middling"),
         (
@@ -2839,6 +2844,7 @@ async def test_a_chat_page_asks_nothing_when_waking_costs_little_or_cannot_be_av
 ):
     from agentdeck.chat_use import ChatUse
 
+    changes = {key: value() if callable(value) else value for key, value in changes.items()}
     app, _gone = _cold_chat_app(tmp_path, **changes)
     app.state.app_state.set_chat_use({"codex:test:sid": ChatUse(use, 200_000)})
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -4076,6 +4082,9 @@ async def test_an_answer_during_a_restart_is_held_and_leaves_the_box(tmp_path, m
     assert row.interaction_answer.fingerprint == _box().fingerprint()
     assert not row.interaction_answer.attempted
     assert row.interaction_answer.session_key == "codex:test:sid"
+    # #4980: held before any send, it leaves no claim; its own fence keeps it to one answer.
+    claims = app.state.db._conn.execute("SELECT COUNT(*) FROM question_answer_claims")
+    assert claims.fetchone()[0] == 0
     resolve = app.state.scheduled_messages._resolve_answer_target
     assert resolve(row.interaction_answer.session_key).session.key == "codex:test:sid"
     assert resolve("codex:test:another-leg") is None
@@ -4125,6 +4134,24 @@ async def test_a_voice_answer_sent_twice_is_held_once(tmp_path, monkeypatch):
     assert repeat.status_code == 200
     (row,) = _held_rows(app)
     assert row.interaction_answer.answers["q1"][0].startswith("yes\n\n")
+
+
+async def test_spoken_words_that_picked_nothing_sent_twice_are_held_once(tmp_path, monkeypatch):
+    """#4927: the held copy is wrapped as no choice; the repeat still matches it."""
+    from agentdeck.voice_mode import free_answer
+
+    app = _web_app(tmp_path, max_message_chars=1000)
+    box = _box()
+    question = replace(box.questions[0], options=(InteractionOption("Yes"),))
+    _restarting_box(app, monkeypatch, replace(box, questions=(question,)))
+    data = {"interaction_id": "tok-1", "other__q1": "what do you think", "voice_free": "q1"}
+
+    await _answer(app, data)
+    repeat = await _answer(app, data)
+
+    assert repeat.status_code == 200
+    (row,) = _held_rows(app)
+    assert row.interaction_answer.answers["q1"] == [free_answer("what do you think")]
 
 
 async def test_an_answer_to_a_closed_question_during_a_restart_is_still_refused(
@@ -4222,6 +4249,43 @@ async def test_the_api_says_when_an_answer_is_held(tmp_path, monkeypatch):
     assert [question["id"] for question in body["remaining"]["questions"]] == ["q2"]
 
 
+async def test_a_for_owner_answer_sent_again_while_held_is_held_once(tmp_path, monkeypatch):
+    """#5050 review: the held answer carries the for-owner note; its repeat still matches."""
+    from types import SimpleNamespace
+
+    import agentdeck.work_router as work_router
+
+    app = _web_app(tmp_path, max_message_chars=1000)
+    _restarting_box(app, monkeypatch, _box())
+    work = SimpleNamespace(memberships=[SimpleNamespace(chat_id="codex:test:sid")])
+    overview = SimpleNamespace(
+        open_parents={"github_issue:o/r#7": "github_issue:o/r#5"},
+        projection=SimpleNamespace(get=lambda ref: work),
+    )
+
+    class Overview:
+        async def current(self):
+            return overview
+
+    app.state.work_overview = Overview()
+    monkeypatch.setattr(
+        work_router, "owner_of_issue",
+        lambda state, repo, number, projection=None: ("claude_code:main:map", f"{repo}#{number}"),
+    )
+    body = {"interaction_id": "tok-1", "answers": {"q1": "yes"},
+            "for_owner_by": "claude_code:main:map"}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        for _ in range(2):
+            answered = await client.post(
+                "/api/sessions/codex:test:sid/interaction", json=body,
+                headers={"origin": "http://test"},
+            )
+            assert answered.status_code == 200, answered.text
+            assert answered.json()["held"] is True
+    (row,) = _held_rows(app)
+    assert row.interaction_answer.answers["q1"][0].startswith("yes\n\n(Answered for the owner")
+
+
 async def test_an_answer_whose_connection_breaks_is_held_not_refused(tmp_path, monkeypatch):
     from agentdeck.providers import PROVIDERS
 
@@ -4282,6 +4346,118 @@ async def test_a_refused_answer_is_not_held(tmp_path, monkeypatch):
 
     assert answered.status_code == 422
     assert _held_rows(app) == ()
+
+    # #4980: a refused answer leaves no claim, so a different answer can still go.
+    async def accepted(*_args, **_kwargs):
+        return InjectResult(True, "")
+
+    monkeypatch.setattr(provider, "answer_interaction", accepted)
+    assert (await _answer(app, {"interaction_id": "tok-1", "other__q1": "no"})).status_code == 200
+
+
+async def test_one_question_takes_one_answer_from_wherever_it_comes(tmp_path, monkeypatch):
+    """#4980: the owner's click and a keeper's forward of a different answer race, or a crash
+    leaves the question open after its answer went: only the first answer reaches the agent."""
+    import asyncio
+
+    from agentdeck.providers import PROVIDERS
+
+    app = _web_app(tmp_path, max_message_chars=1000)
+    state = app.state.app_state
+    session = state.sessions["codex:test:sid"]
+    state.update_session(
+        replace(session, capabilities=session.capabilities | {Capability.INTERACT})
+    )
+    provider = PROVIDERS["codex"]
+    box = {"now": _box()}
+    monkeypatch.setattr(provider, "_actionable_interaction", lambda _a, _s: box["now"])
+    sent = []
+    gate = asyncio.Event()
+
+    async def slow(_account, _session, _interaction_id, *, answers, decision):
+        sent.append(answers)
+        await gate.wait()
+        return InjectResult(True, "")
+
+    monkeypatch.setattr(provider, "answer_interaction", slow)
+
+    first = asyncio.create_task(_answer(app, {"interaction_id": "tok-1", "other__q1": "yes"}))
+    while not sent:
+        await asyncio.sleep(0)
+    # The second waits for the first's send to end, then finds its claim.
+    second = asyncio.create_task(_answer(app, {"interaction_id": "tok-1", "other__q1": "no"}))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert not second.done()
+    gate.set()
+    assert (await first).status_code == 200
+    second = await second
+    assert second.status_code == 409
+    assert "“yes”; this answer was not sent" in second.json()["detail"]
+    assert sent == [{"q1": ["yes"]}]
+
+    # The box still shows after the answer went (a crash before the provider closed it):
+    # a different answer is refused, the same one again is a retry and goes.
+    late = await _answer(app, {"interaction_id": "tok-1", "other__q1": "no"})
+    assert late.status_code == 409
+    assert (await _answer(app, {"interaction_id": "tok-1", "other__q1": "yes"})).status_code == 200
+    assert sent == [{"q1": ["yes"]}, {"q1": ["yes"]}]
+
+    # That same answer refused outright, or a different one written uncertainly: neither
+    # drops the claim the first answer holds.
+    async def refused(*_args, **_kwargs):
+        return InjectResult(False, "no")
+
+    monkeypatch.setattr(provider, "answer_interaction", refused)
+    assert (await _answer(app, {"interaction_id": "tok-1", "other__q1": "yes"})).status_code == 422
+    assert (await _answer(app, {"interaction_id": "tok-1", "other__q1": "no"})).status_code == 409
+    box["now"] = replace(_box(), id="tok-3")
+
+    async def uncertain(*_args, **_kwargs):
+        return InjectResult(False, "uncertain", write_uncertain=True)
+
+    monkeypatch.setattr(provider, "answer_interaction", uncertain)
+    assert (await _answer(app, {"interaction_id": "tok-3", "other__q1": "A"})).status_code == 422
+    monkeypatch.setattr(provider, "answer_interaction", slow)
+    assert (await _answer(app, {"interaction_id": "tok-3", "other__q1": "B"})).status_code == 409
+
+    # The same answer twice at once: the second waits for the first, so the first one's
+    # refusal cannot drop the claim the second's success stands on.
+    box["now"] = replace(_box(), id="tok-5")
+    outcomes = iter([InjectResult(False, "busy"), InjectResult(True, "")])
+    first_in = asyncio.Event()
+    release = asyncio.Event()
+
+    async def ordered(*_args, **_kwargs):
+        first_in.set()
+        await release.wait()
+        return next(outcomes)
+
+    monkeypatch.setattr(provider, "answer_interaction", ordered)
+    form = {"interaction_id": "tok-5", "other__q1": "same"}
+    one = asyncio.create_task(_answer(app, form))
+    await first_in.wait()
+    two = asyncio.create_task(_answer(app, form))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    release.set()
+    assert sorted([(await one).status_code, (await two).status_code]) == [200, 422]
+    monkeypatch.setattr(provider, "answer_interaction", slow)
+    assert (await _answer(app, {**form, "other__q1": "other"})).status_code == 409
+
+    # A secret is never written down, so it makes no claim.
+    box["now"] = replace(_box(secret=True), id="tok-4")
+    for value in ("pw-one", "pw-two"):
+        answer = await _answer(app, {"interaction_id": "tok-4", "other__q1": value})
+        assert answer.status_code == 200
+    stored = app.state.db._conn.execute("SELECT answer FROM question_answer_claims").fetchall()
+    assert not any("pw-" in row[0] for row in stored)
+
+    # Codex asks `q1` again in a new request: a new question, which takes its own answer.
+    box["now"] = replace(_box(), id="tok-2")
+    fresh = await _answer(app, {"interaction_id": "tok-2", "other__q1": "no"})
+    assert fresh.status_code == 200
+    assert sent[-1] == {"q1": ["no"]}
 
 
 async def test_a_restart_holds_nothing_it_cannot_keep(tmp_path, monkeypatch):
@@ -6693,6 +6869,11 @@ async def test_owned_session_question_shows_stop_beside_send(tmp_path, monkeypat
             "answers": {"database": ["Postgres"]},
             "decision": "accept",
         }
+        # Each send below stands for a fresh asking of the box: one asking takes one
+        # answer (#4980), which test_one_question_takes_one_answer_from_wherever_it_comes owns.
+        from agentdeck import step_questions
+
+        monkeypatch.setattr(step_questions, "answer_claims", lambda *_args: {})
         # #3876: an answer sent while voice mode reads aloud asks for a spoken reply,
         # but a secret answer is never changed.
         from agentdeck.voice_mode import ANSWER_LINE_FI
@@ -6702,7 +6883,31 @@ async def test_owned_session_question_shows_stop_beside_send(tmp_path, monkeypat
         headers = {"origin": "http://test"}
         await client.post("/sessions/codex:test:sid/interaction", data=voiced, headers=headers)
         assert answered["answers"] == {"database": [f"Postgres\n\n{ANSWER_LINE_FI}"]}
+        # #4927: spoken words that picked no option reach the agent as no choice. A
+        # picked option, or a field typed in after (no mark), stays as given.
+        from agentdeck.voice_mode import free_answer
+
+        free = {"interaction_id": "opaque-token", "other__database": 'What do you "think"?',
+                "decision": "accept", "voice_free": "database"}
+        said = await client.post(
+            "/sessions/codex:test:sid/interaction", data=free, headers=headers
+        )
+        assert said.status_code == 200, said.text
+        wrapped = free_answer('What do you "think"?')
+        assert answered["answers"] == {"database": [wrapped]}
+        assert '"' not in wrapped and "not a choice" in wrapped
+        picked = {**voiced, "voice_free": "database"}
+        await client.post("/sessions/codex:test:sid/interaction", data=picked, headers=headers)
+        assert answered["answers"] == {"database": [f"Postgres\n\n{ANSWER_LINE_FI}"]}
         asked = interaction
+        # With no options to pick from, the words are the answer asked for.
+        interaction = replace(asked, questions=(replace(asked.questions[0], options=()),))
+        await client.post("/sessions/codex:test:sid/interaction", data=free, headers=headers)
+        assert answered["answers"] == {"database": ['What do you "think"?']}
+        # An MCP form's answer is data for a server: never wrapped (#4927 review).
+        interaction = replace(asked, kind="mcp_form")
+        await client.post("/sessions/codex:test:sid/interaction", data=free, headers=headers)
+        assert answered["answers"] == {"database": ['What do you "think"?']}
         interaction = replace(asked, questions=(replace(asked.questions[0], secret=True),))
         await client.post("/sessions/codex:test:sid/interaction", data=voiced, headers=headers)
         assert answered["answers"] == {"database": ["Postgres"]}
@@ -6801,6 +7006,11 @@ async def test_owned_session_question_shows_stop_beside_send(tmp_path, monkeypat
         assert box["answer_with"] == "question_box" and message["answer_with"] == "message"
         assert box["answer_url"] == "/api/sessions/codex:test:sid/interaction"
         assert [q["id"] for q in box["interaction"]["questions"]] == ["r2.0", "r1.0"]
+        # #4922: a relay asks a question that takes several picks the same way.
+        takes_several = {q.id: q.multiselect for q in interaction.questions}
+        assert {q["id"]: q["multiselect"] for q in box["interaction"]["questions"]} == takes_several
+        several = replace(interaction, questions=(replace(open_now[0], multiselect=True),))
+        assert several.answer_json()["questions"][0]["multiselect"] is True
         assert message["answer_url"] == "/sessions/claude_code:main:other/inject"
         # #4830: the body to POST, a placeholder where each answer goes, which the route
         # refuses, so a body posted unchanged never answers for the owner.
@@ -6819,6 +7029,83 @@ async def test_owned_session_question_shows_stop_beside_send(tmp_path, monkeypat
         assert response.status_code == 200
         assert answered["answers"] == {"r2.0": ["Yes"]}
         assert [q["id"] for q in response.json()["remaining"]["questions"]] == ["r1.0"]
+        # #5050: an open parent's own chat answers for the owner, marked as given by it;
+        # any other chat, or a Work with no open parent, is refused and nothing is sent.
+        mapped = {"github_issue:eerovil/agentdeck#7": "github_issue:eerovil/agentdeck#5"}
+        work = SimpleNamespace(memberships=[SimpleNamespace(chat_id="codex:test:sid")])
+        fake_overview = SimpleNamespace(
+            cards=[card], open_parents=mapped, projection=SimpleNamespace(get=lambda ref: work)
+        )
+
+        class MapOverview:
+            async def current(self):
+                return fake_overview
+
+        app.state.work_overview = MapOverview()
+        monkeypatch.setattr(
+            work_router, "owner_of_issue",
+            lambda state, repo, number, projection=None: (
+                ("claude_code:main:map" if number == 5 else "codex:test:sid"), f"{repo}#{number}"
+            ),
+        )
+        for_owner = {**box["answer_body"], "answers": {"r2.0": ["Yes"]}}
+        for by, status in (("claude_code:main:other", 403), ("claude_code:main:map", 200)):
+            answered.clear()
+            given = await client.post(box["answer_url"], json={**for_owner, "for_owner_by": by})
+            assert given.status_code == status, given.text
+            if status == 403:
+                # #5136: the refusal names the open parent another chat owns.
+                assert "only the chat that owns eerovil/agentdeck#5" in given.json()["detail"]
+        (note,) = answered["answers"]["r2.0"]
+        assert note.startswith("Yes\n\n(Answered for the owner by the chat of")
+        assert "eerovil/agentdeck#5" in note and "on the issue too" in note
+        # Every question answered carries the mark, and the asking chat never marks its own.
+        answered.clear()
+        both = {"r2.0": ["Yes"], "r1.0": ["No"]}
+        given = await client.post(
+            box["answer_url"],
+            json={**for_owner, "answers": both, "for_owner_by": "claude_code:main:map"},
+        )
+        assert given.status_code == 200, given.text
+        assert all("Answered for the owner" in v[-1] for v in answered["answers"].values())
+        # Here the asking chat also owns the parent, so only the own-box check refuses it.
+        monkeypatch.setattr(
+            work_router, "owner_of_issue",
+            lambda state, repo, number, projection=None: ("codex:test:sid", f"{repo}#{number}"),
+        )
+        own = await client.post(
+            box["answer_url"], json={**for_owner, "for_owner_by": "codex:test:sid"}
+        )
+        assert own.status_code == 403
+        # #5136: a parent whose issue is closed is named as closed, and nothing is sent.
+        fake_overview.open_parents, fake_overview.closed_parents = {}, mapped
+        answered.clear()
+        closed = await client.post(
+            box["answer_url"], json={**for_owner, "for_owner_by": "claude_code:main:map"}
+        )
+        assert closed.status_code == 403 and not answered
+        assert "eerovil/agentdeck#5 is this chat's Work's parent, but its issue is closed" in (
+            closed.json()["detail"]
+        )
+        # A parent whose issue is not read is in neither map: never called closed.
+        fake_overview.closed_parents = {}
+        orphan = await client.post(
+            box["answer_url"], json={**for_owner, "for_owner_by": "claude_code:main:map"}
+        )
+        assert orphan.status_code == 403 and not answered
+        assert "knows no open parent" in orphan.json()["detail"]
+        # An open parent no chat owns says so, rather than naming another owner.
+        fake_overview.open_parents = mapped
+        monkeypatch.setattr(
+            work_router, "owner_of_issue", lambda state, repo, number, projection=None: None
+        )
+        ownerless = await client.post(
+            box["answer_url"], json={**for_owner, "for_owner_by": "claude_code:main:map"}
+        )
+        assert ownerless.status_code == 403 and not answered
+        assert "has no chat of its own" in ownerless.json()["detail"]
+        fake_overview.open_parents = {}
+        app.state.work_overview = Overview()
         empty = await client.post(
             box["answer_url"], json={"interaction_id": interaction.id, "answers": {}}
         )
@@ -6847,6 +7134,11 @@ async def test_owned_session_question_shows_stop_beside_send(tmp_path, monkeypat
         filled = await client.post(form_box["answer_url"], json={**unfilled, "decision": "accept"})
         assert filled.status_code == 200
         assert answered["answers"] == {"name": ["Ada"]} and answered["decision"] == "accept"
+        # #5050: a form (like a permission) is never answered for the owner.
+        answered.clear()
+        by_map = {**unfilled, "decision": "accept", "for_owner_by": "claude_code:main:map"}
+        assert (await client.post(form_box["answer_url"], json=by_map)).status_code == 403
+        assert not answered
 
 
 def test_a_question_boxs_answer_body_fits_a_decision_and_a_free_text_question():

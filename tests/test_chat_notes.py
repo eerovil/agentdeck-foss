@@ -334,6 +334,14 @@ def test_the_image_route_serves_only_an_image_a_note_shows(
         return 0, json.dumps({"encoding": "base64", "content": "iVBORy1ieXRlcw=="}).encode()
 
     monkeypatch.setattr(chat_notes.gh_cli, "run", fake_run)
+    mentions, on_loop = store.chat_note_html_mentions, []
+
+    def lookup(link):
+        # The note lookup reads the database off the event loop (#4881).
+        on_loop.append(_on_a_loop())
+        return mentions(link)
+
+    monkeypatch.setattr(store, "chat_note_html_mentions", lookup)
     app = FastAPI()
     app.include_router(router)
     app.state.control_db = store
@@ -353,6 +361,15 @@ def test_the_image_route_serves_only_an_image_a_note_shows(
     # A file no note shows, and a type the route never serves, are not there.
     assert client.get(path.replace("shot.png", "secret.png")).status_code == 404
     assert client.get(path.replace("shot.png", "shot.svg")).status_code == 404
+    assert on_loop and not any(on_loop)
+
+
+def _on_a_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
 
 
 def test_no_test_reaches_the_live_webhook_streams():
@@ -376,3 +393,89 @@ def test_no_test_reaches_the_live_webhook_streams():
         check=True,
     )
     assert child.stdout.strip() == str(AppConfig().github_webhook.path)
+
+
+def test_the_work_page_shows_the_newest_screenshots_comment_through_the_deck(store):
+    """#4992: the owner sees the Work's screenshots on its page without asking: the pinned
+    images of the agent's newest issue comment showing any, through the image route."""
+    from types import SimpleNamespace
+
+    from agentdeck.db import ChatNote
+    from agentdeck.web.work_view import WorkDetail, WorkRef, work_screenshots
+
+    other = IMAGE.replace("shot.png", "second.png")
+    branch = IMAGE.replace(SHA, "main")
+
+    def note(comment_id, html, *, number=3, is_pull=False):
+        store.save_chat_note(
+            ChatNote(
+                AGENTDECK.slug,
+                comment_id,
+                "chat-1",
+                number,
+                is_pull,
+                BOT,
+                f"https://github.com/{AGENTDECK.slug}/issues/{number}#issuecomment-{comment_id}",
+                "body",
+                None,
+                "2026-10-17T05:00:00Z",
+                "2026-10-17T05:00:00Z",
+            )
+        )
+        store.set_chat_note_html(AGENTDECK.slug, comment_id, "2026-10-17T05:00:00Z", html)
+
+    app = SimpleNamespace(state=SimpleNamespace(control_db=store))
+    ref = WorkRef("eerovil/agentdeck", 3)
+    assert work_screenshots(app, ref) is None
+    note(10, f'<img src="{IMAGE}" alt="Old &amp; first">')
+    note(
+        11,
+        f'<img src="{IMAGE}" alt="A &amp; B"><img src="{other}" alt="">'
+        f'<img src="{IMAGE}"><img src="{branch}" alt="unpinned">',
+    )
+    # A newer comment with no pinned image, one on a pull request, another issue's: not it.
+    note(12, f'<img src="{branch}">')
+    note(13, f'<img src="{other}">', is_pull=True)
+    note(14, f'<img src="{other}">', number=4)
+    note(15, "<p>no images</p>")
+    # Later comments linking code at a commit do not push the screenshots out (#4993 helpers).
+    for comment_id in range(16, 46):
+        note(comment_id, f'<a href="https://github.com/o/r/blob/{SHA}/src/x.py">x.py</a>')
+
+    shots = work_screenshots(app, ref)
+    route = f"/github-image/eerovil/agent-evidence/{SHA}/agentdeck/issue-3"
+    assert shots.url.endswith("#issuecomment-11")
+    assert shots.images == ((f"{route}/shot.png", "A & B"), (f"{route}/second.png", ""))
+    # The image route serves what the strip shows: the note's rendering mentions the link.
+    assert store.chat_note_html_mentions(
+        chat_notes.blob_link("eerovil", "agent-evidence", SHA, "agentdeck/issue-3/second.png")
+    )
+
+    # The page key follows the strip: deleting its comment moves it to the one before.
+    from agentdeck.web.routes_works import _own_records
+
+    key = _own_records(app, ref)
+    store.delete_chat_note(AGENTDECK.slug, 11)
+    assert work_screenshots(app, ref).url.endswith("#issuecomment-10")
+    assert _own_records(app, ref) != key
+
+    templates = Jinja2Templates(directory=str(Path(render.__file__).parent / "templates"))
+    render.register_filters(templates)
+    card = SimpleNamespace(derived=False, work_id="github_issue:eerovil/agentdeck#3")
+    section = templates.get_template("partials/work_detail.html")
+
+    def render_section(detail):
+        return section.render(section="screenshots", detail=detail, status=None)
+
+    html = render_section(WorkDetail(card, None, (), (), screenshots=shots))
+    assert html.count("data-work-shot") == 2
+    assert f'src="{route}/shot.png" alt="A &amp; B"' in html
+    assert 'href="https://github.com/eerovil/agentdeck/issues/3#issuecomment-11"' in html
+    assert render_section(WorkDetail(card, None, (), ())).strip() == ""
+    # The section is live: a new strip moves its inputs, so its markup is sent again.
+    from agentdeck.web.work_view import SECTION_INPUTS, WORK_SECTIONS
+
+    assert "screenshots" in WORK_SECTIONS
+    assert SECTION_INPUTS["screenshots"](WorkDetail(card, None, (), ()), None) != SECTION_INPUTS[
+        "screenshots"
+    ](WorkDetail(card, None, (), (), screenshots=shots), None)

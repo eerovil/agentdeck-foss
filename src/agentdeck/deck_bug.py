@@ -7,8 +7,10 @@ Poller instance that manages AgentDeck's own issues, the path the deck's own bug
 into one issue, or a comment on it. The agent never files an issue itself: a worker on another
 project speaks as that project's GitHub account, and duplicates must stay one issue.
 
-A worker's words may carry anything, so its issue is filed without the ownership label (a
-person reads it before any Work starts) and the words are quoted as untrusted evidence.
+A worker's words may carry anything, so its issue is filed spec-only (#5103): its Work starts
+by itself but only writes a spec a person approves before anything is built (without the
+ownership label where the project names no spec-only label). The words are quoted as untrusted
+evidence.
 
 At most ``PER_CHAT`` new reports per chat in ``WINDOW``, kept in this process; one per chat,
 Work and topic by the request id, which the engine also remembers. One lock covers the check,

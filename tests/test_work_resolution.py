@@ -658,6 +658,41 @@ async def test_the_worker_records_its_live_check_apart_from_the_resolution(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_the_worker_lists_steps_for_a_person_until_it_or_the_person_clears_them(tmp_path):
+    """#5039: steps and a question left for the owner beside a wait are stored per Work; each
+    PUT replaces the list, DELETE clears it, and the person's own message to the chat does."""
+    app = _history_deck(tmp_path)
+    state = app.state.app_state
+    state.bind_session_run(KEY, WORK_ID, "run-1")
+    url = f"/api/sessions/{KEY}/person-steps"
+    body = {"steps": ["run  sudo rpm-ostree cleanup -r", " "], "questions": ["File it?"]}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
+        empty = (await client.get(url)).json()
+        put = await client.put(url, json=body)
+        too_many = await client.put(url, json={"steps": ["x"] * 11})
+        too_long = await client.put(url, json={"questions": ["x" * 301]})
+        read = (await client.get(url)).json()
+    assert empty == {"work_id": WORK_ID, "steps": [], "questions": []}
+    assert put.status_code == 200
+    assert too_many.status_code == 422 and too_long.status_code == 422
+    assert read == {
+        "work_id": WORK_ID,
+        "steps": ["run sudo rpm-ostree cleanup -r"],
+        "questions": ["File it?"],
+    }
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
+        await client.put(url, json={"steps": ["gcloud auth login"]})
+        assert (await client.get(url)).json()["questions"] == []
+        assert (await client.delete(url)).status_code == 200
+        assert (await client.get(url)).json()["steps"] == []
+        await client.put(url, json=body)
+    assert app.state.control_db.person_steps()[WORK_ID][0] == ("run sudo rpm-ostree cleanup -r",)
+    # A message the person sends from the deck answers them.
+    state.note_person_message(KEY)
+    assert app.state.control_db.person_steps() == {}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("body", "detail"),
     [

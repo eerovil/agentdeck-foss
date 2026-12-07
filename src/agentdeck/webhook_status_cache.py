@@ -45,8 +45,8 @@ from datetime import datetime
 from pathlib import Path
 
 from . import wayfinder_map, work_search
-from .github_cache import GitHubMetadata, GitHubMetadataCache
-from .webhook_tailer import Delivery, WebhookTailer, WebhookWatcher
+from .github_cache import Drop, GitHubMetadata, GitHubMetadataCache, Offer, Revise
+from .webhook_tailer import Delivery, WebhookTailer, WebhookWatcher, apply_off_loop
 
 log = logging.getLogger(__name__)
 
@@ -62,6 +62,16 @@ _ISSUE_KEY = "issue:v1:{repository}#{number}"
 # How many open issues ``IssueResolver`` reads per repository (``MAX_ISSUES``): a list this
 # long may have been cut off, so a row added or removed here would be a guess.
 _ISSUE_LIST_CAP = 100
+# How long a failed pass waits before it reads its uncommitted batch again.
+RETRY_S = 5.0
+
+
+def _items(value: object) -> list:
+    """A payload's list field, or none: a malformed one must not fail, and so stall, the
+    whole batch it came in."""
+    return value if isinstance(value, list) else []
+
+
 # The ``issues`` actions that move a parent's count of done sub-issues (#3622).
 _COUNT_MOVES = frozenset({"closed", "reopened", "deleted", "transferred"})
 
@@ -82,9 +92,14 @@ _PULL_DISPLAY_FIELDS = (
     # ChatGPT review chip compares against (#2088) — so without it here a `synchronize`
     # delivery would be written and then read as changing nothing worth waking for.
     "headRefOid",
+    # The chat page's PR chip shows the size (#4967): a base branch that moves under an
+    # unchanged head changes these alone.
+    "additions",
+    "deletions",
+    "changedFiles",
 )
-# The pull request's size, row field by payload key (#2236). Not a pill field: the Work
-# overview reads the row on its own cadence, so a size change wakes nothing.
+# The pull request's size, row field by payload key (#2236); its totals are pill fields
+# too (#4967), above.
 _PULL_SIZE_FIELDS = (
     ("additions", "additions"),
     ("deletions", "deletions"),
@@ -239,7 +254,11 @@ class WebhookStatusCacheService:
         while True:
             try:
                 async for batch in self._tailer.watch(stop_event=self._stop, watcher=self._watcher):
-                    self.apply_batch(batch)
+                    # In a thread: its cache reads and writes stalled every page on a slow
+                    # disk (#4876). A write that fails raises, so the batch is not committed
+                    # and the next pass reads it again; the subscribers run here, on the loop.
+                    await apply_off_loop(self._write_batch, batch)
+                    self._notify()
                     await self._tailer.commit_off_loop()
                 return  # the stop event ended the watch
             except asyncio.CancelledError:
@@ -249,7 +268,7 @@ class WebhookStatusCacheService:
                 # must too. Whatever broke, the poller underneath still corrects the
                 # cache — losing the loop would silently lose the quota saving.
                 log.exception("webhook status cache pass failed; retrying")
-                await asyncio.sleep(5)
+                await asyncio.sleep(RETRY_S)
 
     # -- applying one delivery ---------------------------------------------------
 
@@ -264,10 +283,24 @@ class WebhookStatusCacheService:
         label and status events, and the reader's sweep reads the finished cache
         either way, so waking it per delivery would only repeat the same sweep.
         """
-        self._pull_moved = False
-        self._tree_moved = False
+        self._write_batch(batch)
+        self._notify()
+
+    def _write_batch(self, batch: Iterable[Delivery]) -> None:
+        """Write a batch to the cache. Safe in a worker thread: it calls no subscriber.
+
+        Every read and write is strict (#4876): one that fails raises rather than reads as
+        "no row", so the caller does not commit the batch, and replaying it is safe because
+        every write is "only if newer" or a plain drop.
+
+        The "moved" flags are cleared only by ``_notify``, not here: a pass that failed part
+        way stored some rows, and its replay finds them already stored and moves nothing, so
+        the flags that pass set must last until a pass notifies (#4883 helper checks)."""
         for delivery in batch:
             self._apply(delivery)
+
+    def _notify(self) -> None:
+        """Signal each subscriber whose part the last batch moved, at most once."""
         self._notify_pull_change()
         self._notify_tree_change()
         if self._map_moved and self._on_map_change is not None:
@@ -321,8 +354,13 @@ class WebhookStatusCacheService:
             row = {**row, "body": ""}  # it left the repository: its old text must not match
         repository = _issue_repository(issue, delivery.stream)
         key = wayfinder_map.cache_key(work_search.ISSUE_TEXT_KEY, repository, issue["number"])
-        if self._is_newer(self._cache.peek(key).value, row):
-            self._cache.offer(key, GitHubMetadata(row, terminal=issue.get("state") == "closed"))
+        terminal = issue.get("state") == "closed"
+        self._cache.update(
+            key,
+            lambda held: (
+                Offer(GitHubMetadata(row, terminal=terminal)) if self._is_newer(held, row) else None
+            ),
+        )
 
     def _drop_map_rows(self, delivery: Delivery) -> None:
         """Drop what a wayfinder map's diagram read of this issue, whatever changed (#3627).
@@ -357,7 +395,8 @@ class WebhookStatusCacheService:
         if not isinstance(number, int):
             return None
         repository = _issue_repository(issue, stream).lower()
-        held = self._cache.peek(_ISSUE_KEY.format(repository=repository, number=number)).value
+        key = _ISSUE_KEY.format(repository=repository, number=number)
+        held = self._cache.peek(key, strict=True).value
         return held.get("parent") if isinstance(held, dict) else None
 
     def _apply_dependency(self, delivery: Delivery) -> None:
@@ -382,7 +421,11 @@ class WebhookStatusCacheService:
         One key is kept with its value (#3739): the page draws it at once while it is read
         again behind it, rather than waiting on GitHub. A prefix, the dependency fallback's,
         still drops every row under it."""
-        if self._cache.invalidate(key) if prefix else self._cache.expire(key):
+        if (
+            self._cache.invalidate(key, strict=True)
+            if prefix
+            else self._cache.expire(key, strict=True)
+        ):
             self._map_moved = True
 
     def _notify_pull_change(self) -> None:
@@ -414,18 +457,21 @@ class WebhookStatusCacheService:
         if value is None:
             # A payload this consumer cannot read is a reason to drop the row, not to
             # guess at it: the next reader refetches and the poll is the truth.
-            self._cache.invalidate(key)
+            self._cache.invalidate(key, strict=True)
             return
-        held = self._cache.peek(key).value
-        if not self._is_newer(held, value):
-            return
-        _keep_file_list(held, value)
-        _keep_body(held, value)
-        self._cache.offer(
-            key,
-            GitHubMetadata(value, terminal=value["state"] == "closed"),
-        )
-        if _pull_display_changed(held, value):
+        moved = False
+
+        def decide(held: object) -> Offer | None:
+            nonlocal moved
+            if not self._is_newer(held, value):
+                return None
+            _keep_file_list(held, value)
+            _keep_body(held, value)
+            moved = _pull_display_changed(held, value)
+            return Offer(GitHubMetadata(value, terminal=value["state"] == "closed"))
+
+        # Read and write in one transaction, so an older payload never replaces a newer row.
+        if self._cache.update(key, decide) is not None and moved:
             self._pull_moved = True
 
     @staticmethod
@@ -482,32 +528,32 @@ class WebhookStatusCacheService:
         issue = payload.get("issue")
         number = issue.get("number") if isinstance(issue, dict) else None
         if not isinstance(number, int):
-            self._cache.invalidate(list_key)
+            self._cache.invalidate(list_key, strict=True)
             return
         key = _ISSUE_KEY.format(repository=repository, number=number)
         value = self._issue_value(issue)
         if value is None:
-            self._cache.invalidate(key)
-            self._cache.invalidate(list_key)
+            self._cache.invalidate(key, strict=True)
+            self._cache.invalidate(list_key, strict=True)
             return
         if delivery.event == "issues" and payload.get("action") in {"deleted", "transferred"}:
             # The issue left the repository: its payload still reads open.
-            self._cache.invalidate(list_key)
+            self._cache.invalidate(list_key, strict=True)
         else:
             self._revise_issue_list(list_key, issue, value)
         if delivery.event == "issues" and payload.get("action") in _COUNT_MOVES:
             self._expire_parent(self._parent_url(issue, delivery.stream))
-        held = self._cache.peek(key).value
-        if not self._is_newer(held, value):
-            return
-        if "parent" not in value and isinstance(held, dict) and "parent" in held:
-            # No webhook payload carries ``parent_issue_url`` (``_parent_url``): a comment
-            # must not drop the link (#3654).
-            value["parent"] = held["parent"]
-        self._cache.offer(
-            key,
-            GitHubMetadata(value, terminal=value["state"] == "closed"),
-        )
+
+        def decide(held: object) -> Offer | None:
+            if not self._is_newer(held, value):
+                return None
+            if "parent" not in value and isinstance(held, dict) and "parent" in held:
+                # No webhook payload carries ``parent_issue_url`` (``_parent_url``): a comment
+                # must not drop the link (#3654).
+                value["parent"] = held["parent"]
+            return Offer(GitHubMetadata(value, terminal=value["state"] == "closed"))
+
+        self._cache.update(key, decide)
 
     def _expire_parent(self, url: object) -> None:
         """A sub-issue closed, reopened or left: its parent's sub-issue count moved (#3622).
@@ -520,7 +566,10 @@ class WebhookStatusCacheService:
             repository = f"{parts[0]}/{parts[1]}".lower()
             key = _ISSUE_KEY.format(repository=repository, number=int(parts[3]))
             # Already stale (a link just now) still moves the parent's row: tell the overview.
-            if self._cache.expire(key) or self._cache.peek(key).value is not None:
+            if (
+                self._cache.expire(key, strict=True)
+                or self._cache.peek(key, strict=True).value is not None
+            ):
                 self._tree_moved = True
 
     def _apply_sub_issue(self, delivery: Delivery) -> None:
@@ -567,7 +616,7 @@ class WebhookStatusCacheService:
         number = parent.get("number")
         if isinstance(number, int):
             repository = _issue_repository(parent, delivery.stream).lower()
-            self._cache.expire(_ISSUE_KEY.format(repository=repository, number=number))
+            self._cache.expire(_ISSUE_KEY.format(repository=repository, number=number), strict=True)
 
     def _revise_issue_field(self, stream: str, issue: dict, field: str, value: object) -> None:
         """Set one field on an issue's cached row; a row not cached is left to its next read."""
@@ -576,41 +625,50 @@ class WebhookStatusCacheService:
             return
         repository = _issue_repository(issue, stream).lower()
         key = _ISSUE_KEY.format(repository=repository, number=number)
-        held = self._cache.peek(key).value
-        if isinstance(held, dict) and held.get(field) != value:
-            self._cache.revise(key, {**held, field: value})
+        self._cache.update(
+            key,
+            lambda held: (
+                Revise({**held, field: value})
+                if isinstance(held, dict) and held.get(field) != value
+                else None
+            ),
+        )
 
     def _revise_issue_list(self, list_key: str, issue: dict, value: dict) -> None:
         """Move the one row this delivery is about in the cached open-issues list (#2226).
 
         Nothing cached is left alone: the next read fetches the list whole. A snapshot older
-        than the row held is ignored, by the same ``updatedAt`` rule as every other row.
+        than the row held is ignored, by the same ``updatedAt`` rule as every other row. Read
+        and written in one transaction, so a list another writer just stored is not undone.
         """
-        held = self._cache.peek(list_key).value
-        if not isinstance(held, list) or value["is_pr"]:
+        if value["is_pr"]:
             return
+        self._cache.update(list_key, lambda held: self._moved_list(held, issue, value))
+
+    def _moved_list(self, held: object, issue: dict, value: dict) -> Revise | Drop | None:
+        """``_revise_issue_list``'s write for the list ``held``."""
+        if not isinstance(held, list):
+            return None
         row = self._list_row(issue, value)
         if row is None:
-            self._cache.invalidate(list_key)
-            return
+            return Drop()
         number = row["number"]
         existing = next(
             (item for item in held if isinstance(item, dict) and item.get("number") == number),
             None,
         )
         if existing is not None and not self._is_newer(existing, value):
-            return
+            return None
         open_now = value["state"] == "open"
         if (existing is not None) != open_now and len(held) >= _ISSUE_LIST_CAP:
-            self._cache.invalidate(list_key)
-            return
+            return Drop()
         if not open_now:
             rows = [item for item in held if item is not existing]
         elif existing is None:
             rows = [*held, row]
         else:
             rows = [row if item is existing else item for item in held]
-        self._cache.revise(list_key, rows)
+        return Revise(rows)
 
     @staticmethod
     def _list_row(issue: dict, value: dict) -> dict | None:
@@ -625,12 +683,12 @@ class WebhookStatusCacheService:
             "state": value["state"].upper(),
             "labels": [
                 {"name": item["name"]}
-                for item in issue.get("labels") or ()
+                for item in _items(issue.get("labels"))
                 if isinstance(item, dict) and isinstance(item.get("name"), str)
             ],
             "assignees": [
                 {"login": item["login"]}
-                for item in issue.get("assignees") or ()
+                for item in _items(issue.get("assignees"))
                 if isinstance(item, dict) and isinstance(item.get("login"), str)
             ],
             "updatedAt": value["updatedAt"],

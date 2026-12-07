@@ -77,7 +77,7 @@ from .review_fallback import reviewer_down as review_reviewer_down
 from .review_fallback import starred_check as review_fallback_starred
 from .review_fallback import tell_takeover as review_fallback_tell_takeover
 from .run_execution import MAX_CONTINUATIONS
-from .scheduled_messages import ScheduledMessageService
+from .scheduled_messages import ScheduledMessageService, replaced_web_workers
 from .shared_file import add_drained_hook
 from .staging_deploys import StagingDeployService
 from .state import AppState
@@ -89,6 +89,7 @@ from .web import render as render_mod
 from .web import services_hooks
 from .web.action_timing import ActionTiming, identify_action
 from .web.compression import RangeSafeGZipMiddleware
+from .web.container_sweep import ContainerSweep
 from .web.routes_actions import router as actions_router
 from .web.routes_api import router as api_router
 from .web.routes_auth import router as auth_router
@@ -127,6 +128,7 @@ from .web.work_view import (
 )
 from .webhook_status_cache import WebhookStatusCacheService
 from .webhook_tailer import WebhookWatcher
+from .work_keeper import KeeperService, wake_wanted
 from .work_message import on_delivered as work_message_delivered
 from .work_router import PendingActions, configured_own_logins, pending_path
 from .work_router import issue_owner_of_pull as work_issue_owner_of_pull
@@ -233,6 +235,8 @@ def create_app(config: AppConfig) -> FastAPI:
     templates.env.globals["host_speech"] = bool(config.speech.socket)
     templates.env.globals["speech_language"] = config.speech.language
     templates.env.globals["voice_idle_seconds"] = config.speech.idle_listen_seconds
+    # Clear phrases go without waiting for the fast agent (#4924).
+    templates.env.globals["voice_skip_clear"] = config.speech.sends_clear_words
     # Who decides a phrase heard while waiting woke voice mode (#3476).
     templates.env.globals["voice_wake"] = (
         config.speech.wake if config.speech.wake_socket else "whisper"
@@ -319,6 +323,7 @@ def create_app(config: AppConfig) -> FastAPI:
         session = state.sessions.get(session_key)
         return chat_target_for(session, collector.accounts) if session is not None else None
 
+    made: dict[str, object] = {}
     scheduled_messages = ScheduledMessageService(
         db,
         injector,
@@ -338,9 +343,14 @@ def create_app(config: AppConfig) -> FastAPI:
             language=config.speech.language,
             too_long=config.inject.too_long,
         ),
+        # An epic's hourly wake goes only while it is still wanted (#5092). The app is
+        # made below; a row is only ever sent once it runs.
+        still_wanted=lambda message, session: wake_wanted(made["app"], message, session),
         # A due row waiting on its chat (no target yet, runtime restarting) is retried on
         # the next chat change rather than on a one-second tick (#2865).
         bus=state.bus,
+        # A web worker sends nothing while the one it replaced still can (#5107).
+        predecessors=replaced_web_workers,
     )
     quota_retries = QuotaRetryService(
         lambda: tuple(state.sessions.values()),
@@ -781,11 +791,18 @@ def create_app(config: AppConfig) -> FastAPI:
         scheduled_messages.start()
         quota_retries.start()
         usage_moves.start()
+        # Work keepers (#4865, #5092): each epic's hourly wake, while it is on.
+        app.state.keeper_service.start()
         issue_refresh.start()
         webhook_status_cache.start()
         latest_comments.start()
         issue_marks.start()
         staging_deploys.start()
+        # Stops the containers agent chats leave running, and lists unowned ones (#4884).
+        app.state.container_sweep = ContainerSweep(
+            app, config.containers, config.claude_workers.state_path
+        )
+        app.state.container_sweep.start()
         chat_notes.start()
         poller_wake.start()
         wake_on.start()
@@ -843,12 +860,14 @@ def create_app(config: AppConfig) -> FastAPI:
             await latest_comments.stop()
             await issue_marks.stop()
             await staging_deploys.stop()
+            await app.state.container_sweep.stop()
             await chat_notes.stop()
             await webhook_status_cache.stop()
             await webhook_watcher.stop()
             await issue_refresh.stop()
             await quota_retries.stop()
             await usage_moves.stop()
+            await app.state.keeper_service.stop()
             await scheduled_messages.stop()
             await injector.stop()
             await collector.stop()
@@ -859,6 +878,7 @@ def create_app(config: AppConfig) -> FastAPI:
             db.close()
 
     app = FastAPI(title="agentdeck", version=VERSION, lifespan=lifespan)
+    made["app"] = app
     # Session pages are dominated by server-rendered transcript/sidebar text.
     # Compress that HTML and the static shell at the application boundary so
     # the same policy applies through loopback and the Tailscale HTTP/2 proxy.
@@ -886,6 +906,7 @@ def create_app(config: AppConfig) -> FastAPI:
     app.state.github_image_cache = config.github_webhook.store_path / "github-images"
     app.state.poller_wake = poller_wake
     app.state.wake_on = wake_on
+    app.state.keeper_service = KeeperService(app)
     app.state.work_router = work_router
     app.state.services_follower = services_follower
     # The Work list leaves out an unlabelled issue another deck would work (#3731).

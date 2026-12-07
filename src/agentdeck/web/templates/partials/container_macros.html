@@ -1,0 +1,7 @@
+{# Shared by the containers sections (#4884): a byte count and how long one has run. #}
+{% macro size(n) -%}
+{%- if n is none %}—{% elif n >= 1073741824 %}{{ (n / 1073741824) | round(1) }}G{% else %}{{ (n / 1048576) | round | int }}M{% endif -%}
+{%- endmacro %}
+{% macro ran(c, now) -%}
+{%- if c.started_at is none %}—{% else %}{% set s = (now - c.started_at).total_seconds() %}{% if s < 3600 %}{{ (s // 60) | int }}m{% elif s < 86400 %}{{ (s // 3600) | int }}h{% else %}{{ (s // 86400) | int }}d{% endif %}{% endif -%}
+{%- endmacro %}

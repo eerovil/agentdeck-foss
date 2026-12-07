@@ -17,7 +17,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Literal, NamedTuple
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from . import job_view, review_history, work_counter, work_published
 from .chat_identity import (
@@ -254,6 +254,10 @@ class PersonWords(NamedTuple):
     at: datetime
     send_id: str
     words: str
+    # The chat's own reply the message answered, and when it was written (#4956): what a
+    # message naming no Work ("yhdistä se") points at.
+    reply: str = ""
+    reply_at: datetime | None = None
 
 
 class LetGoSessionChanged(ValueError):
@@ -327,6 +331,8 @@ class AppState:
         # from the poll interval at app startup; this is the safe default.
         self.usage_stale_after_s: float = 300.0
         self.host_stats: HostStats | None = None
+        # The last container sweep (#4884, ``web.container_sweep.Report``); None until one ran.
+        self.container_report: Any = None
         # Commands waiting on the Mac for approval, for the top bar's icon (#2864).
         self.mac_waiting = 0
         # Last read of the runtime's heavy-command queue (#1301). Web-process
@@ -1090,7 +1096,9 @@ class AppState:
             )
         return saved
 
-    def work_projection(self, *, chats=READ, links: tuple | None = None) -> WorkProjection:
+    def work_projection(
+        self, *, chats=READ, links: tuple | None = None, extra_legs: Iterable[str] = ()
+    ) -> WorkProjection:
         """Group chats into issue-backed Works; read-only (#2138).
 
         Gathers each leg's explicit, saved evidence from one snapshot and leaves
@@ -1098,9 +1106,11 @@ class AppState:
         delegated child's Work was saved on it when it was created (#2207).
 
         ``chats`` and ``links`` are the chat map and ``work_link_rows`` already read off
-        the event loop (#4845); each one not given is read here.
+        the event loop (#4845); each one not given is read here. ``extra_legs`` are legs
+        no scan holds whose Works a caller needs from their saved evidence (#4884).
         """
         sessions = dict(self.sessions)
+        extra = tuple(sorted({leg for leg in extra_legs if leg not in sessions}))
         if chats is READ:
             chats = self.chat_snapshot()
         _, run_rows, binding_rows = links if links is not None else self.work_link_rows()
@@ -1116,6 +1126,7 @@ class AppState:
             tuple(binding_rows),
             tuple((leg, session.issue_url) for leg, session in sessions.items()),
             tuple(self.session_issues.items()),
+            extra,
         )
         cached = self._work_projection_cache
         if chats is not None and cached is not None and cached[0] == signature:
@@ -1140,7 +1151,7 @@ class AppState:
                 runs=tuple(runs.get(leg, ())),
                 bindings=tuple(bindings.get(leg, ())),
             )
-            for chat_id, legs in self._legs_by_chat(sessions, chats).items()
+            for chat_id, legs in self._legs_by_chat(sessions, chats, extra).items()
             for leg in legs
         ]
         work_counter.count(work_counter.WORK_PROJECTION)
@@ -1152,9 +1163,11 @@ class AppState:
         read = getattr(self.db, method, None)
         return list(read()) if read is not None else []
 
-    def _legs_by_chat(self, sessions: Mapping[str, Session], chats) -> dict[str, tuple[str, ...]]:
+    def _legs_by_chat(
+        self, sessions: Mapping[str, Session], chats, extra: Iterable[str] = ()
+    ) -> dict[str, tuple[str, ...]]:
         legs_by_chat: dict[str, tuple[str, ...]] = {}
-        for key in sessions:
+        for key in (*sessions, *extra):
             legs_by_chat.setdefault(
                 self.chat_identity_key(key, chats), self.chat_session_keys(key, chats)
             )
@@ -1614,6 +1627,14 @@ class AppState:
     def review_events(self, pull: str) -> list[review_history.ReviewEvent]:
         """``pull``'s review history, every head, in arrival order (#3956)."""
         return self.db.review_events(pull) if self.db is not None and pull else []
+
+    def kept_review_events(self, pull: str) -> list[review_history.ReviewEvent]:
+        """What ``pull``'s history kept when it merged or closed (#5049)."""
+        return self.db.kept_review_events(pull) if self.db is not None and pull else []
+
+    def review_event_marks(self, pulls: list[str]) -> tuple[int, int]:
+        """A mark any new review row of ``pulls``, live or kept, moves (#5049)."""
+        return self.db.review_event_marks(pulls) if self.db is not None else (0, 0)
 
     def all_review_events(self) -> dict[str, list[review_history.ReviewEvent]]:
         """Every open pull request's review history, by ``owner/repo#n`` (#3956)."""
@@ -2881,7 +2902,17 @@ class AppState:
             # Not stored, so a later arrival of it would look like the first.
             self._person_sends_unstored.add((chat_id, send_id))
         elif first:
-            self._person_arrivals[chat_id] = PersonWords(at, send_id, "")
+            reply, reply_at = self._last_reply(session_key)
+            self._person_arrivals[chat_id] = PersonWords(at, send_id, "", reply, reply_at)
+
+    def _last_reply(self, session_key: str) -> tuple[str, datetime | None]:
+        """The chat's newest reply as last scanned, when its newest message is that reply."""
+        session = self.sessions.get(session_key)
+        if session is None or getattr(session, "last_role", None) != "agent":
+            return "", None
+        return str(getattr(session, "last_text", "") or ""), getattr(
+            session, "last_message_at", None
+        )
 
     def person_message_accepted(self, session_key: str, send_id: str | None, text: str) -> None:
         """The message was accepted: its words stand, if nothing arrived after it (#4643)."""

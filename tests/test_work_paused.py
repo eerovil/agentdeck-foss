@@ -95,7 +95,7 @@ async def test_a_paused_work_is_listed_apart_and_needs_nobody(tmp_path, monkeypa
     assert 'data-front-in="paused"' in page and 'value="resume"' in page
     assert "data-paused-link" not in page and "view=paused" not in page
     moved = client.get("/works", params={"view": "paused"}, follow_redirects=False)
-    assert moved.status_code == 307 and moved.headers["location"].startswith("/")
+    assert moved.status_code == 307 and moved.headers["location"] == "/#front-paused"
     work_page = client.get(work_href(WORK.work_id)).text
     assert 'data-work-pause="resume"' in work_page and 'value="pause"' not in work_page
 
@@ -104,7 +104,7 @@ async def test_a_paused_work_is_listed_apart_and_needs_nobody(tmp_path, monkeypa
 async def test_star_on_the_work_page_marks_the_work_everywhere(tmp_path, monkeypatch):
     """#3116: Star sits on the Work page's status line; a starred Work shows a star on its
     front-page row, and the page then offers Unstar."""
-    app, _record, _gh = _deck(tmp_path, monkeypatch, labels=["agent"])
+    app, record, _gh = _deck(tmp_path, monkeypatch, labels=["agent"])
     client = _client(app)
     page = client.get(work_href(WORK.work_id)).text
     assert 'data-work-star="star"' in page and "fr-star" not in page
@@ -119,9 +119,32 @@ async def test_star_on_the_work_page_marks_the_work_everywhere(tmp_path, monkeyp
     assert 'class="fr-star"' in home
     # In Starred above every other group (#4121), and in its own group too (#4745).
     assert home.index('id="works-starred"') < home.index(f'data-work-id="{WORK.work_id}"')
-    assert home.index(f'data-work-id="{WORK.work_id}"') < home.index('id="works-needs"')
-    assert home.count(f'data-work-id="{WORK.work_id}"') == 2
+    assert home.index(f'data-work-id="{WORK.work_id}"') < home.index('id="works-needs_answer"')
+    # Its page was opened above, so Recently opened lists it as well (#4962).
+    assert home.count(f'data-work-id="{WORK.work_id}"') == 3
     assert 'data-work-star="unstar"' in client.get(work_href(WORK.work_id)).text
+
+    # #5039, the owner's pick B: steps its agent left for a person show as a ✋ count before
+    # the row's title, the row keeps its place, and the Work page is unchanged.
+    assert app.state.control_db.set_person_steps(
+        WORK.work_id, "chat-1", ["sudo rpm-ostree cleanup -r", "sudo flatpak uninstall"], ["Ok?"]
+    )
+    await app.state.work_overview.refresh()
+    front = (await app.state.work_overview.current()).front
+    (card,) = [row.card for row in (*front.needs_you, *front.active, *front.waiting)]
+    assert (card.for_person, card.for_person_count) == ("2 steps, 1 question", 3)
+    home = client.get("/", params={"chats": "0"}).text
+    assert 'class="fr-person"' in home and "✋3<" in home
+    assert 'aria-label="2 steps, 1 question for you"' in home
+    assert "fr-person" not in client.get(work_href(WORK.work_id)).text
+    assert app.state.control_db.set_person_steps(WORK.work_id, "chat-1", [], [])
+    await app.state.work_overview.refresh()
+    assert 'class="fr-person"' not in client.get("/", params={"chats": "0"}).text
+    # A finished Work waits on nobody: a list its agent never cleared shows no more.
+    assert app.state.control_db.set_person_steps(WORK.work_id, "chat-1", ["login"], [])
+    record.update(state="closed", closedAt="2026-12-03T05:00:00Z")
+    await app.state.work_overview.refresh()
+    assert 'class="fr-person"' not in client.get("/", params={"chats": "0"}).text
 
     assert client.post(work_href(WORK.work_id) + "/star", data={"action": "x"}).status_code == 422
     client.post(work_href(WORK.work_id) + "/star", data={"action": "unstar"})
@@ -457,6 +480,10 @@ async def test_a_star_lists_the_row_in_starred_too_live_on_a_phone(tmp_path, mon
     service, stars = app.state.work_overview, app.state.control_db
     await service.refresh()
     row = f'article[data-work-id="{WORK.work_id}"]'
+    rows_outside_created = (
+        "sel => [...document.querySelectorAll(sel)]"
+        ".filter(el => !el.closest('[data-front-created]')).length"
+    )
 
     async with _live_server(app) as base, async_playwright() as playwright:
         browser = await playwright.chromium.launch()
@@ -470,10 +497,9 @@ async def test_a_star_lists_the_row_in_starred_too_live_on_a_phone(tmp_path, mon
         stars.star_work(WORK.work_id)
         await service.refresh()
         await page.locator(f"#works-starred {row}").wait_for(timeout=15000)
-        # In Starred and still in its own group (#4745).
-        await page.wait_for_function(
-            "sel => document.querySelectorAll(sel).length === 2", arg=row
-        )
+        # In Starred and still in its own group (#4745). Recently created (#5064) loads its own
+        # copies when it scrolls into view, which a short phone page does at once; not counted.
+        await page.wait_for_function(rows_outside_created + " === 2", arg=row)
         assert await page.locator(f"#works {row}").count() == 1
         assert await page.locator("#works-starred .fr-group-count").inner_text() == "1"
         width = "document.documentElement.scrollWidth"
@@ -482,9 +508,7 @@ async def test_a_star_lists_the_row_in_starred_too_live_on_a_phone(tmp_path, mon
         stars.star_work(WORK.work_id, starred=False)
         await service.refresh()
         await page.locator(f"#works {row}").wait_for(timeout=15000)
-        await page.wait_for_function(
-            "sel => document.querySelectorAll(sel).length === 1", arg=row
-        )
+        await page.wait_for_function(rows_outside_created + " === 1", arg=row)
         assert await page.locator('[data-front-group="starred"]').count() == 0
         await browser.close()
 
@@ -591,3 +615,4 @@ async def test_the_routers_resume_wakes_the_release(tmp_path, monkeypatch):
     db.pause_work(WORK.work_id)
     router = app.state.work_services.router
     assert await router._resume(WORK.work_id) is True, "resumed all the same"
+

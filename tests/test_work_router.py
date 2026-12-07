@@ -25,7 +25,12 @@ from agentdeck.github_webhook_log import Repository, WebhookLog
 from agentdeck.models import PullRequestRef
 from agentdeck.poller_ops import work_repositories
 from agentdeck.webhook_tailer import WebhookTailer
-from agentdeck.work_release import MINOR_LINES, OWNER_CALL_ASK, SIBLING_SWEEP_ASK
+from agentdeck.work_release import (
+    DESIGN_FINDING_MARK,
+    MINOR_LINES,
+    OWNER_CALL_ASK,
+    SIBLING_SWEEP_ASK,
+)
 from agentdeck.work_router import (
     ESCALATED_ASK,
     HANDED_OVER,
@@ -352,6 +357,9 @@ def test_a_reviewers_escalation_reaches_the_chat_with_what_to_do(root):
     # #4212: the escalation's question also offers "Ship now, fix later", the Work page's press.
     assert '"Ship now, fix later"' in ESCALATED_ASK and "/ship-now" in ESCALATED_ASK
     assert '"Ship now, fix later"' in OWNER_CALL_ASK and "/ship-now" in OWNER_CALL_ASK
+    # #4966: both questions always offer accept as is, also in a four-option box.
+    for asked in (ESCALATED_ASK, OWNER_CALL_ASK):
+        assert '"Accept as is"' in asked and "may hold only four options" in asked
     assert '"head": "<full commit id>"' in OWNER_CALL_ASK and "ships them all" in OWNER_CALL_ASK
 
 
@@ -2088,9 +2096,11 @@ async def test_no_code_review_starts_before_the_design_passed(root, harness):
     class Design:
         gap = "the issue's newest `**Design:**` comment has no design review after it"
         read: list[str] = []
+        pulls: set[str] = set()
 
-        async def missing(self, work, queued=None):
+        async def missing(self, work, queued=None, pull=""):
             self.read.append(work)
+            self.pulls.add(pull)
             return self.gap
 
     design = Design()
@@ -2125,6 +2135,8 @@ async def test_no_code_review_starts_before_the_design_passed(root, harness):
     assert harness.reviews == [] and not harness.service._spent(pull, OLD)
     told = [m for m in harness.scheduled if m.id.startswith("work-event:design-gap:")]
     assert len(told) == 1 and "no design review after it" in told[0].text
+    # Every start asks about its own pull request: a design may leave it alone (#5181).
+    assert design.pulls == {pull}
     assert "review-request" in told[0].text
     assert not harness.service.pending.entries
     assert set(design.read) == {"eerovil/agentdeck#7"}
@@ -2823,6 +2835,43 @@ async def test_same_files_merge_proves_only_a_base_merge_that_undoes_nothing(mon
         assert not await work_router.same_files_merge("o/r", 9, old, new), path
 
 
+async def test_doc_only_base_merge_proves_a_base_update_that_changes_only_docs(monkeypatch):
+    """#5066: the deck's base update of a doc-only pull request is one merge of a base-branch
+    commit into the old head, differing from that commit only in doc files. Anything else is
+    ``False``; a failed read is ``None``, so the release asks again."""
+    from agentdeck import gh_cli, work_router
+
+    old, new, base = "a" * 40, "b" * 40, "c" * 40
+    good = {
+        f"git/commits/{new}": f"{old}\n{base}",
+        "pulls/9": "master",
+        f"compare/master...{base}": "0",
+        f"compare/{base}...{new}": "ahead 2\nAGENTS.md\ndocs/x.py",
+    }
+    answers = dict(good)
+
+    async def run_once(argv, *, timeout, repo=None, **kw):
+        found = answers.get(argv[2].removeprefix("repos/o/r/"))
+        return (1, b"", b"") if found is None else (0, found.encode(), b"")
+
+    monkeypatch.setattr(gh_cli, "run_once", run_once)
+    assert await work_router.doc_only_base_merge("o/r", 9, old, new) is True
+    for path, answer in (
+        (f"compare/{base}...{new}", "ahead 2\nAGENTS.md\nworker.py"),  # code changed
+        (f"git/commits/{new}", old),  # a commit of its own
+        (f"git/commits/{new}", f"{base}\n{old}"),  # not on top of the old head
+        (f"compare/master...{base}", "1"),  # not on the base branch
+    ):
+        answers = {**good, path: answer}
+        assert await work_router.doc_only_base_merge("o/r", 9, old, new) is False, path
+    assert await work_router.doc_only_base_merge("o/r", 9, old, old) is False
+    answers = {**good, f"compare/{base}...{new}": "ahead 300\nAGENTS.md"}  # cut short
+    assert await work_router.doc_only_base_merge("o/r", 9, old, new) is None
+    for path in good:  # unread
+        answers = {key: value for key, value in good.items() if key != path}
+        assert await work_router.doc_only_base_merge("o/r", 9, old, new) is None, path
+
+
 async def test_behind_base_reads_how_far_the_head_lags_its_base(monkeypatch):
     """#4576: the press warns of a conflict when its head lacks base commits; unread is no
     warning."""
@@ -3299,7 +3348,7 @@ async def test_a_carried_pass_stops_a_running_automatic_start(harness, monkeypat
             carry_to(harness)
         return ""
 
-    async def design_gap(owner):
+    async def design_gap(owner, pull=""):
         if when == "design":
             carry_to(harness)
             return "no design review passed"
@@ -4678,23 +4727,33 @@ async def test_findings_headed_above_their_command_and_cited_later_are_taken_in(
     pull, chat = "eerovil/agentdeck#9", "eerovil/review-chats#51"
     reviewer = {"login": "review-bot[bot]", "type": "Bot"}
 
-    def findings(head: str) -> str:
+    def findings(head: str, command: str = "/claude\n") -> str:
         # The live comment's shape: heading, then the command, then the findings.
         return (
-            f"Review findings for PR EerOvil/AgentDeck#9 at {head}\n/claude\n\n"
+            f"Review findings for PR EerOvil/AgentDeck#9 at {head}\n{command}\n"
             "1. **bug (95%)** — `a.py:164`: the fallback is still absent.\n\n"
             "<!-- chatgpt-review -->"
         )
 
     harness.heads[("eerovil/agentdeck", 9)] = OLD
     harness.asked(pull, OLD)
-    comment(root, "f1", sender=reviewer, body=findings(OLD), comment_id=301)
+    # #5120: from 2026-12-04 the reviewer left `/claude` out, and its findings, with the
+    # design-finding ask (offer and recommend "Accept as is"), reached no chat. The reviewer's
+    # own heading is findings with or without it.
+    comment(root, "f1", sender=reviewer, body=findings(OLD, command=""), comment_id=301)
     # The same shape from anyone else, or naming no head, is not findings.
     comment(root, "f2", sender=PERSON, body=findings(OLD).replace("/claude", "x"))
     comment(root, "f3", sender=reviewer, body="Review findings, see above\n/claude")
+    # The deck's own account needs the command: its agents post under it too.
+    own = {"login": "eerovil-agent", "type": "User"}
+    comment(root, "f4", sender=own, body=findings(OLD, command=""))
+    # A pass under a findings heading is not findings (#5120 helper checks).
+    comment(root, "f5", sender=reviewer, body=findings(OLD, command=f"/reviewed pass {OLD}\n"))
     await harness.drain()
     assert harness.kinds(pull, OLD) == [review_history.ASKED, review_history.FINDINGS]
     assert [item.id for item in harness.scheduled] == ["work-event:f1"]
+    assert DESIGN_FINDING_MARK in harness.scheduled[0].text
+    assert '"Accept as is"' in harness.scheduled[0].text
     assert harness.verdicts == [("chat-a", [pull])]
 
     # The next head's findings were missed (posted while the deck was down, say), and two
@@ -5811,6 +5870,8 @@ async def test_one_design_has_one_reviewer_across_the_switch(root, harness, tmp_
     comment(root, "d1", sender=BOT, body=f"Design review of {ISSUE7}: notes 71\n1. x")
     await harness.drain()
     assert deck.verdicts.of(ISSUE7) == {"70": "gap", "71": "notes"} and len(chats.told) == 1
+    # Its message is kept with it, for the Work page's review section (#5049).
+    assert deck.verdicts.texts(ISSUE7)["71"].endswith("notes 71\n1. x")
     # A design the deck's reviewer already decided takes no verdict from a chat still open.
     deck.design(ISSUE7, 72)
     await service.design_review(ISSUE7)
@@ -5912,6 +5973,9 @@ class _Light:
     def head_moving(self, pull, head):
         return self.light
 
+    def command_text(self, pull):
+        return "bin/test.sh --fast"  # the repository's own test_command (#5068)
+
 
 async def test_pre_review_done_on_a_light_head_starts_no_review(root, harness):
     from agentdeck.work_router import LIGHT_NEXT_TEXT, AgainRefused
@@ -5924,8 +5988,11 @@ async def test_pre_review_done_on_a_light_head_starts_no_review(root, harness):
         "pull_request": "eerovil/agentdeck#9",
         "head": NEW,
         "outcome": "light",
-        "next": LIGHT_NEXT_TEXT.format(pull="eerovil/agentdeck#9", head=NEW[:12]),
+        "next": LIGHT_NEXT_TEXT.format(
+            pull="eerovil/agentdeck#9", head=NEW[:12], command="bin/test.sh --fast"
+        ),
     }
+    assert "`bin/test.sh --fast` is green" in answer["next"]
     assert light.checked == [("eerovil/agentdeck#9", NEW, "github_issue:eerovil/agentdeck#7")]
     assert harness.reviews == []
     # A light head's ready event starts no review either.
@@ -6019,3 +6086,72 @@ def test_design_asked_reads_a_review_asked_and_unanswered(tmp_path):
     assert wr.design_limited(ledger, "O/R#7") and not wr.design_limited(ledger, "o/r#8")
     verdicts.allow(issue, "8")
     assert not wr.design_limited(ledger, issue), "one more series"
+
+
+def test_a_part_closing_tells_its_epics_chat_once(harness, root, tmp_path):
+    """The router hands each delivery to the epic hook (#4865, #5092): a part closing tells the
+    epic's own chat, with the parts left; a batch read twice and a hook that raises both stay
+    harmless."""
+    from agentdeck import work_keeper
+
+    db = Db(tmp_path / "deck.db", 30)
+    try:
+        parent = "github_issue:eerovil/agentdeck#7"
+
+        parts = (
+            {"repository": "eerovil/agentdeck", "number": 21, "state": "open"},
+            {"repository": "eerovil/agentdeck", "number": 22, "state": "open"},
+        )
+        # Sub-issue #21 of the open #7: GitHub leaves the parent out of the delivery, so it
+        # comes from the cached record, as the front page's tree reads it; no GitHub call.
+        records = {
+            ("eerovil/agentdeck", 7): {"state": "OPEN"},
+            ("eerovil/agentdeck", 21): {
+                "state": "OPEN",
+                "parent": "https://api.github.com/repos/eerovil/agentdeck/issues/7",
+            },
+        }
+        issues = SimpleNamespace(
+            cached_issues=lambda refs: {ref: records[ref] for ref in refs if ref in records},
+            held_sub_issues=lambda repository, number: (parts, True),
+        )
+        harness.service._keeper = lambda delivery: work_keeper.epic_events(
+            db,
+            delivery,
+            lambda repository, number: None,
+            lambda repository, number, named: work_keeper.open_parent(
+                issues, repository, number, named
+            ),
+            lambda work_id: "chat-a" if work_id == parent else None,
+            lambda ref: work_keeper.held_sub_issues(issues, ref),
+        )
+        closed = {"number": 21, "state": "closed", "state_reason": "completed"}
+        deliver(root, event="issues", delivery="k1", action="closed", sender=PERSON, issue=closed)
+        asyncio.run(harness.drain())
+        woke = [m for m in harness.scheduled if m.id.startswith("epic-event:")]
+        assert [(m.id, m.chat_id) for m in woke] == [
+            ("epic-event:k1:eerovil/agentdeck#21", "chat-a")
+        ]
+        assert "eerovil/agentdeck#21 of this epic: closed (completed)" in woke[0].text
+        assert "1 part still open." in woke[0].text
+        # The same delivery read again schedules nothing new.
+        tailer = WebhookTailer(root, consumer="again")
+        asyncio.run(harness.service.apply(list(tailer.deliveries())))
+        assert len([m for m in harness.scheduled if m.id.startswith("epic-event:")]) == 1
+
+        def boom(delivery):
+            raise RuntimeError("store is down")
+
+        harness.service._keeper = boom
+        deliver(
+            root,
+            event="issues",
+            delivery="k2",
+            action="reopened",
+            sender=PERSON,
+            issue={"number": 21, "state": "open"},
+        )
+        asyncio.run(harness.drain())
+        assert len([m for m in harness.scheduled if m.id.startswith("epic-event:")]) == 1
+    finally:
+        db.close()

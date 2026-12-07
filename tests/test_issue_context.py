@@ -859,6 +859,45 @@ async def test_refreshed_pull_rows_wake_the_work_routers_backstop(tmp_path, monk
     assert woken == [1]
 
 
+async def test_a_merged_pull_requests_row_is_marked_stale_and_read_again(tmp_path, monkeypatch):
+    """#5032: a merge marks the row stale and reads it. A read that still finds it open (one in
+    flight from before the merge stored ``OPEN``) is tried once more; a row still open stays
+    stale for the overview's backfill."""
+    from agentdeck import git_context
+    from agentdeck.github_cache import GitHubMetadata
+
+    key = "pr-ref:v1:eerovil/site:88"
+    asked: list[tuple] = []
+    answers = ["OPEN", "OPEN"]
+
+    async def refresh_pulls(self, refs, *, limit):
+        asked.append((list(refs), limit))
+        self._metadata.offer(key, GitHubMetadata({"state": answers.pop(0)}, terminal=False))
+        return 1
+
+    monkeypatch.setattr(git_context.GitContextResolver, "refresh_pulls", refresh_pulls)
+    resolver = IssueResolver(poller_root=tmp_path, cache_path=tmp_path / "cache.db")
+    resolver._metadata.offer(key, GitHubMetadata({"state": "OPEN"}, terminal=False))
+    ref = ("eerovil/site", 88, "h")
+    assert resolver.stale_pull_rows([ref], 3600.0) == []
+    answers[:] = ["OPEN", "MERGED"]
+    assert await resolver.reread_merged_pull("eerovil/site", 88, retry_after_s=0)
+    assert asked == [([("eerovil/site", 88)], 1)] * 2
+    assert resolver.cached_pulls([ref[:2]])[ref[:2]]["state"] == "MERGED"
+
+    # A read that fails leaves the stale mark for the backfill.
+    async def failing(self, refs, *, limit):
+        asked.append((list(refs), limit))
+        return 0
+
+    monkeypatch.setattr(git_context.GitContextResolver, "refresh_pulls", failing)
+    resolver._metadata.offer(key, GitHubMetadata({"state": "OPEN"}, terminal=False))
+    asked.clear()
+    assert not await resolver.reread_merged_pull("eerovil/site", 88, retry_after_s=0)
+    assert len(asked) == 2
+    assert resolver.stale_pull_rows([ref], 3600.0) == [ref]
+
+
 def test_a_backlog_finds_each_issue_by_its_key_the_first_listed_winning():
     from types import SimpleNamespace
 

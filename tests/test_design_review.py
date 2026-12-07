@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from agentdeck import design_review as dr
+from agentdeck.design_wait import DROPPED_MARK
 from agentdeck.issue_post import reviewer_body
 
 ISSUE = "o/r#7"
@@ -192,7 +193,12 @@ async def test_a_fourth_design_series_waits_on_the_owner(tmp_path):
     assert verdicts.of(ISSUE)["50"] == dr.OWNER and await round_.missing(ISSUE) == ""
     assert verdicts.limited(ISSUE) == set()
     # The gate notes the limit by itself too, and drops the note once the design is gone.
-    comments.append({"body": DESIGN, "url": URL.format(60)})
+    comments.append({"body": DESIGN + "\nNot for: o/r#5", "url": URL.format(60)})
+    # A pull request that design leaves alone is not held, and its read still notes the
+    # issue's limit, absent or stale before it (#5181, #5183 review).
+    assert await round_.missing(ISSUE, None, "o/r#5") == "" and verdicts.limited(ISSUE) == {"60"}
+    verdicts.mark_limited(ISSUE, "59")
+    assert await round_.missing(ISSUE, None, "o/r#5") == "" and verdicts.limited(ISSUE) == {"60"}
     assert "question box" in await round_.missing(ISSUE) and verdicts.limited(ISSUE) == {"60"}
     # A review asked for that design waits on its verdict, not on the owner (#4800 helpers).
     assert await round_.missing(ISSUE, {"comment": "60"}) == dr.WAITING_GAP
@@ -213,6 +219,7 @@ async def test_a_fourth_design_series_waits_on_the_owner(tmp_path):
     assert dr.OWNER_WAIT in found["next"]  # #4807: an open redesign question still waits
     for state in (dr.PASS, dr.NOTES, dr.OWNER):  # the owner's pick decides a redesign (#4807)
         assert f"{dr.OWNER_WAIT} For any other" in dr._NEXT[state]
+    assert DROPPED_MARK in dr._NEXT[dr.GAP]  # #5145
     # The answers live beside the verdicts, never among an issue's design numbers.
     assert set(verdicts.of(ISSUE)) == {"10", "11", "20", "30", "40", "41", "50"}
 
@@ -244,8 +251,14 @@ def test_the_newest_design_is_found_among_githubs_comments():
 def test_each_state_names_its_gap():
     assert dr.gap(dr.PASS) == "" and dr.gap(dr.NONE) == ""
     assert "found a gap" in dr.gap(dr.GAP)
+    # #5145: a design the owner dropped after its gap is withdrawn, and then holds nothing.
+    assert DROPPED_MARK in dr.gap(dr.GAP) and DROPPED_MARK.startswith(dr.WITHDRAWN_MARK)
+    dropped = DESIGN.replace(dr.DESIGN_MARK, DROPPED_MARK)
+    assert dr.state([DESIGN], [URL.format(2)], {"2": dr.GAP}) == dr.GAP
+    assert dr.state([dropped], [URL.format(2)], {"2": dr.GAP}) == dr.NONE
     unreviewed = dr.gap(dr.UNREVIEWED)
     assert "no design review after it" in unreviewed and "/design-review" in unreviewed
+    assert DROPPED_MARK in unreviewed  # #5145
 
 
 def test_the_brief_hands_out_the_verdict_lines_the_deck_reads():
@@ -373,6 +386,7 @@ async def test_a_design_review_starts_only_on_an_unreviewed_design(tmp_path):
             await round_.ask(ISSUE)
         assert decided.value.why == dr.DECIDED
         assert verdict == "gap" or dr.OWNER_WAIT in str(decided.value)  # #4807
+        assert verdict != "gap" or DROPPED_MARK in str(decided.value)  # #5145
     assert await round_.missing(ISSUE) == ""
     verdicts.record(ISSUE, "2", "gap")
     assert "found a gap" in await round_.missing(ISSUE)
@@ -413,6 +427,25 @@ async def test_a_design_review_starts_only_on_an_unreviewed_design(tmp_path):
     verdicts.record(ISSUE, "4", "pass")
     await closable.ask(ISSUE)  # reopened
     assert asked[-1][1] == URL.format(5)
+    # A design for a later pull request holds none its `Not for:` line names (#5181).
+    verdicts.record(ISSUE, "5", "pass")
+    verdicts.allow(ISSUE, "6")  # past the series limit: the owner let it run
+    later = DESIGN + "\n  not for: O/R#5, https://github.com/o/r/pull/6 and x/y#9"
+    comments.append({"body": later, "url": URL.format(6)})
+    assert dr.not_for(later) == {"o/r#5", "o/r#6", "x/y#9"} and dr.not_for(DESIGN) == set()
+    assert "no design review after it" in await round_.missing(ISSUE)
+    held = await round_.missing(ISSUE, None, "o/r#8")
+    assert "Not for: <owner/repo#n>" in held and dr.NOT_FOR_HINT in dr.WAITING_GAP
+    assert await round_.missing(ISSUE, None, "o/r#5") == ""
+    assert await round_.missing(ISSUE, {"comment": "6"}, "O/R#6") == ""
+    comments.append({"body": "**Design (withdrawn)**\nNot for: o/r#5", "url": URL.format(7)})
+    assert await round_.missing(ISSUE) == "" and await round_.missing(ISSUE, None, "o/r#5") == ""
+    # An older design still open: the whole issue decides, since the ask reviews only the
+    # newest design (#5183 helpers).
+    comments.append({"body": DESIGN, "url": URL.format(8)})
+    comments.append({"body": later, "url": URL.format(9)})
+    verdicts.allow(ISSUE, "9")
+    assert "no design review after it" in await round_.missing(ISSUE, None, "o/r#5")
     comments = None
     with pytest.raises(dr.Refused) as unread:
         await round_.ask(ISSUE)

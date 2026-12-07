@@ -70,6 +70,18 @@ class PullRequestContext:
     # was built from predates the field, which reads as "we do not know" and never as
     # "the head has not moved".
     head_sha: str | None = None
+    # Its size over source files only, as the Work row counts it (#4967, #2331): None when
+    # the row lacks a full file list or the pull request touches no source file.
+    additions: int | None = None
+    deletions: int | None = None
+    source_files: int | None = None
+
+    @property
+    def size_label(self) -> str:
+        """``+a/−d`` for the chip, or "" when the size is unknown (#4967)."""
+        if self.additions is None or self.deletions is None:
+            return ""
+        return f"+{self.additions}/\u2212{self.deletions}"
 
     @property
     def short_head_sha(self) -> str:
@@ -117,6 +129,9 @@ class PullRequestContext:
             "head_branch": self.head_branch,
             "base_branch": self.base_branch,
             "head_sha": self.head_sha,
+            "additions": self.additions,
+            "deletions": self.deletions,
+            "source_files": self.source_files,
         }
 
     @classmethod
@@ -147,7 +162,19 @@ class PullRequestContext:
             head_branch=head if isinstance(head, str) else None,
             base_branch=base if isinstance(base, str) else None,
             head_sha=head_sha if isinstance(head_sha, str) and head_sha else None,
+            **_size_fields(value),
         )
+
+
+def _size_count(value: object) -> int | None:
+    """A non-negative count, or None for anything else (a bool included)."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _size_fields(value: Mapping[str, object]) -> dict[str, int | None]:
+    """The checkpointed size, all three or none: an old checkpoint has none (#4967)."""
+    sizes = {key: _size_count(value.get(key)) for key in ("additions", "deletions", "source_files")}
+    return sizes if None not in sizes.values() else {}
 
 
 @dataclass(frozen=True)
@@ -315,6 +342,17 @@ def _pull_request(repository: str, value: dict) -> PullRequestContext | None:
     ):
         return None
     status = "merged" if value.get("mergedAt") else state.lower()
+    # The same sum the Work row shows (#4967), comment-free once a local checkout counted
+    # the head (#4812); a change of no source file shows no size. Imported here:
+    # ``work_facts`` reaches back to this module through ``issue_context``.
+    from .work_facts import source_size
+
+    size = source_size(code_lines.recounted_row(repository, value))
+    sizes = (
+        {"additions": size[0], "deletions": size[1], "source_files": size[2]}
+        if size is not None and size[2] > 0
+        else {}
+    )
     return PullRequestContext(
         repository=repository,
         number=number,
@@ -325,6 +363,7 @@ def _pull_request(repository: str, value: dict) -> PullRequestContext | None:
         head_branch=value.get("headRefName") if isinstance(value.get("headRefName"), str) else None,
         base_branch=value.get("baseRefName") if isinstance(value.get("baseRefName"), str) else None,
         head_sha=value.get("headRefOid") if isinstance(value.get("headRefOid"), str) else None,
+        **sizes,
     )
 
 
@@ -470,7 +509,13 @@ class GitContextResolver:
             registered_pulls = tuple(pull for pull, _complete in resolved if pull is not None)
             for pull in registered_pulls:
                 pulls[(pull.repository.lower(), pull.number)] = pull
-            await self._count_code_lines(registered_pulls)
+            # A head counted just now was built with GitHub's numbers above: rebuild it from
+            # its row so the chip's size is the Work row's from the first resolve (#4967).
+            for pull in await self._count_code_lines(registered_pulls):
+                held = self._metadata.peek(_pull_cache_key(pull.repository, pull.number)).value
+                rebuilt = _pull_request(pull.repository, held) if isinstance(held, dict) else None
+                if rebuilt is not None and rebuilt.head_sha == pull.head_sha:
+                    pulls[(pull.repository.lower(), pull.number)] = rebuilt
 
             # A shared checkout may have moved to another chat's branch. Once
             # this chat registers its own PR, expose local branch/dirty state
@@ -565,11 +610,15 @@ class GitContextResolver:
             return False
         return not held.get("baseRefOid")
 
-    async def _count_code_lines(self, pulls: Iterable[PullRequestContext]) -> None:
+    async def _count_code_lines(
+        self, pulls: Iterable[PullRequestContext]
+    ) -> list[PullRequestContext]:
         """Count each open pull request's code lines at its head in a local checkout, for the
         Work row's size (#4812). Local git only; a head counted already is not counted again,
-        and one no checkout here holds stays GitHub's number."""
+        and one no checkout here holds stays GitHub's number. Returns the pull requests
+        counted just now, whose chip size was built before the count (#4967)."""
         counts = []
+        counting = []
         for pull in pulls:
             if not pull.is_open or not pull.head_sha:
                 continue
@@ -579,7 +628,9 @@ class GitContextResolver:
                 continue
             if code_lines.COUNTER.held(pull.repository, base, pull.head_sha) is None:
                 counts.append(code_lines.COUNTER.count(pull.repository, base, pull.head_sha))
-        await asyncio.gather(*counts)
+                counting.append(pull)
+        results = await asyncio.gather(*counts)
+        return [pull for pull, counted in zip(counting, results, strict=True) if counted]
 
     @staticmethod
     def _repository_from_session(session: Session) -> str | None:

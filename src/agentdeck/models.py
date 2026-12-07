@@ -66,6 +66,13 @@ SNAPSHOT_FORK_V1 = "fork_v1"
 # flag before it, ``require_live_v1``, is gone on purpose: a deck that still sends that
 # flag finds no mark and sends nothing, and the runtime refuses the flag if it comes.
 SNAPSHOT_KEEP_WARM_V1 = "keep_warm_v1"
+# The Claude runtime takes the ``voice`` decision on a question (#4927): it turns the question
+# down and tells the agent to ask it in speech. A runtime without it reads an unknown decision
+# on a question as an empty answer, so the deck sends none there.
+SNAPSHOT_VOICE_DENY_V1 = "voice_deny_v1"
+# The reason an answer the Claude runtime could not hand to the CLI at all starts with: no
+# byte reached it, so the same answer may be sent again (#4927).
+ANSWER_NOT_WRITTEN = "answer_not_written"
 # The Codex runtime starts a thread with a session role and saves it (#4092). A runtime
 # without it drops the role, so a Work chat would start with no Work guide; the deck
 # refuses that start until the runtime has restarted onto this code.
@@ -915,6 +922,9 @@ class PendingInteraction:
     # A Claude chat's open questions, kept by the deck past the turn that asked them (#3451):
     # any of them may be answered or dismissed on its own, so none is required.
     dismissible: bool = False
+    # When its newest question was asked, as epoch seconds; 0.0 when the runtime does not
+    # say (#5040). Not part of what it asks, so never in its fingerprint.
+    asked_at: float = 0.0
 
     def fingerprint(self) -> str:
         """What this box asks, the same whatever id the runtime gives it (#4106).
@@ -925,7 +935,7 @@ class PendingInteraction:
         link or choices asks for something else, and a held "allow" must not approve it.
         """
         asked = asdict(self)
-        for name in ("id", "thread_id", "turn_id"):
+        for name in ("id", "thread_id", "turn_id", "asked_at"):
             del asked[name]
         return hashlib.sha256(json.dumps(asked, sort_keys=True).encode()).hexdigest()[:32]
 
@@ -948,6 +958,8 @@ class PendingInteraction:
                     "header": question.header,
                     "prompt": question.prompt,
                     "allow_other": question.allow_other,
+                    # Whether it takes several picks, so a relay asks it the same way (#4922).
+                    "multiselect": question.multiselect,
                     "secret": question.secret,
                     "options": [
                         {
@@ -1005,6 +1017,12 @@ class PendingInteraction:
             url=data["url"] if isinstance(data.get("url"), str) else None,
             decisions=tuple(str(d) for d in (data.get("decisions") or [])),
             dismissible=bool(data.get("dismissible")),
+            asked_at=(
+                float(asked)
+                if isinstance(asked := data.get("asked_at"), (int, float))
+                and not isinstance(asked, bool)
+                else 0.0
+            ),
         )
 
 

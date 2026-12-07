@@ -27,6 +27,7 @@ from agentdeck.models import (
     SNAPSHOT_ACTIVITY_CLOCK,
     SNAPSHOT_CAPABILITIES_KEY,
     Account,
+    PendingInteraction,
 )
 from agentdeck.providers import account_health
 from agentdeck.providers.claude_code.held import HolderInfo, kill_holder
@@ -35,6 +36,7 @@ from agentdeck.providers.claude_code.worker import (
     IDLE_RECLAIM_GRACE_S,
     LOGIN_REFRESH_RETRY_DELAY_S,
     NETWORK_RETRY_DELAY_S,
+    VOICE_QUESTION_DENIED,
     ClaudeWorkerHost,
     WorkerError,
     WorkerRecord,
@@ -1860,6 +1862,43 @@ async def test_answer_rejects_unknown_interaction(tmp_path):
     await host.stop()
 
 
+async def test_an_answer_that_could_not_be_written_says_whether_it_began(tmp_path):
+    """#4927: an answer no byte of which reached the CLI says so, and the question stays
+    open for another try; one whose write began is uncertain, never written again."""
+    from agentdeck.models import ANSWER_NOT_WRITTEN
+
+    host, spawned = _host(tmp_path)
+    await host.deliver("issue-1", "start", cwd=str(tmp_path), delegated=False)
+    proc = spawned[0]["process"]
+    proc.stdout.emit(
+        {
+            "type": "control_request",
+            "request_id": "req-1",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "AskUserQuestion",
+                "input": {"questions": [{"question": "q?", "header": "h", "options": [
+                    {"label": "a"}, {"label": "b"}]}]},
+            },
+        }
+    )
+    await _settle()
+    working = proc.stdin
+
+    def boom(data: bytes) -> None:
+        raise BrokenPipeError("pipe")
+
+    working.write, kept = boom, working.write
+    refused = await host.answer("issue-1", "req-1", answers={}, decision="voice")
+    assert not refused.accepted and refused.reason.startswith(ANSWER_NOT_WRITTEN)
+    assert host.snapshot()["workers"]["issue-1"]["pending_interaction"]["id"] == "req-1"
+    working.write = kept
+    proc.stdin = _DrainFails()
+    begun = await host.answer("issue-1", "req-1", answers={}, decision="voice")
+    assert (begun.accepted, begun.action) == (False, "uncertain")
+    await host.stop()
+
+
 async def test_result_event_clears_pending_interaction(tmp_path):
     # An interrupt/finish (result event) while a question is pending must drop it,
     # else the widget lingers and a late answer targets an abandoned request.
@@ -1890,6 +1929,9 @@ async def test_result_event_clears_pending_interaction(tmp_path):
     # message, once, however often it is sent.
     view = host.snapshot()["workers"]["issue-1"]["open_questions"]
     assert [q["id"] for q in view["questions"]] == ["req-1.0"]
+    # With its ask time, so a Work finished since reads it as left open (#5040).
+    assert 0 < view["asked_at"] <= time.time()
+    assert PendingInteraction.from_dict(view).asked_at == view["asked_at"]
     for _ in range(2):
         await host.answer("issue-1", view["id"], answers={"req-1.0": ["b"]}, decision="accept")
     sent = [line for line in proc.stdin.lines if line["type"] == "user"]
@@ -2694,6 +2736,13 @@ def test_tool_approval_fails_closed_without_an_explicit_accept():
 
     cancelled = ClaudeWorkerHost._build_tool_decision(pending, {}, "cancel")
     assert cancelled["behavior"] == "deny" and cancelled["interrupt"] is True
+    # #4927: ``voice`` only turns a question down, telling the agent to ask in speech;
+    # on any other tool it is no approval.
+    assert ClaudeWorkerHost._build_tool_decision(pending, {}, "voice")["behavior"] == "deny"
+    asked = {"tool_name": "AskUserQuestion", "input": {"questions": [{"question": "Q?"}]}}
+    voiced = ClaudeWorkerHost._build_tool_decision(asked, {}, "voice")
+    assert voiced == {"behavior": "deny", "message": VOICE_QUESTION_DENIED}
+    assert "spoken 🔊 paragraph" in VOICE_QUESTION_DENIED
 
 
 def _emit_gate(proc, request_id: str) -> None:
@@ -4397,7 +4446,7 @@ def _held_host(tmp_path: Path, monkeypatch, spawned: list, hosts: list) -> Claud
     script = tmp_path / "fake_claude.py"
     script.write_text(_FAKE_CLAUDE)
 
-    async def scope(self, key):
+    async def scope(self, key, token=None):
         return "", ["env"]  # a prefix that only runs what follows, as a scope would
 
     monkeypatch.setattr(ClaudeWorkerHost, "_memory_scope", scope)
@@ -4610,9 +4659,19 @@ def test_an_exiting_holder_does_not_wait_forever_on_a_stalled_client(held_socket
         held.selector.register(theirs, holder_module.selectors.EVENT_READ, "client")
         held.attached = True
         held.to_client += b"x" * holder_module.BACKLOG_HIGH  # far more than a socket buffers
-        started = time.monotonic()
+        # Time only the goodbye, from its first send: the child's exit and the log's fsync
+        # before it can take seconds on a loaded host and are not what this bounds (#4909).
+        flush_started: list[float] = []
+        flush_until = held._flush_until
+
+        def timed_flush(data: bytes, deadline: float) -> None:
+            flush_started.append(time.monotonic())
+            flush_until(data, deadline)
+
+        held._flush_until = timed_flush
         assert held._finish() == 0
-        assert time.monotonic() - started < 2
+        assert flush_started, "the attached client was offered the rest"
+        assert time.monotonic() - flush_started[0] < 2
         assert (run_dir / "h.exit").read_text() == "0\n"
     finally:
         ours.close()

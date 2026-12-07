@@ -7,9 +7,13 @@ not break:
   or one whose refresh was throttled, serves the last trusted answer and says
   on stderr that it did.  With nothing cached it fails loudly.  Returning an
   empty list would be worse than failing, because the caller would believe it.
-* **A write is never blocked.**  A worker that cannot comment, push or report
-  its result is a worse failure than one reading stale data, and writes are not
-  what exhausts a rate limit.
+* **A write is never blocked**, with one exception.  A worker that cannot
+  comment, push or report its result is a worse failure than one reading stale
+  data, and writes are not what exhausts a rate limit.  The exception is linking
+  a sub-issue under an issue that is itself a sub-issue (#5124): an epic's parts
+  are its direct sub-issues only, so the deck can tell each part's questions to
+  the chat that owns it.  Only when the parent's own record says so; an unread
+  one lets the link through.
 """
 
 from __future__ import annotations
@@ -44,6 +48,7 @@ from .classify import (
     names_assignee,
     ownership_label_to_add,
     repo_identity,
+    sub_issue_parent,
     target_owner,
     target_repo,
 )
@@ -814,6 +819,10 @@ def main(argv: list[str] | None = None) -> int:
     if decision.kind == "write":
         # Never retried: a write's non-zero exit is not proof that nothing landed. The
         # one exception, inside `_issue_create`, is a refusal GitHub gives before writing.
+        nested = _nested_link(arguments, environment, cache, remote)
+        if nested:
+            _note(nested)
+            return EXIT_REFUSED
         if (decision.group, decision.verb) == ("issue", "create"):
             code = _issue_create(arguments, environment, cache, remote)
         else:
@@ -850,6 +859,95 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     return _read(decision, arguments, environment, cache, fresh=fresh)
+
+
+#: How far up a parent's own parents are walked to name the top issue (``work_tree.MAX_DEPTH``).
+_MAX_PARENT_DEPTH = 8
+_API_ISSUE_URL = re.compile(r"^https://api\.github\.com/repos/([^/\s]+)/([^/\s]+)/issues/(\d+)$")
+
+
+def _parent_of(
+    repository: str, number: int, environment: dict[str, str], cache: GitHubMetadataCache
+) -> tuple[str, int] | None | bool:
+    """The issue's own parent as ``(owner/name, number)``, ``None`` when it has none, or
+    ``False`` when its record could not be read. One cached read, as any other."""
+    argv = ["api", f"repos/{repository}/issues/{number}"]
+    decision = classify(argv, environment=environment, remote=None)
+    # Fresh: a parent linked a minute ago must not read as a top issue from the cache.
+    notes = io.StringIO()
+    with contextlib.redirect_stderr(notes):
+        code, stdout = _captured(lambda: _read(decision, argv, environment, cache, fresh=True))
+    if "may be stale" in notes.getvalue():
+        return False  # a cached answer served for a refused or failed refresh is unread
+    try:
+        record = json.loads(stdout) if code == 0 else None
+    except ValueError:
+        record = None
+    if not isinstance(record, dict):
+        return False
+    url = record.get("parent_issue_url")
+    match = _API_ISSUE_URL.match(url) if isinstance(url, str) else None
+    if match is None:
+        return None
+    return f"{match.group(1)}/{match.group(2)}".lower(), int(match.group(3))
+
+
+def _nested_link(
+    arguments: list[str],
+    environment: dict[str, str],
+    cache: GitHubMetadataCache,
+    remote: str | None = None,
+) -> str:
+    """Why linking this sub-issue is refused, or ``""`` to let it through (#5124).
+
+    Refused only when the issue it links under has a parent of its own, as that parent's
+    record says; an unread record lets it through, since unknown is never "nested". The
+    refusal names the top issue, walked up at most ``_MAX_PARENT_DEPTH`` levels."""
+    target = sub_issue_parent(arguments)
+    if target is None:
+        return ""
+    if "{" in target[0]:
+        # `gh` fills the placeholders from `--repo`, else `GH_REPO`, else the checkout's remote.
+        flag = classify_repo_flag(arguments).lower()
+        named = flag if flag.count("/") == 1 else ""
+        chosen = str(environment.get("GH_REPO") or "").strip().lower().removeprefix("github.com/")
+        named = named or (chosen if chosen.count("/") == 1 else "")
+        named = named or _checkout_repository(remote if remote is not None else repo_identity())
+        if not named:
+            return ""
+        owner, _, name = target[0].partition("/")
+        target = (
+            f"{named.split('/')[0] if owner == '{owner}' else owner}/"
+            f"{named.split('/')[1] if name == '{repo}' else name}",
+            target[1],
+        )
+    found = _parent_of(*target, environment, cache)
+    if not found:
+        return ""
+    top, seen, whole = found, {target}, False
+    for _ in range(_MAX_PARENT_DEPTH):
+        if top in seen:
+            break
+        seen.add(top)
+        above = _parent_of(*top, environment, cache)
+        if above is None:
+            whole = True
+            break
+        if above is False:
+            break
+        top = above
+    where = f"{top[0]}#{top[1]}" if whole else f"the top issue above {top[0]}#{top[1]}"
+    return (
+        f"refused: {target[0]}#{target[1]} is itself a sub-issue of {found[0]}#{found[1]}."
+        f" Link this issue under {where} instead: nested sub-issues are not allowed, so the"
+        " deck can tell each part's questions to its epic's chat (#5124). Nothing was linked."
+    )
+
+
+def _checkout_repository(remote: str | None) -> str:
+    """``owner/name`` of the checkout's GitHub remote, lowercased, or ``""``."""
+    match = re.search(r"github\.com[:/]([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", remote or "")
+    return f"{match.group(1)}/{match.group(2)}".lower() if match else ""
 
 
 def _captured(read) -> tuple[int, str]:

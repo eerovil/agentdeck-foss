@@ -79,13 +79,14 @@ from .host_slots import (
 from .host_slots import desktop_slot_paths as default_desktop_slot_paths
 from .host_slots import kube_slot_paths as default_kube_slot_paths
 from .host_slots import mac_slot_paths as default_mac_slot_paths
-from .job_scratch import JOB_SCRATCH_ENV, scratch_problem, scratch_root
+from .job_scratch import JOB_SCRATCH_ENV, job_scratch_choice
 from .poller_engine import baseline, flaky
 from .poller_engine.baseline import extract_failures, extract_listed, extract_passed
 from .poller_engine.verification import proven_commit, proves_commit
 from .poller_engine.workspace import (
     WorkspaceSnapshot,
     collect_workspace_snapshot,
+    github_repository,
     repository_snapshots,
 )
 from .run_evidence import DEFAULT_DIRNAME as EVIDENCE_DIRNAME
@@ -558,6 +559,10 @@ class Job:
     # ledger reads them and a row from before this reads only them.
     tested_workspaces: dict[str, dict[str, Any]] | None = None
     verified_workspaces: dict[str, dict[str, Any]] | None = None
+    # The head and repository a verification's checkout was at when it was submitted (#5186):
+    # ``tested_workspace`` is read only once it starts, but a queued verification of a new
+    # head already says its Work moved on (``flaky.superseded_by``).
+    submitted_workspace: dict[str, Any] | None = None
     result_id: str = ""
     result_class: str = ""
     output_bytes: int = 0
@@ -661,6 +666,11 @@ class Job:
                     if isinstance(raw.get("tested_workspace"), dict)
                     else None
                 ),
+                submitted_workspace=(
+                    dict(raw["submitted_workspace"])
+                    if isinstance(raw.get("submitted_workspace"), dict)
+                    else None
+                ),
                 verified_workspace=(
                     dict(raw["verified_workspace"])
                     if isinstance(raw.get("verified_workspace"), dict)
@@ -753,6 +763,9 @@ class _Running:
     # /proc alone cannot tell a queued job apart from anything else the runtime
     # holds.
     slot_inode: int | None = None
+    # The temp folder this job was admitted with, checked once at its start (#5148): a
+    # settings change later in the same pass or during the run never moves it.
+    scratch: str = ""
 
 
 def _prunable(job: Job) -> bool:
@@ -810,6 +823,7 @@ class JobQueue:
         self.memory_waiting = 0
         self.scratch_waiting = 0
         self._scratch_said: str | None = None
+        self._scratch_folder = ""
         # Sets up the slice local jobs run in (``configure_jobs_slice``); the runtime passes
         # it, so a test's queue never changes the host's systemd settings.
         self._configure_slice = configure_slice
@@ -1105,6 +1119,7 @@ class JobQueue:
         follow_tests: Iterable[str] = (),
         max_minutes: int | None = None,
         progress: bool = False,
+        submitted_workspace: Mapping[str, Any] | None = None,
     ) -> Job:
         argv = [str(part) for part in command]
         if not argv:
@@ -1188,6 +1203,7 @@ class JobQueue:
             max_minutes=max_minutes,
             progress=progress,
             note=note,
+            submitted_workspace=dict(submitted_workspace) if submitted_workspace else None,
         )
         self._jobs[job_id] = job
         if not self._save():
@@ -1197,7 +1213,13 @@ class JobQueue:
         return job
 
     async def rerun_verification(
-        self, work_id: str, repository: str, head: str, *, command: list[str] | None = None
+        self,
+        work_id: str,
+        repository: str,
+        head: str,
+        *,
+        command: list[str] | None = None,
+        allowed: Iterable[Iterable[str]] = (),
     ) -> Job | None:
         """Run this Work's last verification of ``repository`` again at ``head`` (#4253).
 
@@ -1211,10 +1233,19 @@ class JobQueue:
         ``pytest`` and ``uv run``, which bring their own environment there).
 
         ``command`` runs that command instead of the last one's: only ``bin/test.sh``, the
-        green run a light pull request merges on (#4399).
+        green run a light pull request merges on (#4399), or one of ``allowed``, the command the
+        manifest names as the repository's ``test_command`` (#5068): the repository vouches it
+        runs in a fresh checkout, so it skips the fresh-checkout filter (a bare ``pytest`` is
+        still run through ``uv run``).
         """
-        if command is not None and list(command) != LIGHT_TEST_COMMAND:
-            raise JobError("only bin/test.sh is run again in place of the last command")
+        if command is not None and list(command) not in [
+            LIGHT_TEST_COMMAND,
+            *([str(part) for part in words] for words in allowed),
+        ]:
+            raise JobError(
+                "only bin/test.sh or the repository's test_command is run again in place of"
+                " the last command"
+            )
         wanted_work = work_id.strip().casefold()
         wanted_repo = repository.strip().casefold()
         head = head.strip().lower()
@@ -1236,7 +1267,14 @@ class JobQueue:
         if not mine:
             return None
         last = max(mine, key=lambda job: job.submitted_at)
-        command = list(command) if command is not None else _fresh_checkout_command(last.command)
+        # A named command is the repository's own (#5068), not the last one: a bare pytest
+        # still goes through ``uv run`` as a fresh checkout needs, and it runs where and as
+        # long as a new submission of it would, not under the last command's lane or limit.
+        named = command is not None and [str(p) for p in command] != list(last.command)
+        if command is not None:
+            command = _fresh_checkout_command(list(command)) or list(command)
+        else:
+            command = _fresh_checkout_command(last.command)
         if command is None or last.workspaces:
             # Another checkout it tested is not pinned with it, so its result would not prove
             # that pull request's head either.
@@ -1250,16 +1288,22 @@ class JobQueue:
         except Exception:  # noqa: BLE001 - nothing ran; the chat is told to run it instead
             log.warning("jobs: no checkout of %s at %s to verify", repository, head, exc_info=True)
             return None
+        lane = (
+            {"lane": default_lane(cwd, command, self._skipped_lanes()), "lane_defaulted": True}
+            if named
+            else _follow_up_lane(last, cwd, command, self._skipped_lanes())
+        )
         return self.submit(
             command=command,
             cwd=cwd,
-            **_follow_up_lane(last, cwd, command, self._skipped_lanes()),
+            **lane,
             session_key=last.session_key,
             label=f"the deck's run of verification {last.id} again at {head[:12]}",
             purpose=VERIFICATION,
             work_id=last.work_id,
             run_id=last.run_id,
-            max_minutes=last.max_minutes,
+            max_minutes=None if named else last.max_minutes,
+            submitted_workspace={"head": head, "repository": wanted_repo},
         )
 
     def get(self, job_id: str) -> Job | None:
@@ -1418,6 +1462,7 @@ class JobQueue:
             self._running[job.id] = _Running(
                 task=asyncio.create_task(self._run(job, fd), name=f"job-{job.id}"),
                 slot_inode=slot_inode,
+                scratch=self._scratch_folder,
             )
         here = sum(
             1 for job in self.waiting() if job.lane == LOCAL and job.id not in self._running
@@ -1428,8 +1473,13 @@ class JobQueue:
             self.on_change()  # the panel says why, and it reads the queue only on a change
 
     def _scratch_is_short(self) -> bool:
-        """Whether local jobs must wait for their temp folder; says why once in the log."""
-        problem = scratch_problem(self._dir)
+        """Whether local jobs must wait for their temp folder; says why once in the log.
+
+        Read once per start pass, settings file included (#5148), and the folder it found is
+        the one every job this pass starts gets."""
+        choice = job_scratch_choice(self._dir)
+        self._scratch_folder = "" if choice.problem else choice.folder
+        problem = choice.problem
         if problem != self._scratch_said:
             self._scratch_said = problem
             if problem:
@@ -1545,7 +1595,7 @@ class JobQueue:
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=handle,
                 stderr=asyncio.subprocess.STDOUT,
-                env=_child_env(job),
+                env=_child_env(job, entry.scratch),
                 # Its own process group, so cancelling reaches the whole test
                 # tree (pytest workers, a browser) rather than just the shell.
                 start_new_session=True,
@@ -2006,6 +2056,8 @@ class JobQueue:
     def _say_not_followed(self, finished: Job) -> None:
         """Say why a verification's failures got no same-commit rerun, when the tree or the
         command is why."""
+        if flaky.superseded_by(finished.to_dict(), [job.to_dict() for job in self._jobs.values()]):
+            return  # its chat already moved to a newer head (#5186)
         if flaky.not_pytest(finished.to_dict()):
             said = (
                 "Its command is not a plain pytest call, so the queue does not rerun its "
@@ -2058,6 +2110,7 @@ class JobQueue:
                 # learned limit the first run was never under (#3038).
                 max_minutes=verification.max_minutes,
                 progress=verification.progress,
+                submitted_workspace=_claimed_workspace(verification),
             )
             said = (
                 f"It ended with no test result, so the queue resubmitted it once as job "
@@ -2098,6 +2151,21 @@ class JobQueue:
                     if job.follows == verification.id and job.follow_kind == flaky.RERUN
                 )
                 where = f"the same commit {head[:12]} (attempt {attempt} of {flaky.MAX_RERUNS})"
+            newer = flaky.superseded_by(
+                verification.to_dict(), [job.to_dict() for job in self._jobs.values()]
+            )
+            if newer is not None:
+                # A newer head was queued while the checkout was made (#5186): nothing runs,
+                # and the checkout no job will use goes again.
+                if not any(job.cwd == cwd and not job.is_final for job in self._jobs.values()):
+                    await asyncio.to_thread(_remove_pinned_checkout, cwd)
+                log.info(
+                    "jobs: no %s of %s; job %s verifies a newer head",
+                    plan.kind,
+                    verification.id,
+                    newer.get("id"),
+                )
+                return
             # ``-rA`` lists each passed test, the only proof one ran rather than skipped (#4197).
             command = [*prefix, "-rA", "-q", *plan.tests]
             down = self._skipped_lanes()
@@ -2185,6 +2253,25 @@ class JobQueue:
             self._notify_after.pop(job.id, None)
             log.info("jobs: job %s proved its commit; %s is not woken", job.id, job.session_key)
             return
+        newer = self._superseding(current)
+        if newer is not None:
+            # The Work moved past the head this follow-up tests (#5186): its result can no
+            # longer help, so it is kept on the row and the chat is not woken for it.
+            claimed = newer.tested_workspace or newer.submitted_workspace or {}
+            head = str(claimed.get("head") or "")[:12]
+            said = (
+                f"Not announced: verification {current.follows} was superseded by job "
+                f"{newer.id} at {head or 'a newer head'}."
+            )
+            self._jobs[job.id] = replace(
+                current,
+                note="\n\n".join(part for part in (current.note, said) if part),
+                notified=True,
+            )
+            self._save()
+            self._notify_after.pop(job.id, None)
+            log.info("jobs: job %s follows a superseded verification; not woken", job.id)
+            return
         self._announcing.add(job.id)
         try:
             followed_up = any(other.follows == current.id for other in self._jobs.values())
@@ -2208,6 +2295,26 @@ class JobQueue:
             self._defer_or_give_up(job.id, "the delivery raised", host_busy=False)
         finally:
             self._announcing.discard(job.id)
+
+    def _superseding(self, job: Job) -> Job | None:
+        """The newer verification that leaves this follow-up's verification behind (#5186).
+
+        A rerun or base run is judged by the verification it follows; a resubmission is a
+        verification of the old head itself, so it is judged as one. Synchronous and read
+        from the rows alone, so nothing yields between this and the announcement guard.
+        """
+        if job.follow_kind in {flaky.RERUN, flaky.BASE}:
+            verification = self._jobs.get(job.follows)
+        elif job.follow_kind == flaky.RESUBMIT:
+            verification = job
+        else:
+            return None
+        if verification is None:
+            return None
+        newer = flaky.superseded_by(
+            verification.to_dict(), [other.to_dict() for other in self._jobs.values()]
+        )
+        return self._jobs.get(str(newer.get("id") or "")) if newer else None
 
     def _waits_on_it(self, job: Job) -> bool:
         """Whether ``job``'s chat still waits on its green verification (#4556); a check that
@@ -2435,6 +2542,38 @@ def _is_verification(job: Job) -> bool:
     return job.purpose == VERIFICATION
 
 
+def checkout_at(cwd: str) -> dict[str, str]:
+    """The head and GitHub repository of the checkout at ``cwd``, or empty on any error.
+
+    Read when a verification is submitted (#5186), in a worker thread by the caller: two quick
+    ``git`` reads rather than a full snapshot, each bounded to five seconds so a hung
+    filesystem cannot hold a submission longer than that.
+    """
+    import subprocess
+
+    def git(*args: str) -> str:
+        try:
+            done = subprocess.run(
+                ["git", "-C", cwd, *args], capture_output=True, text=True, timeout=5, check=False
+            )
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return done.stdout.strip() if done.returncode == 0 else ""
+
+    head = git("rev-parse", "HEAD")
+    if not head:
+        return {}
+    remote = git("remote", "get-url", "origin")
+    return {"head": head, "repository": (github_repository(remote) or "").lower()}
+
+
+def _claimed_workspace(verification: Job) -> dict[str, str] | None:
+    """The head and repository a resubmission of ``verification`` will test."""
+    tested = verification.tested_workspace or verification.submitted_workspace or {}
+    head = str(tested.get("head") or "")
+    return {"head": head, "repository": str(tested.get("repository") or "")} if head else None
+
+
 def _result_speaks_for_itself(job: Job) -> bool:
     """Whether the chat need not be woken for this result (#4080).
 
@@ -2449,6 +2588,16 @@ def _result_speaks_for_itself(job: Job) -> bool:
     if not _is_verification(job) or not job.work_id or job.run_id:
         return False
     return proves_commit(job.to_dict())
+
+
+def deck_head_run(job: Job) -> bool:
+    """Whether the deck itself ran ``job`` at a head, in its own fresh checkout (#4253).
+
+    Such a run often outlasts the GitHub cache's five minutes for an open pull request, so its
+    chat's readiness check (#4556) reads the rows it last held even when they are older: the
+    webhooks rewrite a row's draft flag whenever it changes (#5068 live check).
+    """
+    return Path(job.cwd).name.startswith(HEAD_CHECKOUT_PREFIX)
 
 
 def awaits_ready(
@@ -3184,7 +3333,7 @@ def _project_suite(project: str, suites: dict[str, str], cwd: str, root: Path) -
     return suite
 
 
-def _child_env(job: Job) -> dict[str, str]:
+def _child_env(job: Job, scratch: str = "") -> dict[str, str]:
     env = {key: value for key, value in os.environ.items() if key not in _STRIPPED_ENV}
     # A queued command reaches GitHub as the chat that sent it would (#4274): the caching
     # `gh` first on PATH, AgentDeck's credential helper for git, and no password prompt.
@@ -3201,12 +3350,12 @@ def _child_env(job: Job) -> dict[str, str]:
     # Where a pytest run records when each test started and stopped, read back
     # by `agentdeck job tests` (#2297). Anything that is not this suite ignores it.
     env[TIMINGS_ENV] = str(timings_path_for_log(job.log_path))
-    # The queue started this job only with the folder usable (``_scratch_is_short``). The
-    # helper checks start without that gate and keep their temporary files in their own
-    # clones, so they keep the runtime's own TMPDIR (#4662).
+    # The queue started this job only with ``scratch`` usable (``_scratch_is_short``), and
+    # passes the folder it checked then. The helper checks start without that gate and keep
+    # their temporary files in their own clones, so they keep the runtime's own TMPDIR (#4662).
     helpers = is_helpers_command(getattr(job, "command", ()))
-    if scratch_root() and job.lane not in REMOTE_LANES and not helpers:
-        env["TMPDIR"] = scratch_root()
+    if scratch and job.lane not in REMOTE_LANES and not helpers:
+        env["TMPDIR"] = scratch
     if helpers:
         # The helpers spend the submitting chat's own Claude account while it has room
         # (``pre_review_helpers.own_claude_account``), not whichever has the most (#4662).

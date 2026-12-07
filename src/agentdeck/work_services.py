@@ -33,6 +33,7 @@ from . import (
     design_review,
     review_paperwork,
     review_refs,
+    work_keeper,
     work_published,
     work_release,
     work_rounds,
@@ -62,6 +63,7 @@ from .work_router import (
     behind_base,
     design_asked,
     design_limited,
+    doc_only_base_merge,
     late_read,
     no_code_between,
     pending_path,
@@ -339,6 +341,34 @@ def design_chat_route(config) -> design_review.ChatRoute:
         return number.isdigit() and await chat_review.close_issue(repository, int(number), comment)
 
     return design_review.ChatRoute(wanted, open_chat, close_chat)
+
+
+class MergedRereads:
+    """The release's ``reread_pull`` port (#5032): a merge moves the cached row no webhook may
+    report, so it is read again as a task, off the release's lock, one at a time per pull
+    request. A failure, or a restart that drops the task, leaves it to the overview's backfill.
+    """
+
+    def __init__(self, issues: Any) -> None:
+        self._issues = issues
+        self.running: dict[str, asyncio.Task] = {}
+
+    async def __call__(self, ref: str) -> None:
+        repository, _, number = ref.partition("#")
+        reread = getattr(self._issues, "reread_merged_pull", None)
+        key = ref.lower()
+        if reread is None or not number.isdigit() or key in self.running:
+            return
+
+        async def run() -> None:
+            try:
+                await reread(repository, int(number))
+            except Exception:  # noqa: BLE001
+                log.warning("work-release: row of merged %s not read again", ref, exc_info=True)
+            finally:
+                self.running.pop(key, None)
+
+        self.running[key] = asyncio.create_task(run(), name=f"reread-pull:{key}")
 
 
 def services_enabled(config) -> bool:
@@ -786,6 +816,10 @@ def build(
         repository, _, number = ref.partition("#")
         return await same_files_merge(repository, int(number), old, new)
 
+    async def release_doc_base_merge(ref: str, old: str, new: str) -> bool | None:
+        repository, _, number = ref.partition("#")
+        return await doc_only_base_merge(repository, int(number), old, new)
+
     async def release_digest(ref: str, head: str) -> str:
         repository, _, number = ref.partition("#")
         digest, _why = await review_refs.target_digest(repository, int(number), head)
@@ -815,28 +849,33 @@ def build(
             work_id, lambda row, rows: credited_head_for_work_alone(row, work_id=work_id, jobs=rows)
         )
 
-    async def release_script_green_heads(work_id: str) -> set[str]:
-        """Heads a green verification of exactly ``bin/test.sh`` proves (#4399)."""
+    async def release_script_green_heads(work_id: str, commands: tuple) -> set[str]:
+        """Heads a green verification of exactly one of ``commands`` proves (#4399, #5068)."""
         from .poller_engine.verification import script_green_head_for_work_alone
 
         return await heads_of(
-            work_id, lambda row, rows: script_green_head_for_work_alone(row, work_id=work_id)
+            work_id,
+            lambda row, rows: script_green_head_for_work_alone(
+                row, work_id=work_id, commands=commands
+            ),
         )
 
-    async def release_script_failed_heads(work_id: str) -> set[str]:
-        """Heads a verification of exactly ``bin/test.sh`` failed at (#4401 review)."""
+    async def release_script_failed_heads(work_id: str, commands: tuple) -> set[str]:
+        """Heads a verification of exactly one of ``commands`` failed at (#4401 review)."""
         from .poller_engine.verification import script_failed_head_for_work_alone
 
         return await heads_of(
             work_id,
-            lambda row, rows: script_failed_head_for_work_alone(row, work_id=work_id, jobs=rows),
+            lambda row, rows: script_failed_head_for_work_alone(
+                row, work_id=work_id, jobs=rows, commands=commands
+            ),
         )
 
-    async def release_script_verifying(work_id: str) -> bool:
+    async def release_script_verifying(work_id: str, commands: tuple) -> bool:
         from .web.work_view import runtime_queue
 
         queue = await runtime_queue(runtime_app(), work_id=work_id)
-        return work_release.verifies(queue, work_id, ["bin/test.sh"])
+        return work_release.verifies(queue, work_id, commands)
 
     async def release_failed_heads(work_id: str) -> set[str]:
         from .poller_engine.verification import failed_head_for_work_alone
@@ -960,7 +999,7 @@ def build(
             return False
         body: dict = {"work_id": work_id, "repository": repository, "head": head}
         if command is not None:
-            body["command"] = command  # a light pull request's bin/test.sh (#4399)
+            body["command"] = command  # a light or named test command (#4399, #5068)
         response = await client.post(
             "/jobs/rerun-verification",
             json=body,
@@ -1001,6 +1040,8 @@ def build(
             config.github_webhook.path, config.review.ledger_path, issue, time.time()
         ) or design_limited(config.review.ledger_path, issue)
 
+    release_reread_pull = MergedRereads(issues)
+
     # The Ship now presses running here (#4558): the router runs them, the release's hold
     # line reads them.
     ship_runs = ShipRuns()
@@ -1029,10 +1070,12 @@ def build(
             failed_heads=release_failed_heads,
             replaced_checks=work_release.replaced_checks,
             same_files=release_same_files,
+            doc_base_merge=release_doc_base_merge,
             moved_heads=release_moved_heads,
             unclean_heads=release_unclean_heads,
             merge=work_release.merge,
             update_branch=work_release.update_branch,
+            reread_pull=release_reread_pull,
             tell=release_tell,
             # A note for the chat's next message, waking nothing (#4303); in the control
             # database the web's send paths read it from.
@@ -1200,6 +1243,7 @@ def build(
     light = light_review.LightReview(
         light_review.LightPorts(
             policy=lambda repository: release.ports.policy(repository).light(repository),
+            command=lambda repository: release.ports.policy(repository).light_command(repository),
             store=db,
             reviews=state.review_events,
             live_head=light_review.gh_live_head,
@@ -1339,6 +1383,19 @@ def build(
         # ... and an issue starts once its last blocker closes (#3764, #4216).
         read_dependencies=read_dependencies,
         start_ticket=start_unblocked_ticket,
+        # ... and an epic's own chat hears of its parts (#4865, #5092).
+        keeper=lambda delivery: work_keeper.epic_events(
+            db,
+            delivery,
+            lambda repository, number: (
+                (work_owner_of_pull(state, repository, number) or ("", ""))[1] or None
+            ),
+            lambda repository, number, named: work_keeper.open_parent(
+                issues, repository, number, named
+            ),
+            lambda work_id: work_keeper.epic_owner(state, work_id),
+            lambda ref: work_keeper.held_sub_issues(issues, ref),
+        ),
         # ... or once it is deployed and waits only for a person's try (#4384).
         deployed=deployed,
         # ... or once its Work's registered pull request merged into the default branch: the

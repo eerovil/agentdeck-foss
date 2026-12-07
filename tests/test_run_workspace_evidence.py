@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -664,3 +665,108 @@ def test_the_capability_check_reads_the_evidence_route(monkeypatch, status, expe
     )
     assert job_client.records_other_workspaces(None) is expected
     assert seen == ["/job-evidence"]
+
+
+def _flaky_runtime(monkeypatch, failures: list[Exception]):
+    """A runtime whose first requests fail with ``failures``, then answer (#4935)."""
+    import httpx
+
+    from agentdeck import job_client
+
+    seen: list[str] = []
+    slept: list[float] = []
+
+    def handler(request):
+        seen.append(f"{request.method} {request.url.path}")
+        if failures:
+            raise failures.pop(0)
+        return httpx.Response(200, json={"id": "j1"})
+
+    monkeypatch.setattr(
+        job_client,
+        "_client",
+        lambda _socket: httpx.Client(
+            transport=httpx.MockTransport(handler), base_url="http://agentdeck-runtime"
+        ),
+    )
+    monkeypatch.setattr(job_client.time, "sleep", slept.append)
+    return job_client, seen, slept
+
+
+def test_a_submit_waits_out_a_restarting_runtime(monkeypatch):
+    import httpx
+
+    job_client, seen, slept = _flaky_runtime(
+        monkeypatch,
+        [httpx.ConnectError("gone"), httpx.ConnectError("refused"), httpx.ConnectTimeout("full")],
+    )
+    assert job_client.submit_job(None, command=["true"], cwd="/") == {"id": "j1"}
+    assert seen == ["POST /jobs"] * 4 and slept == [1.0, 1.0, 1.0]
+
+
+def test_a_read_is_retried_when_a_stopping_runtime_drops_it(monkeypatch):
+    """A GET changes nothing, so a connection dropped after connecting is retried too."""
+    import httpx
+
+    job_client, seen, slept = _flaky_runtime(
+        monkeypatch, [httpx.RemoteProtocolError("closed"), httpx.ReadError("reset")]
+    )
+    assert job_client.get_job(None, "j1") == {"id": "j1"}
+    assert seen == ["GET /jobs/j1"] * 3 and slept == [1.0, 1.0]
+
+
+def test_a_runtime_down_past_the_budget_fails_with_the_restart_hint(monkeypatch):
+    import httpx
+
+    job_client, seen, _slept = _flaky_runtime(
+        monkeypatch, [httpx.ConnectError("gone") for _ in range(5)]
+    )
+    monkeypatch.setattr(job_client, "_CONNECT_RETRY_S", 0.0)
+    with pytest.raises(
+        job_client.JobClientError, match=r"at /run/x.sock \(it may be restarting after a deploy"
+    ):
+        job_client.records_other_workspaces(Path("/run/x.sock"))
+    assert seen == ["GET /job-evidence"]
+
+
+@pytest.mark.parametrize("error", ["read", "timeout"])
+def test_a_failure_after_connecting_is_never_retried(monkeypatch, error):
+    """The runtime may already have queued the job, so a retry could queue it twice."""
+    import httpx
+
+    failure = httpx.ReadError("cut") if error == "read" else httpx.ReadTimeout("slow")
+    job_client, seen, slept = _flaky_runtime(monkeypatch, [failure])
+    with pytest.raises(job_client.JobClientError, match="stopped answering"):
+        job_client.submit_job(None, command=["true"], cwd="/")
+    assert seen == ["POST /jobs"] and slept == []
+
+
+def test_a_retry_near_the_limit_gets_only_the_time_left(monkeypatch):
+    """One deadline bounds the whole call: a late retry cannot add another full timeout."""
+    import httpx
+
+    from agentdeck import job_client
+
+    clock = [0.0]
+    timeouts: list[float] = []
+
+    def handler(request):
+        timeout = request.extensions["timeout"]["connect"]
+        timeouts.append(timeout)
+        if len(timeouts) == 1:
+            raise httpx.ConnectError("refused")
+        clock[0] += timeout  # the connect hangs until its timeout
+        raise httpx.ConnectTimeout("full")
+
+    monkeypatch.setattr(
+        job_client,
+        "_client",
+        lambda _socket: httpx.Client(
+            transport=httpx.MockTransport(handler), base_url="http://agentdeck-runtime"
+        ),
+    )
+    monkeypatch.setattr(job_client.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(job_client.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    with pytest.raises(job_client.JobClientError, match="may be restarting"):
+        job_client.submit_job(Path("/run/x.sock"), command=["true"], cwd="/")
+    assert timeouts == [30.0, 29.0] and clock[0] == 30.0

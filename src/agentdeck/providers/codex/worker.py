@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ...containers import owner_id
 from ...models import (
     RUNTIME_BOOTED_AT,
     SNAPSHOT_BOOTED_AT_KEY,
@@ -868,6 +869,41 @@ class CodexWorkerHost:
         for row in rows.values():
             row.pop("last_activity_at", None)
         return tuple(sorted(rows.items()))
+
+    def scope_claims(self) -> tuple[set[str], set[str]]:
+        """The chats (token hashes) a turn or a start serves now (#4926). A Codex thread
+        runs in no scope of its own, so it holds none; a stored record, or a thread the
+        app-server merely owns, is idle and claims nothing."""
+        owners: set[str] = set()
+        for key, record in self._records.items():
+            if not record.session_token:
+                continue
+            lock = self._key_locks.get(key)
+            thread_id = record.session_id
+            active = bool(
+                thread_id and self.client.owns(thread_id) and self.client.active_turn(thread_id)
+            )
+            if active or (lock is not None and lock.locked()):
+                owners.add(owner_id(record.session_token))
+        return set(), owners
+
+    def scope_legs(
+        self, session_keys: Iterable[str], owners: Iterable[str]
+    ) -> list[tuple[str, asyncio.Lock, dict[str, Any]]]:
+        """Every record serving the chat (#4926): one whose thread the web named by session
+        key, or one under one of these token hashes, a thread start under way included;
+        as ``(token hash or "", key lock, snapshot row)``. A record with neither cannot
+        belong to a chat with a token. A start under way holds its key lock, so a scope
+        stop that finds it held refuses; a stored record with no thread is not busy."""
+        wanted, owned = set(session_keys), set(owners)
+        legs: list[tuple[str, asyncio.Lock, dict[str, Any]]] = []
+        for key, record in sorted(self._records.items()):
+            owner = owner_id(record.session_token) if record.session_token else ""
+            named = bool(record.session_id) and f"{self.account.key}:{record.session_id}" in wanted
+            if named or (owner and owner in owned):
+                row = self._snapshot_rows([(key, record)])[key]
+                legs.append((owner, self._key_lock(key), row))
+        return legs
 
     def change_keys(self) -> set[str]:
         """Each record's thread id, or its key while it has none (#2865)."""

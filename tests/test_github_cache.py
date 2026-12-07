@@ -5,7 +5,9 @@ import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from agentdeck.github_cache import GitHubMetadata, GitHubMetadataCache
+import pytest
+
+from agentdeck.github_cache import Drop, GitHubMetadata, GitHubMetadataCache, Offer, Revise
 
 
 async def test_open_value_is_shared_for_five_minutes_and_force_bypasses_ttl(tmp_path):
@@ -638,3 +640,141 @@ async def test_a_missing_key_has_no_age(tmp_path):
     """No value, so no age — never a zero that reads as "just now"."""
     cache = GitHubMetadataCache(tmp_path / "github.sqlite3")
     assert cache.peek("issue-list:v1:o/missing").age_s is None
+
+
+def test_an_update_decides_and_writes_with_the_file_locked(tmp_path):
+    """#4876: read, compare and write are one transaction, so no other writer lands a row
+    between a webhook's read and its write."""
+    path = tmp_path / "github.sqlite3"
+    cache = GitHubMetadataCache(path)
+    key = "issue:v1:o/r#1"
+    assert cache.update(key, lambda held: Revise({"n": 0})) == Revise({"n": 0})
+    assert cache.peek(key).value is None  # a revise leaves an absent key absent
+
+    def decide(held):
+        assert held is None
+        other = sqlite3.connect(path, timeout=0.05)
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            with other:
+                other.execute("DELETE FROM github_metadata_v1")
+        other.close()
+        return Offer(GitHubMetadata({"n": 1}, terminal=True))
+
+    assert isinstance(cache.update(key, decide), Offer)
+    assert cache.peek(key).value == {"n": 1}
+    assert cache.update(key, lambda held: Revise({"n": held["n"] + 1})) is not None
+    assert cache.update(key, lambda held: None) is None
+    assert cache.peek(key).value == {"n": 2}
+    assert cache.update(key, lambda held: Drop()) == Drop()
+    assert cache.peek(key).value is None
+
+
+def test_a_strict_read_or_write_says_it_failed_rather_than_no_row(tmp_path):
+    """#4876: a webhook consumer must tell "no row" from "could not read or write", or it
+    commits a batch whose writes never landed."""
+    cache = GitHubMetadataCache(tmp_path / "github.sqlite3")
+    key = "issue:v1:o/r#1"
+    for strict_call in (
+        lambda: cache.peek(key, strict=True),
+        lambda: cache.expire(key, strict=True),
+        lambda: cache.invalidate(key, strict=True),
+        lambda: cache.update(key, lambda held: None),
+    ):
+        cache._connect(cache.THREAD_WAIT_S).close()  # every statement on it now raises
+        with pytest.raises(sqlite3.Error):
+            strict_call()
+    cache._connect().close()
+    assert cache.peek(key).value is None and cache.expire(key) is False
+    assert cache.invalidate(key) == 0
+
+
+def test_the_cache_file_moves_to_wal_once_it_can_and_keeps_full_sync_until_then(tmp_path):
+    """#4894: in the old journal mode every write, from any process, held the event loop's
+    reads for its disk syncs. A switch refused while another process reads is tried again
+    later, not only when a cache object is built; until it lands, commits still sync."""
+    path = tmp_path / "github.sqlite3"
+    seed = GitHubMetadataCache(tmp_path / "seed.sqlite3")._connect()
+    (schema,) = seed.execute("SELECT sql FROM sqlite_master WHERE type = 'table'").fetchone()
+    sqlite3.connect(path).execute(schema).connection.commit()
+    reader = sqlite3.connect(path)
+    reader.execute("BEGIN")
+    reader.execute("SELECT * FROM github_metadata_v1").fetchall()  # another process reads
+    cache = GitHubMetadataCache(path)
+    connection = cache._connect()
+    assert connection.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+    assert connection.execute("PRAGMA synchronous").fetchone() == (2,)  # FULL, as before
+    reader.rollback()
+    cache._connect()
+    assert connection.execute("PRAGMA journal_mode").fetchone() == ("delete",)  # not yet
+    cache._wal.last_try -= cache._wal.RETRY_S
+
+    def fresh_handle():  # a new handle on another thread, and its sync mode
+        handle = cache._connect()
+        try:
+            return handle.execute("PRAGMA synchronous").fetchone()
+        finally:
+            handle.close()  # it would otherwise keep the file open below
+
+    cache._wal.guard.acquire()  # another thread is mid-switch: a new handle never waits
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            assert pool.submit(fresh_handle).result(timeout=5) == (2,)  # back at once, FULL
+    finally:
+        cache._wal.guard.release()
+    assert connection.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+    cache.peek("issue:v1:o/r#1")  # the retry it left is still due
+    assert connection.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+    assert connection.execute("PRAGMA synchronous").fetchone() == (1,)  # NORMAL
+    assert connection.execute("PRAGMA busy_timeout").fetchone() == (2000,)
+    with ThreadPoolExecutor(max_workers=1) as pool:  # another thread's handle follows it
+        assert pool.submit(fresh_handle).result() == (1,)
+    connection.close()
+    raw = sqlite3.connect(path)  # the file is replaced in the old mode meanwhile
+    assert raw.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+    raw.close()
+    cache._wal.last_try = time.monotonic()
+    with ThreadPoolExecutor(max_workers=1) as pool:  # a new handle reads the file's own mode
+        assert pool.submit(fresh_handle).result() == (2,)
+
+
+def test_a_write_that_says_github_changed_reaches_the_disk_and_a_fetch_does_not_wait(tmp_path):
+    """#4894: a power cut that undid an invalidation could bring back a day-fresh closed
+    issue, so those writes commit under FULL; a fetched value commits under NORMAL."""
+    cache = GitHubMetadataCache(tmp_path / "github.sqlite3")
+    key = "issue:v1:o/r#1"
+    statements: list[str] = []
+
+    def traced(call):
+        connection = cache._connect(cache.THREAD_WAIT_S)
+        connection.set_trace_callback(statements.append)
+        statements.clear()
+        call()
+        connection.set_trace_callback(None)
+        return [s for s in statements if s.startswith("PRAGMA synchronous")]
+
+    durable = ["PRAGMA synchronous = FULL", "PRAGMA synchronous = NORMAL"]
+    assert traced(lambda: cache.invalidate(key, strict=True)) == durable
+    assert traced(lambda: cache.expire(key, strict=True)) == durable
+    offer = Offer(GitHubMetadata({"n": 1}))
+    assert traced(lambda: cache.update(key, lambda held: offer)) == durable
+
+    async def fetch():
+        return GitHubMetadata({"n": 2})
+
+    def resolve_here():
+        cache._connect().set_trace_callback(statements.append)
+        asyncio.run(cache.resolve("issue:v1:o/r#2", fetch, now=1000.0))
+
+    assert traced(resolve_here) == []  # the fetch's claim and store keep NORMAL
+    assert cache.peek("issue:v1:o/r#2").value == {"n": 2}
+    for loop_write, synced in (
+        (lambda: cache.offer(key, GitHubMetadata({"n": 3})), durable),  # a webhook's value
+        (lambda: cache.revise(key, {"n": 4}), []),  # a derived link, written again next pass
+    ):
+        connection = cache._connect()
+        connection.set_trace_callback(statements.append)
+        statements.clear()
+        loop_write()
+        assert [s for s in statements if s.startswith("PRAGMA synchronous")] == synced
+    assert cache.peek(key).value == {"n": 4}
+    assert cache._connect().execute("PRAGMA synchronous").fetchone() == (1,)

@@ -17,7 +17,16 @@ What is checked:
   of them (#4598, #4647);
 - a pull request of ``BIG_PULL_LINES`` changed lines or more (additions plus deletions) has a
   ``Reading guide:`` line in its body, outside a code block or a hidden comment (#4786). Only
-  that the section is there is checked, not what it says.
+  that the section is there is checked, not what it says;
+- the issue's newest comment showing a repository image (the screenshots comment) embeds each
+  one it links, as an ``<img>`` or ``![]()``, pinned to a full commit id as a
+  ``github.com/<owner>/<repo>/blob/<sha>/<path>?raw=1`` link (#4992). A plain link shows no
+  picture anywhere, and a branch, ``raw.githubusercontent.com`` or ``?raw``-less link shows as
+  a broken image once the repository is private; the Work page shows only pinned ones. A link
+  whose image an issue comment does embed, pinned, is fine. When the pull request's author is
+  read, only that author's comments can be the screenshots comment: a requester's comment
+  posted under another account (a change-request page's, say) is not the Work's to fix
+  (#5023), though a pinned image it embeds still counts as shown.
 
 Before the pull request's first review only (no review asked at any head yet, read by the
 router and passed in as ``helpers``), one more point is checked in every repository (#4437):
@@ -115,13 +124,16 @@ _REFERENCE_RE = re.compile(
 class Paperwork:
     """What the check reads: the pull request's body and changed paths, the bodies of the
     Work issue's comments, the diagrams whose drawing the pull request changes, and its
-    changed lines (additions plus deletions; 0 when unread)."""
+    changed lines (additions plus deletions; 0 when unread). ``authors`` are the comments'
+    logins, in the same order, and ``author`` the pull request's; empty when unread."""
 
     body: str
     files: tuple[str, ...]
     comments: tuple[str, ...]
     drawn: tuple[str, ...] = ()
     changed: int = 0
+    authors: tuple[str, ...] = ()
+    author: str = ""
 
 
 def names_issue(body: str, pull_repository: str, repository: str, issue: int) -> bool:
@@ -150,6 +162,125 @@ def helper_receipt(comment: str, pull_repository: str, number: int, repository: 
         ):
             return True
     return False
+
+
+#: An image file in a GitHub repository: a ``blob`` link at any ref, or a
+#: ``raw.githubusercontent.com`` one. Group ``repo`` is ``owner/name``, ``ref`` the commit or
+#: branch, ``path`` the file; a query (``?raw=1``) may follow.
+_REPO_IMAGE = (
+    r"https://(?:github\.com/(?P<repo>[\w.-]+/[\w.-]+)/blob"
+    r"|raw\.githubusercontent\.com/(?P<raw>[\w.-]+/[\w.-]+))"
+    r"/(?P<ref>[\w.-]+)/(?P<path>[^\s\"'()<>?#]+\.(?:png|jpe?g|gif|webp))(?:\?[^\s\"'()<>]*)?"
+)
+_IMAGE_URL_RE = re.compile(_REPO_IMAGE, re.IGNORECASE)
+# An image the page draws: an ``<img src=…>`` or ``![alt](…)``.
+_EMBED_RE = re.compile(
+    r"<img\b[^>]*?\bsrc\s*=\s*[\"']?(?P<a>" + _REPO_IMAGE.replace("?P<", "?P<a_") + ")"
+    r"|!\[[^\]]*\]\(\s*<?(?P<b>" + _REPO_IMAGE.replace("?P<", "?P<b_") + ")",
+    re.IGNORECASE,
+)
+_FENCED_BLOCK_RE = re.compile(r"(?ms)^\s*(```|~~~).*?(^\s*\1|\Z)")
+_PINNED_RE = re.compile(r"[0-9a-f]{40}")
+
+
+def _images(comment: str) -> tuple[list[re.Match], list[re.Match]]:
+    """Every repository image ``comment`` names, and those of them it embeds, outside code."""
+    text = _CODE_SPAN_RE.sub("", _FENCED_BLOCK_RE.sub("", comment or ""))
+    text = re.sub(r"(?s)<!--.*?(-->|\Z)", "", text)
+    embedded = []
+    for match in _EMBED_RE.finditer(text):
+        url = _IMAGE_URL_RE.match(text, match.start("a" if match.group("a") else "b"))
+        if url is not None:
+            embedded.append(url)
+    return list(_IMAGE_URL_RE.finditer(text)), embedded
+
+
+def _image_key(match: re.Match) -> tuple[str, str, str]:
+    """The image a link names: repository, commit and path. A new screenshot at the same path
+    is another image, so an old embed does not count for it (#4993 review)."""
+    repo = (match.group("repo") or match.group("raw")).lower()
+    return (repo, match.group("ref").lower(), match.group("path"))
+
+
+#: The query the Work page's image route accepts, and nothing else (``chat_notes._BLOB_SRC``):
+#: a gate looser than the page passes a picture the owner never sees (#4993 review).
+_RAW_RE = re.compile(r"\?raw=(?:1|true)$")
+
+
+def _pinned(match: re.Match) -> bool:
+    """A ``blob`` link at a full commit id asking for the file itself, ``?raw=1`` (or
+    ``?raw=true``) and no other query: what the Work page can show. Without it GitHub serves
+    the file's page, a broken image."""
+    return (
+        bool(match.group("repo"))
+        and bool(_PINNED_RE.fullmatch(match.group("ref")))
+        and bool(_RAW_RE.search(match.group(0)))
+    )
+
+
+def login(value: object) -> str:
+    """A GitHub login as one form: ``gh pr view`` names an App ``app/<slug>``, an issue
+    comment ``<slug>``, and the REST API ``<slug>[bot]``."""
+    name = str(value or "").strip().lower()
+    return name.removeprefix("app/").removesuffix("[bot]")
+
+
+def screenshot_gap(
+    comments: tuple[str, ...], authors: tuple[str, ...] = (), author: str = ""
+) -> str:
+    """The gap when the issue's newest comment showing a repository image links one that no
+    comment embeds pinned to a commit, or embeds one unpinned; "" otherwise (#4992). With the
+    pull request's ``author`` and each comment's ``authors`` read, only that author's comments
+    can be the screenshots comment (#5023)."""
+    read = [_images(comment) for comment in comments]
+    shown = {_image_key(match) for _named, embedded in read for match in embedded if _pinned(match)}
+    mine = (
+        # A comment whose author is unread may be the agent's: it is checked (#5024 helpers).
+        [not name or login(name) == login(author) for name in authors]
+        if author and len(authors) == len(comments)
+        else [True] * len(comments)
+    )
+    newest = next(
+        (
+            (named, embedded)
+            for (named, embedded), own in reversed(list(zip(read, mine, strict=True)))
+            if named and own
+        ),
+        None,
+    )
+    if newest is None:
+        return ""
+    named, embedded = newest
+    drawn = {match.span() for match in embedded}
+    links = sorted(
+        {
+            match.group("path").rpartition("/")[2]
+            for match in named
+            if _image_key(match) not in shown and match.span() not in drawn
+        }
+    )
+    loose = sorted(
+        {
+            match.group("path").rpartition("/")[2]
+            for match in embedded
+            if not _pinned(match) and _image_key(match) not in shown
+        }
+    )
+    found = []
+    if links:
+        found.append(f"links {', '.join(f'`{name}`' for name in links[:4])} without showing them")
+    if loose:
+        found.append(
+            f"shows {', '.join(f'`{name}`' for name in loose[:4])} from a branch,"
+            " without `?raw=1` or from `raw.githubusercontent.com`, which shows as a broken image"
+        )
+    if not found:
+        return ""
+    return (
+        f"the issue's screenshots comment {' and '.join(found)}: embed each image pinned to its"
+        ' commit, `<img src="https://github.com/<owner>/<repo>/blob/<commit-sha>/<path>?raw=1"'
+        ' width="400" alt="…">` (edit the comment), so it shows on the issue and the Work page'
+    )
 
 
 def _is_diagram(path: str) -> bool:
@@ -244,6 +375,9 @@ def gaps(
             " pre-review-helpers`, fix each real find, and post each find as fixed or dropped"
             f" (or `Helper checks: {pull} did not run (<why>)`)"
         )
+    shots = screenshot_gap(paper.comments, paper.authors, paper.author)
+    if shots:
+        found.append(shots)
     if paper.drawn and not has_diagram_comment(paper.comments):
         found.append(
             f"the pull request adds or redraws (title, Mermaid block or `## Colours`)"
@@ -478,7 +612,7 @@ async def read(pull_repository: str, number: int, repository: str, issue: int) -
     pull = await _read(
         [
             *("gh", "pr", "view", str(number), "--repo", pull_repository),
-            *("--json", "body,files,baseRefOid,headRefOid,additions,deletions"),
+            *("--json", "author,body,files,baseRefOid,headRefOid,additions,deletions"),
         ],
         f"{pull_repository}#{number}",
     )
@@ -491,11 +625,14 @@ async def read(pull_repository: str, number: int, repository: str, issue: int) -
     files = tuple(
         str(item.get("path") or "") for item in pull.get("files") or () if isinstance(item, dict)
     )
-    comments = tuple(
-        str(item.get("body") or "")
-        for item in thread.get("comments") or ()
-        if isinstance(item, dict)
+    rows = [item for item in thread.get("comments") or () if isinstance(item, dict)]
+    comments = tuple(str(item.get("body") or "") for item in rows)
+    authors = tuple(
+        login(item["author"].get("login")) if isinstance(item.get("author"), dict) else ""
+        for item in rows
     )
+    by = pull.get("author")
+    author = login(by.get("login")) if isinstance(by, dict) else ""
     drawn: tuple[str, ...] = ()
     diagrams = sorted(filter(_is_diagram, files))
     if diagrams and not has_diagram_comment(comments):
@@ -526,7 +663,7 @@ async def read(pull_repository: str, number: int, repository: str, issue: int) -
             if isinstance(value, int) and not isinstance(value, bool)
         )
     )
-    return Paperwork(str(pull.get("body") or ""), files, comments, drawn, changed)
+    return Paperwork(str(pull.get("body") or ""), files, comments, drawn, changed, authors, author)
 
 
 async def check(

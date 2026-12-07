@@ -277,6 +277,8 @@ class CodexProvider(SessionProvider):
         ModelChoice("gpt-6-astra", "GPT-6 Astra"),
         ModelChoice("gpt-6.1-terra", "GPT-6.1 Terra"),
         ModelChoice("gpt-6.1-sol", "GPT-6.1 Sol"),
+        ModelChoice("gpt-6.2-sol", "GPT-6.2 Sol"),
+        ModelChoice("gpt-6.2-astra", "GPT-6.2 Astra"),
     )
     selectable_efforts = tuple(
         EffortChoice(value, label)
@@ -294,6 +296,8 @@ class CodexProvider(SessionProvider):
         # The GPT-6 family is listed but is not `_default_model`: the account's
         # own config.toml still wins, and which model the deck falls back to is
         # a spend decision, not a support one (#1913, #4099).
+        "gpt-6.2-astra": "low",
+        "gpt-6.2-sol": "low",
         "gpt-6.1-sol": "medium",
         "gpt-6.1-terra": "medium",
         "gpt-6-astra": "medium",

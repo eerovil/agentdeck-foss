@@ -528,6 +528,8 @@ async def test_new_work_from_a_reply_briefs_a_side_chat_to_file_it(tmp_path, mon
     brief = starts[0]["message"]
     assert "The work, in my words:\nadd X" in brief
     assert "`gh issue create --repo eerovil/agentdeck --label agent`" in brief
+    # #5030: an issue filed from an epic's chat goes under the epic.
+    assert "link the new issue under it as `GET $AGENTDECK_URL/api/guide/epics` says" in brief
     assert "Ask me nothing" in brief
     await app.state.injector.stop()
 

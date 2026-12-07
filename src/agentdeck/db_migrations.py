@@ -319,6 +319,11 @@ MIGRATIONS = (
         "how many times a Work's summary was written",
         (("work_metadata", "resolution_writes", "INTEGER"),),
     ),
+    Migration(
+        24,
+        "a push subscription's platform, for the Android app's notifications",
+        (("push_subscriptions", "platform", "TEXT"),),
+    ),
 )
 
 

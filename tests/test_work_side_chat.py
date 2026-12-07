@@ -607,6 +607,75 @@ async def test_a_start_refused_after_it_was_accepted_gives_the_text_back(tmp_pat
 
 @pytest.mark.browser
 @pytest.mark.asyncio
+async def test_the_keeper_switch_turns_both_ways_on_one_page_and_says_when_it_could_not(
+    tmp_path, monkeypatch
+):
+    """Reviews of a42daf59 and bf4f3bad, on a phone and never reloading: each press shows
+    the wake's state and the button that turns it back; a press that could not be saved
+    (503) says so and leaves both as they were; a stale page's press shows the real state."""
+    from conftest import async_playwright
+    from test_web import _live_server
+
+    app = _app(tmp_path, monkeypatch, cwd=tmp_path)
+    _parts(app, 20)
+    conn = app.state.db._conn
+    refuse = (
+        "CREATE TEMP TRIGGER refuse BEFORE {} ON work_keepers"
+        " BEGIN SELECT RAISE(ABORT, 'disk'); END"
+    )
+    async with _live_server(app) as base, async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        page = await browser.new_page(
+            viewport={"width": 390, "height": 844}, service_workers="block"
+        )
+        await page.goto(base + work_href(WORK.work_id))
+        await page.locator("#work-keeper").evaluate("(fold) => { fold.open = true; }")
+        result = page.locator("#work-keeper-result")
+
+        async def press(name: str, status: int, receipt: str, text: str) -> None:
+            button = page.locator(f"#work-keeper-switch [data-work-keeper-{name}]")
+            async with page.expect_response(lambda r: r.url.endswith("/keeper")) as answer:
+                await button.click()
+            assert (await answer.value).status == status
+            # Its own receipt: the previous press may have left one of the same kind.
+            shown = result.locator(f'[data-wd-receipt="{receipt}"]').filter(has_text=text)
+            await shown.wait_for(timeout=5000)
+
+        async def shows(on: bool) -> None:
+            await page.locator(
+                "#work-keeper-switch [data-work-keeper-" + ("stop" if on else "start") + "]"
+            ).wait_for(timeout=5000)
+            assert await page.locator("#work-keeper-switch button").count() == 1
+            assert await page.locator("#work-keeper-on").inner_text() == ("on" if on else "off")
+
+        await shows(False)
+        await press("start", 200, "sent", "wake is on")
+        await shows(True)
+        await press("stop", 200, "sent", "wake is off")
+        await shows(False)
+        # Could not be saved: says so, and the state and button stay as they were.
+        conn.execute(refuse.format("INSERT"))
+        await press("start", 503, "refused", "unchanged")
+        await shows(False)
+        conn.execute("DROP TRIGGER refuse")
+        await press("start", 200, "sent", "wake is on")
+        conn.execute(refuse.format("UPDATE"))
+        await press("stop", 503, "refused", "unchanged")
+        await shows(True)
+        conn.execute("DROP TRIGGER refuse")
+        # Stopped elsewhere while this page still says on: the press shows it off.
+        assert app.state.db.keeper_off(WORK.work_id)
+        await press("stop", 200, "refused", "was not on")
+        await shows(False)
+        assert app.state.db.keeper_on(WORK.work_id, app.state.db.keeper(WORK.work_id).chat_id)
+        await press("start", 409, "refused", "already on")
+        await shows(True)
+        await browser.close()
+    await app.state.injector.stop()
+
+
+@pytest.mark.browser
+@pytest.mark.asyncio
 async def test_with_no_chat_to_message_new_chat_still_adds_no_height(tmp_path, monkeypatch):
     from conftest import async_playwright
     from test_web import _live_server
@@ -976,3 +1045,256 @@ async def test_a_side_chat_with_no_reply_to_copy_starts_empty_and_reads_the_agen
     assert opened.headers["HX-Redirect"] == state.chat_path_for_session(side)
     assert len(starts) == 1
     await app.state.injector.stop()
+
+
+# --- the Work keeper (#4865, #5092) ------------------------------------------------------------
+
+WORKER = f"{ACCOUNT}:worker"
+
+
+def _parts(app, *numbers, epic="OPEN", fresh=True, read=True):
+    """The epic's held parts, fresh or not, or none read; and its own cached record in state
+    ``epic`` (None: unread)."""
+    parts = tuple(
+        {"repository": WORK.repository, "number": number, "title": f"P{number}", "state": "open"}
+        for number in numbers
+    )
+    app.state.issues.held_sub_issues = lambda repository, number: (
+        ((parts, fresh) if read else (None, False))
+        if (repository, number) == (WORK.repository, WORK.number)
+        else ((), True)
+    )
+    epic_ref = (WORK.repository, WORK.number)
+    app.state.issues.cached_issues = lambda refs: {
+        ref: {"state": epic} for ref in refs if ref == epic_ref and epic is not None
+    }
+
+
+@pytest.mark.asyncio
+async def test_start_keeper_turns_the_works_hourly_wake_on_and_the_old_step_route_is_gone(
+    tmp_path, monkeypatch
+):
+    from httpx import ASGITransport, AsyncClient
+
+    starts: list = []
+    app = _app(tmp_path, monkeypatch, cwd=tmp_path, starts=starts)
+    _parts(app, 20)
+    pokes: list = []
+    app.state.keeper_service = SimpleNamespace(poke=lambda: pokes.append(True))
+    url = work_href(WORK.work_id) + "/keeper"
+    api = "/api/works/eerovil/agentdeck/2388/keeper/steps"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        pressed = await client.post(url, data={"do": "start"})
+        assert pressed.status_code == 200, pressed.text
+        # The page's switch is redrawn out of band: on, with Stop to turn it back.
+        assert 'id="work-keeper-switch" hx-swap-oob="true"' in pressed.text
+        assert "data-work-keeper-stop" in pressed.text
+        assert "data-work-keeper-start" not in pressed.text
+        # No chat is started or handed over: the Work's own chat is woken (#5092).
+        assert starts == [] and pokes == [True]
+        keeper = app.state.db.keeper(WORK.work_id)
+        owner = app.state.app_state.chat_identity_key(WORKER)
+        assert (keeper.state, keeper.chat_id) == ("running", owner)
+        again = await client.post(url, data={"do": "start"})
+        assert again.status_code == 409
+        assert (await client.post(url, data={"do": "cap", "cap": "1"})).status_code == 422
+        # The old step route tells a caller how to file and recover instead.
+        gone = await client.post(api, json={"step": "a", "title": "A", "body": "B", "from": "t"})
+        assert gone.status_code == 410 and "gh issue list --state all" in gone.text
+        listed = (await client.get(api)).json()
+        assert (listed["keeper"], listed["open"]) == ("running", 1)
+        assert listed["steps"][0]["issue"] == "eerovil/agentdeck#20"
+        assert (listed["parts_read"], listed["parts_fresh"]) == (True, True)
+        assert "note" not in listed
+        # An unread list is not an empty one: no count, and a note to read the parts live.
+        _parts(app, read=False)
+        unread = (await client.get(api)).json()
+        assert (unread["open"], unread["steps"], unread["parts_read"]) == (None, [], False)
+        assert "holds no list" in unread["note"]
+        assert "repos/eerovil/agentdeck/issues/2388/sub_issues" in unread["note"]
+        # A stale empty list says it is old; a fresh empty one is a real zero.
+        _parts(app, fresh=False)
+        stale = (await client.get(api)).json()
+        assert (stale["open"], stale["parts_read"], stale["parts_fresh"]) == (0, True, False)
+        assert "older read" in stale["note"]
+        _parts(app)
+        empty = (await client.get(api)).json()
+        assert (empty["open"], empty["parts_fresh"]) == (0, True) and "note" not in empty
+        _parts(app, 20)
+        # A write that fails is never shown as the opposite state: Stop leaves it running
+        # and says unchanged, never "was not on"; Start likewise never says "already on".
+        conn = app.state.db._conn
+        conn.execute(
+            "CREATE TEMP TRIGGER refuse BEFORE UPDATE ON work_keepers"
+            " BEGIN SELECT RAISE(ABORT, 'disk'); END"
+        )
+        failed = await client.post(url, data={"do": "stop"})
+        assert failed.status_code == 503 and "unchanged" in failed.text
+        assert failed.headers["x-agentdeck-refusal"] == "1"
+        assert "not on" not in failed.text
+        assert app.state.db.keeper(WORK.work_id).state == "running"
+        conn.execute("DROP TRIGGER refuse")
+        assert (await client.post(url, data={"do": "stop"})).status_code == 200
+        assert app.state.db.keeper(WORK.work_id).state == "stopped"
+        conn.execute(
+            "CREATE TEMP TRIGGER refuse BEFORE INSERT ON work_keepers"
+            " BEGIN SELECT RAISE(ABORT, 'disk'); END"
+        )
+        failed = await client.post(url, data={"do": "start"})
+        assert failed.status_code == 503 and "unchanged" in failed.text
+        assert failed.headers["x-agentdeck-refusal"] == "1"
+        assert "already on" not in failed.text
+        assert app.state.db.keeper(WORK.work_id).state == "stopped"
+        conn.execute("DROP TRIGGER refuse")
+        assert (await client.post(url, data={"do": "start"})).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_an_epics_chat_picks_for_its_parts_question_and_its_page_points_there(
+    tmp_path, monkeypatch
+):
+    """#4980: a part's question is answered only in the part's own box; the epic's own chat
+    saves its pick there, and its page lists the question with a link, no box of its own.
+    Any epic's chat, whether its hourly wake is on or not (#5092)."""
+    from httpx import ASGITransport, AsyncClient
+
+    from agentdeck import step_questions
+    from agentdeck.models import InteractionOption, InteractionQuestion, PendingInteraction
+    from agentdeck.providers import PROVIDERS
+
+    app = _app(tmp_path, monkeypatch, cwd=tmp_path)
+    state = app.state.app_state
+    _parts(app, 20)
+    api = "/api/works/eerovil/agentdeck/2388/keeper"
+    box = PendingInteraction(
+        id="ask-1",
+        kind="question",
+        thread_id="step",
+        turn_id=None,
+        title="Pick",
+        decisions=(),
+        questions=(
+            InteractionQuestion(
+                id="q-colour",
+                header="Colour",
+                prompt="Which colour?",
+                options=(InteractionOption("Red"), InteractionOption("Blue")),
+            ),
+        ),
+        dismissible=True,
+    )
+    shown: dict = {}
+    monkeypatch.setattr(
+        PROVIDERS["claude_code"],
+        "pending_interaction",
+        lambda _account, session: shown.get(session.key),
+    )
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        token = "tok-epic"
+        keeper_leg = WORKER
+        state.bind_session_token(token, keeper_leg)
+        step_leg = _scanned(app, "step20", cwd=tmp_path)
+        state.set_issues(step_leg, (IssueRef(WORK.repository, 20),))
+        key = step_questions.question_key(box, box.questions[0])
+        advice = {"step": "#20", "question_key": key, "option": "Blue", "why": "Matches A."}
+
+        # No question yet, a stranger, a step that is not this Work's, an option not offered.
+        unasked = await client.put(api + "/advice", json={**advice, "from": token})
+        assert unasked.status_code == 409
+        shown[step_leg] = box
+        assert (await client.put(api + "/advice", json={**advice, "from": "x"})).status_code == 403
+        stray = {**advice, "step": "#21", "from": token}
+        assert (await client.put(api + "/advice", json=stray)).status_code == 409
+        shown[step_leg] = replace(box, questions=(replace(box.questions[0], secret=True),))
+        secret = {**advice, "from": token}
+        assert (await client.put(api + "/advice", json=secret)).status_code == 422
+        shown[step_leg] = box
+        wrong = {**advice, "option": "Green", "from": token}
+        assert (await client.put(api + "/advice", json=wrong)).status_code == 422
+        # Just linked (#5124): the held list lags, but the part's own record names this epic
+        # as its open parent, as the overview reads it; a part under another issue is not.
+        _parts(app, 99)
+        overview = SimpleNamespace(open_parents={"github_issue:eerovil/agentdeck#20": "x"})
+
+        async def current():
+            return overview
+
+        real_overview = getattr(app.state, "work_overview", None)
+        app.state.work_overview = SimpleNamespace(current=current)
+        elsewhere = await client.put(api + "/advice", json={**advice, "from": token})
+        assert elsewhere.status_code == 409
+        overview.open_parents = {"github_issue:eerovil/agentdeck#20": WORK.work_id.upper()}
+        saved = await client.put(api + "/advice", json={**advice, "from": token})
+        assert saved.status_code == 200, saved.text
+        # A closed part under this open epic is no open step.
+        held = app.state.issues.cached_issues
+        step_ref = (WORK.repository, 20)
+        app.state.issues.cached_issues = lambda refs: {
+            **held(refs),
+            **{ref: {"state": "CLOSED"} for ref in refs if ref == step_ref},
+        }
+        shut = await client.put(api + "/advice", json={**advice, "from": token})
+        assert shut.status_code == 409, shut.text
+        # A part whose own record is read decides, the held list (it lists #20) does not:
+        # under no open parent it is refused; naming this epic it is accepted before the
+        # overview has read it.
+        overview.open_parents = {}
+        epic_url = f"https://api.github.com/repos/{WORK.repository}/issues/{WORK.number}"
+        for record, status in (
+            ({"state": "OPEN"}, 409),
+            ({"state": "OPEN", "parent": "https://api.github.com/repos/o/r/issues/1"}, 409),
+            ({"state": "OPEN", "parent": epic_url}, 200),
+        ):
+            app.state.issues.cached_issues = lambda refs, record=record: {
+                **held(refs),
+                **{ref: record for ref in refs if ref == step_ref},
+            }
+            read = await client.put(api + "/advice", json={**advice, "from": token})
+            assert read.status_code == status, (record, read.text)
+        app.state.issues.cached_issues = held
+        # Moved under another issue: the held list still has it, the overview decides.
+        _parts(app, 20)
+        overview.open_parents = {"github_issue:eerovil/agentdeck#20": "github_issue:o/r#1"}
+        moved = await client.put(api + "/advice", json={**advice, "from": token})
+        assert moved.status_code == 409
+        app.state.work_overview = real_overview
+
+        # The step's box shows the pick; the keeper's page lists the question and links there.
+        parts = step_questions.view_parts(app, state.sessions[step_leg], box)
+        assert dict(parts["advice"])["q-colour"].option == "Blue"
+        assert parts["step_questions"] == ()
+        [listed] = step_questions.for_keeper(app, state.sessions[keeper_leg])
+        assert (listed.step, listed.prompt) == ("#20", "Which colour?")
+        assert listed.options == ("Red", "Blue")
+        assert (listed.pick, listed.why) == ("Blue", "Matches A.")
+        assert listed.href == state.chat_path_for_session(step_leg)
+        # A closed or unread epic has no parts to pick for: no list, no saved pick.
+        for epic in ("CLOSED", None):
+            _parts(app, 20, epic=epic)
+            assert step_questions.for_keeper(app, state.sessions[keeper_leg]) == ()
+            closed = await client.put(api + "/advice", json={**advice, "from": token})
+            assert closed.status_code == 409, closed.text
+        _parts(app, 20)
+        page = await client.get(state.chat_path_for_session(keeper_leg))
+        assert page.status_code == 200
+        panel = page.text.split('id="step-questions-slot"')[1].split("</section>")[0]
+        assert "Which colour?" in panel and f'href="{listed.href}"' in panel
+        assert "Blue" in panel and "<form" not in panel
+
+        # A secret, an approval or a form still gets its link, with nothing of its own shown.
+        hidden = replace(box.questions[0], prompt="Paste the API key", secret=True)
+        shown[step_leg] = replace(box, questions=(hidden,))
+        [masked] = step_questions.for_keeper(app, state.sessions[keeper_leg])
+        assert masked.prompt == step_questions.SECRET_PROMPT and masked.href == listed.href
+        assert (masked.options, masked.pick) == ((), "")
+        shown[step_leg] = replace(box, kind="command_approval", title="Run make deploy")
+        [approval] = step_questions.for_keeper(app, state.sessions[keeper_leg])
+        assert approval.prompt == "your approval is needed: Run make deploy"
+        shown[step_leg] = replace(box, kind="mcp_form", title="")
+        [form] = step_questions.for_keeper(app, state.sessions[keeper_leg])
+        assert (form.prompt, form.href) == ("a form is needed", listed.href)
+
+        # A new asking of the same text is a new question: the old pick does not follow it.
+        shown[step_leg] = replace(box, questions=(replace(box.questions[0], id="q-colour-2"),))
+        [fresh] = step_questions.for_keeper(app, state.sessions[keeper_leg])
+        assert fresh.pick == ""

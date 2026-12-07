@@ -26,13 +26,55 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .sqlite_open import try_wal_once
+
 log = logging.getLogger(__name__)
 
 # One writer at a time per cache file within this process, keyed by its resolved path.
 _WRITE_LOCKS: dict[Path, threading.Lock] = {}
 _WRITE_LOCKS_GUARD = threading.Lock()
+
+
+class _WalSwitch:
+    """When this process last tried to move a cache file to WAL (#4894).
+
+    In the old rollback-journal mode every commit, from any process (a worker's `gh` shim
+    included), locked the event loop's reads out for the length of its disk syncs. WAL lets a
+    read go on beside a write. The mode is stored in the file, so one process's switch holds
+    for all; until one succeeds, each process tries again at most once a ``RETRY_S``.
+    Each new handle reads the mode from the file itself, so a file replaced in the old mode
+    is never synced as if it were in WAL.
+    """
+
+    RETRY_S = 60.0
+
+    def __init__(self) -> None:
+        self.last_try = float("-inf")
+        self.guard = threading.Lock()
+
+
+_WAL_SWITCHES: dict[Path, _WalSwitch] = {}
 # A row read that failed, as against a row that is absent.
 _UNREAD = object()
+
+
+@dataclass(frozen=True)
+class Offer:
+    """``update``'s answer: store ``metadata`` as ``offer`` would."""
+
+    metadata: GitHubMetadata
+
+
+@dataclass(frozen=True)
+class Revise:
+    """``update``'s answer: replace a held row's value as ``revise`` would."""
+
+    value: Any
+
+
+@dataclass(frozen=True)
+class Drop:
+    """``update``'s answer: delete the row, so its next read fetches it again."""
 
 
 @dataclass(frozen=True)
@@ -113,6 +155,7 @@ class GitHubMetadataCache:
         self._connections = threading.local()
         with _WRITE_LOCKS_GUARD:
             self._write_lock = _WRITE_LOCKS.setdefault(self.path.resolve(), threading.Lock())
+            self._wal = _WAL_SWITCHES.setdefault(self.path.resolve(), _WalSwitch())
         self._prepare()
 
     def _connect(self, wait_s: float | None = None) -> sqlite3.Connection:
@@ -132,14 +175,68 @@ class GitHubMetadataCache:
         """
         wait_ms = int((self.LOOP_WAIT_S if wait_s is None else wait_s) * 1000)
         connection = getattr(self._connections, "handle", None)
-        if connection is None:
+        new = connection is None
+        if new:
             connection = sqlite3.connect(self.path, timeout=wait_ms / 1000)
             self._connections.handle = connection
             self._connections.wait_ms = None
+            self._connections.wal = False
         if self._connections.wait_ms != wait_ms:
             connection.execute(f"PRAGMA busy_timeout = {wait_ms}")
             self._connections.wait_ms = wait_ms
+        if not self._connections.wal and (
+            new or time.monotonic() - self._wal.last_try >= self._wal.RETRY_S
+        ):
+            self._use_wal(connection, wait_ms)
         return connection
+
+    def _use_wal(self, connection: sqlite3.Connection, wait_ms: int) -> None:
+        """Switch the file to WAL if it is not yet, and stop syncing every commit once it is.
+
+        A connection on a file still in the old mode keeps SQLite's ``FULL``: there,
+        ``NORMAL`` could leave the file damaged after a power cut (#4894).
+        """
+        if str(connection.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
+            switch = self._wal
+            # Another thread already switching: never wait for it on the loop.
+            if not switch.guard.acquire(blocking=False):
+                return
+            try:
+                now = time.monotonic()
+                if now - switch.last_try < switch.RETRY_S:
+                    return
+                switch.last_try = now
+                if not try_wal_once(connection, wait_ms):
+                    return
+            except sqlite3.Error as exc:
+                log.debug("GitHub metadata cache WAL switch failed: %s", exc)
+                return
+            finally:
+                switch.guard.release()
+        connection.execute("PRAGMA synchronous = NORMAL")
+        self._connections.wal = True
+
+    @contextmanager
+    def _durable(self, connection: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+        """One transaction that reaches the disk before it returns, as every commit did (#4894).
+
+        For a write that tells the cache GitHub changed (an invalidation after a `gh` write,
+        a webhook's value, an expiry): a power cut that undid it could bring back an older
+        row that still looks fresh, a terminal one for a day. A lost fetch result or lease
+        only brings back an older row with its own older age, so those skip the sync.
+        """
+        wal = getattr(self._connections, "wal", False)
+        if wal:
+            connection.execute("PRAGMA synchronous = FULL")
+        try:
+            with connection:
+                yield connection
+        finally:
+            if wal:
+                try:
+                    connection.execute("PRAGMA synchronous = NORMAL")
+                except sqlite3.Error:
+                    pass
 
     @contextmanager
     def _writing(self, wait_s: float | None = None) -> Iterator[None]:
@@ -159,10 +256,27 @@ class GitHubMetadataCache:
                 self._write_lock.release()
 
     @contextmanager
-    def _thread_writer(self) -> Iterator[sqlite3.Connection]:
-        """A write made only from a worker thread, with ``THREAD_WAIT_S`` to wait."""
-        with self._writing(self.THREAD_WAIT_S), self._connect(self.THREAD_WAIT_S) as connection:
-            yield connection
+    def _thread_writer(self, *, durable: bool = False) -> Iterator[sqlite3.Connection]:
+        """A write made only from a worker thread, with ``THREAD_WAIT_S`` to wait.
+
+        ``durable`` is ``_durable``'s."""
+        with self._writing(self.THREAD_WAIT_S):
+            connection = self._connect(self.THREAD_WAIT_S)
+            with self._durable(connection) if durable else connection:
+                yield connection
+
+    @contextmanager
+    def _writer(self, strict: bool, *, durable: bool = False) -> Iterator[sqlite3.Connection]:
+        """A write's lock and connection: a worker thread's wait when ``strict``, else the
+        event loop's."""
+        if strict:
+            with self._thread_writer(durable=durable) as connection:
+                yield connection
+        else:
+            with self._writing():
+                connection = self._connect()
+                with self._durable(connection) if durable else connection:
+                    yield connection
 
     def _discard_connection(self) -> None:
         """Throw this thread's handle away after a SQLite error.
@@ -246,13 +360,18 @@ class GitHubMetadataCache:
             return False
         return moment - float(row[2]) < self._ttl(self._decode(row[0]), bool(row[1]))
 
-    def peek(self, key: str, *, wait_s: float | None = None) -> GitHubLookup:
+    def peek(self, key: str, *, wait_s: float | None = None, strict: bool = False) -> GitHubLookup:
         """Return the last shared value without refreshing it.
 
         ``complete`` says the value is still fresh and no failed/in-flight refresh
         has put the key in its lease window. The value itself remains useful
         historical evidence when incomplete. ``wait_s`` is as ``peek_values``' one.
+
+        A failed read is an absent value unless ``strict``, for a worker thread that must
+        tell "no row" from "could not read" (#4876): it waits ``THREAD_WAIT_S`` and raises.
         """
+        if strict and wait_s is None:
+            wait_s = self.THREAD_WAIT_S
         try:
             with self._connect(wait_s) as connection:
                 row = connection.execute(
@@ -263,6 +382,8 @@ class GitHubMetadataCache:
         except sqlite3.Error as exc:
             self._discard_connection()
             log.debug("GitHub metadata cache read failed: %s", exc)
+            if strict:
+                raise
             return GitHubLookup(None, False)
         if row is None or not row[2]:
             return GitHubLookup(None, False)
@@ -366,7 +487,7 @@ class GitHubMetadataCache:
         """
         try:
             payload = json.dumps(metadata.value, separators=(",", ":"), sort_keys=True)
-            with self._writing(), self._connect() as connection:
+            with self._writer(False, durable=True) as connection:
                 connection.execute(
                     """
                     INSERT INTO github_metadata_v1
@@ -394,7 +515,8 @@ class GitHubMetadataCache:
         """
         try:
             payload = json.dumps(value, separators=(",", ":"), sort_keys=True)
-            with self._writing(), self._connect() as connection:
+            # Not durable: its one caller rewrites a derived link it would write again (#4894).
+            with self._writer(False) as connection:
                 cursor = connection.execute(
                     "UPDATE github_metadata_v1 SET payload = ? WHERE key = ? AND fetched_at > 0",
                     (payload, key),
@@ -405,14 +527,17 @@ class GitHubMetadataCache:
             log.debug("GitHub metadata cache revise failed: %s", exc)
             return False
 
-    def expire(self, key: str) -> bool:
+    def expire(self, key: str, *, strict: bool = False) -> bool:
         """Mark a held row stale and keep its value: the next resolve reads it again (#3622).
 
         For a writer that knows a row's facts moved without knowing to what, where dropping
         the row would leave its readers with nothing meanwhile. A terminal row too, whose day
-        long TTL would otherwise hold the old value. A key with no row is left absent."""
+        long TTL would otherwise hold the old value. A key with no row is left absent.
+
+        ``strict`` is ``peek``'s: a write that did not land raises rather than reads as
+        "no row"."""
         try:
-            with self._writing(), self._connect() as connection:
+            with self._writer(strict, durable=True) as connection:
                 cursor = connection.execute(
                     "UPDATE github_metadata_v1 SET fetched_at = 1 WHERE key = ? AND fetched_at > 1",
                     (key,),
@@ -421,17 +546,20 @@ class GitHubMetadataCache:
         except sqlite3.Error as exc:
             self._discard_connection()
             log.debug("GitHub metadata cache expire failed: %s", exc)
+            if strict:
+                raise
             return False
 
-    def invalidate(self, prefix: str) -> int:
+    def invalidate(self, prefix: str, *, strict: bool = False) -> int:
         """Drop every cached key under ``prefix``, returning how many went.
 
         A write makes the reads around it stale immediately, and the caller
         knows that before any TTL does.  Dropping the rows rather than marking
-        them keeps the next read on the ordinary miss path, lease and all.
+        them keeps the next read on the ordinary miss path, lease and all. ``strict`` is
+        ``expire``'s.
         """
         try:
-            with self._writing(), self._connect() as connection:
+            with self._writer(strict, durable=True) as connection:
                 cursor = connection.execute(
                     "DELETE FROM github_metadata_v1 WHERE key LIKE ? ESCAPE '\\'",
                     (prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -441,7 +569,67 @@ class GitHubMetadataCache:
         except sqlite3.Error as exc:
             self._discard_connection()
             log.debug("GitHub metadata cache invalidate failed: %s", exc)
+            if strict:
+                raise
             return 0
+
+    def update(
+        self, key: str, decide: Callable[[Any | None], Offer | Revise | Drop | None]
+    ) -> Offer | Revise | Drop | None:
+        """Read ``key``'s value, let ``decide`` choose a write, and make it, in one transaction.
+
+        For a writer whose write depends on the row it read, the webhook consumers' "only
+        if newer" (#4876): read, compare and write apart let another writer (a fetch's
+        store, another process) land a newer row in between, which the older one then
+        replaced. ``BEGIN IMMEDIATE`` takes the file's write lock before the read, so no
+        other writer runs until this commits. ``decide`` gets the held value (None when no
+        row has one) and must be quick and pure: the lock is held while it runs. It returns
+        an ``Offer`` (stored as ``offer`` stores), a ``Revise`` (as ``revise``: a key with
+        no value stays absent), a ``Drop`` (the row deleted) or None for no write, and this
+        returns that answer.
+
+        Worker threads only: it waits ``THREAD_WAIT_S``, and a read or write that fails
+        raises, so a caller that must not lose the write can try again.
+        """
+        try:
+            with self._thread_writer(durable=True) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                row = connection.execute(
+                    "SELECT payload, fetched_at FROM github_metadata_v1 WHERE key = ?", (key,)
+                ).fetchone()
+                held = self._decode(row[0]) if row is not None and row[1] else None
+                write = decide(held)
+                if isinstance(write, Offer):
+                    connection.execute(
+                        """
+                        INSERT INTO github_metadata_v1
+                            (key, payload, terminal, fetched_at, lease_until, lease_token)
+                        VALUES (?, ?, ?, ?, 0, NULL)
+                        ON CONFLICT(key) DO UPDATE SET
+                            payload = excluded.payload, terminal = excluded.terminal,
+                            fetched_at = excluded.fetched_at,
+                            lease_until = 0, lease_token = NULL
+                        """,
+                        (
+                            key,
+                            json.dumps(write.metadata.value, separators=(",", ":"), sort_keys=True),
+                            int(write.metadata.terminal),
+                            time.time(),
+                        ),
+                    )
+                elif isinstance(write, Revise):
+                    connection.execute(
+                        "UPDATE github_metadata_v1 SET payload = ?"
+                        " WHERE key = ? AND fetched_at > 0",
+                        (json.dumps(write.value, separators=(",", ":"), sort_keys=True), key),
+                    )
+                elif isinstance(write, Drop):
+                    connection.execute("DELETE FROM github_metadata_v1 WHERE key = ?", (key,))
+            return write
+        except sqlite3.Error as exc:
+            self._discard_connection()
+            log.debug("GitHub metadata cache update failed: %s", exc)
+            raise
 
     def _claim(
         self,

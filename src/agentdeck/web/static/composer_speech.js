@@ -283,9 +283,12 @@
     return names.join(' → ');
   }
 
-  // The `mic` query a phrase's WAV is sent with, for the deck's speech logs.
+  // The `mic` query a phrase's WAV is sent with, for the deck's speech logs and the
+  // owner check, which judges a short stretch by its loudness on a close mic (#5126).
+  // A kiosk page says so: the whole family talks to it, so no voice is dropped there.
   function micQuery(body) {
-    return body && body.mic ? '&mic=' + encodeURIComponent(body.mic) : '';
+    var kiosk = document.querySelector('[data-kiosk]') ? '&kiosk=1' : '';
+    return (body && body.mic ? '&mic=' + encodeURIComponent(body.mic) : '') + kiosk;
   }
 
   function loudness(samples) {

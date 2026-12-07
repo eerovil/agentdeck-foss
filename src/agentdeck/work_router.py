@@ -135,6 +135,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import inspect
 import json
 import logging
 import re
@@ -206,10 +207,12 @@ PRE_REVIEW_TEXT = """AgentDeck: before {pull} at {short} goes to review, check t
  The reviewer checks each one and sends the pull request back if it is missing. The deck\
  itself refuses `pre-review-done`, naming the gap, while the body lacks `Refs #<issue>`, the\
  issue lacks the `Use-case walkthrough:` line (before the first review, the `Helper checks:`\
- line), a new diagram, or one whose title, Mermaid block or colours changed, lacks its issue\
- comment (an edit to its introduction, a plain note under the block or `## Boxes` notes\
- alone needs none), a pull request of {big:,} changed lines or more lacks a `Reading guide:`\
- section in its body, or the issue's newest `**Design:**` comment has no passing design review.
+ line), the issue's screenshots comment links an image instead of embedding it as an `<img>`\
+ pinned to a commit, a new diagram, or one whose title, Mermaid block or colours changed,\
+ lacks its issue comment (an edit to its introduction, a plain note under the block or\
+ `## Boxes` notes alone needs none), a pull request of {big:,} changed lines or more lacks\
+ a `Reading guide:` section in its body, or the issue's newest `**Design:**` comment has no\
+ passing design review.
 {helpers}
 1. No diagram work unless the owner asked for a diagram: then the issue's diagram comment\
  shows it. The reviewer does not read diagrams.
@@ -353,6 +356,8 @@ _COMMENT_URL_RE = re.compile(
 )
 _RELEASE_VERDICT_RE = re.compile(r"^\s*/reviewed\b", re.IGNORECASE)
 _DECK_REVIEW_RE = re.compile(r"^\s*/(?:claude\s+Review\b|reviewed\b)", re.IGNORECASE)
+#: A pass verdict on a line of its own anywhere in a comment (#5120 helper checks).
+_PASS_LINE_RE = re.compile(r"^\s*/reviewed\s+pass\b", re.IGNORECASE | re.MULTILINE)
 #: The worker command on a line of its own anywhere in a comment.
 _CLAUDE_LINE_RE = re.compile(r"^\s*/claude\b", re.IGNORECASE | re.MULTILINE)
 #: A reviewer handing the review to the owner instead of passing it or sending it back (#3216),
@@ -373,12 +378,22 @@ ESCALATED_ASK = (
 )
 
 
-def _headed_findings(body: str, repository: str) -> bool:
+def _headed_findings(body: str, repository: str, *, command: bool = True) -> bool:
     """Findings that open with their heading (``Review findings for PR <owner/repo>#<n> at
     <sha>``) and carry ``/claude`` on a later line (#4279). The reviewer is asked to make that
     heading the first line (#4208), so ``/claude`` moved below it, and a comment of that shape
-    reached no chat and marked no head: the Work then refused its owner's Ship now for good."""
-    return bool(findings_target(body, repository)) and bool(_CLAUDE_LINE_RE.search(body))
+    reached no chat and marked no head: the Work then refused its owner's Ship now for good.
+
+    ``command=False`` for a comment already known to be the reviewer's (#5120): from
+    2026-12-04 the chat reviewer left ``/claude`` out, and its findings, with the
+    design-finding ask that comes with them, reached no Work for a day of rounds. The deck's
+    own account still needs the line: its agents post under it too. Without it, a comment that
+    also holds a ``/reviewed pass`` line is a pass under a heading, not findings."""
+    if not findings_target(body, repository):
+        return False
+    if command:
+        return bool(_CLAUDE_LINE_RE.search(body))
+    return not _PASS_LINE_RE.search(body)
 
 
 @dataclass(frozen=True)
@@ -702,7 +717,7 @@ def classify(
                 # A person's login, so it reaches the chat only from one with the Work tier.
                 author, association = login, _text(comment.get("author_association"))
         elif login.casefold() in reviewer_logins() and (
-            _VERDICT_RE.match(body) or _headed_findings(body, repository)
+            _VERDICT_RE.match(body) or _headed_findings(body, repository, command=False)
         ):
             headline = f"AgentDeck event: the reviewer posted on {where}"
             verdict = findings
@@ -1147,6 +1162,47 @@ async def same_files_merge(repository: str, number: int, old: str, new: str) -> 
         if own & differs:
             return False  # the base's own change to it is not in ``new``
     return True
+
+
+async def doc_only_base_merge(repository: str, number: int, old: str, new: str) -> bool | None:
+    """Whether ``new`` is one merge of a base-branch commit into ``old`` and differs from that
+    commit only in doc files (``is_doc_path``, #5066): the code it runs is then the base's,
+    so the deck's base update of a doc-only pull request needs no new test run.
+
+    ``None`` when a read failed or GitHub cut the comparison short, so the next look asks
+    again; ``False`` when it is not plainly so.
+    """
+    from .work_release import is_doc_path
+
+    old, new = old.lower(), new.lower()
+    if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (old, new)) or old == new:
+        return False
+    parents = await _gh_lines(
+        repository,
+        ["gh", "api", f"repos/{repository}/git/commits/{new}", "--jq", ".parents[].sha"],
+    )
+    if parents is None:
+        return None
+    parents = [line.strip().lower() for line in parents if line.strip()]
+    if len(parents) != 2 or parents[0] != old:
+        return False  # not one merge of two commits on top of ``old``
+    base = parents[1]
+    pull = ["gh", "api", f"repos/{repository}/pulls/{number}", "--jq", ".base.ref"]
+    ref = ((await _gh_lines(repository, pull)) or [""])[0].strip()
+    if not ref:
+        return None
+    on_base = await _gh_lines(
+        repository,
+        ["gh", "api", f"repos/{repository}/compare/{ref}...{base}", "--jq", ".ahead_by"],
+    )
+    if on_base is None:
+        return None
+    if [line.strip() for line in on_base] != ["0"]:
+        return False  # the merged commit is not on the base branch
+    differs = await compared_files(repository, base, new)
+    if differs is None:
+        return None
+    return all(is_doc_path(name) for name in differs)
 
 
 async def _code_diffs(repository: str, base: str, head: str) -> dict[str, str] | None:
@@ -1662,6 +1718,7 @@ class WorkRouterService:
         read_parent: Callable[[str, int], Awaitable[tuple[str, int] | None]] | None = None,
         read_dependencies: Callable[[str, int, str], Awaitable[list[dict] | None]] | None = None,
         start_ticket: Callable[[str, int], Awaitable[tuple[str, str]]] | None = None,
+        keeper: Callable[[Delivery], Iterable[ScheduledMessage]] | None = None,
         hold_labels: Callable[[str], Iterable[str]] = lambda repository: (),
         deployed: Callable[[], Collection[str]] | None = None,
         note_merged: Callable[[str, str, str], bool] | None = None,
@@ -1771,6 +1828,8 @@ class WorkRouterService:
         # with an open blocker waits for it.
         self._read_dependencies = read_dependencies
         self._start_ticket = start_ticket
+        # What a delivery tells a Work keeper (#4865): its step closed, reopened or merged.
+        self._keeper = keeper
         self._hold_labels = hold_labels
         # The Works deployed and waiting only for a person's try (``db.load_try_waits``): a
         # blocker among them counts as done, and its blocked issues start (#4384).
@@ -2565,6 +2624,7 @@ class WorkRouterService:
             await self._maybe_keep_map_lists(delivery)
             await self._maybe_map_ready(delivery)
             await self._maybe_start_unblocked(delivery)
+            await self._maybe_tell_keeper(delivery)
             if settled:
                 # The release already told the chat what this verdict comment says, or dropped
                 # it as about a commit the branch left: forwarded too, every pass woke the
@@ -2842,9 +2902,11 @@ class WorkRouterService:
             return False
         number = issue.get("number")
         login, _kind = _login(payload)
+        if isinstance(number, int) and not isinstance(issue.get("pull_request"), dict):
+            await self._check_issue_comment(repository, login, comment)
+            return False
         if (
             not isinstance(number, int)
-            or not isinstance(issue.get("pull_request"), dict)
             or self._owner_of_pull(repository, number) is not None
             or self._no_work(repository, number) is None
             or not await self._from_reviewer(repository, number, login, comment)
@@ -2863,11 +2925,55 @@ class WorkRouterService:
         if (
             _VERDICT_RE.match(body)
             or _ESCALATED_RE.match(body)
-            or _headed_findings(body, repository)
+            or _headed_findings(body, repository, command=False)
         ):
             await self._check_findings(repository, number, body, key, at=at)
             return True
         return False
+
+    async def _check_issue_comment(self, repository: str, login: str, comment: dict) -> None:
+        """A reviewer's answer posted on the issue a pull request no Work owns came from (#5188).
+
+        The chat reviewer posts its verdict and findings on the pull request's originating
+        issue, often in another repository of the same owner (a shared issues repository), so
+        the pull request is the one the comment names: a ``/reviewed`` line's target, or the
+        findings heading. Each named pull request takes it only by the same rules as a comment
+        on itself. Returns nothing: the comment goes on to whatever else reads that issue."""
+        from .poller_engine.intake import CommandKind, parse_verdicts
+
+        body = _text(comment.get("body"))
+        owner = repository.partition("/")[0]
+        posted = _when(_text(comment.get("created_at")))
+        at = posted.timestamp() if posted is not None else None
+        key = f"comment:{comment.get('id')}"
+        verdicts: dict[str, list] = {}
+        # The whole comment reads as verdicts or none of it does, as on a pull request.
+        for command in parse_verdicts(body) or ():
+            if (
+                command.kind == CommandKind.REVIEWED
+                and len(command.targets) == 1
+                and (command.owner or owner) == owner
+            ):
+                verdicts.setdefault(f"{owner}/{command.targets[0]}".lower(), []).append(command)
+        findings = not verdicts and (
+            _ESCALATED_RE.match(body) or _headed_findings(body, repository, command=False)
+        )
+        pulls = list(verdicts) or (list(heading_targets(body, repository)) if findings else [])
+        for pull in pulls:
+            target, _, number_text = pull.rpartition("#")
+            if not number_text.isdigit() or target.partition("/")[0] != owner:
+                continue
+            number = int(number_text)
+            if (
+                self._owner_of_pull(target, number) is not None
+                or self._no_work(target, number) is None
+                or not await self._from_reviewer(target, number, login, comment)
+            ):
+                continue
+            for command in verdicts.get(pull, ()):
+                await self._check_verdict(target, number, command, key, by=login, at=at)
+            if findings:
+                await self._check_findings(target, number, body, key, at=at)
 
     async def _from_reviewer(self, repository: str, number: int, login: str, comment: dict) -> bool:
         """The reviewer's account, or the connector of the ChatGPT reviewing this pull request's
@@ -3134,6 +3240,20 @@ class WorkRouterService:
             return
         log.info("work-router: map %s#%s is ready, waking chat %s", *parent, owner[0])
         self._send(delivery, owner, event)
+
+    async def _maybe_tell_keeper(self, delivery: Delivery) -> None:
+        """Wake a Work keeper whose step's issue closed or reopened, or whose pull request
+        merged (#4865). Each message's id is the delivery's, so a batch read again sends once."""
+        if self._keeper is None:
+            return
+        try:
+            found = self._keeper(delivery)
+            messages = list(await found if inspect.isawaitable(found) else found)
+        except Exception:  # noqa: BLE001 - a keeper hiccup must not stop routing
+            log.warning("work-router: keeper of %s failed", delivery.delivery_id, exc_info=True)
+            return
+        for message in messages:
+            self._deliver(message)
 
     async def _maybe_start_unblocked(self, delivery: Delivery) -> None:
         """Start an issue once its last blocker closes (#3764, #4216).
@@ -4446,7 +4566,7 @@ class WorkRouterService:
                 f"{pull} at {head[:12]} was already reviewed: say in the note what changed"
                 " since (a person's decision, a posted walkthrough)"
             )
-        missing = await self._design_gap(owner)
+        missing = await self._design_gap(owner, pull)
         if missing:
             raise AgainRefused(f"{pull} gets no code review before its design: {missing}")
         # Its ``asked`` event ends a checklist still waiting (#3933), so the Work page does not
@@ -5631,7 +5751,7 @@ class WorkRouterService:
             self._hold_review(event, pending_key, asked=asked)
             return
         if not asked and self._is_light(pull, event.head):
-            # No reviewer for a light head (#4399): its bench verdict and bin/test.sh decide.
+            # No reviewer for a light head (#4399): its bench verdict and test command decide.
             # A review the agent asks for still starts; its ``asked`` event makes the pull
             # request full for good (rule 2).
             self.pending.discard(pending_key)
@@ -5685,7 +5805,7 @@ class WorkRouterService:
                 )
             ):
                 return
-            missing = await self._design_gap(owner)
+            missing = await self._design_gap(owner, pull)
             if overtaken and self._carried_pass(pull, event.head):
                 settle = False
                 self._stop_on_carried(owner, pull, event.head)
@@ -6046,7 +6166,7 @@ class WorkRouterService:
             )
         gaps = await self._paperwork_gaps(repository, number, owner[1])
         gaps += await self._verification_gaps(repository, _work_id(owner), head)
-        missing = await self._design_gap(owner)
+        missing = await self._design_gap(owner, pull)
         gaps += [missing] if missing else []
         if gaps == [design_review.WAITING_GAP]:
             # Only the design review it already asked for holds it (#4781): nothing to fix.
@@ -6076,7 +6196,9 @@ class WorkRouterService:
                     "pull_request": pull,
                     "head": head,
                     "outcome": "light",
-                    "next": LIGHT_NEXT_TEXT.format(pull=pull, head=head[:12]),
+                    "next": LIGHT_NEXT_TEXT.format(
+                        pull=pull, head=head[:12], command=self._light.command_text(pull)
+                    ),
                 }
         await self._review(owner, Event(REVIEW, repository, number, True, head=head))
         if self._requests(pull, head):
@@ -6529,7 +6651,7 @@ class WorkRouterService:
             log.info("work-router: design verdict on %s dropped: %s", issue, stale)
             await drop("The Work posted a newer design.")
             return
-        recorded = self._design.take(issue, taken)
+        recorded = self._design.take(issue, taken, str(entry.get("verdict_text") or ""))
         told = await self._release.on_design_review(
             _work_id(owner),
             f"comment:{number}",
@@ -6566,16 +6688,18 @@ class WorkRouterService:
         except design_review.Refused as exc:
             return {"refused": str(exc), "status": exc.status}
 
-    async def design_record(self, issue: str, comment: str, verdict: str, token: str) -> dict:
+    async def design_record(
+        self, issue: str, comment: str, verdict: str, token: str, text: str = ""
+    ) -> dict:
         """Record the design verdict the deck took and posted (#4332): the gate's evidence.
         ``verdict`` in the answer is what it recorded: a gap in the last round is ``notes``
-        (#4463)."""
+        (#4463). ``text``, the verdict's message, is kept with it in one write (#5049)."""
         known = (design_review.PASS, design_review.GAP, design_review.NOTES)
         if self._design is None or verdict not in known:
             return {"recorded": False}
         try:
             taken = design_review.Verdict(issue.lower(), verdict, comment)
-            recorded = self._design.record(issue, taken, token)
+            recorded = self._design.record(issue, taken, token, text)
         except design_review.Refused as exc:
             return {"recorded": False, "refused": str(exc), "status": exc.status}
         return {"recorded": True, "verdict": recorded}
@@ -6606,17 +6730,19 @@ class WorkRouterService:
             log.warning("work-router: paperwork of %s#%s unread", repository, number, exc_info=True)
             return []
 
-    async def _design_gap(self, owner: Owner) -> str:
+    async def _design_gap(self, owner: Owner, pull: str = "") -> str:
         """What holds the code review of the Work ``owner`` back until its newest
         ``**Design:**`` comment passed its design review (#4332), or "". The one gate every
         review start passes (``_review``); ``pre_review_done`` and ``ask_again`` read it
-        first only to refuse with it. Unread comments hold the review too."""
+        first only to refuse with it. Unread comments hold the review too. A design whose
+        ``Not for:`` line names ``pull`` does not hold it (#5181)."""
         work = owner[1]
         if self._design is None or not owner[0] or "#" not in work:
             return ""
         queued = self.pending.entries.get(f"{DESIGN}:{work.lower()}")
         try:
-            return await self._design.missing(work, queued if isinstance(queued, dict) else None)
+            queued = queued if isinstance(queued, dict) else None
+            return await self._design.missing(work, queued, pull)
         except Exception:  # noqa: BLE001 - an unread check holds the review, said so
             log.warning("work-router: design of %s unread", work, exc_info=True)
             return f"the design review of {work} could not be checked"
@@ -6891,7 +7017,7 @@ SHIP_NOTE = review_history.SHIP_NOTE
 LIGHT_NEXT_TEXT = (
     "{pull} at {head} stays outside the guarded code, so it takes lighter review: no reviewer."
     " The deck runs the bench verdict now and sends its answer to this chat; it merges once the"
-    " verdict is no worse than master and a run of exactly `bin/test.sh` is green at this head."
+    " verdict is no worse than master and a run of exactly `{command}` is green at this head."
     " Ask for a full review with review-request if you want one; that is final for this pull"
     " request."
 )

@@ -62,8 +62,10 @@ Arguments (all optional, any order): `[effort] [PR#]`
   thing *Scope & blast radius* has to measure against (#1104). If nothing
   records one, note `Ask: not recorded` and say so in the report.
 - **Record the size context** — one line from the per-file line counts the file
-  list already carries (`files` above; `git diff --numstat <base>...HEAD` in
-  working-diff mode): additions/deletions for **source**, **tests**, **docs** and
+  list already carries (`files` above; in working-diff mode
+  `git diff --numstat <base>`, which counts uncommitted edits too, plus each
+  untracked new file from `git ls-files --others --exclude-standard` counted as
+  added whole): additions/deletions for **source**, **tests**, **docs** and
   **generated**, the number of files, and the three largest source additions with
   new files marked. Tests are `tests/**` and `test_*` files; docs are `*.md`,
   `docs/**` and `.claude/**`; generated is lock files and whatever the repository
@@ -74,7 +76,10 @@ Arguments (all optional, any order): `[effort] [PR#]`
   `CLAUDE.md`/`AGENTS.md` in the directories the diff touches. Note the file
   paths; sub-reviewers read them.
 
-If the diff is empty, say so and stop.
+If the diff is empty, say so and stop. In working-diff mode it is empty only
+when `git diff <base>` shows nothing **and** `git ls-files --others
+--exclude-standard` lists no file: work held only in new, untracked files is
+still work to review.
 
 ### Record what you are reviewing
 
@@ -84,7 +89,10 @@ a lane is still reading. So pin the revision now:
 
 - **Reviewed sha** — PR mode: `headRefOid` from the `gh pr view` above.
   Working-diff mode: `git rev-parse HEAD`, and note whether the worktree is dirty
-  (`git status --porcelain`), since uncommitted changes belong to no sha.
+  (`git status --porcelain`), since uncommitted changes belong to no sha. When it
+  is, also record a fingerprint of the uncommitted half, which covers staged,
+  unstaged and untracked contents:
+  `{ git diff HEAD; git ls-files --others --exclude-standard -z | xargs -0 -r sha256sum; } | sha256sum`.
 - **State** — in PR mode, if `state` is not `OPEN` (or `mergedAt` is set), the
   change has already landed. Review it if asked, but say so in the report's first
   line: these findings are history, not a merge decision.
@@ -93,7 +101,15 @@ Carry the reviewed sha into every sub-reviewer brief and print it in the report
 header. Step 4.5 re-checks it before anything ships.
 
 Run `git diff --stat <base>...<sha>` once yourself, and hand every lane the exact
-command that shows the diff: `git -C <checkout> diff <base>...<sha>`. Never
+command that shows the diff: `git -C <checkout> diff <base>...<sha>`. In
+working-diff mode with a dirty worktree both commands leave the uncommitted edits
+out, so use `git diff --stat <base>` yourself and hand the lanes
+`git -C <checkout> diff <base>` instead (the merge-base against the working tree,
+staged and unstaged edits included). List every untracked new file from
+`git ls-files --others --exclude-standard` (it lists the files inside a new
+directory, which `git status --porcelain` folds into one line) for them to read
+whole, and tell them the revision they review is the working tree: they cite what
+they read there, at the reviewed sha or in an uncommitted edit. Never
 diff a merge-commit head against `<sha>^` or read it with plain `git show`: both
 show the base's changes, not the branch's. Tell each lane to read a big diff one
 file or slice at a time after `--stat`, since a whole diff in one read is cut off.
@@ -109,13 +125,15 @@ rules from *Evidence rules* below verbatim, and this brief:
 
 > Review ONLY the changed lines for correctness bugs and regressions. Report
 > every real problem you find there, not only the ones a senior engineer would
-> block a merge on: an edge case, and a doc, diagram or test the change left
-> wrong, count too. Read every changed file to its end; do not stop at the
+> block a merge on: an edge case, and a doc or test the change left wrong,
+> count too. Do not read or report on diagrams (`docs/diagrams/`): one that is
+> missing or no longer matches the code is never a finding (#4721). Read
+> every other changed file to its end; do not stop at the
 > first finding. Ignore style and anything a linter/typechecker/CI would catch.
 > Ignore pre-existing issues on unmodified lines. Mark each finding `bug` (wrong
 > on an ordinary path, loses data, or breaks a rule the repository's guide
 > states), `edge case` (wrong only on an unusual input, ordering or failure), or
-> `cosmetic` (docs, diagrams, comments, wording, test-only). When a finding
+> `cosmetic` (docs, comments, wording, test-only). When a finding
 > breaks a rule — a guard, a normalization, a convention — search the whole
 > diff for every other place the same rule applies and list each `file:line`
 > where it is broken, not only the first. When you confirm a finding inside a function, do not
@@ -295,6 +313,15 @@ Dimensions:
         explicitly asked for that users or operators can see or rely on. Quote that
         request. Its fix is "do not remove; ask the requester", never a deletion.
 
+   The third prefix is not an *Over-engineering* item. `Design finding:` marks one
+   problem that earlier rounds already patched and that is back, or several rounds
+   of patches that all answer one question. It names the earlier findings, the
+   patches that answered them (`file:line`), the one question they answer, and the
+   single rule that replaces them. Its evidence is those quoted earlier findings and
+   each patch's quoted line; one without them is dropped like any unevidenced
+   finding. It goes to the implementer: build that rule in place of the patches,
+   never patch the new case. Step 4 says when to use it.
+
    Rate `reconsider` when the parts that are not load-bearing are a whole new
    module or at least a quarter of the source additions, and `questionable` when
    they are at least a tenth. Below a tenth — a field written and never read, a
@@ -385,10 +412,18 @@ rated `sound` or fell below the confidence gate: `sound` means the extra work
 looked defensible, not that anyone asked for it, and whether to accept it is the
 reader's decision. Naming it is the review's job (#1104).
 
-When earlier review rounds on this pull request already returned two rounds of narrow
-findings on one area, do not report a third single edge case there. Name the shared design
-question they point at as a `Design question:` (for example, which companions a live window
-keeps across scans), so the author fixes the rule once.
+When a problem an earlier round's fix answered comes back in a new case, or earlier review
+rounds on this pull request already returned two rounds of narrow findings on one area that
+all answer the same question, do not report another single edge case there. Findings that
+only share a file or feature are not a repeat and stay ordinary findings, and so do a missing
+or too narrow test with a cheap fix and a detail the owner did not pick. A new case rare
+enough that the instructions the review runs under leave it out is left out, not
+consolidated. Name the shared design question they point at as
+a `Design finding:` (for example, which companions a live window keeps across scans), so the
+author fixes the rule once. It goes into the handoff after the correctness findings, beside
+the `Simplify:` and `Design question:` items. It is not a `Design question:`: nothing the
+requester asked for is removed, so it does not wait for them, unless the implementer's own
+instructions send a design finding to the owner first (an AgentDeck Work's do).
 
 When the verdict is `Questionable` or `Reconsider`, the report **must** include a
 concrete **Proposed alternative** (not just "this is wrong"): what to build
@@ -402,8 +437,9 @@ read the tip again — `gh pr view <n> --json headRefOid,state,mergedAt` in PR m
 (after `git fetch` if you are reading the branch locally), `git rev-parse HEAD`
 in working-diff mode — and compare it with the reviewed sha from Step 1.
 
-Working-diff mode also re-checks the uncommitted half: `git status --porcelain`
-and `git diff` again. Edits made while the lanes ran belong to no sha, so they
+Working-diff mode also re-checks the uncommitted half: run the fingerprint
+command from Step 1 again and compare. `git status --porcelain` and `git diff`
+alone miss an edit inside a file that was already untracked, and staged edits. Edits made while the lanes ran belong to no sha, so they
 never show up as an advanced tip, and a fix the author just typed is exactly the
 already-fixed finding this step exists to catch. Treat a changed working tree the
 same as an advanced tip below, with "working tree" standing in for the new sha.
@@ -444,6 +480,10 @@ Reviewed <reviewed sha (short)><, now <new sha | working tree changed> — findi
    <why it's a real bug>
 ...
 (sorted bug, then edge case, then cosmetic; or: "No correctness issues found.")
+
+<Architecture items, when any: one numbered line each, starting `Simplify:`,
+`Design question:` or `Design finding:`, then <file:line> — <what and its fix>,
+with the quoted evidence Step 3 or Step 4 asks of it.>
 
 ### Architecture verdict: <Sound | Questionable | Reconsider>
 <2–4 sentence overall judgement of whether this change was a good idea.>

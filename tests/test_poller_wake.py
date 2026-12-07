@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 
 import pytest
 
-from agentdeck import webhook_tailer
+from agentdeck import disk_pool, webhook_tailer
 from agentdeck.github_webhook_log import Repository, WebhookLog
 from agentdeck.poller_wake import (
     ManifestRoutes,
@@ -328,6 +329,60 @@ def test_the_watcher_touches_its_heartbeat_beside_the_tailer_state(root, poller_
 
     asyncio.run(run())
     assert beat.exists()
+
+
+def test_a_heartbeat_is_written_off_the_loop_and_one_at_a_time(
+    root, poller_root, starts, monkeypatch
+):
+    """#4881: the touch waits on the disk, so it runs in a worker thread; a beat due while
+    one is still writing skips, rather than queue writes behind a stalled disk."""
+    service = PollerWakeService(root, poller_root, start_unit=starts)
+    release, writes = threading.Event(), []
+
+    def write() -> None:
+        try:
+            asyncio.get_running_loop()
+            writes.append("on the loop")
+        except RuntimeError:
+            writes.append("in a thread")
+        release.wait(5)
+
+    monkeypatch.setattr(service, "_write_heartbeat", write)
+
+    async def run() -> None:
+        service._touch_heartbeat()
+        service._touch_heartbeat()  # the first is still writing
+        await asyncio.sleep(0.05)
+        assert writes == ["in a thread"]
+        release.set()
+        for _ in range(200):
+            await asyncio.sleep(0.005)
+            if not service._touching:
+                break
+        service._touch_heartbeat()
+        await asyncio.sleep(0.05)
+
+    asyncio.run(run())
+    assert writes == ["in a thread", "in a thread"]
+
+
+def test_a_heartbeat_the_pool_refuses_leaves_the_next_one_free(
+    root, poller_root, starts, monkeypatch
+):
+    """A pool shutting down refuses the write; that must not mark a write as running for ever."""
+    service = PollerWakeService(root, poller_root, start_unit=starts)
+
+    class Closed:
+        def submit(self, *args, **kwargs):
+            raise RuntimeError("cannot schedule new futures after shutdown")
+
+    monkeypatch.setattr(disk_pool, "POOL", Closed())
+
+    async def run() -> None:
+        service._touch_heartbeat()
+
+    asyncio.run(run())
+    assert service._touching is False
 
 
 def test_a_disabled_watcher_writes_no_heartbeat(root, poller_root, starts):

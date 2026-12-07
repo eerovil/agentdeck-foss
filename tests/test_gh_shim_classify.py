@@ -7,6 +7,7 @@ from agentdeck.gh_shim.classify import (
     is_terminal,
     misplaced_start_label,
     ownership_label_to_add,
+    sub_issue_parent,
 )
 from agentdeck.poller_ops import LabelTarget
 
@@ -196,3 +197,41 @@ def test_a_repository_two_manifests_declare_honours_either_ones_aliases():
 )
 def test_a_start_label_from_another_project_is_found(argv, repository, found):
     assert misplaced_start_label(argv, repository, TARGETS) == found
+
+
+def test_only_a_post_to_an_issues_sub_issues_is_a_sub_issue_link():
+    """#5124: the shim checks a sub-issue link's parent; nothing else is one."""
+    post = ["api", "-X", "POST", "repos/O/R/issues/7/sub_issues", "-F", "sub_issue_id=1"]
+    assert sub_issue_parent(post) == ("o/r", 7)
+    assert sub_issue_parent(["api", "/repos/o/r/issues/7/sub_issues", "-f", "x=1"]) == ("o/r", 7)
+    # A boolean flag before the endpoint, an attached method, a full URL, placeholders.
+    for spelled in (
+        ["api", "-X", "POST", "--silent", "repos/o/r/issues/7/sub_issues", "-F", "x=1"],
+        ["api", "-XPOST", "repos/o/r/issues/7/sub_issues", "-F", "x=1"],
+        ["api", "--method=POST", "https://api.github.com/repos/o/r/issues/7/sub_issues"],
+    ):
+        assert sub_issue_parent(spelled) == ("o/r", 7), spelled
+    # Every method and field spelling, and a global flag before `api` (#5124 review).
+    for spelled in (
+        ["api", "-X=POST", "repos/o/r/issues/7/sub_issues"],
+        ["api", "repos/o/r/issues/7/sub_issues", "-Fsub_issue_id=1"],
+        ["api", "repos/o/r/issues/7/sub_issues", "--raw-field=x=1"],
+        ["-R", "o/r", "api", "-X", "POST", "repos/o/r/issues/7/sub_issues"],
+    ):
+        assert sub_issue_parent(spelled) == ("o/r", 7), spelled
+        assert classify(spelled).kind == "write", spelled
+    assert classify(["api", "repos/o/r/issues/7", "-fx=1"]).kind == "write"
+    # An attached method with no field is still a write, so the link check runs.
+    assert classify(["api", "-XPOST", "repos/o/r/issues/7/sub_issues?sub_issue_id=1"]).kind == (
+        "write"
+    )
+    assert classify(["api", "-XGET", "repos/o/r/issues/7"]).kind != "write"
+    placeholders = ["api", "-X", "POST", "repos/{owner}/{repo}/issues/7/sub_issues", "-F", "x"]
+    assert sub_issue_parent(placeholders) == ("{owner}/{repo}", 7)
+    for other in (
+        ["api", "repos/o/r/issues/7/sub_issues"],
+        ["api", "-X", "PATCH", "repos/o/r/issues/7/sub_issues/priority", "-F", "x=1"],
+        ["api", "-X", "DELETE", "repos/o/r/issues/7/sub_issue", "-F", "x=1"],
+        ["issue", "view", "7"],
+    ):
+        assert sub_issue_parent(other) is None, other

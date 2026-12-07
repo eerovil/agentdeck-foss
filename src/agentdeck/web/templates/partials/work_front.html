@@ -1,6 +1,7 @@
 {# The Work-first front page's live parts (#2219), most needing the owner first (#3818,
-   replacing #3578's): `starred` (every starred Work, each also in its own group, #4121, #4745), `needs` (Needs answer), `release`, `stuck`, `active`, `cleanup` (Issue
-   closed, Not started), `waiting`, `live`, `try` (Waiting for a try, #4210), `finished`, `paused`, `parked` (#4305), `stopped`. `part` picks one. The
+   replacing #3578's): `starred` (every starred Work, each also in its own group, #4121, #4745),
+   `opened` (the Works last opened, each also in its own group, #4962), `needs` (Needs answer), `release`, `stuck`, `active`, `cleanup` (Issue
+   closed, Not started), `waiting`, `live`, `try` (Waiting for a try, #4210), `finished`, `paused`, `parked` (#4305), `stopped`, `created` (one page of Recently created, #5064). `part` picks one. The
    Work lists are keyed rows that `work_list.js`
    swaps by `data-work-id` and `data-work-rev`, so an unchanged row keeps focus; each part
    draws its own header, so its count moves with the push that changed it. `summary` is the
@@ -41,11 +42,15 @@
 {%- macro title(item, hidden=false) -%}
 {#- A starred Work (#3116) leads its title with a star, inside it so it adds no line. -#}
 {%- set star %}{% if item.starred %}<span class="fr-star" role="img" aria-label="starred" title="Starred: goes ahead in every queue">★</span>{% endif %}{% endset -%}
+{#- Steps its agent left for a person (#5039): a count before the name, so a cut title keeps it. -#}
+{%- set person %}{% if item.card.for_person %}<span class="fr-person" role="img" aria-label="{{ item.card.for_person }} for you" title="{{ item.card.for_person }} for you, in its chat">✋{{ item.card.for_person_count }}</span>{% endif %}{% endset -%}
 {#- An unseen Work (#2283) says so with weight and a dot as well as its row's colour. -#}
 {#- A wayfinder map's row (#3696) goes by the map issue's own title, not its chat's name. -#}
 {%- set name = item.map.title if item.map else item.card.title -%}
-{%- if item.unseen and not hidden %}<span class="fr-title-line"><span class="fr-title">{{ diff_icon(item.card) }}{{ star }}{{ name }}</span><span class="fr-dot" role="img" aria-label="new" title="New since you last opened it"></span></span>
-{%- else %}<span class="fr-title">{{ diff_icon(item.card) }}{{ star }}{{ name }}</span>{% endif -%}
+{#- Its emoji (#4969), to find the row at a glance; inside the title so it adds no line. -#}
+{%- set emoji %}{% if item.card.emoji %}<span class="fr-emoji" aria-hidden="true">{{ item.card.emoji }}</span>{% endif %}{% endset -%}
+{%- if item.unseen and not hidden %}<span class="fr-title-line"><span class="fr-title">{{ emoji }}{{ diff_icon(item.card) }}{{ star }}{{ person }}{{ name }}</span><span class="fr-dot" role="img" aria-label="new" title="New since you last opened it"></span></span>
+{%- else %}<span class="fr-title">{{ emoji }}{{ diff_icon(item.card) }}{{ star }}{{ person }}{{ name }}</span>{% endif -%}
 {%- endmacro -%}
 {%- macro idle_age(item) -%}
 {#- The days are in the row's revision, so the row redraws when they change. -#}
@@ -56,17 +61,26 @@
     unseen, floated right like the age, so the line wraps around them exactly. -#}
 {%- if side %}<span class="fr-room{% if tried %} fr-tried{% endif %}" aria-hidden="true">{% for button in side %}<span class="fr-action">{{ button.label }}</span>{% endfor %}</span>{% endif -%}
 {%- endmacro -%}
+{%- macro row_chat(item) -%}
+{#- The chat a phone opens from a row (#2512). A parent issue's row, an epic or a map, opens
+    its own chat too, even while it shows a child (#4949); its progress line opens the child. -#}
+{%- if item.card.chat_href %} data-chat-href="{{ item.card.chat_href }}"{% endif %}
+{%- endmacro -%}
 {%- macro row(item, hidden=false, group="", paused=false, older=false) -%}
+{#- A Recently created row (#5064) is a way to the Work, like Show older's: no buttons. -#}
+{%- set bare = group == "created" -%}
 {%- set card = item.card -%}
 {%- set op = item.attention -%}
-{#- Starred mixes every category under one header, so its rows name their own (#4121). -#}
-{%- set named = op and (hidden or group == "starred") -%}
+{#- Starred, Recently opened and Recently created mix every category under one header, so
+    their rows name their own (#4121, #4962, #5064). -#}
+{%- set mixed = group in ("starred", "opened", "created") -%}
+{%- set named = op and (hidden or mixed) -%}
 {#- The row's buttons (#4210): drawn over the end of its detail line, where `room` keeps their
     place, so they neither narrow the text nor add a line of their own. -#}
 {#- An older row under Show older (#4289) has no buttons: it is off the front page already,
     and every action is on its Work page. -#}
 {%- set idle = item.idle_days and not hidden and not older -%}
-{%- if older or idle %}{% set side = [] %}
+{%- if older or idle or bare %}{% set side = [] %}
 {%- elif item.trying and not hidden and not paused %}{% set side = item.tried %}
 {%- elif hidden %}{% set side = [item.bring_back] %}
 {%- elif paused %}{% set side = [item.resume] %}
@@ -85,15 +99,14 @@
          {%- if item.unseen and not hidden %} data-work-unseen="{{ item.stopped_at.isoformat() if item.stopped_at else '' }}"{% endif %}
          {%- if op %} data-op-category="{{ op.category }}" data-op-actions="{{ op.actions | join(' ') }}"{% endif %}>
   <span class="fr-mark" aria-hidden="true">{{ item.glyph if op else "" }}</span>
-  {#- A parent issue's row opens its Work page, never its chat, on a phone too (#3622, D8). #}
   <a class="fr-body" href="{{ card.href }}" title="{{ card.source_label }}"
      {#- An older row opens its Work page on a phone too (#4289). #}
-     {%- if card.chat_href and not item.progress and not older %} data-chat-href="{{ card.chat_href }}"{% endif %}>
+     {%- if not older %}{{ row_chat(item) }}{% endif %}>
     {{ title(item, hidden) }}
     {%- if idle %}{{ idle_age(item) }}
     {%- elif item.section == "finished" or older %}
     {#- An older row whose issue is still open (#4289): idle a week, so it left the page. -#}
-    <span class="fr-line"><span class="fr-what">{% if group == "starred" %}<span class="fr-headline">Finished</span> · {% endif %}<span class="fr-source">{{ ref(item) }}</span>{% if older and card.work_id in older_open %} · <span data-older-open>issue open</span>{% elif item.reason and item.section == "finished" %} · merged{% endif %} ·
+    <span class="fr-line"><span class="fr-what">{% if mixed %}<span class="fr-headline">Finished</span> · {% endif %}<span class="fr-source">{{ ref(item) }}</span>{% if older and card.work_id in older_open %} · <span data-older-open>issue open</span>{% elif item.reason and item.section == "finished" %} · merged{% endif %} ·
       {#- Size does not expire, and waking a finished Work's chat is what it warns about (#4168). #}
       {%- if item.continued %} {{ use_dot(card.use) }}chat <time class="fr-age" datetime="{{ item.continued.isoformat() }}" data-activity-age>{{ item.continued | reltime_ago }}</time>
       {%- else %} {{ use_dot(card.use) }}{{ age(card, finished=true) }}{% endif %}</span>{{ room(side, item.trying) }}</span>
@@ -123,7 +136,7 @@
   {%- elif item.lead %}<a class="fr-tree" href="{{ item.lead.card.href }}" data-work-tree="{{ item.lead.card.work_id }}">{{ item.progress }} &rarr;</a>
   {%- else %}<span class="fr-tree" data-work-tree>{{ item.progress }}</span>{% endif %}
   {%- endif %}
-  {%- if older or idle %}
+  {%- if older or idle or bare %}
   {%- elif item.trying and not hidden and not paused %}
   <span class="fr-side fr-tried">{% for button in item.tried %}{{ control(item.actor, button) }}{% endfor %}</span>
   {%- elif side %}
@@ -142,9 +155,9 @@
     every tab, and a placeholder on a stream that already sent it. -#}
 {%- if row_html is defined and row_html %}{{ row_html(m, item, **kwargs) }}{% else %}{{ m(item, **kwargs) }}{% endif -%}
 {%- endmacro -%}
-{%- macro needs_groups(place) -%}
-{#- The Needs you groups listed at one place in the page's flow (#3578). -#}
-{%- for group in front.groups_in(place) %}
+{%- macro needs_groups(groups) -%}
+{#- Needs you groups (#3578): one live part's (#5131), or a whole place's. -#}
+{%- for group in groups %}
 {{ head(group.category, group.label, group.rows | length, note=group.note, new=group.new,
          finishable=group.rows | selectattr("finish_all_id") | rejectattr("starred") | list | length if group.category == "issue_closed" else 0) }}
 {%- for item in group.rows %}
@@ -168,8 +181,7 @@
          {%- if item.unseen %} data-work-unseen="{{ item.stopped_at.isoformat() if item.stopped_at else '' }}"{% endif %}
          {%- if op %} data-op-category="{{ op.category }}"{% endif %}>
   <span class="fr-mark" aria-hidden="true">{{ item.glyph }}</span>
-  <a class="fr-body" href="{{ card.href }}" title="{{ card.source_label }}"
-     {%- if card.chat_href %} data-chat-href="{{ card.chat_href }}"{% endif %}>
+  <a class="fr-body" href="{{ card.href }}" title="{{ card.source_label }}"{{ row_chat(item) }}>
     {{ title(item) }}
     {%- if item.idle_days %}{{ idle_age(item) }}
     {%- else %}
@@ -199,14 +211,25 @@
 {{ put(row, item, group="starred", paused=item.section == "paused") }}
 {%- endfor %}
 
-{%- elif part == "needs" %}
-{{ needs_groups("start") }}
-{%- if not front.groups %}
+{%- elif part == "opened" %}
+{#- The Works a person last opened, newest first (#4962, `opened_rows`): a way back, each
+    also in its own group. Its header and rows take no height while nothing is listed. #}
+{%- set items = opened_rows if opened_rows is defined else () %}
+{%- if items %}
+{{ head("opened", "Recently opened", items | length) }}
+{%- endif %}
+{%- for item in items %}
+{{ put(row, item, group="opened", paused=item.section == "paused") }}
+{%- endfor %}
+
+{%- elif part in front_group_parts or part in ("needs", "release", "stuck", "cleanup") %}
+{#- One Needs you group, the page's live part (#5131); the first part also says when nothing
+    needs you. A place's name (`needs` for `start`) draws all its groups at once. #}
+{%- if part in front_group_parts %}{{ needs_groups(front.groups_of(part)) }}
+{%- else %}{{ needs_groups(front.groups_in("start" if part == "needs" else part)) }}{% endif %}
+{%- if not front.groups and part in ("needs", place_groups["start"][0]) %}
 <p class="front-empty" data-front-empty>Nothing needs you</p>
 {%- endif %}
-
-{%- elif part in ("stuck", "release", "cleanup") %}
-{{ needs_groups(part) }}
 
 {%- elif part == "live" %}
 {%- set items = front.live %}
@@ -318,6 +341,26 @@
 {#- Hidden at the end, but still aimed at the list: a tab change shows it again (#4289). #}
 <button type="button" class="front-older-more" id="front-older-more" hx-swap-oob="true" hidden
         hx-target="#front-older-rows" hx-swap="beforeend" data-front-older-more>Show older</button>
+{%- endif %}
+
+{%- elif part == "created" %}
+{#- One page of Recently created (#5064, `routes_works.works_created`): its rows, appended in
+    order, then the header's count and the button for the next twenty, put back out of band. -#}
+{%- for item in created %}
+{{ row(item, group="created") }}
+{%- endfor %}
+{%- if not created and created_first %}
+<p class="front-empty" data-front-in="created" data-created-none>No Work yet.</p>
+{%- endif %}
+<span class="fr-group-count" id="front-created-count" hx-swap-oob="true">{{ created_count }}</span>
+{%- if created_next %}
+<button type="button" class="front-older-more" id="front-created-more" hx-swap-oob="true"
+        hx-get="{{ created_next }}" hx-target="#front-created-rows" hx-swap="beforeend"
+        data-front-created-more>Show 20 more</button>
+{%- else %}
+{#- Hidden at the end, but still aimed at the list: a tab change starts it over. #}
+<button type="button" class="front-older-more" id="front-created-more" hx-swap-oob="true" hidden
+        hx-target="#front-created-rows" hx-swap="beforeend" data-front-created-more>Show 20 more</button>
 {%- endif %}
 
 {%- elif part == "board" %}

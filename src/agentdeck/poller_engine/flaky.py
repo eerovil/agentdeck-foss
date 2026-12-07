@@ -31,6 +31,12 @@ not even when a rerun passes it (#2552): a racy test a branch adds is that branc
 queue records which failures exist on the merge base as ``base_present``; a row without that
 record, or with ``None`` because the queue could not tell, proves nothing and forgives nothing.
 
+A verification the Work has moved past gets no more follow-ups (#5186): once the queue holds a
+later verification of the same Work and repository at another head (a queued one by the head
+it was submitted at), rerunning the old head's failures cannot help the pull request, and each
+finished follow-up would wake its chat for nothing. Evidence already gathered still counts;
+only new runs stop (``superseded_by``). A poller Run's verifications are left alone.
+
 A verification is forgiven only when every one of its failures is; anything else is the
 branch's regression and stays red. ``forgiveness`` is the one place that says so, worked out
 each time from the verification and its follow-ups -- nothing writes a verdict back onto the
@@ -61,6 +67,7 @@ __all__ = [
     "not_pytest",
     "not_run",
     "runs_pytest",
+    "superseded_by",
     "unfollowable_tree",
 ]
 
@@ -291,6 +298,65 @@ def _forgiven(test: str, kind: str, commit: str, job_id: str) -> dict:
     return {"test": str(test), "kind": kind, "commit": commit, "job_id": job_id}
 
 
+def _submitted(job: dict) -> float:
+    try:
+        return float(job.get("submitted_at") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _work(job: dict) -> str:
+    """One spelling of a job's Work, as every other Work match reads it (``awaited_run_job``)."""
+    return str(job.get("work_id") or "").strip().casefold()
+
+
+def _claims(job: dict) -> tuple[str, str]:
+    """The head and repository a verification tests: what it read when it started, or before
+    that what its checkout was at when it was submitted (``submitted_workspace``)."""
+    tested = _tested(job)
+    if tested.head:
+        return tested.head, tested.repository.lower()
+    submitted = job.get("submitted_workspace")
+    if not isinstance(submitted, dict):
+        return "", ""
+    return str(submitted.get("head") or ""), str(submitted.get("repository") or "").lower()
+
+
+def superseded_by(verification: object, jobs: Iterable[dict]) -> dict | None:
+    """The newest later verification of the same Work and repository at another head (#5186).
+
+    The queue's own rows say the Work moved on: the same ``work_id``, the same repository, a
+    different head, submitted after this one. A resubmission of the same head is not a move.
+    A poller Run's verification is never superseded: its card waits on every follow-up's
+    message (``awaited_run_job``), and the poller judges its own heads. Without a Work or a
+    known head, nothing.
+    """
+    if not isinstance(verification, dict) or verification.get("run_id"):
+        return None
+    work = _work(verification)
+    head, repository = _claims(verification)
+    if not work or not head or not repository:
+        return None
+    since = _submitted(verification)
+    newest: dict | None = None
+    for job in jobs:
+        if not isinstance(job, dict) or job.get("purpose") != "verification":
+            continue
+        other_head, other_repository = _claims(job)
+        if (
+            job.get("id") == verification.get("id")
+            or _work(job) != work
+            or other_repository != repository
+            or not other_head
+            or other_head == head
+            or _submitted(job) <= since
+        ):
+            continue
+        if newest is None or _submitted(job) > _submitted(newest):
+            newest = job
+    return newest
+
+
 def follow_up(finished: dict, jobs: Sequence[dict]) -> FollowUp | None:
     """What the queue should run next because ``finished`` just finished, if anything.
 
@@ -302,6 +368,8 @@ def follow_up(finished: dict, jobs: Sequence[dict]) -> FollowUp | None:
         return None
     jobs = [job for job in jobs if isinstance(job, dict)]
     if finished.get("purpose") == "verification" and _incomplete(finished):
+        if superseded_by(finished, jobs) is not None:
+            return None
         if finished.get("follow_kind") == RESUBMIT or _follow_ups(finished, jobs, RESUBMIT):
             return None
         return FollowUp(RESUBMIT, str(finished.get("id") or ""))
@@ -312,6 +380,8 @@ def follow_up(finished: dict, jobs: Sequence[dict]) -> FollowUp | None:
         verification = finished
     if verification is None or not _followable(verification):
         return None
+    if superseded_by(verification, jobs) is not None:
+        return None  # the Work moved past this head; its evidence cannot help it now
     if not _all_on_base(verification):
         return None  # nothing a follow-up finds could forgive it, so spend no lane on it
     if forgiveness(verification, jobs):

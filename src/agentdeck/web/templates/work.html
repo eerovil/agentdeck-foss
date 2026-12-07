@@ -115,6 +115,27 @@
     </div>
   </details>
   {%- endif %}
+  {%- if name == "workspace" and keeper %}
+  {#- The Work keeper (#4865), an epic's hourly wake (#5092): shut by default, read once with the page, outside every swapped
+      section, so a live update never closes it. Its presses answer in the slot inside. #}
+  <details class="wd-section wd-fold wd-keeper" id="work-keeper" data-work-keeper
+           data-keep-open="work-keeper:{{ detail.card.work_id }}">
+    {%- from "partials/work_keeper_switch.html" import keeper_switch, keeper_button %}
+    <summary>Keeper<span class="wd-fold-note" data-work-keeper-state>hourly wake {{ keeper_switch(keeper.on) }}{% if keeper.steps %} · {{ keeper.open }} part{{ "" if keeper.open == 1 else "s" }} open{% endif %}</span></summary>
+    <p class="wd-keeper-what">While the hourly wake is on, the deck messages this Work's chat
+      each time it has been quiet for an hour, to plan and file the next parts as sub-issues.</p>
+    {{ keeper_button(keeper.on, keeper.url) }}
+    <div class="wd-new-chat-slot" id="work-keeper-result" aria-live="polite"></div>
+    {%- if keeper.steps %}
+    <ul class="wd-keeper-steps">
+      {%- for step in keeper.steps %}
+      <li data-keeper-step="{{ step.issue }}"{% if step.needs_you %} class="wd-keeper-needs"{% endif %}><a href="{{ step.url }}" target="_blank" rel="noopener">{{ step.issue }}</a> {{ step.title }} ·
+        {% if step.closed %}closed{% elif step.work %}{{ step.work }}{% else %}not started{% endif %}</li>
+      {%- endfor %}
+    </ul>
+    {%- endif %}
+  </details>
+  {%- endif %}
   {%- if name == "workspace" and detail.card.source_url %}
   {#- The Work's issue conversation lives on GitHub (#2591, replacing #2420's in-deck reader):
       one line, no GitHub reads, outside every swapped section. #}

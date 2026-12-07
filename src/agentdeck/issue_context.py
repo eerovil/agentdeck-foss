@@ -676,6 +676,28 @@ class IssueResolver:
                 self.on_pull_rows()
         return read
 
+    async def reread_merged_pull(
+        self, repository: str, number: int, *, retry_after_s: float | None = None
+    ) -> bool:
+        """Read a pull request the deck saw merge again (#5032); whether its row now reads
+        settled (not ``OPEN``).
+
+        Its row is marked stale first, so a read that fails still leaves it to the Work
+        overview's backfill within minutes rather than an hour. A read another process had in
+        flight from before the merge holds the row's lease, and may store ``OPEN`` over the
+        mark: so a row still open is marked and read once more after that lease ran out."""
+        key = f"pr-ref:v1:{repository.lower()}:{number}"
+        wait = self._metadata.LEASE_S if retry_after_s is None else retry_after_s
+        for attempt in range(2):
+            if attempt:
+                await asyncio.sleep(wait)
+            await asyncio.to_thread(self._metadata.expire, key)
+            await self.refresh_pull_rows([(repository, number)], limit=1)
+            held = (await asyncio.to_thread(self._metadata.peek, key)).value
+            if isinstance(held, dict) and str(held.get("state", "")).upper() not in {"", "OPEN"}:
+                return True
+        return False
+
     def cached(self) -> IssueBacklog:
         """The last shared issue lists, without refreshing or calling GitHub."""
         board = self.read_board()

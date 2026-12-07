@@ -993,3 +993,31 @@ def test_state_written_before_head_size_existed_still_resumes(root, log):
     resumed = tailer_for(root)
     assert ids(resumed.read()) == ["d-2"]
     assert resumed.reset_in_last_read == ()
+
+
+def test_a_cancelled_batch_waits_for_its_thread_before_it_lets_go():
+    """#4876: cancelling a consumer mid-batch must not close its watch, and with it the
+    consumer lock, while the batch's thread still writes."""
+    started, release, finished = threading.Event(), threading.Event(), []
+
+    def apply(value: int) -> int:
+        started.set()
+        release.wait(5)
+        finished.append(value)
+        return value
+
+    async def run() -> None:
+        assert await webhook_tailer.apply_off_loop(lambda: 7) == 7
+        task = asyncio.create_task(webhook_tailer.apply_off_loop(apply, 1))
+        await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0.02)
+        task.cancel()  # a second cancel waits on too
+        await asyncio.sleep(0.02)
+        assert not task.done() and finished == []
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert finished == [1]
+
+    asyncio.run(run())

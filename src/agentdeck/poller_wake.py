@@ -42,6 +42,7 @@ import tomllib
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
+from . import disk_pool
 from .webhook_tailer import Delivery, WebhookTailer, WebhookWatcher
 
 log = logging.getLogger(__name__)
@@ -225,6 +226,9 @@ class PollerWakeService:
         self._last_wake: dict[str, float] = {}
         self._task: asyncio.Task | None = None
         self._stop = asyncio.Event()
+        # A heartbeat write still running in its thread: the next beat skips rather than queue
+        # another behind a stalled disk (#4881).
+        self._touching = False
 
     @property
     def enabled(self) -> bool:
@@ -256,6 +260,32 @@ class PollerWakeService:
         self._tailer.commit()
 
     def _touch_heartbeat(self) -> None:
+        """Move the heartbeat's mtime in a worker thread, never on the event loop (#4881).
+
+        The `utime` waits on the disk, and on 2026-11-30 it held the web worker's loop for
+        over 5 s during a host I/O stall while a voice reply waited behind it. Not awaited: a
+        beat only proves the watch is alive, so one still running when the next is due is
+        enough, and the next one skips. Outside a running loop (a test calling it bare) it
+        writes in place."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._write_heartbeat()
+            return
+        if self._touching:
+            return
+        try:
+            written = loop.run_in_executor(disk_pool.POOL, self._write_heartbeat)
+        except RuntimeError:
+            # The pool is shutting down with the process: no beat is owed any more.
+            return
+        self._touching = True
+        written.add_done_callback(self._heartbeat_written)
+
+    def _heartbeat_written(self, _written: asyncio.Future[None]) -> None:
+        self._touching = False
+
+    def _write_heartbeat(self) -> None:
         """Move the heartbeat's mtime, and never let bookkeeping take the watcher down."""
         try:
             self._heartbeat_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)

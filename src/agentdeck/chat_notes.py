@@ -36,6 +36,7 @@ import base64
 import contextlib
 import gzip
 import hashlib
+import html
 import json
 import logging
 import re
@@ -148,6 +149,25 @@ def rendered_html(body_html: str | None) -> str | None:
     if not body_html:
         return None
     return _BLOB_SRC.sub(lambda m: f'src="/github-image/{m[1]}/{m[2]}/{m[3]}/{m[4]}"', body_html)
+
+
+_IMG_TAG = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+_ALT = re.compile(r'\balt="([^"]*)"', re.IGNORECASE)
+
+
+def blob_images(body_html: str | None) -> list[tuple[str, str]]:
+    """``(deck route, alt text)`` of each private blob image a rendering shows, in order and
+    once each (#4992): what the Work page's Screenshots strip draws, the alt text unescaped."""
+    found: list[tuple[str, str]] = []
+    for tag in _IMG_TAG.findall(body_html or ""):
+        src = _BLOB_SRC.search(tag)
+        if src is None or image_type(src[4]) is None:
+            continue
+        route = f"/github-image/{src[1]}/{src[2]}/{src[3]}/{src[4]}"
+        if all(route != seen for seen, _alt in found):
+            alt = _ALT.search(tag)
+            found.append((route, html.unescape(alt[1]) if alt else ""))
+    return found
 
 
 def blob_link(owner: str, repo: str, sha: str, path: str) -> str:

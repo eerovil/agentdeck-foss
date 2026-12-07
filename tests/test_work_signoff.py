@@ -501,21 +501,34 @@ async def test_finish_all_asks_once_and_takes_only_what_is_shown(tmp_path, monke
         page = await browser.new_page(viewport={"width": 320, "height": 640},
                                       service_workers="block")
         await page.goto(base + "/")
-        head = page.locator('#works-cleanup [data-front-group="issue_closed"]')
+        head = page.locator('#works-issue_closed [data-front-group="issue_closed"]')
         button = head.locator("[data-finish-all]")
         await button.wait_for()
         await page.wait_for_load_state("load")
         # Asked of the page, not of one node: the first push redraws the header.
         await page.wait_for_function("""() => {
-          const box = document.querySelector('#works-cleanup [data-front-group="issue_closed"]')
+          const box = document.querySelector(
+            '#works-issue_closed [data-front-group="issue_closed"]')
             ?.getBoundingClientRect();
           return box && box.height > 0 && box.height <= 37;
         }""")
-        rows = page.locator("#works-cleanup article[data-finish-id]")
+        rows = page.locator("#works-issue_closed article[data-finish-id]")
         assert await rows.count() == 3
 
         await head.locator("[data-front-toggle]").click()
         assert await button.is_hidden()  # folded away
+        await head.locator("[data-front-toggle]").click()
+        assert await button.is_visible()
+        # Columns fold nothing (#5131): a folded Issue closed offers Finish all there, and
+        # the list folds it away again.
+        await head.locator("[data-front-toggle]").click()
+        assert await button.is_hidden()
+        await page.set_viewport_size({"width": 1280, "height": 800})
+        await page.locator("main > .front-cols").wait_for(state="attached")
+        assert await button.is_visible()
+        await page.set_viewport_size({"width": 320, "height": 640})
+        await page.wait_for_function("!document.querySelector('.front-cols')")
+        assert await button.is_hidden()
         await head.locator("[data-front-toggle]").click()
         assert await button.is_visible()
 
@@ -584,7 +597,7 @@ async def test_finish_all_asks_once_and_takes_only_what_is_shown(tmp_path, monke
         ref = next(w for w in works if w.work_id == skipped)
         records[(ref.repository, ref.number)].update(state="open", closedAt="")
         await button.click()
-        await page.locator(f'#works-cleanup [data-work-id="{done}"]').wait_for(state="hidden")
+        await page.locator(f'#works-issue_closed [data-work-id="{done}"]').wait_for(state="hidden")
         assert await button.is_hidden()
         held.set()
         await page.locator("#work-action-result [data-finished-works]").wait_for()
@@ -615,8 +628,10 @@ async def test_finish_takes_the_row_away_on_the_press_and_a_refusal_puts_it_back
                                       service_workers="block")
         await page.clock.install()  # time flows; the hold's deadline is jumped to below
         await page.goto(base + "/")
-        row = page.locator(f'#works-cleanup [data-work-id="{WORK.work_id}"]')
-        count = page.locator('#works-cleanup [data-front-group="issue_closed"] .fr-group-count')
+        row = page.locator(f'#works-issue_closed [data-work-id="{WORK.work_id}"]')
+        count = page.locator(
+            '#works-issue_closed [data-front-group="issue_closed"] .fr-group-count'
+        )
         await row.wait_for()
         await page.wait_for_load_state("load")  # htmx has wired the form
         held = asyncio.Event()
@@ -639,7 +654,7 @@ async def test_finish_takes_the_row_away_on_the_press_and_a_refusal_puts_it_back
 
         held.clear()
         answer["status"] = 200
-        stale = await page.evaluate("() => document.getElementById('works-cleanup').innerHTML")
+        stale = await page.evaluate("() => document.getElementById('works-issue_closed').innerHTML")
         rev = await row.get_attribute("data-work-rev")
         await row.locator('[data-front-action="finish"]').click()
         await row.wait_for(state="hidden")
@@ -650,11 +665,12 @@ async def test_finish_takes_the_row_away_on_the_press_and_a_refusal_puts_it_back
               const push = (list, markup) => htmx.swap(
                 document.getElementById(list), markup,
                 {swapStyle: 'keyed-works'}, {contextElement: document.getElementById(list)});
-              push('works-cleanup', html.replace(/data-work-rev="[^"]*"/, 'data-work-rev="newer"'));
+              push('works-issue_closed',
+                html.replace(/data-work-rev="[^"]*"/, 'data-work-rev="newer"'));
               // Out of order: Recently finished shows it before Needs you's last stale push.
               push('works-finished', `<article class="fr" data-work-id="${id}"
                 data-work-rev="done" data-front-section="finished"></article>`);
-              push('works-cleanup',
+              push('works-issue_closed',
                 html.replace(/data-work-rev="[^"]*"/, 'data-work-rev="newest"'));
             }""",
             [stale, WORK.work_id],

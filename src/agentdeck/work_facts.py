@@ -356,6 +356,11 @@ class WorkFacts:
     deck_paused: bool = False
     # A person starred the Work (#3116): it goes ahead of unstarred Works in every line.
     starred: bool = False
+    # What its agent left for a person (#5039), as "2 steps, 1 question"; "" for none.
+    for_person: str = ""
+    for_person_count: int = 0
+    # Its front-page emoji (#4969, ``work_emoji``), "" before one is given.
+    emoji: str = ""
     # No agent works on it (``work_overview.unstarted_issues``, #3558): the ownership label
     # the Start agent action adds. "" for every other Work.
     start_label: str = ""

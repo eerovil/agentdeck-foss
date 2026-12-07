@@ -376,12 +376,13 @@ async def test_a_transcript_write_wakes_only_an_open_page_on_that_chat(tmp_path,
             await task
 
 
-async def test_appending_to_a_watched_root_file_does_not_force_a_full_scan(tmp_path):
+async def test_appending_to_a_watched_root_file_does_not_force_a_full_scan(tmp_path, monkeypatch):
     """Issue #1487: Claude's ``history.jsonl`` is both a direct child of the
     account root and a watched source, so the topology watcher saw every prompt
     the CLI recorded, rebuilt the source watches and forced a full account scan.
     A topology change is a watch root appearing or being replaced, never a write
     into one — and a replacement still arrives as deleted+added."""
+    opened = _quick_awatch(monkeypatch)
     (tmp_path / "projects").mkdir()
     history = tmp_path / "history.jsonl"
     history.write_text("{}\n")
@@ -396,7 +397,13 @@ async def test_appending_to_a_watched_root_file_does_not_force_a_full_scan(tmp_p
     collector._scan_wakes[account.key] = wake
     task = asyncio.create_task(collector._account_watch_loop(account, wake))
     try:
-        await asyncio.sleep(0.3)
+        # Both the topology watch on the root and the source watch must be open
+        # before the write, in whichever order they report (#5058: a fixed sleep
+        # let a loaded box open the watch after the write, which it then missed).
+        want = {(str(tmp_path),), (str(history), str(tmp_path / "projects"))}
+        seen = set()
+        while not want <= seen:
+            seen.add(tuple(map(str, await asyncio.wait_for(opened.get(), 2.0))))
         with history.open("a") as handle:
             handle.write('{"sessionId": "abc"}\n')
         await asyncio.wait_for(wake.wait(), timeout=2.0)

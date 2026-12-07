@@ -611,6 +611,8 @@ def test_the_workspace_is_served_only_inside_the_work_page(tmp_path):
         "/works",
         # Show older (#4289) lists finished Works' front-page rows; no workspace.
         "/works/finished",
+        # Recently created (#5064) lists front-page rows the same way; no workspace.
+        "/works/created",
         "/works/{work_id:path}",
         # Message this Work (#2218) sends a message; it serves no workspace.
         "/works/{work_id:path}/message",
@@ -627,6 +629,9 @@ def test_the_workspace_is_served_only_inside_the_work_page(tmp_path):
         "/api/works/{work_id:path}/message",
         # A chat starts an issue with its project's own label (#4141); no workspace.
         "/api/works/{work_id:path}/start",
+        "/api/works/{work_id:path}/keeper/steps",
+        # An epic keeper's pick for a step's question (#4980); this deck's record only.
+        "/api/works/{work_id:path}/keeper/advice",
         "/api/works/{work_id:path}/map-layout",
         "/api/works/{work_id:path}/question",
         # Rename (#2328) stores this deck's own name for the Work; no workspace.
@@ -636,6 +641,7 @@ def test_the_workspace_is_served_only_inside_the_work_page(tmp_path):
         "/works/{work_id:path}/new-chat",
         # Side chat (#4199) starts a copy of the working chat; it serves no workspace.
         "/works/{work_id:path}/side-chat",
+        "/works/{work_id:path}/keeper",
         # New work (#2415) files a new issue; there is no Work, so no workspace, yet.
         "/works/new",
         "/works/new/guess-project",
@@ -653,6 +659,9 @@ def test_the_workspace_is_served_only_inside_the_work_page(tmp_path):
         "/api/works/population",
         # What needs the owner (#3773) reads the same overview; no workspace.
         "/api/works/needs-you",
+        # The owner's envelope for the deck chat, and marking it read (#4928); no workspace.
+        "/api/works/envelope",
+        "/api/works/envelope/seen",
         # The Work search (#4828) reads titles, summaries and held issue bodies.
         "/api/works/search",
         # One Work's status (#4827) reads the same overview and this deck's records; no workspace.

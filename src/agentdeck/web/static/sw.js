@@ -31,6 +31,7 @@ const ASSETS = [
   '/static/cold_chat.js',
   '/static/work_list.js',
   '/static/front_filters.js',
+  '/static/front_board.js',
   '/static/work_stop_sound.js',
   '/static/action_timing.js',
   '/static/mobile_session_stack.js',
@@ -54,6 +55,7 @@ const ASSETS = [
   '/static/new_chat_usage_mirror.js',
   '/static/new_work.js',
   '/static/push.js',
+  '/static/nav_feedback.js',
   '/static/session_babysit.js',
   '/static/body_disclosure.js',
   '/static/job_queue.js',
@@ -65,6 +67,7 @@ const ASSETS = [
   '/static/voice_mode.js',
   '/static/pocket_mode.js',
   '/static/chat_jump.js',
+  '/static/deck_voice_hold.js',
   '/static/issue_post.js',
   '/static/code_copy.js',
   '/static/live_html.js',
@@ -99,6 +102,7 @@ self.addEventListener('activate', (event) => {
     caches.keys()
       .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
+      .then(postSubscription)
   );
 });
 
@@ -113,7 +117,7 @@ self.addEventListener('push', (event) => {
   // notification it really sent, since a push that shows nothing may make the browser
   // show its own "updated in the background" notice.
   if (Array.isArray(data.clear)) {
-    event.waitUntil(closeNotifications(data.clear));
+    event.waitUntil(closeNotifications(data.clear).then(postSubscription));
     return;
   }
   const title = data.title || 'agentdeck';
@@ -127,7 +131,7 @@ self.addEventListener('push', (event) => {
       // exception to userVisibleOnly, so the browser won't fall back to its own
       // generic "site updated in the background" notification here.
       const foreground = clientList.some((client) => client.visibilityState === 'visible');
-      if (foreground) return undefined;
+      if (foreground) return postSubscription();
       return self.registration.showNotification(title, {
         body: data.body || '',
         // Collapse repeats about the same thing (one Work, #3348) onto one notification.
@@ -135,10 +139,25 @@ self.addEventListener('push', (event) => {
         data: { url: data.url || '/' },
         icon: '/static/icon-192.png',
         badge: '/static/icon-192.png',
-      });
+      }).then(postSubscription);
     })
   );
 });
+
+// Post this browser's subscription again (#4900). The deck reads from the request which
+// platform the browser runs on: the Android app stands in for an Android browser's
+// notifications, so a phone with both shows each once. A row from before the deck asked
+// learns its platform here, at the first push after this worker installs, or when it
+// activates. Never fails the push it follows.
+function postSubscription() {
+  return self.registration.pushManager.getSubscription()
+    .then((sub) => sub && fetch('/push/subscribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(sub),
+    }))
+    .catch(() => undefined);
+}
 
 function closeNotifications(tags) {
   return Promise.all(tags.filter((tag) => typeof tag === 'string' && tag).map((tag) =>

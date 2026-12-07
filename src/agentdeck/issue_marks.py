@@ -27,7 +27,7 @@ import logging
 import re
 from dataclasses import dataclass
 
-from .github_cache import GitHubMetadata, GitHubMetadataCache
+from .github_cache import GitHubMetadata, GitHubMetadataCache, Offer
 from .issue_latest_comment import LatestCommentService, _comment_id, _default_cache
 from .poller_engine.github import BOT_MARKER, _is_review_comment
 from .poller_engine.intake import parse_verdicts
@@ -137,12 +137,28 @@ class IssueMarksService(LatestCommentService):
         action = payload.get("action")
         if action not in {"created", "edited", "deleted"}:
             return False
-        key = cache_key(f"{delivery.stream}#{number}")
-        held = self._cache.peek(key).value
-        held = held if isinstance(held, dict) else {}
+        found = classify(comment.get("body")) if action != "deleted" else {}
+        changed = False
+        holds_spec = False
+
+        def decide(held: object) -> Offer | None:
+            nonlocal changed, holds_spec
+            held = held if isinstance(held, dict) else {}
+            value = self._marked(held, comment, comment_id, found)
+            holds_spec = value[SPEC] is not None
+            changed = value != {SPEC: held.get(SPEC), "heads": held.get("heads") or {}}
+            # Terminal: nothing ages this out, and no fetch exists to refresh it.
+            return Offer(GitHubMetadata(value, terminal=True)) if changed else None
+
+        # Read and write in one transaction, so an older mark never replaces a newer one.
+        self._cache.update(cache_key(f"{delivery.stream}#{number}"), decide)
+        return changed or holds_spec
+
+    @staticmethod
+    def _marked(held: dict, comment: dict, comment_id: int, found: dict[str, str]) -> dict:
+        """The marks ``held`` becomes with this comment's own (``found``) in place."""
         spec = held.get(SPEC)
         heads = dict(held.get("heads")) if isinstance(held.get("heads"), dict) else {}
-        found = classify(comment.get("body")) if action != "deleted" else {}
 
         def mark(**extra: str) -> dict:
             return {
@@ -164,12 +180,7 @@ class IssueMarksService(LatestCommentService):
                 if comment_id >= _held_id(heads.get(head)):
                     heads[head] = mark(kind=kind)
         newest = sorted(heads.items(), key=lambda item: _held_id(item[1]), reverse=True)
-        value = {SPEC: spec, "heads": dict(newest[:MAX_HEADS])}
-        if value != {SPEC: held.get(SPEC), "heads": held.get("heads") or {}}:
-            # Terminal: nothing ages this out, and no fetch exists to refresh it.
-            self._cache.offer(key, GitHubMetadata(value, terminal=True))
-            return True
-        return spec is not None
+        return {SPEC: spec, "heads": dict(newest[:MAX_HEADS])}
 
 
 def _mark(value: object, head: str = "") -> Mark | None:

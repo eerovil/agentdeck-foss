@@ -12,14 +12,18 @@ import asyncio
 import contextlib
 import json
 import logging
-from collections.abc import Callable
+import os
+import signal
+from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from . import step_questions
 from .attachments import cleanup_uploaded_files
-from .inject import InjectionService
+from .inject import InjectionService, _sibling_pids
 from .models import OPEN_QUESTIONS_PREFIX, Account, Capability, PendingInteraction, Session
+from .pid_watch import _pidfd_open, pidfd_send_signal
 from .providers.base import SessionProvider
 
 log = logging.getLogger(__name__)
@@ -47,9 +51,105 @@ QUESTION_RETURN_WAIT = timedelta(seconds=60)
 QUESTION_GONE_REASON = "the question had closed by the time the runtime came back"
 #: The same, for a row a web restart left mid-handoff: a closed question may be the very
 #: answer that went out, so the deck cannot say it was not sent.
+#: A held answer whose question took another answer first (#4980): only one is sent.
+QUESTION_TAKEN_REASON = "the question already had another answer, so this one was not sent"
 QUESTION_GONE_MID_SEND_REASON = (
     "the question has closed; the deck cannot tell whether this answer reached the agent"
 )
+
+#: How often a new web worker looks whether the worker it replaced has exited (#5107).
+PREDECESSOR_POLL_S = 1.0
+#: How long it waits before it stops the worker itself. The supervisor already asked
+#: that worker to stop; one still there after this hangs on its way out. A hot reload's
+#: new worker served within 28 s at the median and 497 s at worst over 1,749 reloads in
+#: the deploy log (4 Dec 2026). It never sends beside a live one it recorded, even then
+#: (#5107; the known limit is at ``replaced_web_workers``).
+PREDECESSOR_WAIT_LIMIT_S = 600.0
+_WEB_WORKER = b"agentdeck.web_worker"
+
+#: One process as this host knows it: its pid and its start time in clock ticks since
+#: boot, so a pid the kernel has handed to another process is never the same one.
+ProcessIdentity = tuple[int, int]
+
+
+def _command(pid: int) -> bytes:
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as handle:
+            return handle.read()
+    except OSError:
+        return b""
+
+
+def _start_time(pid: int) -> int | None:
+    """When ``pid`` started, or None once it has exited (a zombie has exited too)."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as handle:
+            raw = handle.read()
+    except OSError:
+        return None
+    # The name in brackets may hold spaces and brackets; the fields follow the last one.
+    fields = raw[raw.rfind(b")") + 2 :].split()
+    if len(fields) < 20 or fields[0] in (b"Z", b"X"):
+        return None
+    try:
+        return int(fields[19])  # field 22, starttime
+    except ValueError:
+        return None
+
+
+def replaced_web_workers() -> frozenset[ProcessIdentity]:
+    """The other web workers running beside this one under the same supervisor (#5107).
+
+    During a hot reload the worker being replaced (and, on quick consecutive deploys,
+    an older one still draining) keeps sending scheduled messages. Only a web worker
+    has any: a process that is not one itself (a test, a bare ``agentdeck`` web) has
+    none, so a sibling that only shares the venv's path never holds it up.
+
+    Known limit, accepted by the owner (#5107): the kernel's children list can leave
+    out a live worker when another exits during the read, and an unreadable
+    ``/proc/<pid>/stat`` counts as an exit. Either can let one message go twice.
+    """
+    if _WEB_WORKER not in _command(os.getpid()):
+        return frozenset()
+    found = set()
+    for pid in _sibling_pids():
+        started = _start_time(pid)
+        if started is not None and _WEB_WORKER in _command(pid):
+            found.add((pid, started))
+    return frozenset(found)
+
+
+def still_running(process: ProcessIdentity) -> bool:
+    """Whether that very process still runs: same pid and the same start time."""
+    pid, started = process
+    return _start_time(pid) == started
+
+
+def stop_process(process: ProcessIdentity) -> None:
+    """Kill that very process, never another that took its pid since.
+
+    A pidfd is opened first and the start time read after it, so the handle names that
+    very process; the signal goes through the handle, which reaches that process or
+    none, even when it exits and its pid is reused in between. Without a pidfd nothing
+    is killed: the wait goes on. SIGKILL cannot be caught; the supervisor reaps it.
+    """
+    pid, _started = process
+    try:
+        handle = _pidfd_open(pid)
+    except ProcessLookupError:
+        return  # gone already
+    except (OSError, AttributeError):
+        log.warning("scheduled messages: cannot pin web worker %d to stop it", pid, exc_info=True)
+        return
+    try:
+        if still_running(process):
+            pidfd_send_signal(handle, signal.SIGKILL)
+    except ProcessLookupError:
+        pass  # exited after the check; the signal reached nobody else
+    except (OSError, AttributeError):
+        log.warning("scheduled messages: could not stop web worker %d", pid, exc_info=True)
+    finally:
+        os.close(handle)
 
 
 @dataclass(frozen=True)
@@ -268,7 +368,11 @@ class ScheduledMessageService:
         on_delivering: Callable[[str], None] | None = None,
         on_delivered: Callable[[str, str], None] | None = None,
         voice_line: Callable[[ScheduledMessage, ScheduledTarget], str] | None = None,
+        still_wanted: Callable[[ScheduledMessage, Session], bool] | None = None,
         bus=None,
+        predecessors: Callable[[], Iterable[Hashable]] = frozenset,
+        alive: Callable[[Hashable], bool] = still_running,
+        stop_predecessor: Callable[[Hashable], None] = stop_process,
     ) -> None:
         self._store = store
         self._injector = injector
@@ -292,6 +396,9 @@ class ScheduledMessageService:
         # as it goes, so it follows voice mode then rather than at scheduling. The row
         # keeps its own text.
         self._voice_line = voice_line or (lambda _message, _target: "")
+        # Whether an unsent row is still to go, asked just before its claim: an epic's
+        # hourly wake whose Work moved, was stopped or spoke since is cancelled (#5092).
+        self._still_wanted = still_wanted or (lambda _message, _session: True)
         self._wake = asyncio.Event()
         self._task: asyncio.Task | None = None
         self._chat_tasks: dict[str, asyncio.Task] = {}
@@ -308,10 +415,23 @@ class ScheduledMessageService:
         # When each held answer stops waiting for its question to show, once the runtime
         # is back. In memory: a web restart only gives the question another minute.
         self._question_deadlines: dict[str, datetime] = {}
+        # The web workers that were running beside this one when it started (#5107).
+        # Until every one has exited this process sends nothing and settles nothing:
+        # one of them may still be sending the same rows, and a second send of a row
+        # whose text came out different (its voice line) was refused as a conflict and
+        # shown as "Not sent" though the agent had it. Only their exit lets this one
+        # go; the supervisor's drained command names no worker, so it is no proof.
+        self._predecessors_of = predecessors
+        self._alive = alive
+        self._stop_predecessor = stop_predecessor
+        self._waiting_for: set[Hashable] = set()
 
     def start(self) -> None:
         if self._task is not None:
             return
+        # Taken now, not when the loop first runs: a worker that starts later is this
+        # one's replacement, never something to wait for.
+        self._waiting_for = set(self._predecessors_of())
         self._task = asyncio.create_task(self._run(), name="scheduled-messages")
 
     async def stop(self) -> None:
@@ -344,6 +464,10 @@ class ScheduledMessageService:
     def exists(self, message_id: str) -> bool:
         """Whether any row, in any state, is stored under this id."""
         return self._store.has_scheduled_message(message_id)
+
+    def state_of(self, message_id: str) -> str | None:
+        """The stored row's state under this id, or None when there is none (#5028)."""
+        return self._store.scheduled_message_state(message_id)
 
     def ids_since(self, chat_id: str, prefix: str, since: datetime) -> list[str]:
         """Ids starting with ``prefix`` stored for ``chat_id`` since ``since`` (#4253)."""
@@ -513,6 +637,10 @@ class ScheduledMessageService:
                 else:
                     self._fail_mid_send(message, QUOTA_RETRY_SUPERSEDED)
                 continue
+            if waiting and not self._still_wanted(message, target.session):
+                # Only a row still unsent: one in delivery is retried under its own id.
+                self.cancel(message.id, message.chat_id)
+                continue
             if _must_wait(message, target, self._injector):
                 # The chat is the deck's own and its runtime is restarting: wait for
                 # its chat to change instead of failing the send (#2847, #2865).
@@ -606,28 +734,48 @@ class ScheduledMessageService:
             self._give_up(message, QUESTION_GONE_REASON, QUESTION_GONE_MID_SEND_REASON)
             return True
         self._question_deadlines.pop(message.id, None)
-        if not self._store.claim_scheduled_message(message.id):
-            return True
-        self._on_change(message.chat_id)
-        result = await target.provider.answer_live_interaction(
-            target.account,
-            target.session,
-            live,
-            answers=answer.answers_for(live),
-            decision=answer.decision,
+        answers = answer.answers_for(live)
+        # The same per-question admission as an answer sent from the box (#4980): of a
+        # held answer and one sent as the runtime returns, only one reaches the agent.
+        claims = (
+            step_questions.answer_claims(live, answers)
+            if hasattr(self._store, "claim_answers")
+            else {}
         )
-        if result.runtime_unreachable:
-            # It went away again, perhaps after taking the answer: the row stays
-            # mid-handoff, and the question being open or not settles it on its return.
-            return False
-        if result.accepted:
-            self._store.settle_scheduled_message(message.id, "delivered")
-        else:
-            self._store.settle_scheduled_message(
-                message.id, "failed", result.reason or "delivery refused"
+        gate = await step_questions.admit(self._store, message.chat_id, claims)
+        try:
+            if gate.failed:
+                return False  # unrecorded is not admitted: try again on the next change
+            if gate.first is not None:
+                self._give_up(message, QUESTION_TAKEN_REASON, QUESTION_TAKEN_REASON)
+                return True
+            if not self._store.claim_scheduled_message(message.id):
+                gate.release()
+                return True
+            self._on_change(message.chat_id)
+            result = await target.provider.answer_live_interaction(
+                target.account,
+                target.session,
+                live,
+                answers=answers,
+                decision=answer.decision,
             )
-        self._on_change(message.chat_id)
-        return True
+            if result.runtime_unreachable:
+                # It went away again, perhaps after taking the answer: the row stays
+                # mid-handoff, and the question being open or not settles it on its return.
+                return False
+            if result.accepted:
+                self._store.settle_scheduled_message(message.id, "delivered")
+            else:
+                if not result.write_uncertain:
+                    gate.release()
+                self._store.settle_scheduled_message(
+                    message.id, "failed", result.reason or "delivery refused"
+                )
+            self._on_change(message.chat_id)
+            return True
+        finally:
+            gate.done()
 
     def next_due(self, now: datetime) -> datetime | None:
         """When the next row falls due, or a held row runs out of time (#2865).
@@ -654,6 +802,7 @@ class ScheduledMessageService:
         chat change on the bus wakes it while some chat's rows are waiting on one, and
         otherwise it sleeps exactly until `next_due`.
         """
+        await self._wait_for_predecessors()
         sessions = self._bus.subscribe("sessions") if self._bus is not None else None
         try:
             while True:
@@ -668,6 +817,41 @@ class ScheduledMessageService:
         finally:
             if sessions is not None:
                 sessions.close()
+
+    async def _wait_for_predecessors(self) -> None:
+        """Hold every pass until each web worker this one replaced has exited (#5107).
+
+        Only its exit ends the wait. One still there after ``PREDECESSOR_WAIT_LIMIT_S``
+        is stopped, and this one still waits until it is gone: it never sends beside one it
+        recorded. One missed at start or misread as gone is an accepted limit (owner,
+        #5107)."""
+        told = False
+        stopped = False
+        loop = asyncio.get_running_loop()
+        stop_at = loop.time() + PREDECESSOR_WAIT_LIMIT_S
+        while True:
+            self._waiting_for = {item for item in self._waiting_for if self._alive(item)}
+            if not self._waiting_for:
+                if told:
+                    log.info("scheduled messages: the replaced web worker exited; sending")
+                return
+            names = ", ".join(str(item) for item in sorted(self._waiting_for, key=str))
+            if not told:
+                log.info(
+                    "scheduled messages: waiting for web worker(s) %s to exit before sending",
+                    names,
+                )
+                told = True
+            if not stopped and loop.time() >= stop_at:
+                log.warning(
+                    "scheduled messages: web worker(s) %s still there after %.0f s; stopping",
+                    names,
+                    PREDECESSOR_WAIT_LIMIT_S,
+                )
+                for item in list(self._waiting_for):
+                    self._stop_predecessor(item)
+                stopped = True
+            await asyncio.sleep(PREDECESSOR_POLL_S)
 
     async def _wait_for_change(self, sessions) -> None:
         due = self.next_due(datetime.now(UTC))

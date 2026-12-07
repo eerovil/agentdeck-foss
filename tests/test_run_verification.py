@@ -11,6 +11,7 @@ from __future__ import annotations
 import subprocess
 import sys
 import time
+from dataclasses import replace
 
 import httpx
 import pytest
@@ -773,6 +774,16 @@ def test_the_runtime_reads_the_chats_own_pulls_of_this_work_from_the_cache(tmp_p
     cache.offer("pr-ref:v1:eerovil/agentdeck:7", ready)
     # Another Work's draft and another chat's pull request say nothing about this one.
     assert chat_waits_on_proof(db, job, cache) is False
+    # #5068: rows older than their freshness. The chat's own run waits on them; the deck's own
+    # run at a head, which often outlasts that, takes the draft flag the webhooks keep current.
+    cache.OPEN_TTL_S = 0.0
+    deck = replace(job, cwd=str(tmp_path / "verify-head-370facff8aaa"))
+    assert chat_waits_on_proof(db, job, cache) is True
+    assert chat_waits_on_proof(db, deck, cache) is False
+    cache.offer("pr-ref:v1:eerovil/agentdeck:7", GitHubMetadata(_DRAFT))
+    assert chat_waits_on_proof(db, deck, cache) is True
+    cache.offer("pr-ref:v1:eerovil/agentdeck:7", ready)
+    cache.OPEN_TTL_S = GitHubMetadataCache.OPEN_TTL_S
     # A draft the chat registered with no Work may be this one's: it wakes the chat.
     db.record_session_pull_request(key, PullRequestRef("eerovil/agentdeck", 10))
     cache.offer("pr-ref:v1:eerovil/agentdeck:10", GitHubMetadata(_DRAFT))

@@ -3,9 +3,9 @@ state, shared UI preferences and the control plane. The store is required: the
 web process and the persistent runtime open the same file through ``open_db``,
 and its schema upgrades only through ``db_migrations.MIGRATIONS`` (#2601).
 
-Writes are small and infrequent (usage every ~5 min, sessions-seen every scan),
-so a short synchronous insert on the event loop is negligible here; we keep one
-connection guarded by a lock rather than a thread pool.
+Writes go through one connection guarded by a lock. Plain reads use a read-only
+connection of each thread's own, so a slow read on a stalled disk never holds another
+thread's read, the event loop's included, behind that lock (#4881).
 """
 
 from __future__ import annotations
@@ -16,8 +16,9 @@ import logging
 import sqlite3
 import threading
 import uuid
+import weakref
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -37,11 +38,15 @@ from .models import (
     Session,
     UsageSnapshot,
 )
+from .question_answer_store import SCHEMA as _QUESTION_SCHEMA
+from .question_answer_store import QuestionAnswerStore
 from .questions import OpenQuestion
 from .review_history import ReviewEvent, ShippedHead
 from .scheduled_messages import HeldAnswer, HeldAttachment, ScheduledMessage
 from .sqlite_open import OPEN_LOCK_WAIT_S, create_schema, use_wal
 from .work import WorkRef
+from .work_keeper_store import SCHEMA as _KEEPER_SCHEMA
+from .work_keeper_store import WorkKeeperStore
 
 if TYPE_CHECKING:
     from .work_actions import WorkActionPress
@@ -684,6 +689,25 @@ CREATE TABLE IF NOT EXISTS work_starred (
     work_id TEXT PRIMARY KEY,
     starred_at TEXT NOT NULL
 );
+-- What a Work's agent left for a person while it also waits on something else (#5039): root
+-- commands, a login, a yes/no question. The front-page row shows their count beside what the
+-- agent waits on. Its agent replaces or deletes the row; a person's own message to ``chat_id``
+-- deletes it too, so an answered list never stays up.
+CREATE TABLE IF NOT EXISTS work_person_steps (
+    work_id TEXT PRIMARY KEY,
+    chat_id TEXT NOT NULL,
+    steps TEXT NOT NULL,
+    questions TEXT NOT NULL,
+    set_at TEXT NOT NULL
+);
+-- Each Work's front-page emoji (#4969, ``work_emoji``): given once while it is open, never
+-- changed. ``open_at`` is when an overview pass last saw it open (moved at most hourly), how
+-- the next pick finds the emoji off an open Work longest.
+CREATE TABLE IF NOT EXISTS work_emoji (
+    work_id TEXT PRIMARY KEY,
+    emoji TEXT NOT NULL,
+    open_at TEXT NOT NULL
+);
 -- A person's sign-off on each Work whose issue closed (#2510, ``work_signoff``): ``closed_at``
 -- is the issue's latest close the deck saw, ``finished_at`` when someone pressed Finish (or
 -- closed the issue from the deck), NULL while the Work waits for that. A display record of this
@@ -731,6 +755,12 @@ CREATE INDEX IF NOT EXISTS idx_work_status_log_at ON work_status_log(at);
 CREATE TABLE IF NOT EXISTS work_opened (
     work_id TEXT PRIMARY KEY,
     opened_at TEXT NOT NULL
+);
+-- When a person last really opened each Work, its page or a chat it opens into (#4962): the
+-- front page's Recently opened group. Unlike ``work_opened`` nothing marks a Work seen here.
+CREATE TABLE IF NOT EXISTS work_visited (
+    work_id TEXT PRIMARY KEY,
+    visited_at TEXT NOT NULL
 );
 -- Work-owned metadata (#2328, ``work_resolution``): a custom title the operator gave the Work
 -- on this deck (NULL is the derived title; the GitHub issue is never renamed), and the
@@ -903,7 +933,8 @@ CREATE TABLE IF NOT EXISTS push_subscriptions (
     endpoint TEXT PRIMARY KEY,
     p256dh TEXT NOT NULL,
     auth TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    platform TEXT
 );
 CREATE TABLE IF NOT EXISTS push_vapid (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -1068,6 +1099,20 @@ CREATE TABLE IF NOT EXISTS review_events (
 );
 CREATE INDEX IF NOT EXISTS idx_review_events_pull ON review_events(pull, head);
 
+-- The answer rows of a merged or closed pull request's review history (#5049): copied from
+-- review_events in the same transaction that deletes them, for the Work page's review
+-- section. ``key`` is the original row's, so a second merge or close copies nothing twice.
+CREATE TABLE IF NOT EXISTS review_events_kept (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    pull TEXT NOT NULL,
+    head TEXT NOT NULL,
+    at REAL NOT NULL,
+    kind TEXT NOT NULL,
+    key TEXT NOT NULL UNIQUE,
+    data TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_review_events_kept_pull ON review_events_kept(pull);
+
 -- A pull request head shipped with its review findings left to fix in the same Work (#4212).
 -- Kept after the pull request merges, unlike review_events, for the Work page's Shipped line.
 -- ``work`` is the shipping Work's issue. ``shipped`` is when its review counted as passed; 0
@@ -1120,6 +1165,8 @@ CREATE TABLE IF NOT EXISTS chat_notes (
     PRIMARY KEY (repository, comment_id)
 );
 CREATE INDEX IF NOT EXISTS idx_chat_notes_chat ON chat_notes(chat_id, created_at);
+-- The Work's tester hand-over is read per issue on every pass (#5109).
+CREATE INDEX IF NOT EXISTS idx_chat_notes_item ON chat_notes(repository, number, comment_id);
 
 -- The deck chat's starts (#3403), by the token each start was minted under: ``first``
 -- began the deck chat, each ``reset`` began a leg of it with a clean context after an
@@ -1264,11 +1311,34 @@ class ChatSnapshot:
         return ChatIdentity(chat_id, self.legs_by_chat[chat_id])
 
 
+class _ReadConnection(sqlite3.Connection):
+    """A thread's read connection; a subclass only so ``Db`` can hold it by weak reference."""
+
+
+class _ReaderSlot:
+    """Holds a thread's read connection and closes it when the thread ends.
+
+    A connection sits in reference cycles of its own, so dropping the last reference leaves
+    its file open until the cycle collector runs; with threads coming and going, open files
+    piled up between collections. This holder is in no cycle: the thread's local storage
+    frees it as the thread ends, and it closes the connection then.
+    """
+
+    __slots__ = ("conn",)
+
+    def __init__(self, conn: _ReadConnection) -> None:
+        self.conn = conn
+
+    def __del__(self) -> None:
+        with suppress(Exception):
+            self.conn.close()
+
+
 # SQLite's default wait for the write lock once a ``Db`` is open.
 _RUNNING_LOCK_WAIT_MS = 5000
 
 
-class Db:
+class Db(WorkKeeperStore, QuestionAnswerStore):
     def __init__(
         self,
         path: Path,
@@ -1283,7 +1353,25 @@ class Db:
         self._conn = sqlite3.connect(
             str(path), timeout=OPEN_LOCK_WAIT_S, check_same_thread=False
         )
+        # Each thread's own read-only connection, for plain reads that touch no in-memory
+        # mirror (#4881). Under WAL they never wait on each other or on the writer, where on
+        # ``self._conn`` a slow read in a Work-page thread held the event loop's next read
+        # behind ``self._lock`` for up to 16 s while the disk stalled. Writes, and reads tied
+        # to the mirrors, stay on ``self._conn`` under the lock. A thread's connection closes
+        # with the thread; ``close`` closes those still open.
+        self._readers = threading.local()
+        self._reader_conns: weakref.WeakSet[_ReadConnection] = weakref.WeakSet()
+        self._readers_guard = threading.Lock()
+        self._closed = False
         use_wal(self._conn)
+        # Under WAL, NORMAL syncs the disk at checkpoints rather than on every commit. Each
+        # commit's sync took seconds on this host's swapped, slow disk, with the event loop
+        # waiting on it (#4894). A crash of the process loses nothing; a power cut may lose
+        # the last commits, and the file stays whole. Those can include the markers that stop a
+        # turn being sent twice (a handed-over callback, a pending event's action id, a
+        # dispatching scheduled message), so after a power cut a message sent in its last
+        # seconds may be sent again. The owner chose this trade on #4894, that risk included.
+        self._conn.execute("PRAGMA synchronous = NORMAL")
         # Read-mostly mirror of chat_legs/chat_aliases; see the chat identity
         # section for why it exists and how it stays fresh (#1291).
         self._chat_index: ChatSnapshot | None = None
@@ -1307,7 +1395,7 @@ class Db:
             # One transaction, not one per statement: a hundred separate commits
             # each wait on the disk, which made opening a fresh database cost
             # seconds (#3052).
-            create_schema(self._conn, _SCHEMA)
+            create_schema(self._conn, _SCHEMA + _KEEPER_SCHEMA + _QUESTION_SCHEMA)
             self._backfill_chat_identities()
         self._prune_usage_history()
         self.prune_context_deliveries(self.context_retention_days)
@@ -1889,18 +1977,66 @@ class Db:
         except sqlite3.Error as exc:
             self._log_failure("write", exc)
 
+    def _reader(self) -> sqlite3.Connection:
+        slot = getattr(self._readers, "slot", None)
+        if slot is not None:
+            return slot.conn
+        conn = sqlite3.connect(
+            str(self.path),
+            timeout=_RUNNING_LOCK_WAIT_MS / 1000,
+            check_same_thread=False,
+            factory=_ReadConnection,
+        )
+        try:
+            conn.execute("PRAGMA query_only = ON")
+            with self._readers_guard:
+                if self._closed:
+                    raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+                self._reader_conns.add(conn)
+        except BaseException:
+            conn.close()
+            raise
+        self._readers.slot = _ReaderSlot(conn)
+        return conn
+
+    def _drop_reader(self) -> None:
+        """Close this thread's read connection after a failure; the next read opens anew."""
+        slot = getattr(self._readers, "slot", None)
+        self._readers.slot = None
+        if slot is None:
+            return
+        conn = slot.conn
+        with self._readers_guard:
+            self._reader_conns.discard(conn)
+        with suppress(sqlite3.Error):
+            conn.close()
+
+    @contextmanager
+    def _reading(self) -> Iterator[sqlite3.Connection]:
+        """This thread's read-only connection, for a read that takes no lock (#4881).
+
+        Only for statements that read and touch no in-memory mirror: a write, or a read the
+        mirrors are kept in step with, stays on ``self._conn`` under ``self._lock``. Every
+        write commits before it lets go of the lock, so a read begun after it sees it.
+        """
+        try:
+            yield self._reader()
+        except sqlite3.Error:
+            self._drop_reader()
+            raise
+
     def _query(self, sql: str, params: tuple = ()) -> list[tuple]:
         try:
-            with self._lock:
-                return self._conn.execute(sql, params).fetchall()
+            with self._reading() as conn:
+                return conn.execute(sql, params).fetchall()
         except sqlite3.Error as exc:
             self._log_failure("query", exc)
             return []
 
     def _query_or_raise(self, sql: str, params: tuple = ()) -> list[tuple]:
         """``_query`` for a read whose failure must not read as "no rows" (#2862)."""
-        with self._lock:
-            return self._conn.execute(sql, params).fetchall()
+        with self._reading() as conn:
+            return conn.execute(sql, params).fetchall()
 
     def change_counter(self) -> tuple[int, int] | None:
         """A value that moves whenever anything committed to this database (#2865).
@@ -1966,6 +2102,58 @@ class Db:
             fetched_at=fetched,
             month_pct=month,
         )
+
+    def week_usage_since(
+        self, account_key: str, since: datetime, until: datetime | None = None
+    ) -> list[tuple[datetime, float]]:
+        """``(fetched_at, seven_day_pct)`` readings from ``since`` up to ``until``,
+        oldest first, for the account page's hour-by-hour week chart (#5167)."""
+        sql = (
+            "SELECT ts, seven_day_pct FROM usage_history"
+            " WHERE account_key = ? AND ts >= ? AND seven_day_pct IS NOT NULL"
+        )
+        params: tuple = (account_key, since.astimezone(UTC).isoformat())
+        if until is not None:
+            sql += " AND ts <= ?"
+            params += (until.astimezone(UTC).isoformat(),)
+        rows = self._query(sql + " ORDER BY ts", params)
+        out = []
+        for ts, pct in rows:
+            try:
+                fetched = datetime.fromisoformat(ts)
+            except (TypeError, ValueError):
+                continue
+            if fetched.tzinfo is None:
+                fetched = fetched.replace(tzinfo=UTC)
+            out.append((fetched, float(pct)))
+        return out
+
+    def week_usage_before(self, account_key: str, at: datetime) -> float | None:
+        """The week meter's last reading before ``at``: where the summed week
+        chart starts an account (#5167)."""
+        rows = self._query(
+            "SELECT seven_day_pct FROM usage_history"
+            " WHERE account_key = ? AND ts < ? AND seven_day_pct IS NOT NULL"
+            " ORDER BY ts DESC LIMIT 1",
+            (account_key, at.astimezone(UTC).isoformat()),
+        )
+        return float(rows[0][0]) if rows else None
+
+    def oldest_week_usage(self, account_key: str) -> datetime | None:
+        """When the account's oldest stored week reading was taken: how far back the
+        week chart can step (#5167)."""
+        rows = self._query(
+            "SELECT MIN(ts) FROM usage_history"
+            " WHERE account_key = ? AND seven_day_pct IS NOT NULL",
+            (account_key,),
+        )
+        try:
+            oldest = datetime.fromisoformat(rows[0][0]) if rows and rows[0][0] else None
+        except (TypeError, ValueError):
+            return None
+        if oldest is not None and oldest.tzinfo is None:
+            oldest = oldest.replace(tzinfo=UTC)
+        return oldest
 
     def recent_five_hour(self, account_key: str, limit: int = 24) -> list[float]:
         rows = self._query(
@@ -2139,8 +2327,8 @@ class Db:
     def chat_leg_added_at(self, session_key: str) -> datetime | None:
         """When ``session_key`` became a leg of its chat, or None when it is none (#4556)."""
         try:
-            with self._lock:
-                row = self._conn.execute(
+            with self._reading() as conn:
+                row = conn.execute(
                     "SELECT added_at FROM chat_legs WHERE session_key = ?", (session_key,)
                 ).fetchone()
         except sqlite3.Error as exc:
@@ -2593,6 +2781,15 @@ class Db:
     # --- session identity tokens --------------------------------------
     # Minted before a session exists and bound to its key once the provider
     # returns one, so an agent can resolve which chat it is.
+
+    def load_session_cwds(self) -> dict[str, str]:
+        """Every chat leg's last seen working directory, loaded or not (#4884)."""
+        return {
+            str(key): str(cwd)
+            for key, cwd in self._query(
+                "SELECT session_key, cwd FROM sessions_seen WHERE cwd IS NOT NULL AND cwd != ''"
+            )
+        }
 
     def load_session_tokens(self) -> dict[str, str]:
         return {
@@ -3118,8 +3315,8 @@ class Db:
 
     def _route_rows(self, sql: str, params: tuple) -> list[DeliveryRoute]:
         try:
-            with self._lock:
-                rows = self._conn.execute(sql, params).fetchall()
+            with self._reading() as conn:
+                rows = conn.execute(sql, params).fetchall()
         except sqlite3.Error as exc:
             self._log_failure("query", exc)
             raise RoutingStoreError(str(exc)) from exc
@@ -3464,6 +3661,11 @@ class Db:
         )
         return bool(rows)
 
+    def scheduled_message_state(self, message_id: str) -> str | None:
+        """The stored message's state ("scheduled", "sent", "cancelled", …), or None."""
+        rows = self._query("SELECT state FROM scheduled_messages WHERE id = ?", (message_id,))
+        return str(rows[0][0]) if rows else None
+
     def deck_message_ids(
         self, chat_id: str, texts
     ) -> dict[str, list[tuple[str, datetime | None]]]:
@@ -3582,21 +3784,20 @@ class Db:
         return _parse_dt(rows[0][0]) if rows and rows[0][0] is not None else None
 
     def claim_scheduled_message(self, message_id: str) -> bool:
-        """Fence a send before I/O; an old dispatching row is a safe retry."""
+        """Fence a send before I/O; an old dispatching row is a safe retry.
+
+        One conditional update, so a cancel another process commits between a read and
+        this write can never be turned back into ``dispatching`` (#5092).
+        """
         try:
             with self._lock, self._conn:
-                row = self._conn.execute(
-                    "SELECT state FROM scheduled_messages WHERE id = ?",
-                    (message_id,),
-                ).fetchone()
-                if row is None or str(row[0]) not in ("scheduled", "dispatching"):
-                    return False
-                self._conn.execute(
-                    "UPDATE scheduled_messages SET state = 'dispatching', updated_at = ?"
-                    " WHERE id = ?",
-                    (datetime.now(UTC).isoformat(), message_id),
+                return bool(
+                    self._conn.execute(
+                        "UPDATE scheduled_messages SET state = 'dispatching', updated_at = ?"
+                        " WHERE id = ? AND state IN ('scheduled', 'dispatching')",
+                        (datetime.now(UTC).isoformat(), message_id),
+                    ).rowcount
                 )
-                return True
         except sqlite3.Error as exc:
             self._log_failure("scheduled message claim", exc)
             return False
@@ -3677,11 +3878,14 @@ class Db:
                 (session_key, datetime.now(UTC).isoformat(), parent_session_id),
             )
 
-    def mac_runner_callback_state(self, run_id: str) -> str | None:
-        """``'delivered'``, ``'failed'``, ``'reserved'``, or None for an unseen run."""
-        rows = self._query(
-            "SELECT state FROM mac_runner_callbacks WHERE run_id = ?", (run_id,)
-        )
+    def mac_runner_callback_state(self, run_id: str, *, strict: bool = False) -> str | None:
+        """``'delivered'``, ``'failed'``, ``'reserved'``, or None for an unseen run.
+
+        ``strict`` raises a failed read rather than reading it as unseen, for a caller that
+        takes "unseen" as evidence (#5155).
+        """
+        query = self._query_or_raise if strict else self._query
+        rows = query("SELECT state FROM mac_runner_callbacks WHERE run_id = ?", (run_id,))
         if not rows:
             return None
         return rows[0][0] or "reserved"
@@ -3851,8 +4055,8 @@ class Db:
     def pending_events(self, chat_id: str) -> list[dict[str, Any]]:
         """The notes still waiting for ``chat_id``'s next message, oldest first."""
         try:
-            with self._lock:
-                rows = self._conn.execute(
+            with self._reading() as conn:
+                rows = conn.execute(
                     "SELECT id, text, created_at FROM pending_events"
                     " WHERE chat_id = ? AND action_id IS NULL ORDER BY seq",
                     (chat_id,),
@@ -3901,8 +4105,8 @@ class Db:
         take the rest of the delivery down with it.
         """
         try:
-            with self._lock:
-                row = self._conn.execute(
+            with self._reading() as conn:
+                row = conn.execute(
                     "SELECT 1 FROM dismissed_deliveries WHERE action_id = ?",
                     (action_id,),
                 ).fetchone()
@@ -4090,6 +4294,12 @@ class Db:
         """
         try:
             with self._lock, self._conn:
+                if spoken_by is not None and self._conn.execute(
+                    "SELECT 1 FROM spoken_presses WHERE chat_id = ? AND send_id = ?"
+                    " AND action_id != ?",
+                    (*spoken_by, action_id),
+                ).fetchone():
+                    return False  # one message presses one Work (#5113 review)
                 cursor = self._conn.execute(
                     "INSERT OR IGNORE INTO work_actions"
                     " (action_id, work_id, action, reserved_at, settled_at, outcome, result)"
@@ -4194,6 +4404,20 @@ class Db:
             return None
         return self._work_action_press(row) if row is not None else None
 
+    def spoken_send_work(self, chat_id: str, send_id: str) -> str | None:
+        """The Work a message said to this chat already pressed, if any (#5113 review)."""
+        try:
+            with self._lock:
+                row = self._conn.execute(
+                    "SELECT work_actions.work_id FROM spoken_presses JOIN work_actions"
+                    " USING (action_id) WHERE chat_id = ? AND send_id = ? LIMIT 1",
+                    (chat_id, send_id),
+                ).fetchone()
+        except sqlite3.Error as exc:
+            log.debug("spoken press read failed: %s", exc)
+            return None
+        return row[0] if row is not None else None
+
     def newest_spoken_press(self, chat_id: str, work_id: str) -> WorkActionPress | None:
         """The Work's newest press made for words said to this chat (#4643)."""
         try:
@@ -4268,8 +4492,8 @@ class Db:
         from .work_hidden import HiddenWork
 
         try:
-            with self._lock:
-                rows = self._conn.execute(
+            with self._reading() as conn:
+                rows = conn.execute(
                     "SELECT work_id, hidden_at, comments FROM work_hidden"
                 ).fetchall()
         except sqlite3.Error as exc:
@@ -4310,8 +4534,8 @@ class Db:
     def paused_works(self) -> dict[str, datetime]:
         """Every Work paused on this deck, by id (#2559). Unreadable is empty."""
         try:
-            with self._lock:
-                rows = self._conn.execute("SELECT work_id, paused_at FROM work_paused").fetchall()
+            with self._reading() as conn:
+                rows = conn.execute("SELECT work_id, paused_at FROM work_paused").fetchall()
         except sqlite3.Error as exc:
             log.debug("work pause read failed: %s", exc)
             return {}
@@ -4343,12 +4567,120 @@ class Db:
     def starred_works(self) -> frozenset[str]:
         """Every starred Work's id (#3116). Unreadable is none: a star only reorders."""
         try:
-            with self._lock:
-                rows = self._conn.execute("SELECT work_id FROM work_starred").fetchall()
+            with self._reading() as conn:
+                rows = conn.execute("SELECT work_id FROM work_starred").fetchall()
         except sqlite3.Error as exc:
             log.debug("work star read failed: %s", exc)
             return frozenset()
         return frozenset(str(row[0]) for row in rows)
+
+    def set_person_steps(
+        self, work_id: str, chat_id: str, steps: Sequence[str], questions: Sequence[str]
+    ) -> bool:
+        """Keep what ``work_id`` waits on a person for (#5039); with neither, drop it.
+        False only when the write failed."""
+        try:
+            with self._lock, self._conn:
+                if not steps and not questions:
+                    self._conn.execute(
+                        "DELETE FROM work_person_steps WHERE work_id = ?", (work_id,)
+                    )
+                else:
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO work_person_steps"
+                        " (work_id, chat_id, steps, questions, set_at) VALUES (?, ?, ?, ?, ?)",
+                        (
+                            work_id,
+                            chat_id,
+                            json.dumps(list(steps)),
+                            json.dumps(list(questions)),
+                            datetime.now(UTC).isoformat(),
+                        ),
+                    )
+        except sqlite3.Error as exc:
+            log.debug("person steps write failed: %s", exc)
+            return False
+        return True
+
+    def person_steps(self) -> dict[str, tuple[tuple[str, ...], tuple[str, ...]]]:
+        """Each Work's steps and questions for a person (#5039). Unreadable is none: the
+        row only shows a count."""
+        try:
+            with self._reading() as conn:
+                rows = conn.execute(
+                    "SELECT work_id, steps, questions FROM work_person_steps"
+                ).fetchall()
+        except sqlite3.Error as exc:
+            log.debug("person steps read failed: %s", exc)
+            return {}
+        found: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
+        for work_id, steps, questions in rows:
+            try:
+                found[str(work_id)] = (
+                    tuple(str(x) for x in json.loads(steps)),
+                    tuple(str(x) for x in json.loads(questions)),
+                )
+            except (TypeError, ValueError):
+                continue
+        return found
+
+    # How stale an open Work's ``open_at`` may get before a pass moves it (#4969): bounds the
+    # writes to one per Work an hour, and a finished Work's emoji still reads as just used.
+    EMOJI_OPEN_REFRESH = timedelta(hours=1)
+
+    def work_emojis(
+        self, ids: Iterable[str], open_ids: Iterable[str] = (), *, give: bool = False
+    ) -> dict[str, str]:
+        """The emoji of each Work in ``ids`` that has one (#4969).
+
+        ``give`` (the overview's pass, whose ``open_ids`` are every open Work) first gives each
+        open Work without one its own (``work_emoji.pick``) and marks the open ones as open now,
+        in one transaction. A pass over only some Works only reads: it cannot know which emoji
+        the rest hold. Unreadable is none: it only marks a row."""
+        from .work_emoji import pick
+
+        wanted = set(ids)
+        if not give:
+            try:
+                with self._reading() as conn:
+                    rows = conn.execute("SELECT work_id, emoji FROM work_emoji").fetchall()
+            except sqlite3.Error as exc:
+                log.debug("work emoji read failed: %s", exc)
+                return {}
+            return {str(w): str(e) for w, e in rows if str(w) in wanted}
+        open_set = set(open_ids)
+        now = datetime.now(UTC)
+        stamp = now.isoformat()
+        try:
+            with self._lock, self._conn:
+                rows = self._conn.execute(
+                    "SELECT work_id, emoji, open_at FROM work_emoji"
+                ).fetchall()
+                have = {str(work_id): str(emoji) for work_id, emoji, _ in rows}
+                # When each emoji was last on an open Work: a finished Work's is the newest,
+                # so it is the last to come back (``pick``).
+                last_used: dict[str, str] = {}
+                for _, emoji, open_at in rows:
+                    last_used[emoji] = max(last_used.get(emoji, ""), str(open_at))
+                picked = pick(
+                    (work_id for work_id in open_set if work_id not in have),
+                    held=(have[work_id] for work_id in open_set if work_id in have),
+                    last_used=last_used,
+                )
+                self._conn.executemany(
+                    "INSERT OR IGNORE INTO work_emoji (work_id, emoji, open_at) VALUES (?, ?, ?)",
+                    [(work_id, emoji, stamp) for work_id, emoji in picked.items()],
+                )
+                stale = (now - self.EMOJI_OPEN_REFRESH).isoformat()
+                self._conn.executemany(
+                    "UPDATE work_emoji SET open_at = ? WHERE work_id = ? AND open_at < ?",
+                    [(stamp, work_id, stale) for work_id in open_set if work_id in have],
+                )
+        except sqlite3.Error as exc:
+            log.debug("work emoji failed: %s", exc)
+            return {}
+        have.update(picked)
+        return {work_id: have[work_id] for work_id in wanted if work_id in have}
 
     def note_work_closed(self, work_id: str, closed_at: datetime) -> None:
         """Remember that a Work's issue closed and waits for a person's Finish (#2510).
@@ -4385,8 +4717,8 @@ class Db:
     def work_signoffs(self) -> dict[str, tuple[datetime, datetime | None]]:
         """Every Work's ``(closed_at, finished_at)`` (#2510). Unreadable is empty."""
         try:
-            with self._lock:
-                rows = self._conn.execute(
+            with self._reading() as conn:
+                rows = conn.execute(
                     "SELECT work_id, closed_at, finished_at FROM work_signoff"
                 ).fetchall()
         except sqlite3.Error as exc:
@@ -4408,8 +4740,8 @@ class Db:
         from .work_stops import WorkStop
 
         try:
-            with self._lock:
-                rows = self._conn.execute(
+            with self._reading() as conn:
+                rows = conn.execute(
                     "SELECT work_id, category, stopped_at, facts_mark FROM work_stops"
                 ).fetchall()
         except sqlite3.Error as exc:
@@ -4599,8 +4931,8 @@ class Db:
     def work_stops_started(self) -> datetime | None:
         """When the first stop-tracking pass ran (#2283); None before it, or when unreadable."""
         try:
-            with self._lock:
-                row = self._conn.execute(
+            with self._reading() as conn:
+                row = conn.execute(
                     "SELECT started_at FROM work_stops_started WHERE id = 1"
                 ).fetchone()
         except sqlite3.Error as exc:
@@ -4627,8 +4959,8 @@ class Db:
     def works_opened(self) -> dict[str, datetime]:
         """When each Work's page was last opened (#2283)."""
         try:
-            with self._lock:
-                rows = self._conn.execute("SELECT work_id, opened_at FROM work_opened").fetchall()
+            with self._reading() as conn:
+                rows = conn.execute("SELECT work_id, opened_at FROM work_opened").fetchall()
         except sqlite3.Error as exc:
             log.debug("work opened read failed: %s", exc)
             return {}
@@ -4665,11 +4997,54 @@ class Db:
             return False
         return True
 
+    # How many visits ``note_work_visited`` keeps: the group shows a handful, so the rest only
+    # costs space.
+    WORK_VISITS_KEPT = 100
+
+    def works_visited(self, limit: int = 10) -> list[tuple[str, datetime]]:
+        """The Works a person most recently opened, newest first (#4962)."""
+        try:
+            with self._reading() as conn:
+                rows = conn.execute(
+                    "SELECT work_id, visited_at FROM work_visited"
+                    " ORDER BY visited_at DESC LIMIT ?",
+                    (max(0, int(limit)),),
+                ).fetchall()
+        except sqlite3.Error as exc:
+            log.debug("work visited read failed: %s", exc)
+            return []
+        found = []
+        for work_id, visited_at in rows:
+            try:
+                found.append((str(work_id), datetime.fromisoformat(str(visited_at))))
+            except ValueError:
+                continue
+        return found
+
+    def note_work_visited(self, work_id: str, visited_at: datetime) -> bool:
+        """Record a person opening this Work now; only the newest ``WORK_VISITS_KEPT`` stay."""
+        stamp = visited_at.astimezone(UTC).isoformat()
+        try:
+            with self._lock, self._conn:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO work_visited (work_id, visited_at) VALUES (?, ?)",
+                    (work_id, stamp),
+                )
+                self._conn.execute(
+                    "DELETE FROM work_visited WHERE work_id NOT IN"
+                    " (SELECT work_id FROM work_visited ORDER BY visited_at DESC LIMIT ?)",
+                    (self.WORK_VISITS_KEPT,),
+                )
+        except sqlite3.Error as exc:
+            log.debug("work visited write failed: %s", exc)
+            return False
+        return True
+
     def work_titles(self) -> dict[str, str]:
         """Every custom Work title by id (#2328). Unreadable is empty: the derived title shows."""
         try:
-            with self._lock:
-                rows = self._conn.execute(
+            with self._reading() as conn:
+                rows = conn.execute(
                     "SELECT work_id, title FROM work_metadata"
                     " WHERE title IS NOT NULL AND title != ''"
                 ).fetchall()
@@ -4697,8 +5072,8 @@ class Db:
         """Every name a worker gave its Work (#2474), by id. The operator's own ``title`` is
         separate and wins; unreadable is empty, so the derived title shows."""
         try:
-            with self._lock:
-                rows = self._conn.execute(
+            with self._reading() as conn:
+                rows = conn.execute(
                     "SELECT work_id, agent_title FROM work_metadata"
                     " WHERE agent_title IS NOT NULL AND agent_title != ''"
                 ).fetchall()
@@ -4723,8 +5098,8 @@ class Db:
         newest leg, which a Continue gives a key of its own, so every leg is read; newest wins.
         """
         try:
-            with self._lock:
-                rows = self._conn.execute(
+            with self._reading() as conn:
+                rows = conn.execute(
                     _OWN_CHAT_CTE + " SELECT own.work_id, g.title, own.session_key FROM own"
                     " LEFT JOIN chat_legs mine ON mine.session_key = own.session_key"
                     " LEFT JOIN chat_legs leg ON leg.chat_id = mine.chat_id"
@@ -4741,8 +5116,8 @@ class Db:
         """The session key the Work's own agent chat started under, as ``work_start_chats``
         reads it, or None (#4181): a helper or reviewer chat joined to the Work is not it."""
         try:
-            with self._lock:
-                row = self._conn.execute(
+            with self._reading() as conn:
+                row = conn.execute(
                     _OWN_CHAT_CTE + " SELECT session_key FROM own WHERE work_id = ?",
                     (work_id,),
                 ).fetchone()
@@ -4778,8 +5153,8 @@ class Db:
         """Every written Work summary's parts joined, by Work id, in one read (#4828: the Work
         search); empty when unreadable."""
         try:
-            with self._lock:
-                rows = self._conn.execute(
+            with self._reading() as conn:
+                rows = conn.execute(
                     "SELECT work_id, background_summary, problem_summary, solution_summary,"
                     " decision_rationale, correctness_summary FROM work_metadata"
                     " WHERE resolution_updated_at IS NOT NULL"
@@ -4963,8 +5338,8 @@ class Db:
         from .work_resolution import LiveCheck
 
         try:
-            with self._lock:
-                row = self._conn.execute(
+            with self._reading() as conn:
+                row = conn.execute(
                     "SELECT live_check_result, live_check_note, live_check_at,"
                     " live_check_session_key FROM work_metadata"
                     " WHERE work_id = ? AND live_check_result IS NOT NULL",
@@ -5011,8 +5386,8 @@ class Db:
     def wayfinder_layout(self, work_id: str) -> dict[str, tuple[float, float]]:
         """Where a person moved a wayfinder map's boxes (#3627); empty for none or unreadable."""
         try:
-            with self._lock:
-                row = self._conn.execute(
+            with self._reading() as conn:
+                row = conn.execute(
                     "SELECT positions FROM wayfinder_layout WHERE work_id = ?", (work_id,)
                 ).fetchone()
             value = json.loads(row[0]) if row is not None else {}
@@ -5105,6 +5480,8 @@ class Db:
             " ON CONFLICT(chat_id) DO UPDATE SET at=MAX(at, excluded.at)",
             (chat_id, at),
         )
+        # The person answered in the chat that left them steps (#5039): the list is done with.
+        self._write("DELETE FROM work_person_steps WHERE chat_id = ?", (chat_id,))
 
     def record_person_send(self, chat_id: str, send_id: str, at: str) -> bool | None:
         """Whether this is the first time the page's send reaches the deck (#4643).
@@ -5248,12 +5625,21 @@ class Db:
         rows = self._query("SELECT endpoint, p256dh, auth FROM push_subscriptions")
         return [{"endpoint": r[0], "keys": {"p256dh": r[1], "auth": r[2]}} for r in rows]
 
-    def add_push_subscription(self, endpoint: str, p256dh: str, auth: str) -> None:
+    def load_push_platforms(self) -> dict[str, str | None]:
+        """Each subscription's platform (#4900): ``android``, ``other``, or None for a
+        row from before the deck asked."""
+        rows = self._query("SELECT endpoint, platform FROM push_subscriptions")
+        return {r[0]: r[1] for r in rows}
+
+    def add_push_subscription(
+        self, endpoint: str, p256dh: str, auth: str, platform: str | None = None
+    ) -> None:
         self._write(
-            "INSERT INTO push_subscriptions(endpoint, p256dh, auth, created_at)"
-            " VALUES (?, ?, ?, ?) ON CONFLICT(endpoint) DO UPDATE SET"
-            " p256dh=excluded.p256dh, auth=excluded.auth",
-            (endpoint, p256dh, auth, datetime.now(UTC).isoformat()),
+            "INSERT INTO push_subscriptions(endpoint, p256dh, auth, created_at, platform)"
+            " VALUES (?, ?, ?, ?, ?) ON CONFLICT(endpoint) DO UPDATE SET"
+            " p256dh=excluded.p256dh, auth=excluded.auth,"
+            " platform=COALESCE(excluded.platform, push_subscriptions.platform)",
+            (endpoint, p256dh, auth, datetime.now(UTC).isoformat(), platform),
         )
 
     def delete_push_subscription(self, endpoint: str) -> None:
@@ -5682,9 +6068,31 @@ class Db:
         """Every review event of ``owner/repo#n``, all heads, in arrival order."""
         return self._review_rows(" WHERE pull = ?", (pull.lower(),))
 
-    def _review_rows(self, where: str, params: tuple) -> list[ReviewEvent]:
+    def kept_review_events(self, pull: str) -> list[ReviewEvent]:
+        """The answer rows kept of ``owner/repo#n``'s history when it merged or closed
+        (#5049), in arrival order."""
+        return self._review_rows(" WHERE pull = ?", (pull.lower(),), "review_events_kept")
+
+    def review_event_marks(self, pulls: Iterable[str]) -> tuple[int, int]:
+        """The highest row number of ``pulls`` in the live and the kept table (#5049): any new
+        row in either moves it. ``(0, 0)`` when none, or unreadable."""
+        names = sorted({pull.lower() for pull in pulls if pull})
+        if not names:
+            return (0, 0)
+        marks = []
+        for table in ("review_events", "review_events_kept"):
+            rows = self._query(
+                f"SELECT MAX(seq) FROM {table} WHERE pull IN ({','.join('?' * len(names))})",
+                tuple(names),
+            )
+            marks.append(int(rows[0][0] or 0) if rows else 0)
+        return (marks[0], marks[1])
+
+    def _review_rows(
+        self, where: str, params: tuple, table: str = "review_events"
+    ) -> list[ReviewEvent]:
         rows = self._query(
-            "SELECT seq, pull, head, at, kind, key, data FROM review_events"
+            f"SELECT seq, pull, head, at, kind, key, data FROM {table}"
             + where
             + " ORDER BY seq",
             params,
@@ -5723,8 +6131,25 @@ class Db:
         return review_history.chat_heads(rows, chat_repository)
 
     def drop_review_events(self, pull: str) -> None:
-        """Forget ``owner/repo#n``'s review history: it merged or closed."""
-        self._write("DELETE FROM review_events WHERE pull = ?", (pull.lower(),))
+        """Forget ``owner/repo#n``'s review history: it merged or closed. Its answer rows are
+        kept for the Work page first (#5049), in the same transaction, so a reader sees them
+        in one table or the other; a key kept already is not copied again."""
+        kinds = sorted(review_history.KEPT_KINDS)
+        marks = ",".join("?" * len(kinds))
+        try:
+            with self._lock, self._conn:
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO review_events_kept(pull, head, at, kind, key, data)"
+                    " SELECT pull, head, at, kind, key, data FROM review_events"
+                    f" WHERE pull = ? AND kind IN ({marks})"
+                    # An ask counts only with the agent's note: its reply to findings.
+                    " AND (kind != 'asked' OR COALESCE(json_extract(data, '$.note'), '') != '')"
+                    " ORDER BY seq",
+                    (pull.lower(), *kinds),
+                )
+                self._conn.execute("DELETE FROM review_events WHERE pull = ?", (pull.lower(),))
+        except sqlite3.Error as exc:
+            self._log_failure("write", exc)
 
     # --- pull requests shipped with findings left to the same Work (#4212) ---
 
@@ -5898,6 +6323,42 @@ class Db:
             for row in reversed(rows)
         ]
 
+    def issue_notes_with_blobs(
+        self, repository: str, number: int, limit: int = 20
+    ) -> list[tuple[str, str]]:
+        """``(url, body_html)`` of the newest ``limit`` kept notes on the issue whose rendering
+        links a repository file as itself (``/blob/…?raw=``), newest first: where the Work page
+        looks for screenshots (#4992). A link to a code file at a commit has no ``?raw=``, so
+        such comments posted after the screenshots do not push them out (#4993 helpers)."""
+        return [
+            (str(url), str(html))
+            for url, html in self._query(
+                "SELECT url, body_html FROM chat_notes WHERE repository = ? AND number = ?"
+                " AND is_pull = 0 AND instr(body_html, '/blob/') > 0"
+                " AND instr(body_html, '?raw=') > 0"
+                " ORDER BY comment_id DESC LIMIT ?",
+                (repository.casefold(), int(number), int(limit)),
+            )
+        ]
+
+    def issue_notes_with(self, repository: str, number: int, text: str) -> list[ChatNote]:
+        """Every kept note on the issue (not its pull requests) whose text holds ``text``,
+        newest first: where the Work reads its tester hand-over (#5109). No limit: quoted
+        markers are matched here too, and only the reader tells them from a real one."""
+        rows = self._query(
+            f"SELECT {self._CHAT_NOTE_COLUMNS} FROM chat_notes"
+            " WHERE repository = ? AND number = ? AND is_pull = 0 AND instr(body, ?) > 0"
+            " ORDER BY comment_id DESC",
+            (repository.casefold(), int(number), text),
+        )
+        return [
+            ChatNote(
+                str(row[0]), int(row[1]), str(row[2]), int(row[3]), bool(row[4]),
+                str(row[5]), str(row[6]), str(row[7]), row[8], str(row[9]), str(row[10]),
+            )
+            for row in rows
+        ]
+
     def chat_note_html_mentions(self, text: str) -> bool:
         """Does any kept note's rendering contain ``text``? The image route serves only
         what a note shows."""
@@ -5908,6 +6369,13 @@ class Db:
         )
 
     def close(self) -> None:
+        with self._readers_guard:
+            self._closed = True
+            readers = list(self._reader_conns)
+            self._reader_conns.clear()
+        for conn in readers:
+            with suppress(sqlite3.Error):
+                conn.close()
         with self._lock:
             self._conn.close()
 

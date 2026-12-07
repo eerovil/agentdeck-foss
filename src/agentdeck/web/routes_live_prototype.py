@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import time
 from collections.abc import AsyncIterator
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -30,6 +32,7 @@ from .deps import (
 )
 from .routes_sse import _seed_recent_events
 
+log = logging.getLogger(__name__)
 router = APIRouter(dependencies=[Depends(require_access)])
 
 HEARTBEAT_S = 15.0
@@ -222,6 +225,27 @@ async def live_prototype_page(request: Request, session_key: str) -> HTMLRespons
     )
 
 
+async def _record_view(request: Request, chat_key: str) -> None:
+    """Tell the runtime the live page is open (#4926): it keeps the view under the lock its
+    scope stop takes, so the prototype's programs are not stopped while a person watches.
+    The marker file is written here only when the runtime cannot be reached or could not
+    write it."""
+    if not await asyncio.to_thread(live_prototype.has_record, chat_key):
+        return
+    client = getattr(request.app.state, "runtime_http", None)
+    if client is not None:
+        try:
+            response = await client.post(
+                "/live-prototypes/viewed", json={"chat_key": chat_key}, timeout=5.0
+            )
+            if response.status_code < 400 and response.json().get("recorded") is True:
+                return
+            log.warning("the runtime did not keep a live page view: %s", response.status_code)
+        except Exception as exc:  # noqa: BLE001 -- the marker below still keeps it
+            log.warning("the runtime did not record a live page view: %s", exc)
+    await asyncio.to_thread(live_prototype.mark_viewed, chat_key)
+
+
 @router.get("/events/live/{session_key}")
 async def live_prototype_events(request: Request, session_key: str) -> StreamingResponse:
     """A ``data:`` line per prototype change; the page fetches the record then.
@@ -240,10 +264,15 @@ async def live_prototype_events(request: Request, session_key: str) -> Streaming
             # Primed once: a change between the page's render and this connection
             # (or across a reconnect) is still fetched.
             sub.changed_topics()
+            await _record_view(request, chat_key)
             yield "data: connected\n\n"
             shown = await _activity(request, session_key)
             yield f"event: activity\ndata: {json.dumps(shown)}\n\n"
+            marked = time.monotonic()
             while not await request.is_disconnected():
+                if time.monotonic() - marked >= HEARTBEAT_S:
+                    marked = time.monotonic()
+                    await _record_view(request, chat_key)
                 try:
                     await asyncio.wait_for(sub.get(), timeout=HEARTBEAT_S)
                 except TimeoutError:

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shlex
 import subprocess
 from dataclasses import dataclass
@@ -203,6 +204,56 @@ def target_repo(argv: list[str], *, remote: str | None = None) -> str:
     return resolved if github_identity.owner_of(resolved) else ""
 
 
+#: ``repos/<owner>/<name>/issues/<n>/sub_issues``: linking a sub-issue under ``#<n>`` (#5124),
+#: relative or as a full API URL, ``{owner}``/``{repo}`` placeholders kept for the caller.
+_SUB_ISSUES_PATH = re.compile(
+    r"^(?:https://api\.github\.com)?/?repos/([^/\s]+)/([^/\s]+)/issues/(\d+)/sub_issues/?$"
+)
+
+
+_FIELD_FLAGS = ("--field", "--raw-field", "--input")
+
+
+def api_method(argv: list[str]) -> str:
+    """The HTTP method a ``gh api`` call uses, ``""`` for its default GET (#5124).
+
+    One reading for the write test and the sub-issue link check, over the raw arguments so
+    every spelling counts: ``-X POST``, ``-XPOST``, ``-X=POST``, ``--method[=]POST``, and a
+    field (``-f``/``-F`` attached or not, ``--field``, ``--raw-field``, ``--input``), which
+    makes a call without a method a POST."""
+    method, fields = "", False
+    for index, token in enumerate(argv):
+        following = argv[index + 1] if index + 1 < len(argv) else ""
+        if token in ("-X", "--method"):
+            method = following.upper()
+        elif token.startswith("--method="):
+            method = token.partition("=")[2].upper()
+        elif token.startswith("-X"):
+            method = token[2:].removeprefix("=").upper()
+        elif token.startswith(("-f", "-F")) and not token.startswith("--"):
+            fields = True
+        elif token.split("=", 1)[0] in _FIELD_FLAGS:
+            fields = True
+    return method or ("POST" if fields else "")
+
+
+def sub_issue_parent(argv: list[str]) -> tuple[str, int] | None:
+    """The ``(owner/name, number)`` an invocation links a sub-issue under, or None (#5124).
+
+    Only ``gh api`` POSTing to an issue's ``sub_issues``; a GET of that list or a reorder
+    (``sub_issues/priority``) is not one. The endpoint is found among the raw arguments, not
+    the positionals, so a boolean flag before it (``--silent``) cannot hide it; ``-XPOST``
+    counts as a method. ``owner/name`` may still hold ``{owner}``/``{repo}`` placeholders."""
+    positionals, _flags = _split_flags(argv)
+    if not positionals or positionals[0] != "api" or api_method(argv) != "POST":
+        return None
+    for token in argv[1:]:
+        match = _SUB_ISSUES_PATH.match(token.split("?", 1)[0])
+        if match is not None:
+            return f"{match.group(1)}/{match.group(2)}".lower(), int(match.group(3))
+    return None
+
+
 def target_owner(argv: list[str], *, remote: str | None = None) -> str:
     """Which owner's authority this invocation needs, or ``""`` to refuse it (#2289).
 
@@ -348,12 +399,7 @@ def classify(
     elif group == "api":
         # `gh api` is a read only for GET, which is its default until a method
         # or a field is named.  Anything that can mutate goes straight through.
-        method = ""
-        for name, value in flags:
-            if name in ("-X", "--method"):
-                method = value.upper()
-            elif name in ("-f", "--field", "-F", "--raw-field", "--input"):
-                method = method or "POST"
+        method = api_method(argv)
         if method not in ("", "GET"):
             return Invocation("write", reason=f"gh api {method}", group=group, verb=verb)
         cacheable = True

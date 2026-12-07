@@ -24,6 +24,7 @@ import logging
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from .. import disk_pool
 from ..github_webhook_log import (
     DELIVERY_HEADER,
     EVENT_HEADER,
@@ -80,7 +81,11 @@ async def receive(request: Request) -> JSONResponse:
         raise HTTPException(status_code=401, detail="signature did not verify")
 
     try:
-        repository, path = stream.append(body=body, headers=request.headers)
+        # In a worker thread: the append ends in an `fsync`, which held the loop for 10.7 s on
+        # 2026-11-30 (#4881). The file's `flock` already orders two deliveries at once.
+        repository, path = await disk_pool.run(
+            stream.append, body=body, headers=request.headers
+        )
     except RepositoryUnknown as exc:
         # Refused, not filed under a shared name. One repository per file is the entire
         # guarantee of this stage, and a bucket for deliveries we could not read would

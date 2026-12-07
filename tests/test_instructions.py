@@ -70,6 +70,13 @@ def test_primary_session_guide_covers_agentdeck_action_contracts():
     # The link takes a database id, and only `gh issue create` adds the owner label (#4869).
     assert '-F sub_issue_id="$id"' in epics and "`gh issue create`" in epics
     assert "/dependencies/blocked_by" in epics and "/start`" in epics
+    # #5030: every issue tied to an epic goes under it, a step's follow-ups too, and the
+    # `gh issue create` rule every chat reads points there.
+    assert "Every new issue tied to an epic is its sub-issue, whoever files it" in epics
+    assert "/issues/<n>/parent -q .html_url" in epics and "may be in another repository" in epics
+    assert "In the epic's own chat, link it under your issue" in epics
+    assert "a 404 there means no epic, so link nothing" in epics
+    assert "An issue tied to an epic is its sub-issue: `GET $AGENTDECK_URL/api/guide/epics`" in flat
     assert "assistant response" in guide and "tool output" in guide
     assert "raw-restart the persistent AgentDeck runtime" in guide
     # File links are one line since #1548: the form, the origin, nothing else.
@@ -155,7 +162,23 @@ def test_session_guide_requires_concise_updates_and_handoffs_for_every_role():
         # #2779: six owner messages in one day went to decoding replies.
         assert "never cite a decision or question by its number alone" in flat
         assert "write the question into the reply itself" in flat
-        assert "recommend one and give the fact that decides it" in flat
+        assert "and give the fact that decides it" in flat
+        # #5095: lessons from 253 owner answers that overrode the recommendation.
+        assert "Write the question for someone who has not followed the work" in flat
+        assert "recommend measuring first" in flat
+        assert "never one about data, security or money; review, tests and merging stay" in flat
+        # #5099: a "guide text only" pick was recommended though tests showed it could not work.
+        assert "recommend one that the data you have shows reaches the goal" in flat
+        assert "(else measure first)" in flat
+        assert "never the smallest one when it cannot (say so in its cons)" in flat
+        codex = " ".join(agentdeck_session_instructions(provider="codex", role=role).split())
+        for lesson in (
+            "Write the question for someone who has not followed the work",
+            "recommend measuring first",
+            "never the smallest one when it cannot (say so in its cons)",
+            "never one about data, security or money; review, tests and merging stay",
+        ):
+            assert lesson in codex, (role, lesson)
         assert "clock times in the user's time zone" in flat
         assert "end with a numbered list of their steps in the reply" in flat
         assert "Every turn must conclude its user-facing work with a final response" in flat
@@ -187,7 +210,13 @@ def test_session_guide_requires_concise_updates_and_handoffs_for_every_role():
 #: rather than override it; it is needed every turn, so it cannot move to a guide topic.
 #: 25_600 since #4679: the owner approved the price of each wish in a question, and pricing
 #: it again in the design and the code; both are needed at the moment of asking.
-SESSION_GUIDE_BUDGET_CHARS = 25_600
+#: 25_700 since #5030: the owner asked that every chat filing an issue tied to an epic know
+#: it is a sub-issue; it is needed at the moment of `gh issue create`, which the guide covers.
+#: 26_700 since #5095: lessons from the owner's question-box answers on how to write a question
+#: and what to recommend; they are needed at the moment of asking, in every chat.
+#: 26_800 since #5099: the owner asked that a recommended option be checked against the data
+#: to reach the goal; it is needed at the moment of asking, in every chat.
+SESSION_GUIDE_BUDGET_CHARS = 26_800
 
 
 def test_session_guide_stays_within_its_budget_and_points_at_every_topic(
@@ -583,6 +612,14 @@ def test_session_token_is_the_identity_a_codex_or_fresh_worker_chat_has():
         " call only to learn it"
     ) in work
     assert "it is not yours, so take your own from `bookkeep` before any call." in work
+    # A leg of the old keeper chat mode (#4865) reads the plain Work guide since #5092.
+    keeper = " ".join(
+        agentdeck_session_instructions(
+            provider="claude_code", role="keeper", session_token="tok-123", origin=""
+        ).split()
+    )
+    assert keeper == work
+    assert "Work keeper: this chat" not in keeper and "/keeper/steps" not in keeper
     assert work.index("Your own session key") < work.index("pull-requests")
     assert "agentdeck session-key tok-123` as a command of its own" in " ".join(
         agentdeck_session_instructions(
@@ -702,7 +739,7 @@ def test_every_guide_prices_each_wish_and_only_a_work_prices_it_again():
             assert "its own price and the version without it" in flat, role
             assert "mark a price you only guessed" in flat, role
             again = "Price the person's wishes again" in flat
-            assert again == (role == "work"), role
+            assert again == (role in ("work", "keeper")), role
             if again:
                 assert "Never ask under 200 lines. Over it, ask before going on" in flat
                 assert "about double what you told them (else your first estimate)" in flat

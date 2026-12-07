@@ -104,15 +104,27 @@ def test_the_chat_view_hides_the_brief_behind_a_mark():
     assert "Never answer a question box by chat message" in brief
     # #3773: "do you need me?" is one call, answered by the 🔊 paragraph alone.
     assert "make one call, GET $AGENTDECK_URL/api/works/needs-you" in brief
+    # #4928: "what is in my envelope" is one read, and marking read only when asked.
+    assert "make one call, GET $AGENTDECK_URL/api/works/envelope" in brief
+    assert "reading it marks nothing read" in brief
+    assert "Only when the owner's own words ask to mark items read" in brief
     # #4828: a Work about a topic is found locally, not with gh search.
     assert "GET $AGENTDECK_URL/api/works/search?q=<words>" in brief
     # #4832: Works waiting only for Finish are left out, with no count either.
     assert "needs-you?finish=0" in brief
     assert "then a count of the rest" in brief
     assert "only wait for Finish; never mention them, not even as a count" in brief
+    # #4996: only Works waiting under a day are named, the older ones counted in one line.
+    assert "needs-you?finish=0&max_age_hours=24" in brief
+    assert "end with one short line counting its older field" in brief
     # #4827: how a Work is going is one read of its status, gh only for what it lacks.
     assert "read GET $AGENTDECK_URL/api/works/<owner>/<repo>/<number> first" in brief
     assert "write only the 🔊 paragraph, with nothing after it" in brief
+    # #5120: its view of a review-finding question offers and recommends "Accept as is".
+    assert "recommend 'Accept as is' whenever the case is rare" in brief
+    assert "post it only as the owner's own words" in brief
+    assert "say plainly what they choose (such as to accept a finding as is)" in brief
+    assert "unless it can lose or corrupt data, weakens security, or costs money" in brief
     # #3816: the owner can send the deck chat's page to another chat by asking.
     assert "to $AGENTDECK_URL/api/view/open-chat; your page moves there" in brief
     # #4643: the owner can press a Work's merge button by saying so.
@@ -145,6 +157,8 @@ async def test_the_deck_chat_guide_names_each_endpoint_with_its_shape(tmp_path):
     for endpoint in (
         "GET /api/works/needs-you",
         "GET /api/works/population",
+        "GET /api/works/envelope",
+        "POST /api/works/envelope/seen",
         "GET /api/issues",
         "GET /api/view/chats",
         "GET /api/works/status-log",
@@ -158,6 +172,8 @@ async def test_the_deck_chat_guide_names_each_endpoint_with_its_shape(tmp_path):
     ):
         assert f"`{endpoint}" in flat, endpoint
     assert 'the list is `["issues"]["repositories"]`' in flat
+    # #4934 review: the message route reads `from` as a session key, never a token.
+    assert '"from": "<your session key: the session_key of GET /api/sessions/by-token/' in flat
     assert '{"interaction_id": "<interaction.id>", "answers":' in flat
     # #4833 helpers: an option is answered by its value, as the answer handler matches it.
     assert '["<option value, or its label when value is null or empty>"]' in flat
@@ -259,9 +275,13 @@ async def test_a_recent_deck_chat_or_any_other_chat_keeps_the_message_where_it_i
 
 async def test_meta_starts_the_deck_chat_once_then_redirects_to_it(tmp_path):
     app, starts, _sends = _app(tmp_path, idle_minutes=5, deck_chat=False)
+    app.state.templates.env.globals["host_speech"] = True
     async with _client(app) as client:
         page = await client.get("/meta")
         assert page.status_code == 200 and 'hx-post="/meta/new"' in page.text
+        # Before it is the deck chat, the chat offers no "Stay on deck chat" (#4959).
+        plain = (await client.get(f"/sessions/{KEY}")).text
+        assert "data-deck-voice-hold" not in plain and "data-deck-chat" not in plain
         started = await client.post("/meta/new", data={"message": "Hello deck"})
         assert started.status_code == 202, started.text
         [start] = starts
@@ -277,13 +297,21 @@ async def test_meta_starts_the_deck_chat_once_then_redirects_to_it(tmp_path):
         # The start's "Open it" link lands on the chat itself, which names it, over the
         # chat's own self-chosen title.
         state.set_generated_title(KEY, "Agent's own name", "sig", source="agent")
-        assert (await client.get(f"/sessions/{KEY}")).status_code == 200
+        deck_page = await client.get(f"/sessions/{KEY}")
+        assert deck_page.status_code == 200
+        # The deck chat's page is marked as it, and its 🎤 menu offers to keep voice mode
+        # on it while another chat is open (#4959, deck_voice_hold.js).
+        assert f'data-deck-chat="{state.chat_path_for_session(KEY)}"' in deck_page.text
+        assert 'role="menuitemcheckbox" aria-checked="false" data-deck-voice-hold' in deck_page.text
         assert state.generated_title_for(KEY).title == meta_chat.TITLE
         # A name the owner typed stands.
         state.set_generated_title(KEY, "My helper", "sig", source="user")
         redirect = await client.get("/meta", follow_redirects=False)
+        # The Android app's voice shortcut (#4978): the flag goes on to the deck chat.
+        voiced = await client.get("/meta?voice=on", follow_redirects=False)
     assert redirect.status_code == 303
     assert redirect.headers["location"].endswith(state.chat_path_for_session(KEY) or KEY)
+    assert voiced.headers["location"].endswith(f"{state.chat_path_for_session(KEY)}?voice=on")
     assert state.generated_title_for(KEY).title == "My helper"
 
 

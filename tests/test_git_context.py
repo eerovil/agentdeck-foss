@@ -12,6 +12,7 @@ from agentdeck.git_context import (
     GitContextResolver,
     PullRequestContext,
     _pull_cache_key,
+    _pull_request,
     github_repository,
 )
 from agentdeck.github_cache import GitHubMetadata
@@ -786,6 +787,98 @@ def test_has_merged_pr_only_counts_actual_merges():
     assert GitContext("r", "b", False, (_pull("merged"), _pull("open"))).has_merged_pr is True
     assert GitContext("r", "b", False, (_pull("closed"), _pull("open"))).has_merged_pr is False
     assert GitContext("r", "b", False, ()).has_merged_pr is False
+
+
+def _row(files, changed=None):
+    return {
+        "number": 7,
+        "title": "Size",
+        "url": "https://github.com/eerovil/agentdeck/pull/7",
+        "state": "OPEN",
+        "changedFiles": len(files) if changed is None else changed,
+        "files": [
+            {"path": path, "additions": added, "deletions": removed}
+            for path, added, removed in files
+        ],
+    }
+
+
+def test_the_chip_size_counts_source_files_only_and_survives_the_checkpoint():
+    # #4967: the chat page's PR chip shows the size the Work row shows (#2331).
+    pull = _pull_request(
+        "eerovil/agentdeck",
+        _row([("src/app.py", 120, 30), ("src/other.py", 1, 0), ("tests/test_app.py", 80, 2)]),
+    )
+    assert (pull.additions, pull.deletions, pull.source_files) == (121, 30, 2)
+    assert pull.size_label == "+121/\u221230"
+    assert PullRequestContext.from_json(pull.as_json()) == pull
+    # A checkpoint written before the size was kept loads as "unknown".
+    old = {key: value for key, value in pull.as_json().items() if key != "source_files"}
+    assert PullRequestContext.from_json(old).size_label == ""
+
+
+def test_the_chip_size_takes_the_comment_free_count_like_the_work_row(monkeypatch):
+    # #4812: once a local checkout counted the head, the Work row leaves whole-line comments
+    # out; the chip reads its size through the same recount (#4967).
+    from agentdeck import code_lines
+
+    counter = code_lines.LocalCounter()
+    counter._keep(("r/x", "b", "h", False), code_lines.Counted({"src/app.py": (90, 30)}))
+    monkeypatch.setattr(code_lines, "COUNTER", counter)
+    row = {**_row([("src/app.py", 120, 30)]), "headRefOid": "H", "baseRefOid": "B"}
+
+    assert _pull_request("r/x", row).size_label == "+90/\u221230"
+    assert _pull_request("r/x", {**row, "headRefOid": "other"}).size_label == "+120/\u221230"
+
+
+async def test_the_first_resolve_shows_the_count_it_just_made(tmp_path, monkeypatch):
+    # Review of #4971: the chip was built before the first local count of its head, so a
+    # newly opened chat showed GitHub's numbers while the Work row showed the count.
+    from agentdeck import code_lines
+
+    class Counter:
+        def __init__(self):
+            self.made = None
+
+        def held(self, repository, base, head):
+            return self.made
+
+        async def count(self, repository, base, head, **_):
+            self.made = code_lines.Counted({"src/app.py": (90, 30)})
+            return self.made
+
+        def remember(self, repository, path):
+            pass
+
+    monkeypatch.setattr(code_lines, "COUNTER", Counter())
+    resolver = GitContextResolver()
+    resolver._git = None
+    resolver._gh = "gh"
+    row = {
+        **_row([("src/app.py", 120, 30)]),
+        "headRefOid": "d" * 40,
+        "baseRefOid": "e" * 40,
+    }
+
+    async def fake_run(*args):
+        assert args[1:3] == ("pr", "view"), args
+        return (0, json.dumps(row))
+
+    monkeypatch.setattr(resolver, "_run", fake_run)
+    session = _session(tmp_path, pull_requests=(PullRequestRef("r/x", 7),))
+    context = (await resolver.resolve([session]))["codex:test:thread-1"]
+
+    assert context.pull_requests[0].size_label == "+90/\u221230"
+
+
+def test_the_chip_shows_no_size_it_cannot_count_whole():
+    # A file list cut short (gh stops at 100, a webhook drops it) would be a wrong sum.
+    partial = _pull_request("r/x", _row([("src/app.py", 5, 1)], changed=2))
+    # A change of docs and tests alone has no source size to show.
+    docs = _pull_request("r/x", _row([("docs/a.md", 5, 1), ("tests/test_a.py", 3, 0)]))
+    bare = _pull_request("r/x", {key: value for key, value in _row([]).items() if key != "files"})
+    for pull in (partial, docs, bare):
+        assert pull.additions is None and pull.size_label == ""
 
 
 def test_context_json_round_trip_and_rejects_partial_payloads():

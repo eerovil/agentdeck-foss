@@ -16,6 +16,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..sqlite_open import sync_by_journal_mode
+
 HEADER_SOURCE = "response headers from a real GitHub call"
 ESTIMATE_SOURCE = "untrusted /rate_limit cold-start estimate"
 READING_MAX_AGE_S = 30.0
@@ -176,6 +178,8 @@ class RateLimitStore:
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, timeout=2.0)
         connection.execute("PRAGMA busy_timeout = 2000")
+        # Once the cache file is in WAL, a lost count after a power cut is harmless (#4894).
+        sync_by_journal_mode(connection)
         return connection
 
     def _prepare(self) -> None:

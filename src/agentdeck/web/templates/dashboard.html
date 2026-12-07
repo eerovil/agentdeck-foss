@@ -20,6 +20,11 @@
   <p class="front-summary" id="front-summary" sse-swap="works-summary" hx-swap="innerHTML">
     {%- set part = "summary" %}{% include "partials/work_front.html" %}
   </p>
+  {#- List or columns on a wide screen (#5131, `front_board.js`); a phone never shows it. #}
+  <span class="front-layout" role="group" aria-label="Front page layout">
+    <button type="button" data-front-layout-pick="list" aria-pressed="false">List</button>
+    <button type="button" data-front-layout-pick="columns" aria-pressed="true">Columns</button>
+  </span>
 </div>
 {# The search (#4624) and the project tabs share one pinned line: the icon opens the field over
    the tabs. Typing filters the rows on the page (`front_filters.js`) and brings the finished
@@ -44,24 +49,33 @@
     {%- set part = "starred" %}{% include "partials/work_front.html" %}
   </div>
 </section>
-<section class="front-sec front-needs" id="front-needs" aria-label="Needs answer">
-  <div class="front-rows" id="works-needs" sse-swap="works-needs" hx-swap="keyed-works">
-    {%- set part = "needs" %}{% include "partials/work_front.html" %}
+{# The Works last opened, a way back to them; each is in its own group below too (#4962). #}
+<section class="front-sec front-opened" id="front-opened" aria-label="Recently opened">
+  <div class="front-rows" id="works-opened" sse-swap="works-opened" hx-swap="keyed-works">
+    {%- set part = "opened" %}{% include "partials/work_front.html" %}
   </div>
 </section>
-{%- for part, label in (("release", "Release"), ("stuck", "Stuck")) %}
-<section class="front-sec front-{{ part }}" id="front-{{ part }}" aria-label="{{ label }}">
-  <div class="front-rows" id="works-{{ part }}" sse-swap="works-{{ part }}" hx-swap="keyed-works">
+{#- The Needs you groups at their places (#3818): a place is a section, and each of its groups
+    a live part of its own (#5131), which a desktop draws as its own column. #}
+{%- macro place(key, id, label) %}
+<section class="front-sec front-place front-{{ id }}" id="front-{{ id }}" aria-label="{{ label }}">
+  {%- for part in place_groups[key] %}
+  <div class="front-rows" id="works-{{ part }}" data-front-part="{{ part }}" sse-swap="works-{{ part }}" hx-swap="keyed-works">
     {%- include "partials/work_front.html" %}
   </div>
+  {%- endfor %}
 </section>
-{%- endfor %}
+{%- endmacro %}
+{{ place("start", "needs", "Needs answer") }}
+{{ place("release", "release", "Release") }}
+{{ place("stuck", "stuck", "Stuck") }}
 <section class="front-sec front-active" id="works-section" aria-label="Working now">
   <div class="front-rows" id="works" sse-swap="works-active" hx-swap="keyed-works">
     {%- set part = "active" %}{% include "partials/work_front.html" %}
   </div>
 </section>
-{%- for part, label in (("cleanup", "Clean-up"), ("waiting", "Waiting"), ("live", "Live checking"),
+{{ place("cleanup", "cleanup", "Clean-up") }}
+{%- for part, label in (("waiting", "Waiting"), ("live", "Live checking"),
                         ("try", "Waiting for a try"), ("finished", "Recently finished"), ("paused", "Paused"),
                         ("parked", "Parked")) %}
 <section class="front-sec front-{{ part }}" id="front-{{ part }}" aria-label="{{ label }}">
@@ -90,6 +104,24 @@
     {%- set part = "stopped" %}{% include "partials/work_front.html" %}
   </div>
 </section>
+{#- Recently created (#5064), the very last group: every Work newest first by when the deck
+    recorded it, twenty a press. Its rows come only from `/works/created`, first when the group
+    scrolls into view, so opening the page builds none of them, and a live push never replaces
+    them; the rows are each also in their own group. The header's count is the rows loaded.
+    `front_filters.js` sends the project tab and starts the list over when the tab changes. #}
+<section class="front-sec front-created" id="front-created" aria-label="Recently created">
+  <h3 class="fr-group fr-group-created" data-front-group="created" data-front-keep><span class="fr-group-mark" aria-hidden="true"></span><span class="fr-group-label">Recently created</span> <span class="fr-group-count" id="front-created-count"></span>
+    <button type="button" class="fr-chev" data-front-toggle="created" aria-expanded="true" aria-label="Show or hide Recently created"></button></h3>
+  <div class="front-older" data-front-in="created" data-front-created>
+    <div class="front-rows front-older-rows" id="front-created-rows"></div>
+    <div class="front-older-bar">
+      <button type="button" class="front-older-more" id="front-created-more" hx-get="/works/created"
+              hx-trigger="click, intersect once" hx-target="#front-created-rows" hx-swap="beforeend"
+              data-front-created-more>Show 20 more</button>
+    </div>
+  </div>
+</section>
+<script src="/static/front_board.js?v={{ asset_ver }}"></script>
 {#- What a Work action press did (#2237): outside the keyed rows, which a push replaces, and
     after every group, since a row's button reports into the next one it finds. #}
 {#- Finish all (#4623): its button is in the Issue closed header, which every push redraws, so
@@ -105,6 +137,8 @@
          hx-swap="innerHTML" data-skip-unchanged>
   {%- include "partials/work_other_decks.html" %}
 </section>
+{#- Containers no chat owns (#4884): outside every streamed region, so no push replaces it. #}
+{%- with report = containers, now = containers_now, notice = "" %}{% include "partials/containers_front.html" %}{% endwith %}
 {#- The counts, the empty headers and Other activity's fold, before the parser goes on. #}
 <script>if (window.AgentDeckFront) AgentDeckFront.apply();</script>
 {% include "partials/new_chat.html" %}

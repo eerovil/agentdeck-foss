@@ -426,8 +426,12 @@ async def test_a_start_that_cannot_happen_leaves_the_head_pending(tmp_path):
     assert f"/var/tmp/review-{deck.started[0][3][:12]}-1.md" in deck.started[0][2]
     # No reviewer reads diagrams (#4721): the agent one is told as the ChatGPT one is.
     assert agent_review.DIAGRAM_NOTE in deck.started[0][2]
+    # The deck's own code reviewer learns the `Not for:` line (#5181).
+    assert agent_review.NOT_FOR_REVIEW_NOTE in deck.started[0][2]
     # A design finding quotes the earlier finding it repeats (#4763).
     assert "quote that earlier finding" in deck.started[0][2]
+    # It leaves out what the Work's agent would accept as is, as the chat reviewer does (#5144).
+    assert agent_review.EDGE_CASE_NOTE in deck.started[0][2]
     assert agent_review.CODEX_LANES not in agent_review.brief(
         name="Claude", pull=PULL, issue="owner/repo#3", head=HEAD, base="main", digest=DIGEST
     )

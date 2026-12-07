@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field
 from starlette.datastructures import FormData
 
 from .. import issue_post as issue_posts
-from .. import live_chats, meta_chat, shutdown
+from .. import live_chats, meta_chat, shutdown, step_questions
 from ..attachments import ATTACHMENT_HEADER, ATTACHMENT_MARKER, display_message
 from ..chat_cwd import cannot_resume, continued_chat_cwd, cwd_exists
 from ..composer_phrases import (
@@ -60,7 +60,8 @@ from ..session_secrets import (
     secret_notice,
 )
 from ..titles import MAX_TITLE_CHARS, normalize_agent_title, title_evidence_signature
-from ..voice_mode import answer_line
+from ..voice_mode import answer_line, free_answer
+from ..work_keeper import continued_role
 from . import start_spares
 from .account_settings import (
     account_settings_context,
@@ -677,16 +678,16 @@ def _render_composer_phrase_settings(
     error: str | None = None,
     saved: str | None = None,
 ) -> HTMLResponse:
-    from .settings_page import composer_phrase_context
+    from .settings_page import composer_phrase_context, settings_context
 
     # The form carries a native method/action so a submit that beats deferred htmx
     # still saves; that post wants the whole page back, not a bare fragment.
-    template = (
-        "partials/composer_phrase_settings.html"
-        if request.headers.get("hx-request") == "true"
-        else "settings.html"
-    )
+    fragment = request.headers.get("hx-request") == "true"
+    template = "partials/composer_phrase_settings.html" if fragment else "settings.html"
     context = composer_phrase_context(request, rows=rows, error=error, saved=saved)
+    if not fragment:
+        # The whole page needs the other sections' context too (#4908).
+        context = {**settings_context(request), **context}
     return get_templates(request).TemplateResponse(request, template, context)
 
 
@@ -1559,7 +1560,12 @@ async def pending_interaction(
     interaction_id = interaction.id if interaction is not None else ""
     if known_interaction_id is not None and known_interaction_id == interaction_id:
         return Response(status_code=204, headers={"Cache-Control": "no-cache"})
-    view = SessionView(current=session, effective=session, interaction=interaction)
+    view = SessionView(
+        current=session,
+        effective=session,
+        interaction=interaction,
+        **step_questions.view_parts(request.app, session, interaction),
+    )
     response = HTMLResponse(
         SESSION_FRAGMENTS_BY_NAME["interaction"].render(get_templates(request), view)
     )
@@ -1576,18 +1582,26 @@ async def answer_interaction(request: Request, session_key: str) -> HTMLResponse
     )
     with timing_span(request, "form"):
         form = await request.form()
+    free = {value for value in form.getlist("voice_free") if isinstance(value, str)}
     session, remaining, held = await _answer_interaction(
         request,
         session_key,
         interaction_id=form.get("interaction_id"),
         decision=form.get("decision"),
         values=lambda question_id: [
-            *form.getlist(f"answer__{question_id}"), form.get(f"other__{question_id}")
+            *form.getlist(f"answer__{question_id}"),
+            form.get(f"other__{question_id}"),
         ],
         voice_line=answer_line(form.get("voice_answer")),
+        spoken_free=free,
     )
     with timing_span(request, "render"):
-        view = SessionView(current=session, effective=session, interaction=remaining)
+        view = SessionView(
+            current=session,
+            effective=session,
+            interaction=remaining,
+            **step_questions.view_parts(request.app, session, remaining),
+        )
         templates = get_templates(request)
         html = SESSION_FRAGMENTS_BY_NAME["interaction"].render(templates, view)
         if held:
@@ -1599,6 +1613,7 @@ async def answer_interaction(request: Request, session_key: str) -> HTMLResponse
         return HTMLResponse(html)
 
 
+
 class InteractionAnswer(BaseModel):
     """An agent's answer to a chat's question box, in ``GET /api/.../interaction``'s ids."""
 
@@ -1606,6 +1621,9 @@ class InteractionAnswer(BaseModel):
     # Question id → the chosen option values (or labels) and any free text.
     answers: dict[str, str | list[str]] = Field(default_factory=dict)
     decision: str | None = None
+    # The epic's or map's own chat answering a sub-issue's box for the owner, at the owner's
+    # word (#5050): its session key. The deck checks it and marks the answer as given by it.
+    for_owner_by: str | None = None
 
 
 @router.post("/api/sessions/{session_key}/interaction")
@@ -1629,6 +1647,7 @@ async def answer_interaction_json(
         interaction_id=body.interaction_id,
         decision=body.decision,
         values=lambda question_id: answers.get(question_id, []),
+        for_owner_by=body.for_owner_by,
     )
     return JSONResponse(
         {
@@ -1701,6 +1720,10 @@ def _hold_answer(
     provider.forget_held_interaction(account, session, closes)
 
 
+#: How the note on an answer given for the owner starts (#5050).
+FOR_OWNER_NOTE = "\n\n(Answered for the owner by the chat of "
+
+
 def _repeats_held_answer(
     request: Request,
     session,
@@ -1709,6 +1732,7 @@ def _repeats_held_answer(
     decision: object,
     values: Callable[[str], Iterable[object]],
     voice_line: str | None,
+    spoken_free: set[str] | frozenset[str] = frozenset(),
 ) -> bool:
     """Whether this request repeats an answer already held, now out of the box (#4106).
 
@@ -1735,7 +1759,9 @@ def _repeats_held_answer(
     ]
     if not held:
         return False
-    if any(_is_same_answer(answer, decision, values, voice_line) for answer in held):
+    if any(
+        _is_same_answer(answer, decision, values, voice_line, spoken_free) for answer in held
+    ):
         return True
     raise HTTPException(
         status_code=409, detail="A different answer to this is already waiting to be sent."
@@ -1747,16 +1773,109 @@ def _is_same_answer(
     decision: object,
     values: Callable[[str], Iterable[object]],
     voice_line: str | None,
+    spoken_free: set[str] | frozenset[str] = frozenset(),
 ) -> bool:
-    """Whether a request gives what ``held`` keeps, leaving out the voice line added to it."""
+    """Whether a request gives what ``held`` keeps, leaving out the voice line and the
+    for-owner note added to it.
+
+    Words said aloud that picked no option are held wrapped (#4927), so a repeat of
+    them matches either way.
+    """
     if held.decision != (decision if isinstance(decision, str) else None):
         return False
     tail = f"\n\n{voice_line}" if voice_line else ""
+
+    def same(question: str, said: list[str], given: list[str]) -> bool:
+        # An answer given for the owner is held with its note (#5050), after any voice line.
+        kept = [value.partition(FOR_OWNER_NOTE)[0].removesuffix(tail) for value in given]
+        if len(said) != len(kept):
+            return False
+        return all(
+            value == held_value
+            or (question in spoken_free and free_answer(value) == held_value)
+            for value, held_value in zip(said, kept, strict=True)
+        )
+
     return all(
-        [value.strip() for value in values(question) if isinstance(value, str) and value.strip()]
-        == [value.removesuffix(tail) for value in given]
+        same(
+            question,
+            [v.strip() for v in values(question) if isinstance(v, str) and v.strip()],
+            given,
+        )
         for question, given in held.answers.items()
     )
+
+
+async def _answering_for_owner(
+    request: Request, session: Any, interaction: Any, by: str
+) -> str:
+    """The note an answer from ``by`` for the owner ends with (#5050), or a 403.
+
+    Only the chat owning an open parent of the asking chat's Work may answer for the owner,
+    and only a question box with no secret: a permission or a form is never answered this
+    way."""
+    if interaction.kind != "question" or any(q.secret for q in interaction.questions):
+        raise HTTPException(status_code=403, detail="only a question box is answered for the owner")
+    from ..work_router import owner_of_issue
+    from ..work_workspace import parse_work_id
+
+    service = getattr(request.app.state, "work_overview", None)
+    overview = await service.current() if service is not None else None
+    state = get_state(request)
+    identity = state.chat_identity_key
+    projection = getattr(overview, "projection", None) or state.work_projection()
+    asker, answerer = identity(session.key), identity(by)
+    if asker == answerer:
+        raise HTTPException(
+            status_code=403, detail="a chat never answers its own box for the owner"
+        )
+    open_by = getattr(overview, "open_parents", None) or {}
+    closed_by = getattr(overview, "closed_parents", None) or {}
+    closed = other = ownerless = None
+    for child, parent in {**closed_by, **open_by}.items():
+        child_ref, parent_ref = parse_work_id(child), parse_work_id(parent)
+        if child_ref is None or parent_ref is None:
+            continue
+        work = projection.get(child_ref)
+        if work is None or all(identity(m.chat_id) != asker for m in work.memberships):
+            continue
+        name = f"{parent_ref.repository}#{parent_ref.number}"
+        if child not in open_by:
+            closed = closed or name
+            continue
+        owner = owner_of_issue(state, parent_ref.repository, parent_ref.number, projection)
+        if owner is None:
+            ownerless = ownerless or name
+        elif identity(owner[0]) == answerer:
+            return (
+                f"{FOR_OWNER_NOTE.lstrip()}{name}, which the owner told to"
+                " answer it. Record it as the owner's pick with this note, on the issue too.)"
+            )
+        else:
+            other = other or name
+    # Each refusal names its case, so the chat can tell the owner what to do (#5136).
+    if other is not None:
+        detail = (
+            f"only the chat that owns {other}, this chat's Work's parent, answers for the"
+            f" owner; {by} is not it"
+        )
+    elif ownerless is not None:
+        detail = (
+            f"{ownerless}, this chat's Work's parent, has no chat of its own, so no chat"
+            " answers for the owner"
+        )
+    elif closed is not None:
+        detail = (
+            f"{closed} is this chat's Work's parent, but its issue is closed: only an open"
+            " parent's chat answers for the owner. Reopen it, or the owner answers on this"
+            " Work's page."
+        )
+    else:
+        detail = (
+            "the deck knows no open parent of this chat's Work (or has not read it yet),"
+            " so no chat answers for the owner"
+        )
+    raise HTTPException(status_code=403, detail=detail)
 
 
 async def _answer_interaction(
@@ -1767,11 +1886,16 @@ async def _answer_interaction(
     decision: object,
     values: Callable[[str], Iterable[object]],
     voice_line: str | None = None,
+    spoken_free: set[str] | frozenset[str] = frozenset(),
+    for_owner_by: str | None = None,
 ):
     """Answer the chat's pending interaction; (its session, the questions still open,
     whether the answer is held for a runtime that is restarting).
 
-    ``voice_line`` goes on the end of the last answer to a question box (#3876)."""
+    ``voice_line`` goes on the end of the last answer to a question box (#3876).
+    ``spoken_free`` names the questions answered by words said aloud that picked no
+    option: the agent gets them as no choice (#4927). ``for_owner_by`` is an epic's chat
+    answering for the owner (#5050): its answer ends with a note saying so."""
     account, session, provider = resolve_current_leg(request, session_key)
     session_key = session.key
     bind_action(request, session_key=session.key, provider=account.provider_id)
@@ -1781,7 +1905,7 @@ async def _answer_interaction(
         raise HTTPException(status_code=403, detail="interaction unavailable")
     interaction = provider.pending_interaction(account, session)
     if restarting and _repeats_held_answer(
-        request, session, interaction, interaction_id, decision, values, voice_line
+        request, session, interaction, interaction_id, decision, values, voice_line, spoken_free
     ):
         return session, interaction, True
     if interaction is None:
@@ -1795,6 +1919,11 @@ async def _answer_interaction(
         and interaction_id.startswith(OPEN_QUESTIONS_PREFIX)
     ):
         raise HTTPException(status_code=409, detail="interaction changed")
+    given_for = (
+        await _answering_for_owner(request, session, interaction, for_owner_by)
+        if for_owner_by is not None
+        else None
+    )
     # A question box's example body posted unchanged would answer for the owner (#4830).
     if decision == meta_chat.ANSWER_PLACEHOLDER or any(
         value == meta_chat.ANSWER_PLACEHOLDER
@@ -1841,6 +1970,21 @@ async def _answer_interaction(
     ):
         raise HTTPException(status_code=422, detail="answers are too long")
     answer_text = _interaction_answer_text(interaction, answers)
+    # Words said aloud that picked no option are no choice (#4927); an option the box
+    # offers stays a pick, and a secret is never changed.
+    # An MCP form's answer is data for a server, never words for the agent.
+    for question in interaction.questions if interaction.kind == "question" else ():
+        if (
+            question.id in spoken_free
+            and question.id in answers
+            and question.options
+            and not question.secret
+        ):
+            offered = {(o.value or o.label).strip() for o in question.options}
+            answers[question.id] = [
+                value if value in offered else free_answer(value)
+                for value in answers[question.id]
+            ]
     # Never on a secret: the agent would get a wrong password.
     if (
         voice_line
@@ -1850,30 +1994,67 @@ async def _answer_interaction(
     ):
         last = answers[next(reversed(answers))]
         last[-1] = f"{last[-1]}\n\n{voice_line}"
+    if given_for is not None:
+        # Every answer carries the mark, and so does the deck's own record of the turn:
+        # none of them may read as the owner's own click.
+        for given in answers.values():
+            given[-1] = f"{given[-1]}\n\n{given_for}"
+        answer_text = f"{answer_text}\n\n{given_for}" if answer_text else answer_text
     given_decision = decision if isinstance(decision, str) else None
     closed = set(answers) | ({dismissed} if dismissed else set())
-    held = restarting
-    if not restarting:
-        with timing_span(request, "runtime"):
-            result = await provider.answer_interaction(
-                account, session, interaction.id, answers=answers, decision=given_decision
+    # One answer per question (#4980): the claim, made on the answer as the agent gets it,
+    # is written before the agent is told, under the same per-question lock a held answer's
+    # replay takes, so of two answers only one is sent and a refusal releases only its own.
+    claimed_by = get_state(request).chat_identity_key(session.key)
+    gate = await step_questions.admit(
+        get_control_db(request), claimed_by, step_questions.answer_claims(interaction, answers)
+    )
+    try:
+        if gate.failed:
+            raise HTTPException(
+                status_code=503, detail="the answer could not be recorded; send it again"
             )
-        held = result.runtime_unreachable
-        if not result.accepted and not held:
-            raise HTTPException(status_code=422, detail=result.reason)
-    if held:
-        _hold_answer(
-            request,
-            account,
-            session,
-            provider,
-            interaction,
-            answers,
-            given_decision,
-            _held_answer_text(interaction, answer_text, given_decision, dismissed),
-            closed,
-            attempted=not restarting,
-        )
+        if gate.first is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"already answered at {gate.first.claimed_at:%Y-%m-%d %H:%M} UTC: "
+                    f"“{gate.first.answer}”; this answer was not sent"
+                ),
+            )
+        held = restarting
+        if not restarting:
+            with timing_span(request, "runtime"):
+                result = await provider.answer_interaction(
+                    account, session, interaction.id, answers=answers, decision=given_decision
+                )
+            held = result.runtime_unreachable
+            if not result.accepted and not held:
+                # Released only on a refusal that wrote nothing: an uncertain write may
+                # have reached the agent, so its claim stays and only the same answer passes.
+                if not result.write_uncertain:
+                    gate.release()
+                raise HTTPException(status_code=422, detail=result.reason)
+        if restarting:
+            # Held before any send: its replay claims again when it goes, so a cancelled
+            # or refused held answer never blocks the next. An answer held after a send
+            # that may have landed keeps its claim, which its own replay matches.
+            gate.release()
+        if held:
+            _hold_answer(
+                request,
+                account,
+                session,
+                provider,
+                interaction,
+                answers,
+                given_decision,
+                _held_answer_text(interaction, answer_text, given_decision, dismissed),
+                closed,
+                attempted=not restarting,
+            )
+    finally:
+        gate.done()
     if answer_text:
         _note_boss_turn(request, session.key, {}, answer_text)
     remaining = None
@@ -2563,9 +2744,10 @@ async def _continue_chat(
             origin="continue",
             source_session_key=source_session.key,
             # A Work's agent keeps its Work instructions on the new leg (#3362), and the
-            # deck chat its own shorter guide (#4831).
-            role=source_session.owned_role
-            if source_session.owned_role in ("work", "deck")
+            # deck chat its own shorter guide (#4831); a keeper leg of the old keeper chat mode
+            # goes on as a plain Work chat (#5092).
+            role=continued_role(get_state(request).budget_db, get_state(request), source_session)
+            if source_session.owned_role in ("work", "deck", "keeper")
             else None,
         )
     if not result.accepted:

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The app icon's long-press shortcut (#4978): the deck chat with voice mode on.
+     The action is MainActivity.ACTION_VOICE_DECK_CHAT. -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="voice_deck_chat"
+        android:enabled="true"
+        android:icon="@drawable/ic_voice_shortcut"
+        android:shortcutShortLabel="@string/voice_deck_chat"
+        android:shortcutLongLabel="@string/voice_deck_chat_long">
+        <intent
+            android:action="net.agentdeck.app.VOICE_DECK_CHAT"
+            android:targetPackage="net.agentdeck.app"
+            android:targetClass="net.agentdeck.app.MainActivity" />
+    </shortcut>
+</shortcuts>

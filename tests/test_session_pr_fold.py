@@ -17,8 +17,12 @@ from agentdeck.web.render import fold_pull_requests
 KEY = "claude_code:test:sid1"
 
 
-def _pull(number, status="merged", draft=False):
+def _pull(number, status="merged", draft=False, size=None):
+    additions, deletions, files = size or (None, None, None)
     return PullRequestContext(
+        additions=additions,
+        deletions=deletions,
+        source_files=files,
         repository="eerovil/store",
         number=number,
         title=f"Pull {number}",
@@ -69,7 +73,12 @@ async def test_the_session_page_folds_finished_pull_requests(tmp_path):
                 "eerovil/store",
                 "agent/issue-502",
                 False,
-                (_pull(3487), _pull(3485), _pull(3410), _pull(3500, "open")),
+                (
+                    _pull(3487, size=(4, 1, 1)),
+                    _pull(3485),
+                    _pull(3410),
+                    _pull(3500, "open", size=(120, 30, 3)),
+                ),
             )
         }
     )
@@ -84,6 +93,12 @@ async def test_the_session_page_folds_finished_pull_requests(tmp_path):
     assert "PR #3500 · open" in head and "PR #3487" not in head
     for number in (3487, 3485, 3410):
         assert f"PR #{number} · merged" in folded
+    # Its size, source files only, with the file count in the title (#4967); a chip whose
+    # size is unknown reads as it did, and a folded chip carries its size too.
+    assert "PR #3500 · open · <span class=\"pr-size\" data-pr-size>+120/\u221230</span>" in head
+    assert "(3 source files; tests, docs and other non-code files left out)" in head
+    assert "PR #3485 · merged </a>" in folded
+    assert "+4/\u22121</span>" in folded and "(1 source file;" in folded
     assert "<details open" not in action_bar
 
 
@@ -106,7 +121,13 @@ async def test_an_opened_fold_stays_open_through_a_push(tmp_path, monkeypatch):
         "eerovil/store",
         "agent/issue-502",
         False,
-        (_pull(3487), _pull(3485), _pull(3410), _pull(3501, "open")),
+        (
+            _pull(3487, size=(48, 12, 2)),
+            _pull(3485),
+            _pull(3410, size=(5, 0, 1)),
+            # A sized chip is no taller than the fold's summary (#4967).
+            _pull(3501, "open", size=(1240, 315, 14)),
+        ),
     )
     app.state.assistant._contexts.update({KEY: context})
 

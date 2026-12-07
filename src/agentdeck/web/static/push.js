@@ -56,8 +56,19 @@
       if (Notification.permission === 'denied') { setState('denied'); return; }
       navigator.serviceWorker.ready.then(getSubscription).then(function (sub) {
         setState(sub ? 'on' : 'off');
+        // Post it again, so the deck learns which platform this browser runs on
+        // (#4900: the Android app stands in for an Android browser's notifications).
+        if (sub) postSubscription(sub);
       });
     }).catch(function () { setState('unsupported'); });
+  }
+
+  function postSubscription(sub) {
+    return fetch('/push/subscribe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(sub),
+    }).catch(function () { return null; });
   }
 
   function enable() {
@@ -70,11 +81,7 @@
           applicationServerKey: urlB64ToUint8Array(bell._key),
         });
       }).then(function (sub) {
-        return fetch('/push/subscribe', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(sub),
-        }).then(function (res) {
+        return postSubscription(sub).then(function (res) {
           if (res && res.ok) { setState('on'); return; }
           // Server didn't store it — roll back the browser subscription so a
           // later refresh can't read "on" while the server knows nothing.

@@ -150,11 +150,98 @@ def test_the_walkthrough_is_a_line_of_its_own(comment, found):
     assert (missing == []) is found
 
 
+SHA = "9df4480fbb2c8a443ff5f662e15b89f5448c30cc"
+SHOT = f"https://github.com/O/ev/blob/{SHA}/issue-1/r1-01.jpg"
+SHOT_LINK = f"{WALK}\n- [r1-01.jpg]({SHOT})"
+SHOT_IMG = f'{WALK}\n<img src="{SHOT}?raw=1" width="400" alt="List">'
+
+
+@pytest.mark.parametrize(
+    ("comments", "gap"),
+    [
+        # #4992: the screenshots posted as links show no picture anywhere.
+        ((SHOT_LINK,), "links `r1-01.jpg` without showing them"),
+        ((f"{WALK}\nSee {SHOT}?raw=1",), "links `r1-01.jpg`"),
+        ((SHOT_IMG,), ""),
+        ((f"{WALK}\n![List]({SHOT}?raw=1)",), ""),
+        # The link fixed by a later comment embedding the same image, or one already embedded.
+        ((SHOT_LINK, SHOT_IMG), ""),
+        ((SHOT_IMG, f"Fixed, see [r1-01.jpg]({SHOT})"), ""),
+        # Only the newest comment showing an image is the screenshots comment.
+        ((SHOT_LINK, SHOT_IMG.replace("r1-01", "r2-01")), ""),
+        # Embedded, but not pinned to a commit: broken once the repository is private.
+        ((SHOT_IMG.replace(SHA, "main"),), "shows `r1-01.jpg` from a branch"),
+        ((SHOT_IMG.replace(SHA, SHA[:7]),), "shows `r1-01.jpg` from a branch"),
+        # Pinned, but without ``?raw=1``: GitHub serves the file's page, a broken image
+        # (#4993 helpers).
+        ((SHOT_IMG.replace("?raw=1", ""),), "shows `r1-01.jpg` from a branch"),
+        ((SHOT_IMG.replace("?raw=1", "?raw=0"),), "without `?raw=1`"),
+        ((f"{WALK}\n![List]({SHOT})",), "shows `r1-01.jpg`"),
+        ((SHOT_IMG.replace("?raw=1", "?raw=true"),), ""),
+        # Another query beside it: the Work page's route cannot show it (#4993 review).
+        ((SHOT_IMG.replace("?raw=1", "?raw=true&v=2"),), "without `?raw=1`"),
+        ((SHOT_IMG.replace("?raw=1", "?v=2&raw=1"),), "without `?raw=1`"),
+        # A new screenshot at the same path, linked only: the old embed is another image.
+        ((SHOT_IMG, SHOT_LINK.replace(SHA, "a" * 40)), "links `r1-01.jpg`"),
+        ((SHOT_IMG.replace(SHA, "a" * 40), SHOT_LINK.replace(SHA, "a" * 40)), ""),
+        ((f'{WALK}\n<img src="https://raw.githubusercontent.com/O/ev/main/a.png">',), "`a.png`"),
+        ((SHOT_LINK.replace(SHA, "main"), SHOT_IMG), ""),
+        # Shown text only: a link in a code block or an HTML comment is no screenshot.
+        ((f"{WALK}\n```\n[r1-01.jpg]({SHOT})\n```",), ""),
+        ((f"{WALK}\n<!-- [r1-01.jpg]({SHOT}) -->",), ""),
+        ((f"{WALK}\nAdd `[x]({SHOT})` like this",), ""),
+        # Not an image, or not in a repository.
+        ((f"{WALK}\n[log](https://github.com/O/ev/blob/{SHA}/run.log)",), ""),
+        ((f"{WALK}\n[a](https://example.com/a.png)",), ""),
+    ],
+)
+def test_screenshots_must_be_embedded_and_pinned(comments, gap):
+    missing = gaps(Paperwork("Refs #7", (), comments), "o/r", "o/r", 7)
+    if not gap:
+        assert missing == []
+    else:
+        assert len(missing) == 1 and gap in missing[0]
+        assert "<img src=" in missing[0] and "blob/<commit-sha>" in missing[0]
+
+
+def test_a_requesters_image_comment_is_not_the_screenshots_comment():
+    """#5023: a change-request page posts the requester's comment, a ``blob/HEAD`` image,
+    under the owner's account after the agent's screenshots comment."""
+    requester = f'**A (Page):**\n<img src="{SHOT.replace(SHA, "HEAD")}?raw=1">'
+    comments = (SHOT_IMG, requester)
+    agent = ("agentdeck-x", "owner")
+    # ``gh pr view`` names an App ``app/<slug>``, a comment ``<slug>``.
+    assert (
+        gaps(
+            Paperwork("Refs #7", (), comments, authors=agent, author="app/agentdeck-x"),
+            "o/r",
+            "o/r",
+            7,
+        )
+        == []
+    )
+    # The agent's own newest comment is still checked; an unread author checks every one.
+    mine = ("agentdeck-x", "agentdeck-x")
+    for paper in (
+        Paperwork("Refs #7", (), comments, authors=mine, author="app/agentdeck-x"),
+        Paperwork("Refs #7", (), comments),
+        Paperwork("Refs #7", (), comments, authors=agent[:1], author="agentdeck-x"),
+    ):
+        assert "from a branch" in gaps(paper, "o/r", "o/r", 7)[0]
+    # A pinned image a requester embeds still counts as shown.
+    pinned = f'**A (Page):**\n<img src="{SHOT}?raw=1">'
+    paper = Paperwork("Refs #7", (), (SHOT_LINK, pinned), authors=agent, author="agentdeck-x[bot]")
+    assert gaps(paper, "o/r", "o/r", 7) == []
+    # A comment whose author is unread may be the agent's, so it is checked (#5024 helpers).
+    paper = Paperwork("Refs #7", (), comments, authors=("agentdeck-x", ""), author="agentdeck-x")
+    assert "from a branch" in gaps(paper, "o/r", "o/r", 7)[0]
+
+
 async def test_reads_github_and_an_unread_check_finds_nothing(monkeypatch):
     replies = {
         "pr": {"body": "Refs #7", "files": [{"path": "docs/diagrams/a.md"}, "junk"]}
         | {"baseRefOid": "b" * 40, "headRefOid": "h" * 40},
-        "issue": {"comments": [{"body": WALK}, {"body": None}]},
+        "issue": {"comments": [{"body": WALK, "author": {"login": "bot"}}, {"body": None}]},
         "api": {
             "merge_base_commit": {"sha": "m" * 40},
             "data": {"repository": {"old": None, "new": {"text": "# New"}}},
@@ -183,7 +270,10 @@ async def test_reads_github_and_an_unread_check_finds_nothing(monkeypatch):
     replies["pr"] |= {"additions": 900, "deletions": 100}
     big = await review_paperwork.check("o/r", 9, "o/r#7")
     assert len(big) == 2 and "changes 1,000 lines" in big[1]
-    assert seen[0][-1] == "body,files,baseRefOid,headRefOid,additions,deletions"
+    assert seen[0][-1] == "author,body,files,baseRefOid,headRefOid,additions,deletions"
+    replies["pr"]["author"] = {"is_bot": True, "login": "app/Bot"}
+    paper = await review_paperwork.read("o/r", 9, "o/r", 7)
+    assert (paper.author, paper.authors) == ("bot", ("bot", "", ""))
     replies["pr"] |= {"additions": True, "deletions": "999"}
     assert len(await review_paperwork.check("o/r", 9, "o/r#7")) == 1
     replies["issue"] = None

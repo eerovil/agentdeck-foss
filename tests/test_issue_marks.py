@@ -6,7 +6,9 @@ Deliveries go through `WebhookLog` and the service's own tailer, as on the live 
 from __future__ import annotations
 
 import json
+import sqlite3
 
+import pytest
 from test_issue_latest_comment import AGENTDECK, deliver
 
 from agentdeck.github_cache import GitHubMetadataCache
@@ -103,21 +105,29 @@ def test_a_running_service_says_look_again_only_when_a_work_may_read_differently
     monkeypatch.setattr(webhook_tailer, "_WATCH_STEP_MS", 10)
     root, cache = tmp_path / "hooks", GitHubMetadataCache(tmp_path / "cache.sqlite3")
     looks: list[int] = []
-    service = IssueMarksService(root, cache=cache, on_change=lambda: looks.append(1))
+    service = IssueMarksService(root, cache=cache)
     # A plain comment on an issue with no spec changes nothing anyone reads.
     assert service.apply_batch([]) is False
 
     async def run() -> None:
+        # Wait on the look itself, not a fixed time (#4910): since #4876 each batch's cache
+        # write runs in a thread, and on a busy host one took longer than the old 1 s poll.
+        looked = asyncio.Event()
+
+        def look() -> None:
+            looks.append(1)
+            looked.set()
+
+        service.on_change = look
         service.start()
         deliver(root, body(10, "just talk"))
         await asyncio.sleep(0.15)
         assert looks == []
         deliver(root, body(11, PASS))
-        for _ in range(200):
-            await asyncio.sleep(0.005)
-            if looks:
-                break
-        await service.stop()
+        try:
+            await asyncio.wait_for(looked.wait(), timeout=30)
+        finally:
+            await service.stop()
 
     asyncio.run(run())
     assert looks == [1] and issue_marks("eerovil/agentdeck#3", cache).verdict(HEAD).id == 11
@@ -128,3 +138,26 @@ def test_a_running_service_says_look_again_only_when_a_work_may_read_differently
     first, second = tailer.read()
     assert service.apply(first) is True and service.apply(second) is True
     assert service.apply(first) is True  # a replay with a spec held still says look
+
+
+def test_a_mark_stored_by_a_failed_pass_is_still_announced(tmp_path, monkeypatch):
+    """#4883 helper checks: a pass that failed part way stored the first mark, and its
+    replay finds it stored and reports no change; the look it owes must not be lost."""
+    root, cache = tmp_path / "hooks", GitHubMetadataCache(tmp_path / "cache.sqlite3")
+    service = IssueMarksService(root, cache=cache)
+    deliver(root, body(11, PASS))
+    deliver(root, body(12, "just talk", number=4))
+    update, calls = cache.update, []
+
+    def busy_on_the_second(key, decide):
+        calls.append(key)
+        if len(calls) == 2:
+            raise sqlite3.OperationalError("database is locked")
+        return update(key, decide)
+
+    monkeypatch.setattr(cache, "update", busy_on_the_second)
+    tailer = WebhookTailer(root, consumer="test-marks")
+    with pytest.raises(sqlite3.OperationalError):
+        service.apply_batch(tailer.read())
+    assert service.apply_batch(tailer.read()) is False  # the replay: nothing new to it
+    assert service._unsaid is True  # but the first pass's verdict is still owed a look

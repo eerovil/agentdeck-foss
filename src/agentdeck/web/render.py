@@ -50,6 +50,7 @@ from ..triage import (
 )
 from ..usage_pace import WINDOW_LABELS, WINDOW_TITLES, elapsed_share, overspend_pace
 from ..voice_mode import SHORT_ANSWER_LINE, UNHEARD_LINE, VOICE_LINE, VOICE_LINE_FI, hide_voice_line
+from ..work_attention import PLACE_GROUPS
 from ..worker_limits import EXIT_MEMORY_CAP
 
 if TYPE_CHECKING:
@@ -217,6 +218,10 @@ def register_filters(templates: Jinja2Templates) -> None:
     templates.env.filters["card_preview"] = card_preview
     templates.env.filters["display_message"] = display_chat_message
     templates.env.globals["voice_line"] = VOICE_LINE
+    templates.env.globals["place_groups"] = PLACE_GROUPS
+    templates.env.globals["front_group_parts"] = frozenset(
+        category for groups in PLACE_GROUPS.values() for category in groups
+    )
     templates.env.globals["voice_line_fi"] = VOICE_LINE_FI
     templates.env.globals["voice_unheard_line"] = UNHEARD_LINE
     templates.env.globals["voice_short_answer_line"] = SHORT_ANSWER_LINE
@@ -450,6 +455,7 @@ def render_limit_bars(
     return templates.get_template("partials/limit_bars.html").render(
         rows=_usage_rows(accounts, state, auth_watch),
         host=state.host_stats,
+        containers=getattr(state, "container_report", None),
         active_account_key=active_account_key,
     )
 
@@ -1165,6 +1171,10 @@ class SessionView:
     # This chat's current commit and its review state, rendered beside the PR
     # chips (#1127). None when the deck cannot name the commit.
     head_review: HeadReviewChip | None = None
+    # The epic's pick for each question of ``interaction``, as (question id, Advice) (#4980).
+    advice: tuple = ()
+    # On an epic's chat: its parts' open questions, each answered in its part (#4980, #5092).
+    step_questions: tuple = ()
 
     @property
     def background_only(self) -> bool:
@@ -1288,11 +1298,19 @@ SESSION_FRAGMENTS = (
         template="partials/pending_interaction.html",
         signature=lambda view: (
             view.interaction.id if view.interaction is not None else None,
+            view.advice,
         ),
         context=lambda view: {
             "session_key": view.current.key,
             "interaction": view.interaction,
+            "advice": dict(view.advice),
         },
+    ),
+    LiveFragment(
+        name="step-questions",
+        template="partials/step_questions.html",
+        signature=lambda view: (view.step_questions,),
+        context=lambda view: {"step_questions": view.step_questions},
     ),
 )
 

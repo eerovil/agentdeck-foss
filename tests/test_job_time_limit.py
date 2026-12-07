@@ -226,13 +226,30 @@ async def test_progress_messages_stop_when_the_job_ends(tmp_path):
     queue._notify_progress = notify_progress
     queue._progress_interval_s = 0.05
     await queue.start()
-    job = queue.submit(
-        command=["true"], cwd=str(tmp_path), session_key="claude_code:a:b", progress=True
-    )
-    await _settle(queue, job.id)
-    await asyncio.sleep(0.15)
-    await queue.stop()
-    assert progress == []
+    # The job runs until the test lets it go: on a loaded host even `true` can outlive an
+    # interval and earn messages while it runs, which are not the ones this test is about
+    # (#4942). What it checks is that none come after the job ended.
+    release = tmp_path / "release"
+    hold = f"while [ ! -e {shlex.quote(str(release))} ]; do sleep 0.01; done"
+    try:
+        job = queue.submit(
+            command=["sh", "-c", hold],
+            cwd=str(tmp_path),
+            session_key="claude_code:a:b",
+            progress=True,
+        )
+        await _wait_for(lambda: len(progress) >= 1, what="a progress message while it ran")
+        release.touch()
+        await _settle(queue, job.id)
+        # A message the watch sent just before the job ended may still be on its way.
+        await asyncio.gather(*queue._progress_tasks)
+        sent = list(progress)
+        await asyncio.sleep(0.15)
+    finally:
+        release.touch()
+        await queue.stop()
+    assert progress == sent
+    assert sent == list(range(1, len(sent) + 1))
 
 
 def test_a_quiet_pytest_gets_a_hint_unless_its_suite_records_timings(tmp_path):

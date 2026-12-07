@@ -115,6 +115,13 @@
       </span>
     </div>
     {% endfor %}
+    {% if containers and containers.unowned %}
+    {# #4884: containers no chat owns, stopped only by a person from /processes. #}
+    <div class="containers-unowned small">
+      <span class="muted">{{ containers.unowned | length }} container{{ '' if containers.unowned | length == 1 else 's' }} with no owner
+        {%- if containers.unowned_bytes %} · {{ (containers.unowned_bytes / 1073741824) | round(1) }}G{% endif %}</span>
+    </div>
+    {% endif %}
   </a>
   {% endif %}
 </div>

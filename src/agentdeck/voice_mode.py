@@ -20,8 +20,11 @@ A message sent while the chat holds something the person has not heard (a reply 
 arrived while they spoke, or a turn not started from their page, such as a wake) also
 carries ``UNHEARD_LINE`` just before the instruction line, naming the last 🔊 line read
 aloud to them, so a short "yes" is not taken as the answer to a question they never
-heard (#3520). It also asks the agent to say again what they need of it, since a
-finished turn's reply still unread when such a message goes is no longer read (#3771).
+heard (#3520). A finished turn's reply still unread when such a message goes is no
+longer read (#3771), so the line once asked the agent to say again what they need of it;
+agents then repeated whole replies and recaps, so it now asks to repeat only what truly
+matters (a question waiting on them, a failure), and the page says how many sentences
+of a reading cut off part-way were heard, so the agent can judge what was missed (#5139).
 A spoken message that is only a yes or a no also carries
 ``SHORT_ANSWER_LINE``, asking the agent to confirm before acting on it. The chat view
 hides both with the instruction line. With 🎧 off the page sends no instruction line
@@ -31,6 +34,9 @@ The deck's own messages to a chat (a wake-on, a review verdict, "merged, check i
 are not sent from the page, so they carried no line and were answered in English, which
 the Finnish voice then read (#3875). While voice mode is on in that chat, they carry the
 line too: ``deck_line`` picks it, Finnish for an owner who always speaks Finnish.
+The web process keeps "voice mode is on" in memory only, so the page says it again
+each time its event stream reopens: after a deploy, wake-ons came without the line
+until the owner next spoke (#5009).
 
 A question-box answer sent while 🎧 reads aloud carries ``ANSWER_LINE`` (or
 ``ANSWER_LINE_FI``) at the end of its last answer (#3876): it goes back inside the
@@ -39,6 +45,14 @@ form's ``voice_answer`` field and the deck adds it, so a typed or relayed answer
 as given. It has no double quotes, which the CLI's answer envelope cannot hold.
 
 Both lines allow 6 spoken sentences: the owner found 3 too few (#4115).
+
+The person is listening, not reading, so voice mode has no question boxes (#4927, the
+owner's pick): the line asks the agent to ask in its 🔊 paragraph, with numbered options
+and a recommendation, and to act only on an explicit pick. A Claude chat that opens a
+box anyway while its page has voice mode on has it turned down by the web process
+(``ClaudeCodeProvider._deny_voice_questions``) with ``VOICE_QUESTION_DENIED``; a Codex
+chat has only the line. A box read aloud on its page takes an option's number or words;
+other words are sent wrapped by ``free_answer``, so the agent hears they are no choice.
 
 The spoken note comes before the first tool call of every turn, not only before work
 of "more than about 5 seconds" (#4544): the agent guessing its own time often spoke only
@@ -50,12 +64,19 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-VOICE_LINE = (
+# Asking in speech, not in a question box (#4927): the person is listening, not reading.
+_ASK_ALOUD = (
+    " Do not use your question tool: ask in that paragraph, numbering the options and "
+    "saying which you recommend, and act only on an explicit pick."
+)
+# The line before #4927, as sent then.
+_BEFORE_ASK_ALOUD = (
     '(Voice mode: before your first tool call, send one short sentence starting "🔊" '
     "saying what you are starting, then work. Open your final "
     'reply with one paragraph starting "🔊" — at most 6 short spoken sentences, no '
     "code, paths or links; put everything else after it.)"
 )
+VOICE_LINE = _BEFORE_ASK_ALOUD[:-2] + "." + _ASK_ALOUD + ")"
 # The line while the note came only before work of over 5 seconds (before #4544), as
 # sent then: old lines are written out, so a later change to ``VOICE_LINE`` keeps them.
 _FIVE_SECONDS = (
@@ -75,32 +96,49 @@ OLD_VOICE_LINES = (
     "to answer in English.)",
 )
 # Both Finnish lines end with this (#3884); no double quotes, as for ``ANSWER_LINE``.
+# It still names the question tool: a Codex chat is only asked not to use it (#4927).
 _FINNISH = (
     " Answer in Finnish, including every question you ask in your question tool (its "
     "question, header, options and their descriptions). This overrides any standing "
     "instruction to answer or write in English.)"
 )
-VOICE_LINE_FI = VOICE_LINE[:-2] + "." + _FINNISH
+# The Finnish tail of ``VOICE_LINE_FI``, which asks aloud rather than in the tool (#4927).
+_FINNISH_ALOUD = (
+    " Answer in Finnish, including every question you ask and its options. This overrides "
+    "any standing instruction to answer or write in English.)"
+)
+VOICE_LINE_FI = VOICE_LINE[:-2] + "." + _FINNISH_ALOUD
 OLD_VOICE_LINES += (
+    VOICE_LINE[:-2] + "." + _FINNISH,
+    _BEFORE_ASK_ALOUD,
+    _BEFORE_ASK_ALOUD[:-2] + "." + _FINNISH,
     _THREE_SENTENCES,
     _THREE_SENTENCES[:-2] + "." + _FINNISH,
     _FIVE_SECONDS,
     _FIVE_SECONDS[:-2] + "." + _FINNISH,
 )
 VOICE_MARK = "🎧"
-# The page fills in ``{heard}``: the last 🔊 line read aloud, quoted, or "nothing yet".
+# The page fills in ``{heard}``: the last 🔊 line read aloud, quoted, or "nothing yet";
+# after a reading cut off part-way, also how many of its sentences were heard (#5139).
 UNHEARD_LINE = (
     "(Voice mode: when the person said this, they had not heard everything in this chat "
     "since the last line read aloud to them, which was: {heard}. Do not take it as an "
     "answer to a question they have not heard; if it could be one, ask them first. What "
-    "they have not heard is not read aloud to them later, so say again in your spoken "
-    "opening what they need of it.)"
+    "they have not heard is not read aloud later, but do not repeat it by default: say "
+    "again only what truly matters to them, such as a question waiting on them, a "
+    "failure, or something they must do, in at most one short sentence, even when they "
+    "heard most of it or their new words move on; otherwise say none of it again. Never "
+    "repeat a summary or recap you already gave.)"
 )
 _UNHEARD_HEAD, _UNHEARD_TAIL = UNHEARD_LINE.split("{heard}")
 # Tails older messages carry, still hidden in the chat view.
 _OLD_UNHEARD_TAILS = (
     ". Do not take it as an answer to a question they have not heard; if it could be "
     "one, ask them first.)",
+    # Before #5139: it asked for a repeat of all they needed, and agents repeated it whole.
+    ". Do not take it as an answer to a question they have not heard; if it could be "
+    "one, ask them first. What they have not heard is not read aloud to them later, so "
+    "say again in your spoken opening what they need of it.)",
 )
 # A spoken message that is only a yes or a no (#3520): a phantom "Yeah." from noise
 # once nearly paused a running batch, so the agent confirms before acting on one.
@@ -125,6 +163,17 @@ OLD_ANSWER_LINES = (
     _THREE_SENTENCES_ANSWER[:-1] + " Answer in Finnish. This overrides any standing "
     "instruction to answer in English.)",
 )
+
+
+def free_answer(words: str) -> str:
+    """A question-box answer said aloud that picked no option (#4927), as the agent gets
+    it: the words, and that they are no choice. No double quotes, as for ``ANSWER_LINE``."""
+    said = " ".join(words.replace('"', "'").split())
+    return (
+        f"(Voice mode: they picked no option. They said: {said} — this is not a choice. "
+        "Answer them in speech and ask the question once more there; if that answer picks "
+        "nothing either, leave it unanswered and choose nothing for them.)"
+    )
 
 
 def answer_line(language: object) -> str | None:

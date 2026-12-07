@@ -486,26 +486,61 @@ def _evidence_text(app: Any, repository: str, number: int) -> str:
 #: and built its answer on code that had since changed. The deck moves each one it safely can
 #: to GitHub's default branch as the Work starts (``checkout_refresh``), but one with local
 #: changes stays put, and the agent may read before the move ends.
+#:
+#: It names the branch for that worktree too (#5098). A sibling's CI may pair same-named
+#: branches across repositories (one waits for the other's image of its own branch name). A
+#: Work from a code repository keeps its own ``agent/issue-<n>`` there, so its changes pair; one
+#: from an issues-only repository, whose numbers overlap the code repositories' own Works,
+#: copied ``agent/issue-<n>`` into a sibling, matched another repository's unrelated branch of
+#: that name, and CI waited for an image that never existed. It gets a name with its
+#: repository in it. Which kind it is comes from the manifest's ``holds_code``, never from
+#: whether this host's overlay names the clone it started in. A branch an open pull request
+#: of this Work already has (one taken over, or renamed by its agent) wins, for every sibling
+#: added later too, so the Work keeps one paired name (owner-approved on #5098). Two code
+#: repositories' own Works with the same issue number still share ``agent/issue-<n>``; the
+#: owner accepted that (none clashed in the live branches) rather than rename every Work's
+#: own branch.
 OTHER_CHECKOUTS_TEXT = (
     "Your project's other code is in {paths}. Those are shared checkouts: the deck moves each "
     "to GitHub's default branch as this Work starts, but leaves one with local changes where "
     "it is. Before you read one, fetch it (`git -C <path> fetch -q origin`) and read its "
     "`origin/HEAD` (`git -C <path> show origin/HEAD:<file>`, `git -C <path> grep <text> "
     "origin/HEAD`), not its files on disk; change one only in your own worktree under its "
-    "`.worktrees/`."
+    "`.worktrees/`, with one branch name for this Work in every one of them: the name of a "
+    "branch an open pull request of this Work already has in one of them, if any, so CI pairs "
+    "a new one with it; otherwise {branch_rule}"
+)
+#: The branch rule for a Work whose own repository holds code: the same name, so CI pairs them.
+PAIRED_BRANCH_TEXT = (
+    "on branch `{branch}`, the name of your own, so CI that pairs same-named branches across "
+    "repositories tests them together."
+)
+#: The branch rule for a Work from a repository with no code: never the code repositories'.
+SIBLING_BRANCH_TEXT = (
+    "on branch `{branch}`, the same name in each, never `agent/issue-{number}`: that name may "
+    "already be another Work's in a sibling repository, and CI that pairs same-named branches "
+    "would test yours against it."
 )
 
 
-def _other_checkouts_text(app: Any, repository: str, main: str) -> str:
+def sibling_branch(repository: str, number: int) -> str:
+    """The branch a Work from an issues-only repository makes in its project's code
+    repositories: its own repository's name in it, so it never matches their own
+    ``agent/issue-<n>`` (#5098)."""
+    return f"agent/{repository.split('/', 1)[-1].lower()}-{number}"
+
+
+def _other_checkouts_text(app: Any, repository: str, number: int, main: str) -> str:
     """Where the project's other code lives, for the first message; empty when its overlay
     names no checkout but the Work's own."""
-    from .poller_ops import work_code_checkouts
+    from .poller_ops import work_code_checkouts, work_code_repositories
 
     poller = getattr(app.state.config, "poller", None)
     if poller is None:
         return ""
     try:
         paths = work_code_checkouts(poller.root).get(repository.lower(), ())
+        holds_code = repository.lower() in work_code_repositories(poller.root)
     except Exception:  # noqa: BLE001 - a missing line must never stop the start
         log.warning("work start: could not read the project's checkouts", exc_info=True)
         return ""
@@ -513,7 +548,13 @@ def _other_checkouts_text(app: Any, repository: str, main: str) -> str:
     others = [path for path in paths if not own or _resolved(path) != own]
     if not others:
         return ""
-    return OTHER_CHECKOUTS_TEXT.format(paths=", ".join(f"`{path}`" for path in others))
+    if holds_code:
+        rule = PAIRED_BRANCH_TEXT.format(branch=f"agent/issue-{number}")
+    else:
+        rule = SIBLING_BRANCH_TEXT.format(branch=sibling_branch(repository, number), number=number)
+    return OTHER_CHECKOUTS_TEXT.format(
+        paths=", ".join(f"`{path}`" for path in others), branch_rule=rule
+    )
 
 
 #: What the Work's agent is told when its repository's guide is over the size limit (#4724):
@@ -1028,7 +1069,7 @@ def _brief(
                 _merge_text(app, ref.repository),
                 _evidence_text(app, ref.repository, ref.number),
                 _open_pull_text(app, ref.repository, ref.number),
-                _other_checkouts_text(app, ref.repository, main),
+                _other_checkouts_text(app, ref.repository, ref.number, main),
                 _big_guide_text(folder),
                 where,
             ),

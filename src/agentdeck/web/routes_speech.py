@@ -73,7 +73,7 @@ from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 from socket import SO_SNDBUF, SOL_SOCKET
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket
@@ -146,6 +146,11 @@ WAKE_SPOKEN = {
     ),
     "alexa": re.compile(r"\b(?:alexa|aleksa|alexia|alexis|alekza|elexa)\b", re.I),
 }
+# The longest a wake waits for Silero's "is there speech in it" (#5001). On the kept
+# Jarvis wakes it took 26 ms median, 257 ms p90 and once 2.2 s; past this the
+# detector's wake counts unchecked, so a stuck speech service delays a wake by at
+# most this much rather than its 180 s ``TIMEOUT``.
+WAKE_SPEECH_TIMEOUT_S = 1.0
 # The name speech recognition is told to expect as it confirms a wake.
 WAKE_HINT = {"alexa": "Alexa"}
 _kept_lock = threading.Lock()
@@ -213,6 +218,7 @@ async def transcribe(request: Request) -> JSONResponse:
     mode marks the ones Whisper doubted for the agent (#3817)."""
     _require_same_origin(request)
     audio = await _audio(request)
+    _log_late(request, "transcribe")
     source = request.query_params.get("source", "")
     later: list = []
     heard = await _hear(request, audio, source, later=later)
@@ -266,7 +272,11 @@ async def _hear(
     ``{"reuse": true}`` with no words, and the page takes the early pass's. Heard
     whole, the phrase's kept line ``replaces`` the early pass's, as it does with
     ``?replaces=`` (a whole phrase sent again after its early pass failed), so the
-    bench keeps one line a phrase."""
+    bench keeps one line a phrase.
+
+    Words that go on (``source`` given) are heard with the owner check (#5126)
+    unless the page is a kiosk (``_owner_only``): this is the one place that decides
+    it, for 🎤, voice mode and a confirmed wake whose words are sent on alike."""
     pinned = get_config(request).speech.language
     # The language heard last: a phrase too short to tell keeps it.
     previous = language or request.query_params.get("language")
@@ -281,6 +291,8 @@ async def _hear(
     early_s = _early_s(request.query_params.get("early_s"))
     if early_s is not None:
         path += ("&" if "?" in path else "?") + f"early_s={early_s}"
+    if _owner_only(request, source):
+        path += ("&" if "?" in path else "?") + "owner=1&mic=" + quote(_mic(request), safe="")
     started = time.monotonic()
     reply = await _forward(request, path, content=audio, headers={"Content-Type": "audio/wav"})
     took = time.monotonic() - started
@@ -343,6 +355,12 @@ async def _keep_phrase(
         "ms": round(took_s * 1000),
         "mic": _mic(request),
     }
+    # Whisper's words when Parakeet's won a short phrase (#5134), for the bench.
+    if isinstance(heard.get("whisper"), str):
+        line["whisper"] = heard["whisper"][:500]
+    # The stretches the owner check silenced as someone else's (#5126), for tuning.
+    if isinstance(heard.get("dropped_voice"), list):
+        line["dropped_voice"] = heard["dropped_voice"][:20]
     # Heard whole after an early pass of the same phrase (#4540): the bench leaves the
     # early pass's line out, whichever of the two lands first.
     replaces = _phrase_id(request.query_params.get("replaces")) or _phrase_id(
@@ -473,6 +491,15 @@ def _line_at(text: str) -> float:
     return at if isinstance(at, (int, float)) and not isinstance(at, bool) else 0.0
 
 
+def _owner_only(request: Request | WebSocket, source: str | None) -> bool:
+    """Whether a phrase's words are heard with only the owner's voice in them (#5126):
+    every phrase whose words go on (``source`` set), except on a kiosk page
+    (``?kiosk=1``), which the whole family talks to. A clip heard only to confirm a
+    wake word (``source`` None, such as every streamed wake) sends no words on, so
+    it is heard whole: a kiosk's ordinary "Alexa" is never judged by voice."""
+    return source is not None and request.query_params.get("kiosk") != "1"
+
+
 def _mic(request: Request) -> str:
     """Which microphone heard the phrase, as the page names it (``?mic=``, #4249):
     the track's label, and ``call`` when it was opened in call mode for a headset.
@@ -484,6 +511,42 @@ def _mic(request: Request) -> str:
 def _phrase_id(value: object) -> str:
     text = str(value or "")
     return text if PHRASE_ID.fullmatch(text) else ""
+
+
+# A voice request this many seconds older than its arrival is logged (#4981).
+LATE_REQUEST_S = 10.0
+
+
+def _late_by(phrase: str, now: float) -> float | None:
+    """How many seconds after the page sent it a voice request dated ``phrase``
+    arrived at ``now`` (epoch seconds), when that is over ``LATE_REQUEST_S``.
+    ``phrase`` starts with the page's clock in base-36 milliseconds; one of another
+    shape, or one dated over a day off either way (a wrong phone clock), says
+    nothing."""
+    try:
+        made = int(phrase[:8], 36) / 1000
+    except ValueError:
+        return None
+    late = now - made
+    return late if LATE_REQUEST_S < late < 86400 else None
+
+
+def _log_late(request: Request, route: str) -> None:
+    """Logs a voice request that took long to reach the deck, its audio included
+    (#4981): a phone's stalled connection once held a phrase for 72 s with the host
+    idle, and only the id's timestamp showed it. ``?made=`` dates it, the page's
+    clock as it sent it; never ``?id=``, named when a phrase's recording starts, so
+    a long phrase would look late. Called once the body is read, so a stalled
+    upload counts."""
+    phrase = _phrase_id(request.query_params.get("made"))
+    late = _late_by(phrase, time.time()) if len(phrase) >= 8 else None
+    if late is not None:
+        log.warning(
+            "voice request %s %s reached the deck %.1f s after the page made it",
+            route,
+            phrase,
+            late,
+        )
 
 
 @router.post("/api/speech/wake")
@@ -499,12 +562,15 @@ async def wake(request: Request) -> JSONResponse:
     A wake on a word in ``[speech] wake_confirm`` ("Alexa") also needs speech
     recognition to hear the word in the clip, or it is answered as not woken
     (#4372); when the phrase goes on after the name, the reply carries its words as
-    ``heard``, so confirming costs the page no second wait."""
+    ``heard``, so confirming costs the page no second wait. A wake on a word in
+    ``[speech] wake_speech`` ("Hey Jarvis") needs Silero to hear speech in the clip
+    (#5001), unless it gives no answer within ``WAKE_SPEECH_TIMEOUT_S``."""
     _require_same_origin(request)
     word = request.query_params.get("word") or WAKE_WORDS[0]
     if word not in WAKE_WORDS:
         raise HTTPException(status_code=400, detail="unknown wake word")
     audio = await _audio(request)
+    _log_late(request, "wake")
     speech = get_config(request).speech
     if not speech.wake_socket:
         raise HTTPException(status_code=503, detail="no wake word detector configured")
@@ -524,10 +590,15 @@ async def wake(request: Request) -> JSONResponse:
         "score": float(found.get("score") or 0.0),
         "speech_after": bool(found.get("speech_after")),
     }
-    if result["woken"] and word in NAME_ONLY_WORDS and word not in speech.wake_confirm:
-        result["name_only"] = True
     window = request.query_params.get("window") == "1"
     confirm: dict = {}
+    # A confirmed word's name heard by Whisper is speech already.
+    if result["woken"] and word in speech.wake_speech and word not in speech.wake_confirm:
+        confirm["speech"] = await _speech_in(request, audio)
+        if confirm["speech"] is False:
+            result["woken"] = False
+    if result["woken"] and word in NAME_ONLY_WORDS and word not in speech.wake_confirm:
+        result["name_only"] = True
     if result["woken"] and word in speech.wake_confirm:
         confirm, heard = await _confirm_wake(request, word, audio, result, window)
         if confirm["confirmed"] is False:
@@ -572,6 +643,28 @@ def _first_line(phrase: str) -> bool:
     while len(_logged_ids) > LOGGED_IDS:
         _logged_ids.popitem(last=False)
     return True
+
+
+async def _speech_in(request: Request | WebSocket, audio: bytes) -> bool | None:
+    """Whether Silero hears speech in a clip a word in ``[speech] wake_speech`` woke
+    on (#5001): "Hey Jarvis" woke on sound with no words at 0.80, and a threshold
+    cannot tell those from real calls, which scored down to 0.55. ``None`` when the
+    speech service fails or takes over ``WAKE_SPEECH_TIMEOUT_S``: the wake then
+    counts, so a stuck service does not lose real wakes. A late answer is cancelled
+    with its call and changes nothing."""
+    try:
+        reply = await asyncio.wait_for(
+            _forward(request, "/talk", content=audio, headers={"Content-Type": "audio/wav"}),
+            WAKE_SPEECH_TIMEOUT_S,
+        )
+        body = reply.json()
+        speech = body.get("speech") if isinstance(body, dict) else None
+        if not isinstance(speech, bool):
+            raise ValueError("no yes or no")
+        return speech
+    except (HTTPException, TimeoutError, ValueError):
+        log.info("wake speech check gave no answer; the wake counts unchecked")
+        return None
 
 
 async def _confirm_wake(
@@ -671,6 +764,8 @@ class _StreamPhrase:
         self.detected: dict | None = None
         self.confirm: dict | None = None
         self.confirming = False
+        # Silero's answer on a ``wake_speech`` word's wake (#5001), for its log line.
+        self.speech_check: dict = {}
         # Told to beep before its confirm answered.
         self.sure = False
         self.finished = False
@@ -694,6 +789,7 @@ class WakeStream:
         self.word = word
         self.page = page
         self.confirms = word in self.speech.wake_confirm
+        self.checks_speech = word in self.speech.wake_speech and not self.confirms
         self.phrases: dict[str, _StreamPhrase] = {}
         self.current: _StreamPhrase | None = None
         self.tasks: set[asyncio.Task] = set()
@@ -868,22 +964,61 @@ class WakeStream:
         if phrase is None or phrase.crossed is not None:
             return
         phrase.crossed = event
+        if self.checks_speech:
+            # Held until Silero hears speech in it (#5001). The page is not told it
+            # is held, so its own wait for ``done`` still sends a clip if none comes.
+            phrase.confirming = True
+            task = asyncio.create_task(self._check_speech(phrase))
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
+            return
         if not self.confirms:
             # "Hey Jarvis" beeps at once; what follows in the phrase is the message.
-            woke: dict = {"woken": phrase.id, "score": event.get("score")}
-            if self.word in NAME_ONLY_WORDS:
-                woke["name_only"] = True
-                # Where it crossed: the page tells a sentence said straight after
-                # the name from the name alone by it (#4804).
-                if isinstance(event.get("at"), (int, float)):
-                    woke["at"] = event["at"]
-            await self._send(woke)
+            await self._send(self._woke(phrase))
             return
         phrase.confirming = True
         await self._send({"confirming": phrase.id})
         task = asyncio.create_task(self._confirm(phrase))
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
+
+    def _woke(self, phrase: _StreamPhrase) -> dict:
+        assert phrase.crossed is not None
+        woke: dict = {"woken": phrase.id, "score": phrase.crossed.get("score")}
+        if self.word in NAME_ONLY_WORDS:
+            woke["name_only"] = True
+            # Where it crossed: the page tells a sentence said straight after the
+            # name from the name alone by it (#4804).
+            if isinstance(phrase.crossed.get("at"), (int, float)):
+                woke["at"] = phrase.crossed["at"]
+        return woke
+
+    async def _check_speech(self, phrase: _StreamPhrase) -> None:
+        """Whether Silero hears speech where the phrase crossed (#5001): its last 2 s,
+        and if none, the whole phrase once it ends, as a real wake that crossed 0.48 s
+        in had too little sound before it. Each check is bounded by
+        ``WAKE_SPEECH_TIMEOUT_S``, and no answer lets the wake count. Cancelled with
+        the connection, it sends and logs nothing."""
+        speech = await _speech_in(
+            self.websocket, _pcm_wav(bytes(phrase.audio[-CONFIRM_CLIP_BYTES:]))
+        )
+        if speech is False:
+            try:
+                await asyncio.wait_for(
+                    phrase.ended.wait(), STREAM_PHRASE_BYTES / STREAM_BYTES_PER_S
+                )
+            except TimeoutError:
+                # Never ended: the page started over and sends it as a clip.
+                return
+            speech = await _speech_in(self.websocket, _pcm_wav(bytes(phrase.audio)))
+        if self.phrases.get(phrase.id) is not phrase:
+            # Started over while Silero listened: the page sends it as a clip.
+            return
+        phrase.speech_check = {"speech": speech}
+        phrase.confirming = False
+        if speech is not False:
+            await self._send(self._woke(phrase))
+        await self._finish(phrase)
 
     async def _sure(self, event: dict) -> None:
         """The detector is sure enough to beep while speech recognition still checks
@@ -929,8 +1064,10 @@ class WakeStream:
             return
         phrase.finished = True
         self.phrases.pop(phrase.id, None)
-        woken = phrase.crossed is not None and (
-            not self.confirms or bool(phrase.confirm and phrase.confirm["confirmed"])
+        woken = (
+            phrase.crossed is not None
+            and (not self.confirms or bool(phrase.confirm and phrase.confirm["confirmed"]))
+            and phrase.speech_check.get("speech") is not False
         )
         score = float(phrase.detected.get("score") or 0.0)
         audio = _pcm_wav(bytes(phrase.audio))
@@ -944,6 +1081,8 @@ class WakeStream:
         done: dict = {"done": phrase.id, "woken": woken, "score": score}
         if woken and not self.confirms and self.word in NAME_ONLY_WORDS:
             done["name_only"] = True
+            if isinstance((phrase.crossed or {}).get("at"), (int, float)):
+                done["at"] = phrase.crossed["at"]
         await self._send(done)
 
     async def _log(self, phrase: _StreamPhrase, woken: bool, score: float, audio: bytes) -> None:
@@ -967,6 +1106,7 @@ class WakeStream:
             # Beeped before its confirm answered.
             **({"sure": True} if phrase.sure else {}),
             **(phrase.confirm or {}),
+            **phrase.speech_check,
         }
         await asyncio.to_thread(
             _write_wake_log,
@@ -1196,7 +1336,8 @@ async def voice_sent(request: Request) -> Response:
     (#3765), and ``{"session_key", "id", "spoken"}`` the fast agent's line the page
     really said for it, which it holds back until the chat stays quiet (#3799).
     ``{"session_key", "id", "dropped", "why"}`` saves words the page heard and let go
-    of without sending, and why (#4825)."""
+    of without sending, and why (#4825). ``{"session_key", "id", "press": [rows]}``
+    saves AirPods press records from the Android app and the page (#5003)."""
     _require_same_origin(request)
     body = await _json_object(request)
     key = str(body.get("session_key") or "").strip()
@@ -1209,6 +1350,9 @@ async def voice_sent(request: Request) -> Response:
         return Response(status_code=204)
     if isinstance(body.get("spoken"), str):
         await voice_helper.spoken(key, phrase_id, body["spoken"][:MAX_SAY_CHARS])
+        return Response(status_code=204)
+    if isinstance(body.get("press"), list):
+        await voice_helper.pressed(key, body["press"])
         return Response(status_code=204)
     if isinstance(body.get("dropped"), str):
         why = str(body.get("why") or "")[:MAX_SAY_CHARS]

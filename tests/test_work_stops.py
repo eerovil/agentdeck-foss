@@ -271,7 +271,13 @@ async def test_a_work_that_stops_again_is_new_until_its_page_is_opened(tmp_path,
     from fastapi.testclient import TestClient
     from test_work_ui import WORK
 
-    from agentdeck.web.work_view import NEEDS_YOU_TOPIC, NeedsYouMenu, needs_you_menu
+    from agentdeck.web import work_view
+    from agentdeck.web.work_view import (
+        NEEDS_YOU_PUSH_HOLD,
+        NEEDS_YOU_TOPIC,
+        NeedsYouMenu,
+        needs_you_menu,
+    )
 
     app = _deck(tmp_path, monkeypatch)
     # A phone subscribed to pushes (#3348) is told once, and only after the first pass.
@@ -289,6 +295,45 @@ async def test_a_work_that_stops_again_is_new_until_its_page_is_opened(tmp_path,
         # The top bar's list moved, so it is pushed (#3239).
         assert top_bar.get_nowait() is not None
     await asyncio.gather(*service._push_tasks)
+    # #4998: held first, in case it clears by itself; nothing is told or remembered yet.
+    assert phone == [] and app.state.control_db.load_needs_you_pushed() == set()
+    assert service._push_hold_at is not None
+    # The hold ends with it still waiting: the pass after, though nothing changed, tells it.
+    # The pass the hold ends on fails (#4998 review): the loop spent the hold, so it plans
+    # one more a hold later itself, with no page open to retry it.
+    service._needs_you_seen = {
+        held: at - NEEDS_YOU_PUSH_HOLD for held, at in service._needs_you_seen.items()
+    }
+    service._push_hold_at, service._hold_ended = None, True
+    build = work_view.load_work_overview
+
+    async def broken(*args, **kwargs):
+        raise RuntimeError("a read failed")
+
+    monkeypatch.setattr(work_view, "load_work_overview", broken)
+    with pytest.raises(RuntimeError):
+        await service.refresh()
+    service._hold_retry()
+    assert phone == [] and service._push_hold_at is not None
+    monkeypatch.setattr(work_view, "load_work_overview", build)
+    # The build works but saving what was told fails: the hold stays owed and re-armed.
+    db = app.state.control_db
+    save = db.save_needs_you_pushed
+
+    def unwritable(kept):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(db, "save_needs_you_pushed", unwritable)
+    service._push_hold_at = None
+    assert not await service.refresh()
+    assert phone == [] and service._hold_ended and service._push_hold_at is not None
+    monkeypatch.setattr(db, "save_needs_you_pushed", save)
+    service._push_hold_at = datetime.now(UTC)
+    assert not await service.refresh()
+    await asyncio.gather(*service._push_tasks)
+    assert service._push_hold_at is None and not service._hold_ended
+    service._hold_retry()  # a pass that pushed leaves nothing to retry
+    assert service._push_hold_at is None
     (stop,) = app.state.control_db.load_needs_you_pushed()
     (told,) = service.overview.front.needs_you
     # The Work's stopped chat is where the push opens (#2512).
@@ -374,6 +419,229 @@ async def test_a_work_that_stops_again_is_new_until_its_page_is_opened(tmp_path,
 
 
 @pytest.mark.asyncio
+async def test_the_deck_chat_reads_the_envelope_and_marks_it_read_on_request(
+    tmp_path, monkeypatch
+):
+    """#4928: the deck chat reads exactly what the top bar's envelope lists, reading marks
+    nothing, and only the deck chat's own token marks it read, as the envelope's Mark read
+    does, gone from the next read before the overview is rebuilt."""
+    from httpx import ASGITransport, AsyncClient
+    from test_work_ui import WORK
+
+    from agentdeck import meta_chat
+    from agentdeck.web.work_view import needs_you_menu
+
+    app = _deck(tmp_path, monkeypatch)
+    service = app.state.work_overview
+    await service.current()
+    _pretend_it_left(app, WORK.work_id)
+    await service.refresh()
+    (row,) = needs_you_menu(service.overview).rows
+    opened = app.state.control_db.works_opened()
+    rebuilds = []
+    monkeypatch.setattr(service, "refresh_soon", lambda: rebuilds.append(1))
+    state = app.state.app_state
+    monkeypatch.setattr(
+        state, "session_key_for_token", {"deck-token": "deck", "work-token": "work"}.get
+    )
+    monkeypatch.setattr(meta_chat, "is_deck_chat", lambda _state, _db, key: key == "deck")
+    ref = WORK.work_id.split(":", 1)[1]
+
+    def seen(**body):
+        return client.post("/api/works/envelope/seen", json={"from": "deck-token", **body})
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://deck") as client:
+        read = (await client.get("/api/works/envelope")).json()
+        assert read["count"] == 1 and "ready" in read
+        assert read["works"] == [{
+            "ref": ref, "title": row.card.title, "waits_for": "Needs retry",
+            "arrived_at": row.stopped_at.astimezone(UTC).isoformat(),
+        }]
+        # Reading it marked nothing read.
+        assert app.state.control_db.works_opened() == opened and rebuilds == []
+        # Another chat, or no token, marks nothing.
+        for token in ("work-token", "nope"):
+            refused = await client.post(
+                "/api/works/envelope/seen", json={"from": token, "all": True}
+            )
+            assert refused.status_code == 403
+        assert app.state.control_db.works_opened() == opened and rebuilds == []
+        assert (await seen()).status_code == 400
+        # A Work not in the envelope is named back, and nothing is marked.
+        other = (await seen(works=["nobody/else#9"])).json()
+        assert other == {
+            "marked": [], "not_in_envelope": ["nobody/else#9"], "failed": [], "left": 1,
+        }
+        assert app.state.control_db.works_opened() == opened and rebuilds == []
+        # A record that could not be written is not reported as marked.
+        control = app.state.control_db
+        with monkeypatch.context() as broken:
+            broken.setattr(control, "note_work_opened", lambda *_args: False)
+            failed = (await seen(works=[ref])).json()
+        assert failed == {"marked": [], "not_in_envelope": [], "failed": [ref], "left": 1}
+        assert control.works_opened() == opened and rebuilds == []
+        marked = (await seen(works=[ref.upper(), ref])).json()
+        assert marked == {"marked": [ref], "not_in_envelope": [], "failed": [], "left": 0}
+        # Dated at the stop the read showed, not now: a stop after it would still be new.
+        assert control.works_opened()[WORK.work_id] == row.stopped_at
+        assert rebuilds == [1]
+        # Gone from the next read at once, before the overview's rebuild has run.
+        assert (await client.get("/api/works/envelope")).json()["works"] == []
+        assert (await seen(all=True)).json() == {
+            "marked": [], "not_in_envelope": [], "failed": [], "left": 0,
+        }
+        await service.refresh()
+        assert (await client.get("/api/works/envelope")).json()["works"] == []
+
+
+@pytest.mark.asyncio
+async def test_the_deck_chat_marks_several_envelope_items_or_all_of_them(tmp_path, monkeypatch):
+    """#4928: several named items, or all, are marked read at once, each up to its own stop;
+    a stop newer than the read stays new."""
+    from httpx import ASGITransport, AsyncClient
+
+    from agentdeck import meta_chat
+
+    app = _deck(tmp_path, monkeypatch)
+    service = app.state.work_overview
+    control = app.state.control_db
+
+    def row(n):
+        card = SimpleNamespace(work_id=f"github_issue:o/r#{n}", title=f"Work {n}")
+        return SimpleNamespace(
+            card=card, actor=card, lead=None, unseen=True, attention=None, own=None,
+            children=(), stopped_at=NOW - timedelta(minutes=n),
+        )
+
+    rows = (row(1), row(2), row(3))
+    monkeypatch.setattr(
+        service, "overview", SimpleNamespace(front=FrontSections(needs_you=rows)), raising=False
+    )
+    monkeypatch.setattr(service, "refresh_soon", lambda: None)
+    monkeypatch.setattr(app.state.app_state, "session_key_for_token", {"t": "deck"}.get)
+    monkeypatch.setattr(meta_chat, "is_deck_chat", lambda _state, _db, key: key == "deck")
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://deck") as client:
+        async def seen(**body):
+            reply = await client.post("/api/works/envelope/seen", json={"from": "t", **body})
+            return reply.json()
+
+        async def refs():
+            reply = await client.get("/api/works/envelope")
+            return [item["ref"] for item in reply.json()["works"]]
+
+        assert await refs() == ["o/r#1", "o/r#2", "o/r#3"]
+        two = await seen(works=["o/r#3", "o/r#1"])
+        assert two == {"marked": ["o/r#3", "o/r#1"], "not_in_envelope": [], "failed": [], "left": 1}
+        assert await refs() == ["o/r#2"]
+        opened = control.works_opened()
+        assert opened["github_issue:o/r#1"] == rows[0].stopped_at
+        assert opened["github_issue:o/r#3"] == rows[2].stopped_at
+        # Work 1 stops again after that read: it is new again, and stays so.
+        rows[0].stopped_at = NOW + timedelta(minutes=5)
+        assert await refs() == ["o/r#1", "o/r#2"]
+        every = await seen(all=True)
+        assert every == {
+            "marked": ["o/r#1", "o/r#2"], "not_in_envelope": [], "failed": [], "left": 0,
+        }
+        assert await refs() == []
+
+
+def test_the_envelope_lists_a_folded_parents_waiting_child_as_its_own_row():
+    """#4928: a parent row folded over its children on the front page is unfolded in the
+    envelope, as in the top bar: the waiting child is its own row, under its own id, and
+    marking it read marks only it."""
+    from agentdeck.web.work_view import envelope_rows, epic_asks, needs_you_rows
+    from agentdeck.work_story import NEEDS_YOU
+
+    def row(n, section, attention=None, stopped=NOW):
+        card = SimpleNamespace(work_id=f"github_issue:o/r#{n}", title=f"Work {n}")
+        return SimpleNamespace(
+            card=card, actor=card, lead=None, own=None, children=(), held=frozenset(),
+            section=section, unseen=True, stopped_at=stopped, attention=attention,
+        )
+
+    asks = SimpleNamespace(category="needs_answer", label="Needs answer", reason="Which?")
+    parent, child = row(1, "active", stopped=None), row(2, NEEDS_YOU, asks)
+    folded = SimpleNamespace(
+        **{**vars(child), "card": parent.card, "own": parent, "children": (child,)}
+    )
+    overview = SimpleNamespace(front=FrontSections(needs_you=(folded,)))
+    (item,) = envelope_rows(overview)
+    assert item == {
+        "ref": "o/r#2", "title": "Work 2", "waits_for": "Needs answer", "question": "Which?",
+        "arrived_at": NOW.isoformat(), "work_id": "github_issue:o/r#2", "stopped": NOW,
+    }
+    # Opened after it stopped it is no longer in the envelope; the parent's mark is not its.
+    assert envelope_rows(overview, {"github_issue:o/r#2": NOW}) == []
+    assert envelope_rows(overview, {"github_issue:o/r#1": NOW + timedelta(minutes=1)})
+
+    # #5110: once the parent is an open epic whose owning chat takes messages, the child's
+    # question reaches the person through that chat only: the envelope, the deck chat's
+    # Needs you list and a needs-you wake-on leave it out. Its chat's reply ending on a
+    # question asks.
+    child.card.chat_key, child.card.attention = "part", ()
+    vars(child.card).update(source_label="o/r#2", source_url="", href="", question="")
+    child.card.derived = SimpleNamespace(kind="asked_in_chat", summary="Which one?")
+    parents = {"github_issue:o/r#2": "github_issue:o/r#1"}
+    epic = SimpleNamespace(front=overview.front, open_parents=parents)
+    owners = {"github_issue:o/r#1": "epic"}
+    live = {"epic", "part"}
+    names = {"epic-leg": "epic"}
+
+    def asked(owned=owners, can=live, parents=parents, kind="asked_in_chat"):
+        child.card.derived.kind = kind
+        epic.open_parents = parents
+        return epic_asks(epic, owned.get, can.__contains__, lambda key: names.get(key, key))
+
+    epic.epic_asked = asked()
+    assert epic.epic_asked == {"github_issue:o/r#2"}
+    assert envelope_rows(epic) == [] and needs_you_rows(epic) == ([], 0)
+    assert needs_you_rows(overview)[0][0]["ref"] == "o/r#2"
+    # Kept when the epic has no owning chat, when that chat takes no message now (ended, or
+    # an inherited chat the relay does not tell), when it is the child's own chat (also
+    # under another leg of the same chat), when the parent is closed (not in
+    # ``open_parents``), and when the child asks nothing (a Mac approval).
+    for owned, can, kept_parents, kind, leg in (
+        ({}, live, parents, "asked_in_chat", "part"),
+        (owners, {"part"}, parents, "asked_in_chat", "part"),
+        (owners, live, parents, "asked_in_chat", "epic"),
+        (owners, live, parents, "asked_in_chat", "epic-leg"),
+        (owners, live, {}, "asked_in_chat", "part"),
+        (owners, live, parents, "live_failed", "part"),
+    ):
+        child.card.chat_key = leg
+        assert asked(owned, can, kept_parents, kind) == frozenset()
+    # Nor while its stop has no recorded time: the relay tells only a dated stop.
+    child.card.chat_key, child.stopped_at = "part", None
+    assert asked() == frozenset()
+    child.stopped_at = NOW
+    child.card.chat_key = "part"
+    epic.open_parents = parents
+    child.card.derived.kind = "asked_in_chat"
+    # A needs-you wake-on is not told of it, yet still sees it listed; the epic's own chat
+    # is still told (#5028).
+    from agentdeck.web.work_view import WorkOverviewService
+
+    woken, relayed = [], []
+    epic.degraded, epic.projection, epic.cards = (), None, ()
+
+    def needs_you(stops, **kwargs):
+        woken.append(([stop.work_id for stop in stops], set(kwargs["quiet"])))
+
+    service = SimpleNamespace(
+        _app=SimpleNamespace(state=SimpleNamespace(
+            wake_on=SimpleNamespace(needs_you=needs_you),
+            app_state=SimpleNamespace(chat_identity_key=lambda key: key),
+        )),
+        _tell_keepers=lambda stops, _overview: relayed.extend(stops),
+    )
+    WorkOverviewService._wake_needs_you(service, epic)
+    assert woken == [(["github_issue:o/r#2"], {"github_issue:o/r#2"})]
+    assert [stop.work_id for stop in relayed] == ["github_issue:o/r#2"]
+
+
+@pytest.mark.asyncio
 async def test_a_clear_waits_for_its_send_and_goes_only_where_one_arrived(tmp_path, monkeypatch):
     """#3365: a read during a slow send is cleared after it, and a send no device took is
     never cleared, since a push that closes nothing can make a phone show its own notice."""
@@ -384,6 +652,8 @@ async def test_a_clear_waits_for_its_send_and_goes_only_where_one_arrived(tmp_pa
     from agentdeck.web.work_view import note_work_opened
 
     app = _deck(tmp_path, monkeypatch)
+    # No hold (#4998): this is about a send and its clear, not when the send goes.
+    monkeypatch.setattr("agentdeck.web.work_view.NEEDS_YOU_PUSH_HOLD", timedelta(0))
     phone, gate, took = [], threading.Event(), [1]
 
     def send_to_all(*message):
@@ -564,8 +834,12 @@ def test_the_phone_is_pushed_each_new_stop_in_the_list_once():
     assert sends == [] and {work for work, _ in sent} == {"w0", "w1"}
     assert needs_you_pushes(first, sent) == ([], sent)
 
-    # One that stops anew is pushed once, as its row reads, opening its chat.
+    # One that stops anew is pushed once, as its row reads, opening its chat; while its hold
+    # lasts (#4998) it is neither pushed nor remembered.
     second = overview(row(0, chat=False), row(1, minutes=-5))
+    fresh = {stop for stop in needs_you_pushes(second, set())[1] if stop not in sent}
+    held = needs_you_pushes(second, sent, held=fresh)
+    assert held == ([], {stop for stop in sent if stop[0] == "w0"})
     sends, sent = needs_you_pushes(second, sent)
     assert sends == [NeedsYouPush(
         "Work 1", "Needs your answer · agentdeck#1", "/chats/c1", "work:w1", ("w1",)
@@ -602,6 +876,63 @@ def test_the_phone_is_pushed_each_new_stop_in_the_list_once():
     assert needs_you_pushes(overview(row(2), degraded=("x",)), kept) == ([], kept)
 
 
+def test_a_stop_is_held_ten_seconds_and_one_that_clears_by_then_is_never_pushed():
+    """#4998: a Work in Needs you for 4 seconds buzzed the phone for nothing. A stop is held
+    for ``NEEDS_YOU_PUSH_HOLD`` from when the pass first saw it; one gone by then is forgotten,
+    one still there is pushed once."""
+    from types import SimpleNamespace
+
+    from agentdeck.web.work_view import NEEDS_YOU_PUSH_HOLD, needs_you_holds, needs_you_pushes
+
+    def row(work, stopped):
+        card = SimpleNamespace(
+            work_id=work, title=work, href=f"/works/{work}", chat_href="", chat_key=""
+        )
+        attention = SimpleNamespace(label="Needs retry", category="needs_retry")
+        return SimpleNamespace(
+            card=card, unseen=True, stopped_at=stopped, attention=attention, source=work,
+            own=None, children=(),
+        )
+
+    def overview(*rows, degraded=()):
+        return SimpleNamespace(front=FrontSections(needs_you=rows), degraded=degraded)
+
+    seen: dict = {}
+    sent: set = set()
+
+    def tick(view, at):
+        held, until = needs_you_holds(view, seen, sent, at)
+        sends, kept = needs_you_pushes(view, sent, held=held)
+        sent.clear()
+        sent.update(kept)
+        return [push.title for push in sends], until
+
+    flap = overview(row("flap", NOW))
+    # Enters at NOW: held until NOW + the hold, and nothing is told.
+    assert tick(flap, NOW) == ([], NOW + NEEDS_YOU_PUSH_HOLD)
+    # Working again 4 s later: forgotten, nothing pending.
+    assert tick(overview(), NOW + timedelta(seconds=4)) == ([], None)
+    assert seen == {} and sent == set()
+
+    # One that stays is told once, when its hold ends, and never again.
+    real = overview(row("real", NOW))
+    assert tick(real, NOW) == ([], NOW + NEEDS_YOU_PUSH_HOLD)
+    assert tick(real, NOW + timedelta(seconds=9)) == ([], NOW + NEEDS_YOU_PUSH_HOLD)
+    assert tick(real, NOW + NEEDS_YOU_PUSH_HOLD) == (["real"], None)
+    assert tick(real, NOW + timedelta(minutes=5)) == ([], None)
+    # A degraded pass that dropped it forgets nothing it saw.
+    later = NOW + timedelta(minutes=6)
+    assert tick(overview(row("new", later), degraded=("x",)), later)[1] is not None
+    assert ("real", NOW.isoformat()) in seen and ("real", NOW.isoformat()) in sent
+    # One whose hold ends on a degraded pass that dropped it is looked at a hold later.
+    seen.clear()
+    sent.clear()
+    assert tick(overview(row("gap", NOW)), NOW) == ([], NOW + NEEDS_YOU_PUSH_HOLD)
+    at = NOW + NEEDS_YOU_PUSH_HOLD
+    assert tick(overview(degraded=("x",)), at) == ([], at + NEEDS_YOU_PUSH_HOLD)
+    assert tick(overview(row("gap", NOW)), at + NEEDS_YOU_PUSH_HOLD) == (["gap"], None)
+
+
 
 # --- in the browser ------------------------------------------------------------------------------
 
@@ -625,8 +956,8 @@ async def test_a_folded_group_stays_folded_through_a_push_and_a_reload(tmp_path,
         )
         await page.goto(base + "/")
         await page.wait_for_function("() => window.__sseOpen === true")
-        head = page.locator('#works-stuck [data-front-group="needs_retry"]')
-        needs_row = page.locator(f'#works-stuck [data-work-id="{WORK.work_id}"]')
+        head = page.locator('#works-needs_retry [data-front-group="needs_retry"]')
+        needs_row = page.locator(f'#works-needs_retry [data-work-id="{WORK.work_id}"]')
         stopped_row = page.locator(f'#works-stopped [data-work-id="{WORK.work_id}"]')
         await needs_row.wait_for()
         toggle = head.locator("[data-front-toggle]")
@@ -637,7 +968,7 @@ async def test_a_folded_group_stays_folded_through_a_push_and_a_reload(tmp_path,
         await page.wait_for_function(
             """() => {
                 const head = document.querySelector(
-                    '#works-stuck [data-front-group="needs_retry"]');
+                    '#works-needs_retry [data-front-group="needs_retry"]');
                 return !!head && head.isConnected && head.getBoundingClientRect().height >= 36;
             }"""
         )
@@ -646,7 +977,7 @@ async def test_a_folded_group_stays_folded_through_a_push_and_a_reload(tmp_path,
         assert (
             await page.evaluate(
                 """() => getComputedStyle(document.querySelector(
-                    '#works-stuck [data-front-group="needs_retry"]')).position"""
+                    '#works-needs_retry [data-front-group="needs_retry"]')).position"""
             )
             == "static"
         )
@@ -666,20 +997,21 @@ async def test_a_folded_group_stays_folded_through_a_push_and_a_reload(tmp_path,
         _pretend_it_left(app, WORK.work_id)
         await app.state.work_overview.refresh()
         await page.wait_for_selector(
-            f'#works-stuck [data-work-id="{WORK.work_id}"][data-work-unseen]', state="attached"
+            f'#works-needs_retry [data-work-id="{WORK.work_id}"][data-work-unseen]',
+            state="attached",
         )
         await expect(needs_row).to_be_hidden()
-        await expect(page.locator('#works-stuck [data-front-new="1"]')).to_be_visible()
+        await expect(page.locator('#works-needs_retry [data-front-new="1"]')).to_be_visible()
 
         await page.reload()
         # The fold is applied by the deferred list script after the heading is parsed, so wait
         # for the toggle to say folded before asking whether the row is hidden.
         await expect(
-            page.locator('#works-stuck [data-front-group="needs_retry"] [data-front-toggle]')
+            page.locator('#works-needs_retry [data-front-group="needs_retry"] [data-front-toggle]')
         ).to_have_attribute("aria-expanded", "false")
         await expect(needs_row).to_be_hidden()
         await page.locator(
-            '#works-stuck [data-front-group="needs_retry"] [data-front-toggle]'
+            '#works-needs_retry [data-front-group="needs_retry"] [data-front-toggle]'
         ).click()
         await needs_row.wait_for(state="visible")
         assert await page.evaluate(

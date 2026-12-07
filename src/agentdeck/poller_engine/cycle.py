@@ -149,7 +149,9 @@ def run_cycle(
         bug_reports.discard(reported)
 
         if not outcome.quiet:
-            _file_bug_issues(state, port, outcome, now=now, store=store)
+            _file_bug_issues(
+                state, port, outcome, now=now, store=store, spec_only_label=spec_only_label
+            )
             # Discovery plus the issues it files, so a full wake only (#2517). A run filed here
             # is labelled at creation, and the deck starts its Work.
             scheduled_work.run(state, port, outcome, now=now, store=store, policy=policy)
@@ -245,12 +247,15 @@ def _file_bug_issues(
     *,
     now: datetime,
     store: StateStore | None,
+    spec_only_label: str = "",
 ) -> None:
     """File, or add to, the one labelled issue per Needs retry bug cause (#2888).
 
     Opened through ``open_issue``, which labels it with the ownership label in the same write,
-    so the deck starts its Work like any other; a worker agent's own report goes through
-    ``open_list_issue`` instead, unlabelled, so a person reads it before any Work starts (#4579).
+    so the deck starts its Work like any other. A worker agent's own report (#4579) carries the
+    project's spec-only label in that same write (#5103): its Work starts by itself, but only
+    writes a spec a person approves before anything is built. A project with no spec-only label
+    files it through ``open_list_issue`` instead, unlabelled, so a person reads it first.
     Creating an issue is not idempotent, so this
     follows ``_open_proposal``: the intent is durable before the write, and a wake that finds
     an intent looks for the marked issue before it creates one. An issue already filed and
@@ -304,13 +309,15 @@ def _file_bug_issues(
                 store.checkpoint(state)
         if found is None:
             title = bug_reports.title(cause)
-            text = bug_reports.body(cause, pending, mark)
-            # A worker's words never start a Work: a person reads its report first (#4579).
-            found = (
-                port.open_list_issue(repo, title, text)
-                if bug_reports.is_agent_report(cause)
-                else port.open_issue(repo, title, text)
-            )
+            text = bug_reports.body(cause, pending, mark, spec_only=bool(spec_only_label))
+            # A worker's words never start a build: its Work only writes a spec a person
+            # approves (#5103), or, with no spec-only label, a person reads it first (#4579).
+            if not bug_reports.is_agent_report(cause):
+                found = port.open_issue(repo, title, text)
+            elif spec_only_label:
+                found = port.open_issue(repo, title, text, labels=(spec_only_label,))
+            else:
+                found = port.open_list_issue(repo, title, text)
         if found is None:
             outcome.log.append(f"bug report: could not open an issue for {ident}")
             continue

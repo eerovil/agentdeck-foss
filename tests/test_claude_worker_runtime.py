@@ -38,6 +38,28 @@ def _runtime_app(**worker_cfg):
     return create_runtime_app(cfg)
 
 
+@pytest.fixture
+def artifact_runtime_app(tmp_path):
+    """A runtime app with its worker state and command artifacts under tmp_path.
+
+    Built in a fixture because building it opens four fresh SQLite files, which took
+    over a second on a busy pod and failed the per-test cap, which times only the
+    test body (#4920). The routes the tests call take milliseconds. The artifact store
+    lives under `keyed_workers`, not `claude_workers`: left at its default it was this
+    host's live store, whose lock the running deck's cleanup holds across a full scan.
+    """
+    cfg = AppConfig.model_validate(
+        {
+            "claude_workers": {"enabled": True, "state_dir": str(tmp_path / "workers")},
+            "keyed_workers": {"state_dir": str(tmp_path / "keyed-workers")},
+            "accounts": [{"provider": "claude_code", "label": "main", "config_dir": "~/.claude"}],
+        }
+    )
+    app = create_runtime_app(cfg)
+    assert app.state.command_artifacts.root.is_relative_to(tmp_path)
+    return app
+
+
 def _context_hash(provider_id, label, body):
     return context_request_sha256(
         provider_id=provider_id,
@@ -2076,8 +2098,8 @@ async def test_uncertain_context_delivery_reconciles_receipt_without_resend(
     db.close()
 
 
-async def test_command_artifact_runtime_route_checks_session_and_card(tmp_path):
-    app = _runtime_app(state_dir=str(tmp_path / "workers"))
+async def test_command_artifact_runtime_route_checks_session_and_card(artifact_runtime_app):
+    app = artifact_runtime_app
     store = app.state.command_artifacts
     now = datetime.now(UTC)
     captured = store.capture(
@@ -2147,8 +2169,8 @@ async def test_command_artifact_runtime_route_checks_session_and_card(tmp_path):
     assert allowed_full.json()["stdout_base64"] == "cHJpdmF0ZQ=="
 
 
-async def test_worker_snapshot_reports_uncovered_artifact_shapes(tmp_path):
-    app = _runtime_app(state_dir=str(tmp_path / "workers"))
+async def test_worker_snapshot_reports_uncovered_artifact_shapes(artifact_runtime_app):
+    app = artifact_runtime_app
     host = MagicMock()
     host.snapshot.return_value = {
         "workers": {"repo#1484": {"session_id": "session-1"}}
@@ -2176,7 +2198,7 @@ async def test_worker_snapshot_reports_uncovered_artifact_shapes(tmp_path):
 
 
 async def test_worker_snapshot_reads_the_artifact_store_once_not_once_per_worker(
-    tmp_path, monkeypatch
+    artifact_runtime_app, monkeypatch
 ):
     """#1553: the artifact scan is per request, and never per worker.
 
@@ -2186,7 +2208,7 @@ async def test_worker_snapshot_reads_the_artifact_store_once_not_once_per_worker
     accepting connections, its socket backlog grew without ever draining, and the
     whole deck looked dead while it was merely busy.
     """
-    app = _runtime_app(state_dir=str(tmp_path / "workers"))
+    app = artifact_runtime_app
     host = MagicMock()
     host.snapshot.return_value = {
         "workers": {f"repo#{n}": {"session_id": f"session-{n}"} for n in range(25)}
@@ -2215,9 +2237,9 @@ async def test_worker_snapshot_reads_the_artifact_store_once_not_once_per_worker
 
 
 async def test_worker_snapshot_does_not_read_the_artifact_store_with_no_workers(
-    tmp_path, monkeypatch
+    artifact_runtime_app, monkeypatch
 ):
-    app = _runtime_app(state_dir=str(tmp_path / "workers"))
+    app = artifact_runtime_app
     host = MagicMock()
     host.snapshot.return_value = {"workers": {}}
     app.state.claude_workers.hosts["main"] = host

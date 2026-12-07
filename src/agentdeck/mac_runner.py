@@ -27,6 +27,10 @@ def approval_link(text: str) -> str:
     return text
 
 
+def awaited_run_link(text: str, control_db, mac_waiting: int) -> str:
+    return ""
+
+
 def note_handover(control_db, _session_key: str, action_id: str) -> None:
     return None
 

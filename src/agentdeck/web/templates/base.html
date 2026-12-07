@@ -196,7 +196,7 @@
       // Extra desktop chats live in same-origin frames so their forms and live
       // streams stay independent. A deploy of the parent must still respect an
       // unfinished draft, changed control, or reading position inside them.
-      var frames = document.querySelectorAll('.session-extra-frame');
+      var frames = document.querySelectorAll('.session-extra-frame, .deck-voice-frame-page');
       for (var i = 0; i < frames.length; i++) {
         try {
           if (frames[i].contentWindow.AgentDeckWorkInProgress &&
@@ -212,11 +212,11 @@
       if (window.AgentDeckPageRefresh) window.AgentDeckPageRefresh.reload(by);
       else window.location.reload();
     }
-    // Voice mode here or in an extra chat's frame. Asked only for a deploy's reload: one
+    // Voice mode here or in an extra chat's frame (or one open over the deck chat, #4959). Asked only for a deploy's reload: one
     // that helps a page gone dead must still happen with voice mode on (#4645).
     function voiceHolds() {
       var pages = [window];
-      document.querySelectorAll('.session-extra-frame').forEach(function (frame) {
+      document.querySelectorAll('.session-extra-frame, .deck-voice-frame-page').forEach(function (frame) {
         pages.push(frame.contentWindow);
       });
       return pages.some(function (page) {
@@ -313,6 +313,7 @@
   <script src="/static/new_chat_usage_mirror.js?v={{ asset_ver }}" defer></script>
   <script src="/static/new_work.js?v={{ asset_ver }}" defer></script>
   <script src="/static/push.js?v={{ asset_ver }}" defer></script>
+  <script src="/static/nav_feedback.js?v={{ asset_ver }}" defer></script>
   <script src="/static/session_babysit.js?v={{ asset_ver }}" defer></script>
   <script src="/static/body_disclosure.js?v={{ asset_ver }}" defer></script>
   <script src="/static/job_queue.js?v={{ asset_ver }}" defer></script>
@@ -323,6 +324,7 @@
   <script src="/static/voice_mode.js?v={{ asset_ver }}" defer></script>
   <script src="/static/pocket_mode.js?v={{ asset_ver }}" defer></script>
   <script src="/static/chat_jump.js?v={{ asset_ver }}" defer></script>
+  <script src="/static/deck_voice_hold.js?v={{ asset_ver }}" defer></script>
   <script src="/static/issue_post.js?v={{ asset_ver }}" defer></script>
   <script src="/static/code_copy.js?v={{ asset_ver }}" defer></script>
   <script src="/static/page_refresh.js?v={{ asset_ver }}" defer></script>
@@ -459,6 +461,24 @@
       parts.map(function (part) { return encodeURIComponent(part); }).join('/');
     if (hash) href += '#' + encodeURIComponent(hash);
     return href;
+  }
+  // A GitHub issue link in a chat message opens its Work on the deck when it has one
+  // (#5141): the deck's /issue-link route decides, and sends an issue with no Work on to
+  // GitHub. `url` is the link as written (http or https, www or not, a query such as a
+  // notification's dropped); pull requests and every other address come back null.
+  function mdIssueHref(url) {
+    var m = url.match(
+      /^https?:\/\/(?:www\.)?github\.com\/([\w-]+)\/([\w.-]+)\/issues\/(\d+)\/?(?:\?[^#]*)?(?:#([\w-]+))?$/i);
+    if (!m || m[2] === '.' || m[2] === '..') return null;
+    return '/issue-link/' + m[1] + '/' + m[2] + '/' + m[3] + (m[4] ? '?anchor=' + m[4] : '');
+  }
+  // Chat messages only: an issue's own text on its Work page and a local Markdown file keep
+  // their GitHub links, so the renderer leaves them and each chat caller runs this after it.
+  function mdChatIssueLinks(root) {
+    root.querySelectorAll('a[href]').forEach(function (link) {
+      var href = mdIssueHref(link.getAttribute('href'));
+      if (href) link.setAttribute('href', href);
+    });
   }
   function mdAutoLink(html) {
     var template = document.createElement('template');
@@ -915,6 +935,7 @@
         var sessionKey = sessionScope && sessionScope.getAttribute('data-session-key');
         var live = el.classList.contains('ev-text') && !!el.closest('.ev.assistant');
         el.innerHTML = mdToHtml(el.textContent, sessionKey, live);
+        if (!el.classList.contains('wd-issue-text')) mdChatIssueLinks(el);
         el.setAttribute('data-md', '');
       });
     }
@@ -1056,6 +1077,46 @@
         }
       }
     }
+    // The Android app hands the page the phone's newest screenshot (#4896) as the
+    // event agentdeck-app-screenshot, {id, name, type, data (base64), seconds}. 📋 then
+    // shows marked, and its next tap attaches that screenshot instead of reading the
+    // clipboard. The mark goes after `seconds` (the screenshot is ten minutes old) or
+    // once it is attached; the highest id attached is kept, so a reload or the app
+    // handing it over again does not bring it back.
+    var appShot = null;
+    var appShotTimer = null;
+    var USED_SHOT = 'agentdeck:app-screenshot-used';
+    function usedShot() {
+      try { return Number(localStorage.getItem(USED_SHOT)) || 0; } catch (e) { return 0; }
+    }
+    // Every 📋 says what its tap does, a composer HTMX swaps in later included.
+    function labelShotButtons() {
+      var label = appShot ? 'Attach your screenshot' : 'Paste image from clipboard';
+      document.querySelectorAll('[data-clipboard-image]').forEach(function (b) {
+        if (b.title === label) return;
+        b.title = label;
+        b.setAttribute('aria-label', label);
+      });
+    }
+    document.addEventListener('htmx:afterSettle', function () { if (appShot) labelShotButtons(); });
+    function dropAppShot() {
+      appShot = null;
+      clearTimeout(appShotTimer);
+      document.documentElement.classList.remove('app-screenshot');
+      labelShotButtons();
+    }
+    document.addEventListener('agentdeck-app-screenshot', function (event) {
+      var d = event.detail || {};
+      if (!(d.id > usedShot()) || (appShot && appShot.id >= d.id) || !imageTypes.test(d.type)) return;
+      var text = atob(d.data);
+      var bytes = new Uint8Array(text.length);
+      for (var k = 0; k < text.length; k++) bytes[k] = text.charCodeAt(k);
+      appShot = { id: d.id, file: new File([bytes], d.name, { type: d.type }) };
+      clearTimeout(appShotTimer);
+      appShotTimer = setTimeout(dropAppShot, Math.max(1, d.seconds) * 1000);
+      document.documentElement.classList.add('app-screenshot');
+      labelShotButtons();
+    });
     function clipboardNote(button, text) {
       var old = document.querySelector('.clipboard-image-note');
       if (old) old.remove();
@@ -1074,6 +1135,14 @@
       var input = button && imageInput(button.form);
       if (!input) return;
       event.preventDefault();
+      if (appShot) {
+        try { localStorage.setItem(USED_SHOT, String(appShot.id)); } catch (e) {}
+        var shot = appShot.file;
+        dropAppShot();
+        setFiles(input, Array.from(input.files || []).concat([shot]));
+        return;
+      }
+      if (!navigator.clipboard || !navigator.clipboard.read) return;
       navigator.clipboard.read().then(function (items) {
         return Promise.all(items.map(function (item) {
           var type = item.types.find(function (t) { return imageTypes.test(t); });

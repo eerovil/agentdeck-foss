@@ -980,6 +980,12 @@ def test_the_published_label_lives_on_a_repository_of_issues(tmp_path, repo, val
             "light_review_limit",
         ),
         ("fork", "light_review_limit = 15\n", "light_review_limit"),
+        # #5068: a repository's own test command, read by the deck alone.
+        ("fork", 'test_command = ["bin/test.sh", "--fast"]\n', ""),
+        ("fork", 'test_command = "bin/test.sh --fast"\n', ""),
+        ("fork", "test_command = []\n", "test_command"),
+        ("fork", "test_command = true\n", "test_command"),
+        ("issues", 'test_command = "bin/test.sh"\n', "test_command"),
     ],
 )
 def test_light_review_takes_a_path_on_a_code_repo_and_a_positive_limit(tmp_path, repo, keys, bad):

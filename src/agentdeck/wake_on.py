@@ -104,7 +104,7 @@ import secrets
 import signal
 import subprocess
 import time
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Collection, Iterable
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -821,6 +821,9 @@ class Outcome:
     #: names its deploy status, a pull request's or a push's build is CI too (#4726,
     #: ``status_is_ci``).
     statuses: tuple[str, ...] = ()
+    #: Whether a check run is among the results too: a read at the timeout may find a named
+    #: wait's check runs beside its commit statuses (#5105 helper checks).
+    runs: bool = False
 
 
 def match(request: WakeRequest, delivery: Delivery) -> Outcome | None:
@@ -876,6 +879,24 @@ def match(request: WakeRequest, delivery: Delivery) -> Outcome | None:
 
 #: The last word of a commit status that reports a build of a pull request or of a push.
 BUILD_ENDS = (["pr"], ["push"])
+#: The last word of a commit status that reports a pull request's own build: the test the
+#: merge waits for. A push build may make the image a preview or a tester needs (#5105).
+PULL_BUILD_END = ["pr"]
+
+
+def merge_test_wait(name: str, statuses: tuple[str, ...], runs: bool = False) -> bool:
+    """Whether a green result ``statuses`` brought to a commit wait named ``name`` is only
+    the test the deck's merge waits for, so the wait was for the merge (#5105).
+
+    A wait naming no check waited for CI as a whole. A wait naming a check waits for that
+    check: only a pull request's build (``continuous-integration/drone/pr``) is the merge's
+    test. One naming a push build, an image build or any check run may be for work the merge
+    does not do, such as a preview copy or a tester's hand-over, so its result wakes. So
+    does one whose result has a check run in it (``runs``), beside any status."""
+    if not name.strip():
+        return True
+    pull_builds = all(_words(status)[-1:] == PULL_BUILD_END for status in statuses)
+    return not runs and bool(statuses) and pull_builds
 
 
 def status_is_ci(deploy_name: str, context: str) -> bool:
@@ -1024,6 +1045,33 @@ def _quote(body: str) -> str:
     return body if len(body) <= MAX_STOP_NOTE else body[:MAX_STOP_NOTE].rstrip() + " …"
 
 
+def closed_note(url: str) -> str:
+    """How the note of a wait cut by review chat ``url`` closing opens (#4253)."""
+    return f"the review chat {url} {CLOSED_REVIEW}: it was closed"
+
+
+def review_replaced(delivery: Delivery, chat_repository: str) -> str | None:
+    """The url of a review chat this delivery says the deck retired for a new one, or
+    ``None`` (#5026): the comment ``gh issue close --comment`` posts. Webhooks do not arrive
+    in order, so the chat's close may have come first and cut waits this comment reopens."""
+    if not chat_repository or delivery.stream.lower() != chat_repository.lower():
+        return None
+    payload = delivery.payload
+    issue = payload.get("issue")
+    if delivery.event != "issue_comment" or payload.get("action") != "created":
+        return None
+    if not isinstance(issue, dict) or isinstance(issue.get("pull_request"), dict):
+        return None
+    number, title = issue.get("number"), _text(issue.get("title"))
+    if not isinstance(number, int) or review_refs.review_target(title) is None:
+        return None
+    comment = payload.get("comment")
+    body = _text(comment.get("body")) if isinstance(comment, dict) else ""
+    if not chat_board.is_superseded(body):
+        return None
+    return _text(issue.get("html_url")) or f"{chat_repository}#{number}"
+
+
 def review_stop(
     delivery: Delivery, chat_repository: str, noted: dict[int, str] | None = None
 ) -> ReviewStop | None:
@@ -1072,7 +1120,13 @@ def review_stop(
         # A review chat closed with no verdict line (#4253): the deck asks for a fresh
         # review itself once the settle window passes with no verdict reaching the chat.
         said = (noted or {}).get(number, "")
-        note = f"the review chat {url} {CLOSED_REVIEW}: it was closed"
+        if chat_board.is_superseded(said):
+            # The deck retired it for a new review chat (#5026): the review goes on there, so
+            # no wait is cut and no fresh review is asked for. Asked for, it retired that new
+            # chat in turn, and in a Work with several pull requests each one's re-ask ended
+            # the other's review until both re-asks were spent with no reviewer ever done.
+            return None
+        note = closed_note(url)
         note += f", its newest comment saying:\n\n{_quote(said)}" if said else " with no comment."
         lines = []
     else:
@@ -1691,6 +1745,7 @@ async def read_live(
         if isinstance(run, dict):
             finished = str(run.get("status") or "") == "completed"
             found.append((_text(run.get("name")), finished, _text(run.get("conclusion"))))
+    run_names = {name for name, _, _ in found}
     for status in statuses.get("statuses") or []:
         if isinstance(status, dict):
             state = _text(status.get("state"))
@@ -1735,7 +1790,8 @@ async def read_live(
         if isinstance(status, dict)
         and (not request.name or _name_matches(request.name, _text(status.get("context"))))
     )
-    return Outcome(summary, state, ci=not has_status, statuses=names)
+    has_run = any(name in run_names for name, _, _ in found)
+    return Outcome(summary, state, ci=not has_status, statuses=names, runs=has_run)
 
 
 def merge_notice_told(message_ids: Iterable[str], pull: str) -> bool:
@@ -1773,6 +1829,9 @@ class NeedsYouStop:
     stopped_at: float  # when it entered this category
     #: The Work's own chats, by durable identity: none is woken about its own Work.
     chats: tuple[str, ...] = ()
+    #: How the Work asks the person (#5060): ``"box"`` a question box waits, ``"chat"`` the
+    #: chat's last reply ends on an open question, "" anything else (an approval, a failure).
+    asks: str = ""
 
     @property
     def key(self) -> str:
@@ -1833,8 +1892,9 @@ def _how_to_answer(stop: NeedsYouStop) -> str:
         f"\n\nWhen the person answers, read the question with GET"
         f" $AGENTDECK_URL/api/works/{path}/question. Where it says"
         ' `"answer_with": "question_box"`, POST their answer as JSON to its answer_url:'
-        ' {"interaction_id": "<interaction.id>", "answers": {"<question id>": "<option'
-        ' value or their own words>"}}; where it says "message", send it to that chat as a'
+        ' {"interaction_id": "<interaction.id>", "answers": {"<question id>": ["<option'
+        ' value or their own words>"]}}, each option they picked where the question says'
+        ' "multiselect": true; where it says "message", send it to that chat as a'
         " message. Never answer a question box by chat message or issue comment: the chat"
         " reads that, but the box stays open and the Work keeps showing Needs answer."
     )
@@ -2185,6 +2245,18 @@ class WakeOnRegistry:
             log.warning("wake-on: ignoring unreadable registry at %s", self.path)
             return token, now, ([], self._unknown, self._answered)
         return token, now, self._parse(raw)
+
+    def open_chat_ids(self) -> frozenset[str]:
+        """The chats with an open wait, read from the file now, for a reader in a worker
+        thread. Raises OSError or ValueError when the file cannot be read, where `all` and
+        `read_fresh` answer "no waits": a stop must take that as every chat waiting
+        (#4926). Changes nothing here."""
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            raw = None
+        requests, _unknown, _answered = self._parse(raw)
+        return frozenset(item.chat_id for item in requests)
 
     def adopt(self, fresh: tuple | None) -> tuple[WakeRequest, ...]:
         """Every wait, after taking what `read_fresh` read when nothing changed here since:
@@ -3026,6 +3098,9 @@ class WakeOnService:
             if replaced is not None:
                 waiting = self._drop_replaced(waiting, *replaced)
             received = _received_at(delivery)
+            retired = review_replaced(delivery, self._review_chats)
+            if retired is not None:
+                waiting = self._uncut_replaced(waiting, retired, received)
             stop = review_stop(delivery, self._review_chats, self._noted)
             if stop is not None:
                 waiting = self._cut_short(waiting, stop, received)
@@ -3103,6 +3178,41 @@ class WakeOnService:
                 )
                 self.registry.update(cut)
                 changed.append(cut)
+        if not changed:
+            return waiting
+        by_id = {request.id: request for request in changed}
+        return tuple(by_id.get(request.id, request) for request in waiting)
+
+    def _uncut_replaced(
+        self, waiting: tuple[WakeRequest, ...], url: str, received: float | None
+    ) -> tuple[WakeRequest, ...]:
+        """Undo the cut review chat ``url``'s close made, now that its comment says the deck
+        retired it for a new chat (#5026): the close was delivered first, so it read as a
+        review with no verdict and would have asked again, retiring the new chat in turn.
+
+        A review wait gets a full review's time from now, as a re-ask gives it; a merge wait
+        its own deadline back. One whose message is owed, or whose re-ask already ran (its
+        stop cleared), is left as it is.
+        """
+        opening = closed_note(url)
+        at = received if received is not None else self._clock()
+        changed = []
+        for request in waiting:
+            if (
+                request.kind not in (KIND_REVIEW, KIND_PULL_REQUEST)
+                or request.pending_text
+                or request.id in self._settling
+                or not request.stopped.startswith(opening)
+            ):
+                continue
+            if request.kind == KIND_PULL_REQUEST:
+                deadline = request.cut_from or request.deadline
+            else:
+                deadline = max(request.deadline, at + REVIEW_TIMEOUT_MINUTES * 60)
+            back = replace(request, deadline=deadline, stopped="", cut_from=0.0)
+            log.info("wake-on: review chat %s was replaced; %s waits on", url, request.target)
+            self.registry.update(back)
+            changed.append(back)
         if not changed:
             return waiting
         by_id = {request.id: request for request in changed}
@@ -3598,8 +3708,9 @@ class WakeOnService:
 
     def _deliver(self, request: WakeRequest, outcome: Outcome, *, read: bool = False) -> None:
         """Wake the chat with a result, unless the deck already settles it (#4253): green CI
-        on the head of a ready pull request the release merges or merged (a deploy's result
-        at that head still wakes it), or a merge the release's own
+        on the head of a ready pull request the release merges or merged, on a wait for the
+        merge's own tests (a deploy's result, or a named check the merge does not wait for,
+        at that head still wakes it, #5105), or a merge the release's own
         notice told the chat of in the last ``MERGE_TOLD_S``."""
         if request.held_text:
             return  # held already: a delivery read again changes nothing
@@ -3612,6 +3723,7 @@ class WakeOnService:
                 and (outcome.ci or outcome.statuses)
                 and self._ready_head(request)
                 and self._surely_ci(request, outcome)
+                and merge_test_wait(request.name, outcome.statuses, outcome.ci or outcome.runs)
             ):
                 quiet = "green on the head of a ready pull request the deck merges"
             elif request.kind == KIND_PULL_REQUEST and outcome.state == "merged":
@@ -3841,9 +3953,14 @@ class WakeOnService:
         *,
         complete: bool = True,
         where: Callable[[str], str] | None = None,
+        quiet: Collection[str] = (),
     ) -> int:
         """Tell each needs-you wait about every wanted Work that moved in since it was
         registered and was not told yet; how many messages were saved.
+
+        A Work in ``quiet`` (a sub-issue the person hears of through its epic's chat,
+        #5110) is told to no wait, yet still counts as listed: a wait told of it earlier
+        gets no "left Needs you" note while it still asks.
 
         A wait whose chat the owner is not in (``present``) marks those stops told and sends
         nothing (#3464), so they are not saved up for when the owner comes back.
@@ -3878,7 +3995,8 @@ class WakeOnService:
             here: bool | None = None  # asked once, and only when a stop is owed
             for stop in stops:
                 if (
-                    stop.key in told
+                    stop.work_id in quiet
+                    or stop.key in told
                     or stop.stopped_at < request.registered_at
                     or not _wants(request, stop)
                 ):

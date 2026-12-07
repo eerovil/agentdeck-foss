@@ -106,6 +106,13 @@ FRONT_PLACES = {
     ISSUE_CLOSED: "cleanup",
     UNSTARTED: "cleanup",
 }
+# Every Needs you group is a live part of its own, named by its category (#5131), so a desktop
+# can draw each as a column; a place is a section holding its groups' parts. A category the
+# order does not know is drawn in the last part.
+PLACE_GROUPS = {
+    place: tuple(c for c in FRONT_ORDER if FRONT_PLACES.get(c, "cleanup") == place)
+    for place in ("start", "release", "stuck", "cleanup")
+}
 GLYPHS = {
     READY_FOR_MERGE: "↑",
     NEEDS_ANSWER: "?",

@@ -58,6 +58,7 @@
 <section class="session-detail" aria-label="Selected chat" data-session-key="{{ session.key }}"
          data-session-path="{{ request.url.path }}"
          data-session-title="{{ session.display_title }}"
+         {%- if is_deck_chat is defined and is_deck_chat %} data-deck-chat="{{ deck_chat_path }}"{% endif %}
          {%- if work_id %} data-chat-work-id="{{ work_id }}"{% endif %}
          data-diff-url="{% if session.cwd %}/partials/sessions/{{ session.key }}/diff{% endif %}">
 {# The chat's own header, pinned to the top of this pane's scroll box so the
@@ -302,6 +303,7 @@
 {%- endif %}
 <div id="pending-interaction-slot" sse-swap="interaction" hx-swap="innerHTML"
      data-refresh-url="/partials/sessions/{{ session.key }}/interaction">{{ session_fragments["interaction"] | safe }}</div>
+<div id="step-questions-slot" sse-swap="step-questions" hx-swap="innerHTML">{{ session_fragments["step-questions"] | safe }}</div>
 
 {% if session.deep_link %}
 <div class="chat-bar">
@@ -370,6 +372,7 @@
           {%- if host_speech and speech_language == "fi" %} data-voice-language="fi"{% endif %}
           {%- if host_speech %} data-host-speech{% endif %}
           {%- if voice_idle_seconds %} data-voice-idle-seconds="{{ voice_idle_seconds }}"{% endif %}
+          {%- if voice_skip_clear %} data-voice-skip-clear{% endif %}
           {%- if host_speech %} data-voice-wake="{{ voice_wake }}"{% endif %}>
       <button type="button" class="speech-button voice-button" data-voice-button aria-pressed="false"
               aria-label="Read replies aloud" title="Read replies aloud">🎧</button>

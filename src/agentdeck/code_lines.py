@@ -359,3 +359,29 @@ class LocalCounter:
 
 
 COUNTER = LocalCounter()
+
+
+def recounted_row(repository: str, row: object) -> object:
+    """``row`` with each file's ``additions`` and ``deletions`` counted without whole-line
+    comments, when a local checkout counted its head (#4812); else as it is.
+
+    A copy: the cached row itself keeps GitHub's numbers, which the webhook write-through
+    compares against. A file the count does not name keeps GitHub's numbers too. The Work
+    row and the chat page's PR chip (#4967) both read their size through this."""
+    files = row.get("files") if isinstance(row, dict) else None
+    head = row.get("headRefOid") if isinstance(row, dict) else None
+    base = row.get("baseRefOid") if isinstance(row, dict) else None
+    if not isinstance(files, list) or not all(isinstance(sha, str) and sha for sha in (head, base)):
+        return row
+    counted = COUNTER.held(repository, base, head)
+    if counted is None:
+        return row
+    lines = counted.files
+
+    def recount(item: object) -> object:
+        path = item.get("path") if isinstance(item, dict) else None
+        if not isinstance(path, str) or path not in lines:
+            return item
+        return {**item, "additions": lines[path][0], "deletions": lines[path][1]}
+
+    return {**row, "files": [recount(item) for item in files]}

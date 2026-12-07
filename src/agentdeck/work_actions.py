@@ -293,6 +293,9 @@ def approval_refusal(
         return "Merge is already approved."
     if attention is not None and MERGE in attention.actions:
         return "it is ready, so Merge is offered instead."
+    if getattr(getattr(card, "derived", None), "tester", ""):
+        # A person tests it (#5109), under any headline: Merge waits until it is taken back.
+        return "a person is testing it; Merge waits until the test is over."
     return ""
 
 

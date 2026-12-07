@@ -430,10 +430,13 @@ async def test_dashboard_renders_usage_and_session(tmp_path):
             sampled_at=datetime.now(UTC),
         )
     )
+    app.state.app_state.container_report = _container_report()
     async with _client(app) as c:
         r = await c.get("/chats")
     assert r.status_code == 200
     assert "Hello World Session" in r.text
+    # #4884: containers nobody owns are counted under the host meter, and lead to /processes.
+    assert "1 container with no owner · 2.0G" in r.text
     assert "42%" in r.text
     assert "CPU" in r.text
     assert "23%" in r.text
@@ -453,6 +456,60 @@ async def test_dashboard_renders_usage_and_session(tmp_path):
     # The old Deckhand attention panel is on no page any more (#2256).
     assert 'id="assistant-panel"' not in r.text
     assert "Attention triage" not in r.text
+
+
+def _ancestors_attrs(html: str, element_id: str, attr: str) -> list[str]:
+    """The ``attr`` values on every element enclosing ``element_id``: none means no stream
+    swap can replace it."""
+    from html.parser import HTMLParser
+
+    void = {"area", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "wbr"}
+
+    class Walk(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.stack, self.found = [], None
+
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            if attrs.get("id") == element_id and self.found is None:
+                self.found = [a[attr] for _, a in self.stack if attr in a]
+            if tag not in void:
+                self.stack.append((tag, attrs))
+
+        def handle_endtag(self, tag):
+            for index in range(len(self.stack) - 1, -1, -1):
+                if self.stack[index][0] == tag:
+                    del self.stack[index:]
+                    break
+
+    walk = Walk()
+    walk.feed(html)
+    assert walk.found is not None, element_id
+    return walk.found
+
+
+def _container_report():
+    from agentdeck import containers
+    from agentdeck.web.container_sweep import Report
+
+    started = datetime.now(UTC) - timedelta(days=3)
+    loose = containers.Container(
+        "a" * 64, "loose-db", True, started, mounts=("/srv/data",), memory_bytes=2 << 30
+    )
+    owned = containers.Container("b" * 64, "proto-web", True, started, memory_bytes=1 << 20)
+    return Report(
+        datetime.now(UTC),
+        (
+            containers.Verdict(loose, containers.Owner(containers.UNOWNED)),
+            containers.Verdict(
+                owned,
+                containers.Owner(containers.TAGGED, ("acct:sess-1",)),
+                why="its chats are still in use",
+            ),
+        ),
+        (loose,),
+    )
 
 
 def _quick_process_sampler(monkeypatch):
@@ -479,11 +536,48 @@ async def test_processes_page_shows_owners_and_busiest_processes(tmp_path, monke
             sampled_at=datetime.now(UTC),
         )
     )
+    app.state.app_state.container_report = _container_report()
+    presses = []
+
+    class Sweep:
+        async def stop_unowned(self, container_id):
+            presses.append(container_id)
+            return {"stopped": True, "name": "loose-db"}
+
+    app.state.container_sweep = Sweep()
     async with _client(app) as c:
         dashboard = await c.get("/chats")
+        front = await c.get("/")
         page = await c.get("/processes")
         partial = await c.get("/partials/processes")
+        stop = await c.post(f"/processes/containers/{'a' * 64}/stop")
+        bad = await c.post("/processes/containers/not-an-id/stop")
+        front_stop = await c.post(f"/processes/containers/{'a' * 64}/stop?view=front")
+        # The last one stopped: the report has no unowned left, so only the notice comes back.
+        app.state.app_state.container_report = replace(
+            app.state.app_state.container_report, unowned=()
+        )
+        last_stop = await c.post(f"/processes/containers/{'a' * 64}/stop?view=front")
+        app.state.app_state.container_report = None
+        none_front = await c.get("/")
     assert 'href="/processes"' in dashboard.text
+    # The front page's own folded list: closed at load, one row with its name, age, memory,
+    # hint and Stop, outside every streamed region; a Stop answer comes back open.
+    fold = re.search(
+        r'<details class="work-other-fold front-containers"[^>]*>.*?</details>', front.text, re.S
+    )
+    assert fold and " open" not in fold.group(0).split(">", 1)[0]
+    assert "1 container with no owner · 2.0G" in fold.group(0)
+    assert "loose-db" in fold.group(0) and "3d · 2.0G" in fold.group(0)
+    assert "<code" in fold.group(0) and "/srv/data" in fold.group(0)
+    assert f'hx-post="/processes/containers/{"a" * 64}/stop?view=front"' in fold.group(0)
+    assert "proto-web" not in fold.group(0)
+    assert _ancestors_attrs(front.text, "front-containers", "sse-swap") == []
+    assert front_stop.status_code == 200 and 'id="front-containers" open' in front_stop.text
+    assert "Stopped loose-db." in front_stop.text and "<h2>Containers</h2>" not in front_stop.text
+    assert 'id="front-containers"' not in none_front.text
+    assert "<details" not in last_stop.text and "0 containers" not in last_stop.text
+    assert 'id="front-containers" role="status">Stopped loose-db.' in last_stop.text
     assert page.status_code == 200
     assert page.headers["cache-control"] == "no-store"
     assert "<h1>Processes</h1>" in page.text
@@ -496,6 +590,14 @@ async def test_processes_page_shows_owners_and_busiest_processes(tmp_path, monke
     assert partial.status_code == 200
     assert "<h1>" not in partial.text
     assert 'class="process-table process-owners"' in partial.text
+    # #4884: the unowned container has a Stop button by its podman ID; the owned one names
+    # its chat and why it is kept, and has none.
+    assert f'hx-post="/processes/containers/{"a" * 64}/stop"' in page.text
+    assert "proto-web" in page.text and "its chats are still in use" in page.text
+    assert page.text.count("hx-post=\"/processes/containers/") == 1
+    assert stop.status_code == 200 and "Stopped loose-db." in stop.text
+    assert presses == ["a" * 64] * 3
+    assert "Not stopped: no such container." in bad.text
 
 
 @pytest.mark.browser
@@ -949,13 +1051,17 @@ async def test_a_rejected_meter_credential_reads_as_sign_in_again(tmp_path):
     assert 'class="mini-auth crit"' in bars  # the collapsed row says so too
 
 
-def _app_with_metered_accounts(tmp_path, labels):
-    """A deck carrying several accounts with live meters."""
+def _app_with_metered_accounts(tmp_path, labels, codex_labels=()):
+    """A deck carrying several accounts with live meters, and Codex ones with none."""
     config = AppConfig(
         history=HistoryConfig(db_path=str(tmp_path / "budgets.db")),
         accounts=[
             AccountConfig(provider="claude_code", label=label, config_dir=str(tmp_path))
             for label in labels
+        ]
+        + [
+            AccountConfig(provider="codex", label=label, config_dir=str(tmp_path))
+            for label in codex_labels
         ],
     )
     app = create_app(config)
@@ -2737,6 +2843,7 @@ async def test_pwa_routes(tmp_path):
     assert "/static/mobile_session_stack.js" in sw.text
     assert "/static/chats_page.js" in sw.text
     assert "/static/message_collapse.js" in sw.text
+    assert "/static/nav_feedback.js" in sw.text
     # Manifest: correct content type + installability essentials.
     assert mf.status_code == 200
     assert mf.headers["content-type"].startswith("application/manifest+json")
@@ -2746,6 +2853,7 @@ async def test_pwa_routes(tmp_path):
     # The page registers the worker and links the manifest.
     assert "/manifest.webmanifest" in dash.text
     assert "/static/message_collapse.js" in dash.text
+    assert "/static/nav_feedback.js" in dash.text
     assert "serviceWorker.register('/sw.js')" in dash.text
     # Live-stream recovery hook remains present without a footer below the composer.
     assert "visibilitychange" in dash.text
@@ -3873,12 +3981,16 @@ async def test_push_suppressed_only_when_a_window_is_foreground(tmp_path):
                 const handlers = {};
                 const shown = [];
                 const closed = [];
+                const reposts = [];
                 const mockSelf = {
                     location: { origin: 'https://deck.example' },
                     addEventListener: (type, fn) => { handlers[type] = fn; },
                     skipWaiting: () => {},
                     registration: {
-                        showNotification: (title, opts) => { shown.push({ title, opts }); },
+                        showNotification: async (title, opts) => { shown.push({ title, opts }); },
+                        pushManager: {
+                            getSubscription: async () => ({ endpoint: 'https://push.example/e' }),
+                        },
                         getNotifications: async ({ tag }) =>
                             tag === 'work:w' ? [{ close: () => closed.push(tag) }] : [],
                     },
@@ -3887,7 +3999,12 @@ async def test_push_suppressed_only_when_a_window_is_foreground(tmp_path):
                 const noop = () => Promise.resolve();
                 const mockCaches = { open: noop, keys: () => Promise.resolve([]),
                                      match: () => Promise.resolve(null), delete: noop };
-                new Function('self', 'caches', swSource)(mockSelf, mockCaches);
+                const mockFetch = async (url, init) => {
+                    reposts.push({ url, method: init.method, body: init.body });
+                };
+                new Function('self', 'caches', 'fetch', swSource)(
+                    mockSelf, mockCaches, mockFetch,
+                );
 
                 async function run(visibilities, payload) {
                     shown.length = 0;
@@ -3913,6 +4030,7 @@ async def test_push_suppressed_only_when_a_window_is_foreground(tmp_path):
                     none: await run([]),
                     clear: await run([], { clear: ['work:w', 'needs-you'] }),
                     closed,
+                    reposts,
                 };
             }""",
             sw_source,
@@ -3927,6 +4045,14 @@ async def test_push_suppressed_only_when_a_window_is_foreground(tmp_path):
     assert results["none"] == [{"title": "T", "tag": "/chat/x"}]
     # A clear push (#3365) closes the tags it names that are showing, and shows nothing.
     assert results["clear"] == [] and results["closed"] == ["work:w"]
+    # Every push, shown, suppressed or clear, posts the subscription to the deck again (#4900).
+    assert results["reposts"] == [
+        {
+            "url": "/push/subscribe",
+            "method": "POST",
+            "body": '{"endpoint":"https://push.example/e"}',
+        }
+    ] * 5
 
 
 @pytest.mark.browser
@@ -3967,6 +4093,21 @@ async def test_markdown_links_reject_unsafe_schemes_and_attribute_breakout(tmp_p
                 "[source](agentdeck-preview:demo/index.py)",
             ],
         )
+        # Outside chats (a local Markdown file renders with mdToHtml alone) an issue link keeps
+        # GitHub; a chat caller's mdChatIssueLinks sends it through the deck (#5141).
+        issue_links = await page.evaluate(
+            """() => {
+                const output = document.querySelector('#output');
+                output.innerHTML = mdToHtml(
+                  'https://github.com/o/r/issues/1 [two](https://github.com/o/r/issues/2)'
+                );
+                const hrefs = () =>
+                  Array.from(output.querySelectorAll('a'), a => a.getAttribute('href'));
+                const before = hrefs();
+                mdChatIssueLinks(output);
+                return {before, after: hrefs()};
+            }"""
+        )
         preview_with_session = await page.evaluate(
             """() => {
                 const output = document.querySelector('#output');
@@ -3997,6 +4138,10 @@ async def test_markdown_links_reject_unsafe_schemes_and_attribute_breakout(tmp_p
         assert result["href"] is None
         assert "<a " not in result["html"]
     assert rendered[6]["href"] == "demo/index.html"
+    assert issue_links == {
+        "before": ["https://github.com/o/r/issues/1", "https://github.com/o/r/issues/2"],
+        "after": ["/issue-link/o/r/1", "/issue-link/o/r/2"],
+    }
     assert preview_with_session == {
         "href": (
             "/sessions/claude_code%3Atest%3Asid1/preview/"
@@ -4016,7 +4161,12 @@ async def test_transcript_plain_web_urls_render_as_safe_links(tmp_path):
         "See https://github.com/eerovil/agentdeck/pull/65. "
         "Keep `https://example.test/code` literal and "
         "[open docs](https://example.test/docs). "
-        "[Open preview](demo/index.html)."
+        "[Open preview](demo/index.html). "
+        # Issue links go through the deck, which opens the Work when there is one (#5141).
+        "Issue https://github.com/eerovil/agentdeck/issues/5141#issuecomment-7, "
+        "[#12](https://github.com/Eerovil/AgentDeck/issues/12), "
+        "http://www.github.com/o/r/issues/3?notification_referrer_id=x and "
+        "[dots](https://github.com/o/../issues/4)."
     )
     transcript.write_text("".join(json.dumps(line) + "\n" for line in lines))
 
@@ -4043,6 +4193,19 @@ async def test_transcript_plain_web_urls_render_as_safe_links(tmp_path):
                         }))"""
                     ),
                     "code_links": await message.locator("code a").count(),
+                    # An issue's own text on a Work page is not a chat: its links keep GitHub.
+                    "issue_text_links": await page.evaluate(
+                        """() => {
+                          const el = document.createElement('div');
+                          el.className = 'wd-issue-text';
+                          el.textContent = 'https://github.com/o/r/issues/1 [two](https://github.com/o/r/issues/2)';
+                          document.body.appendChild(el);
+                          document.body.dispatchEvent(
+                            new CustomEvent('htmx:afterSwap', {detail: {}, bubbles: true})
+                          );
+                          return Array.from(el.querySelectorAll('a'), a => a.getAttribute('href'));
+                        }"""
+                    ),
                     "code_text": await message.locator("code").text_content(),
                 }
             )
@@ -4070,10 +4233,38 @@ async def test_transcript_plain_web_urls_render_as_safe_links(tmp_path):
             "target": "_blank",
             "rel": "noopener",
         },
+        {
+            "text": "https://github.com/eerovil/agentdeck/issues/5141#issuecomment-7",
+            "href": "/issue-link/eerovil/agentdeck/5141?anchor=issuecomment-7",
+            "target": "_blank",
+            "rel": "noopener",
+        },
+        {
+            "text": "#12",
+            "href": "/issue-link/Eerovil/AgentDeck/12",
+            "target": "_blank",
+            "rel": "noopener",
+        },
+        {
+            "text": "http://www.github.com/o/r/issues/3?notification_referrer_id=x",
+            "href": "/issue-link/o/r/3",
+            "target": "_blank",
+            "rel": "noopener",
+        },
+        {
+            "text": "dots",
+            "href": "https://github.com/o/../issues/4",
+            "target": "_blank",
+            "rel": "noopener",
+        },
     ]
     for result in results:
         assert result["links"] == expected_links
         assert result["code_links"] == 0
+        assert result["issue_text_links"] == [
+            "https://github.com/o/r/issues/1",
+            "https://github.com/o/r/issues/2",
+        ]
         assert result["code_text"] == "https://example.test/code"
 
 
@@ -4126,6 +4317,43 @@ async def test_expanded_card_uses_session_preview_and_absolute_file_links(tmp_pa
             "/tmp/report.pdf",
         ],
     ]
+
+
+@pytest.mark.browser
+async def test_an_expanded_cards_issue_link_opens_its_work_not_the_chat(tmp_path):
+    """A link in an expanded card follows its own address, not the card's chat (#5141)."""
+    app = _app_with_state(tmp_path)
+    app.state.app_state.update_session(
+        Session(
+            key="claude_code:test:sid1",
+            account_key="claude_code:test",
+            session_id="sid1",
+            status=SessionStatus.LIVE,
+            title="Issue link",
+            last_text="See https://github.com/o/r/issues/5 now",
+        )
+    )
+    async with _live_server(app) as base, async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        page = await browser.new_page(viewport={"width": 1200, "height": 800})
+        await page.goto(f"{base}/chats")
+        card = page.locator('a.session[data-session-key="claude_code:test:sid1"]')
+        await card.locator(".expand-btn").click()
+        link = card.locator(".latest-line.agent a")
+        assert await link.get_attribute("href") == "/issue-link/o/r/5"
+        async with page.expect_popup() as opened:
+            await link.click()
+        popup = await opened.value
+        await popup.wait_for_event("request")
+        requested = popup.url
+        # Still the chat list: the card's own handler did not open the chat.
+        on_page = page.url
+        await browser.close()
+
+    assert requested.startswith(f"{base}/issue-link/o/r/5") or requested.startswith(
+        "https://github.com/o/r/issues/5"
+    )
+    assert on_page == f"{base}/chats"
 
 
 @pytest.mark.browser
@@ -5031,6 +5259,91 @@ async def test_clipboard_screenshot_attaches_to_chat_composer(tmp_path):
     assert watch["prompt"] == [True, False, True, False, True]
     # Allowed before: hidden from the start until an image is copied.
     assert watch["granted"] == [False, False, True, False, True]
+
+    # The Android app hands over the newest screenshot (#4896): 📋 shows marked even where
+    # the clipboard cannot be read, one tap attaches it without reading the clipboard, and
+    # the same or an older one handed over again (a reload) does not come back.
+    shots = {}
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        page = await browser.new_page()
+        await page.route(
+            "http://deck.test/",
+            lambda route: route.fulfill(
+                content_type="text/html",
+                body=f"<style>{css}</style>"
+                '<form><textarea name="message"></textarea>'
+                '<button type="button" class="clipboard-image-button" data-clipboard-image'
+                ' title="Paste image from clipboard" aria-label="Paste image from clipboard">'
+                '📋</button><input type="file" name="images" multiple></form>',
+            ),
+        )
+        await page.goto("http://deck.test/")
+        await page.add_script_tag(content=script)
+        shots = await page.evaluate(
+            """async () => {
+                const button = document.querySelector('[data-clipboard-image]');
+                const input = document.querySelector('input[name="images"]');
+                const state = () => ({
+                    shown: getComputedStyle(button).display !== 'none',
+                    marked: getComputedStyle(button).boxShadow !== 'none',
+                    title: button.title + '|' + button.getAttribute('aria-label'),
+                    files: Array.from(input.files).map(f => f.name + ':' + f.type + ':' + f.size),
+                });
+                const hand = (id, seconds) => document.dispatchEvent(new CustomEvent(
+                    'agentdeck-app-screenshot', {detail: {
+                        id, name: 'screenshot-' + id + '.png', type: 'image/png',
+                        data: btoa('\x89PNG'), seconds}}));
+                const out = {before: state()};
+                hand(7, 600);
+                out.handed = state();
+                // A composer swapped in by HTMX while the mark is up is labelled too.
+                const later = button.cloneNode(true);
+                later.title = 'Paste image from clipboard';
+                later.setAttribute('aria-label', later.title);
+                document.body.appendChild(later);
+                document.dispatchEvent(new Event('htmx:afterSettle'));
+                out.swapped = later.title + '|' + later.getAttribute('aria-label');
+                later.remove();
+                button.click();
+                out.tapped = state();
+                hand(7, 600);
+                hand(6, 600);
+                out.again = state();
+                hand(8, 1);
+                out.newer = state().shown;
+                await new Promise(r => setTimeout(r, 1100));
+                out.expired = state().shown;
+                return out;
+            }"""
+        )
+        await browser.close()
+
+    title = "Paste image from clipboard|Paste image from clipboard"
+    assert shots == {
+        "before": {"shown": False, "marked": False, "title": title, "files": []},
+        "handed": {
+            "shown": True,
+            "marked": True,
+            "title": "Attach your screenshot|Attach your screenshot",
+            "files": [],
+        },
+        "tapped": {
+            "shown": False,
+            "marked": False,
+            "title": title,
+            "files": ["screenshot-7.png:image/png:4"],
+        },
+        "again": {
+            "shown": False,
+            "marked": False,
+            "title": title,
+            "files": ["screenshot-7.png:image/png:4"],
+        },
+        "swapped": "Attach your screenshot|Attach your screenshot",
+        "newer": True,
+        "expired": False,
+    }
 
 
 @pytest.mark.browser
@@ -11650,6 +11963,7 @@ async def test_session_page_uses_the_same_render_as_each_live_fragment(
         "related-links": "session-related-links",
         "use-info": "session-use-numbers",
         "interaction": "pending-interaction-slot",
+        "step-questions": "step-questions-slot",
     }
     for fragment in SESSION_FRAGMENTS:
         rendered = fragment.render(app.state.templates, view)
@@ -11677,6 +11991,7 @@ def test_live_fragment_signatures_ignore_tool_age_only(tmp_path):
         "related-links",
         "use-info",
         "interaction",
+        "step-questions",
     )
 
     signatures = {}
@@ -12579,11 +12894,49 @@ async def test_account_page_plans_a_usage_reset_and_marks_the_week_bar(tmp_path)
         stale_week = await client.get("/accounts/claude_code%3Atest")
         state.set_usage(fresh)
         await client.delete(f"/api{path}")
+        # #5167: a drop in the week meter is marked on the hourly chart, not counted.
+        state.set_usage(replace(fresh, seven_day_pct=40.0, fetched_at=datetime.now(UTC)))
+        dropped = await client.get("/accounts/claude_code%3Atest")
+        # #5167: ← Earlier steps one week window back while older readings exist.
+        no_earlier = dropped
+        for hours, pct in ((1, 30.0), (2, 35.0)):
+            at = now - timedelta(days=8) + timedelta(hours=hours)
+            app.state.db.record_usage(replace(fresh, seven_day_pct=pct, fetched_at=at))
+        current = await client.get("/accounts/claude_code%3Atest")
+        last_week = await client.get("/accounts/claude_code%3Atest?week=1")
+        far_back = await client.get("/accounts/claude_code%3Atest?week=3")
+        garbled = await client.get("/accounts/claude_code%3Atest?week=x")
+        # Kept longer than a year (retention 0 keeps all): Earlier reaches the oldest.
+        year_ago = now - timedelta(weeks=60)
+        app.state.db.record_usage(replace(fresh, seven_day_pct=5.0, fetched_at=year_ago))
+        week_52 = await client.get("/accounts/claude_code%3Atest?week=52")
+        oldest_week = await client.get("/accounts/claude_code%3Atest?week=60")
+        beyond = await client.get("/accounts/claude_code%3Atest?week=99999999999999999999")
         unknown = await client.put(
             "/api/accounts/claude_code%3Anope/planned-reset", json={"at": "12:00"}
         )
 
     assert "⚠" in before.text and "↺" not in before.text
+    # #5167: the hour-by-hour chart; no reading from before the week, so the fixture's 7% is
+    # only its baseline.
+    assert "This week by hour" in before.text and "+83.0%" in before.text
+    assert "Bars: top = 83.0% per hour" in before.text and "meter dropped" not in before.text
+    # The owner's even-use line: 0% at the week's start to 100% at its reset.
+    assert 'class="week-chart-pace"' in before.text and "Dashed diagonal: even use" in before.text
+    assert "the meter dropped from 90% to 40%" in dropped.text
+    assert '<span class="muted">← Earlier</span>' in no_earlier.text
+    assert 'href="?week=1#week-chart-title">← Earlier' in current.text
+    assert '<span class="muted">Later →</span>' in current.text
+    assert "1 week back, by hour" in last_week.text and "+5.0%" in last_week.text
+    assert 'href="?week=0#week-chart-title">Later →' in last_week.text
+    assert '<span class="muted">← Earlier</span>' in last_week.text
+    assert "week-chart-now" not in last_week.text.split("week-chart-nav")[1]
+    assert "3 weeks back" in far_back.text and "No readings in this week." in far_back.text
+    assert "This week by hour" in garbled.text
+    assert 'href="?week=53#week-chart-title">← Earlier' in week_52.text
+    assert "60 weeks back" in oldest_week.text and "week at 5%" in oldest_week.text
+    assert '<span class="muted">← Earlier</span>' in oldest_week.text
+    assert "60 weeks back" in beyond.text
     assert "HH:MM" in bad.text
     assert "Saved" in saved.text and "Clear" in saved.text
     # Enter in the time field presses the first submit button, which must not be Clear.
@@ -12606,6 +12959,10 @@ async def test_account_page_plans_a_usage_reset_and_marks_the_week_bar(tmp_path)
 
 async def test_account_index_is_always_reachable_and_lists_configured_accounts(tmp_path):
     app = _app_with_metered_accounts(tmp_path, ["main", "alt", "codex"])
+    # #5167: alt rose from 2% to its 7% within the last two hours.
+    alt = app.state.app_state.usage["claude_code:alt"]
+    two_hours_ago = alt.fetched_at - timedelta(hours=2)
+    app.state.db.record_usage(replace(alt, seven_day_pct=2.0, fetched_at=two_hours_ago))
 
     async with _client(app) as client:
         dashboard = await client.get("/chats")
@@ -12620,6 +12977,24 @@ async def test_account_index_is_always_reachable_and_lists_configured_accounts(t
     assert '<a href="/accounts">Manage accounts' in settings.text
     assert index.status_code == 200
     assert index.text.count('class="account-card"') == 3
+    # #5167: every Claude account's week meter added up by hour, the line topping at 300%.
+    assert "Claude accounts by hour" in index.text and "Line: top = 300%" in index.text
+    assert "the 3 week meters added up" in index.text and "+5.0%" in index.text
+    assert "(known meters at 21%)" in index.text
+    assert 'class="week-chart-pace"' in index.text and "each account reaching 100%" in index.text
+    assert "before an account's first reading the sum leaves it out" in index.text
+    # With one account the index still shows the sum's last 7 days, not "no reset known".
+    # A Codex account's week meter stays out of the sum (the owner's ask).
+    alone = _app_with_metered_accounts(tmp_path / "alone", ["main"], ["gpt"])
+    gpt = replace(alone.state.app_state.usage["claude_code:main"], account_key="codex:gpt")
+    alone.state.db.record_usage(replace(gpt, seven_day_pct=2.0, fetched_at=two_hours_ago))
+    alone.state.db.record_usage(gpt)
+    async with _client(alone) as client:
+        one = await client.get("/accounts")
+    assert "each account's week resets at its own time" in one.text
+    assert "No reset time is known" not in one.text and "(known meters at 7%)" in one.text
+    assert 'class="week-chart-pace"' in one.text
+    assert 'href="/accounts/codex%3Agpt"' in one.text and "+5.0%" not in one.text
     for label in ("main", "alt", "codex"):
         assert f'href="/accounts/claude_code%3A{label}"' in index.text
     # Each card's usage figures follow the page's stream (#3228), as does an account's page.
@@ -12661,8 +13036,13 @@ async def test_account_index_back_loads_the_dashboard(tmp_path, viewport_width):
         await page.locator("a.back[href='/']").click()
         await page.wait_for_url(base + "/")
         # The deck, not the accounts page: the Work-first front page, which lists
-        # no chats at all (#2219).
-        await page.locator("#works-needs").wait_for()
+        # no chats at all (#2219). Its Works search button is drawn at every width; the
+        # empty Needs you column is only attached, as a wide screen shows the front page
+        # as columns and hides an empty one (#5131).
+        await page.locator("#front-bar [data-find-open]").wait_for()
+        await page.locator("#works-needs_answer").wait_for(state="attached")
+        if viewport_width == 320:
+            await page.locator("#works-needs_answer").wait_for()
         assert await page.locator("#sessions").count() == 0
         assert await page.locator("#accounts-title").count() == 0
         if screenshot_dir and viewport_width == 320:
@@ -13212,7 +13592,7 @@ async def test_shared_brand_link_opens_the_front_page(tmp_path):
             await brand.click()
             await page.wait_for_url(base + "/")
             # The Work-first front page (#2219).
-            assert await page.locator("#works-needs").count() == 1
+            assert await page.locator("#works-needs_answer").count() == 1
             await page.close()
         await browser.close()
 

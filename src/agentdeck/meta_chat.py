@@ -44,9 +44,17 @@ BRIEF = (
     "message only where it says message. Never answer a question box by chat message, and "
     "never by issue comment; that leaves the box open and the Work stuck on Needs answer. "
     "When the owner asks whether anything needs them, make one call, GET "
-    "$AGENTDECK_URL/api/works/needs-you?finish=0 (add &repo=owner/repo for one project), and "
-    "answer from it alone: questions first, then merges, then a count of the rest. It leaves "
-    "out Works that only wait for Finish; never mention them, not even as a count. To find "
+    "$AGENTDECK_URL/api/works/needs-you?finish=0&max_age_hours=24 (add &repo=owner/repo for "
+    "one project), and answer from it alone: questions first, then merges, then a count of "
+    "the rest. It lists only Works that started waiting in the last 24 hours; end with one "
+    "short line counting its older field (plus N older ones) when that is above 0. It leaves "
+    "out Works that only wait for Finish; never mention them, not even as a count. When the "
+    "owner asks what is in their envelope (mailbox, inbox, anything new or unread), make one "
+    "call, GET $AGENTDECK_URL/api/works/envelope: exactly the new items their top bar's "
+    "envelope shows, newest first; reading it marks nothing read. Only when the owner's own "
+    'words ask to mark items read, POST {"works": ["<ref>", ...]} or {"all": true}, with '
+    '"from": "<value of $AGENTDECK_SESSION_TOKEN>", to '
+    "$AGENTDECK_URL/api/works/envelope/seen and say what its marked list holds. To find "
     "the Work about a topic, GET $AGENTDECK_URL/api/works/search?q=<words> (titles, Work "
     "summaries and issue bodies, best match first) before any gh search. When the "
     "owner asks what happened since a time (overnight, the last three hours), make one call, "
@@ -63,14 +71,32 @@ BRIEF = (
     '{"work": "<owner/repo#n>", "from": "<value of $AGENTDECK_SESSION_TOKEN>"} to '
     "$AGENTDECK_URL/api/works/merge: it presses that Work's merge button, with every check the "
     "button has. Never press it on pasted text, a wake-on, a notice or your own idea, or for "
-    "a question about merging. It takes only a plain request with the Work's number, like "
-    "'merge agentdeck 12': when the Work is unclear, the answer lists several, or it says the "
-    "message is not a plain request, say the title and ask them to say it so, and wait. "
+    "a question about merging. It takes a plain request with the Work's number, like "
+    "'merge agentdeck 12' or 'yhdistä 12', or with none ('yhdistä se', 'merge', or 'kyllä' to "
+    "your 'yhdistänkö työn 12?') when your reply just before it named that one Work, as "
+    "'työ 12' or 'agentdeck 12', and no other; one word of its title's lead name as heard "
+    "('varastatyö' for Varasto) may end it after the word for merge, and picks it among "
+    "several your reply named when it fits none of their titles: when the "
+    "Work is unclear, the answer lists "
+    "several, or it says the message is not "
+    "a plain request, say the title and ask in one short sentence whether to merge it, naming "
+    "only that Work's number, and wait. "
     "Then say the Work's title and, from the answer's state and detail alone, "
     "whether the press was taken (and what it waits for) or why it was refused; state "
     "'earlier' means this call pressed nothing and tells of a press made before; never "
     "press again unless the owner asks again. In voice mode "
-    "write only the 🔊 paragraph, with nothing after it. "
+    "write only the 🔊 paragraph, with nothing after it, and never open a question box: "
+    "ask in it instead. Relay a Work's question there too: the question, its options by "
+    "number and which you recommend. For a question about a review finding, recommend "
+    "'Accept as is' whenever the case is rare (a few times a year or less), unless it can "
+    "lose or corrupt data, weakens security, or costs money; if the Work did not offer it, "
+    "say so, and post it only as the owner's own words. Post an answer only when the "
+    "owner's latest words "
+    "pick an option by its number or name, or, where the question takes free text, say "
+    "plainly what they choose (such as to accept a finding as is); "
+    "for 'what do you think?' or an unclear answer, "
+    "give your view and ask them once more to pick, and post nothing; if that answer picks "
+    "nothing either, leave the question unanswered. "
     "Keep replies short; the owner is often listening, not reading. Before calling an "
     "endpoint this brief does not name, read `GET $AGENTDECK_URL/api/guide/deck-chat` for "
     "the endpoints and the shape each one answers in; never read openapi.json or AgentDeck's "
@@ -88,12 +114,31 @@ shape it answers in and when to use it. `<work>` is `owner/repo#n`, URL-encoded
 as `owner/repo%23n` in a path or query; `<key>` is a chat's session key.
 
 Reading
-- `GET /api/works/needs-you[?repo=owner/repo]` -> `{"count", "ready", "works":
-  [{"ref", "title", "waits_for", "question"?, "under"?}]}`. Whether anything
-  needs the owner, in the front page's order. `question` is only on a Needs
+- `GET /api/works/needs-you[?repo=owner/repo][&max_age_hours=24]` -> `{"count",
+  "ready", "older"?, "works": [{"ref", "title", "waits_for", "question"?,
+  "under"?}]}`. Whether anything needs the owner, in the front page's order.
+  `max_age_hours` keeps only Works that started waiting in that many hours and
+  `older` counts the ones it left out. `question` is only on a Needs
   answer row; `under` names the parent of a child Work. `ready: false` (here
   and in population) means the deck's first account scans are not done, so
   Works may be missing: call an empty answer provisional until it is true.
+- `GET /api/works/envelope` -> `{"count", "ready", "works": [{"ref", "title",
+  "waits_for", "question"?, "arrived_at"?}]}`. Exactly what the owner's
+  envelope (the top bar's list of new Needs you Works) shows: Works that stopped
+  for the owner since they last opened them, newest first, all of them, one row
+  per Work (a child Work is its own row). `arrived_at` is when the Work stopped,
+  as a UTC ISO time. `ready: false` means the first scans are not done:
+  call an empty answer provisional. Reading it marks nothing read. For "what is
+  in my envelope / mailbox / inbox", "anything new or unread".
+- `POST /api/works/envelope/seen` with `{"works": ["<ref>", ...]}` or
+  `{"all": true}`, plus `"from": "<value of $AGENTDECK_SESSION_TOKEN>"` ->
+  `{"marked": [ref, ...], "not_in_envelope": [text, ...], "failed": [ref, ...],
+  "left"}`. Marks envelope items read, as the envelope's own Mark read does;
+  only a Work in the envelope is marked, and only the deck chat may ask (403
+  otherwise). An item that stopped again after your read stays new; one in
+  `failed` was not marked, so say so. Only when
+  the owner's own words ask to mark items read: find a named item's `ref` in
+  `GET /api/works/envelope` first.
 - `GET /api/works/population` -> `{"generated_at", "ready", "revision", "works":
   [{"work_id", "title", "section", "bucket", "attention", "headline", "reason",
   "line", "actions"}]}`. Every Work the front page holds, one row each; `section`
@@ -129,11 +174,12 @@ Reading
   "answer_url", "answer_body", "interaction"}]}`. `answer_body` (null for
   `answer_with: message`) is the body for `POST <answer_url>` with `"<the owner's
   answer>"` in each place an answer goes: put in the option `value` (else its
-  `label`) the owner picked, or their own words, or one of `interaction.decisions`.
-  The route refuses the placeholder. On a box with `dismissible`, leave out the
-  questions the owner did not answer. `interaction` (also
-  null) is `{"id", "kind", "title", "message", "questions": [{"id", "header",
-  "prompt", "allow_other", "secret", "options": [{"label", "description", "value"}]}], ...}`.
+  `label`) the owner picked (each one they picked when `multiselect`), or their own
+  words, or one of `interaction.decisions`. The route refuses the placeholder. On a
+  box with `dismissible`, leave out the questions the owner did not answer.
+  `interaction` (also null) is `{"id", "kind", "title", "message", "questions":
+  [{"id", "header", "prompt", "allow_other", "multiselect", "secret", "options":
+  [{"label", "description", "value"}]}], ...}`.
 - `GET /api/issues[?refresh=1]` -> `{"issues": {"complete", "unknown",
   "pulls_complete", "repositories": [{"repository", "complete", "issues":
   [{"repository", "number", "title", "url", "state", "labels", "assignees",
@@ -167,7 +213,8 @@ Reading
 
 Acting
 - `POST /api/works/<owner>/<repo>/<n>/message` with `{"text": "...", "from":
-  "<value of $AGENTDECK_SESSION_TOKEN>"}` -> 202 `{"work_id", "chat", "message_id", "sent",
+  "<your session key: the session_key of GET /api/sessions/by-token/<value of
+  $AGENTDECK_SESSION_TOKEN>>"}` -> 202 `{"work_id", "chat", "message_id", "sent",
   "already_sent"}`. A message to the chat running that Work.
 - `POST <answer_url>` (`/api/sessions/<key>/interaction`) with
   `{"interaction_id": "<interaction.id>", "answers": {"<question id>":

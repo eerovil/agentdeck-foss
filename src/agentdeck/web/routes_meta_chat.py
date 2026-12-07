@@ -64,6 +64,10 @@ async def deck_chat(request: Request) -> Response:
     if session_key is not None:
         meta_chat.name_deck_chat(state, session_key)
         path = state.chat_path_for_session(session_key) or f"/sessions/{session_key}"
+        # The Android app's "Deck chat 🎙" shortcut (#4978): voice mode starts on
+        # arrival, so the flag rides the redirect; voice_mode.js reads and drops it.
+        if request.query_params.get("voice") == "on":
+            path += "?voice=on"
         return RedirectResponse(path, status_code=303)
     account = meta_chat.resolve_account(
         get_accounts(request), get_config(request).meta_chat.account

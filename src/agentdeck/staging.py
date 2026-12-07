@@ -252,6 +252,8 @@ def check_isolation(
     settings = {
         "github_webhook.enabled": (staging_config.github_webhook.enabled, False),
         "chat_board.enabled": (staging_config.chat_board.enabled, False),
+        # Production's podman containers are on this host too; staging holds none of its chats.
+        "containers.enabled": (staging_config.containers.enabled, False),
         "poller.issue_refresh_interval_s": (staging_config.poller.issue_refresh_interval_s, 0),
         # Its stub refuses the writes, but a review chat it opened would be production's.
         "review_check.enabled with the Work services enabled": (

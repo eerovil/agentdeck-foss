@@ -72,6 +72,9 @@ KINDS = frozenset(
 )
 #: The events that answer a review, newest first wins.
 VERDICTS = frozenset({PASS, CHANGES, NO_CODE, FINDINGS, ESCALATED, ACCEPTED})
+#: What a merged or closed pull request keeps of its history for the Work page's review
+#: section (#5049): the answers, and an ask that carries the agent's note.
+KEPT_KINDS = VERDICTS | {ASKED}
 
 #: ``note(pull, head, kind, key, at=None, data=None)``: append one event; a key already
 #: stored adds nothing.

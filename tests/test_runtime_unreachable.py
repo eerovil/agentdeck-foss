@@ -188,6 +188,8 @@ def test_a_prompt_replayed_under_a_new_id_keeps_its_fingerprint():
         asked("tok-1", options=(InteractionOption("Yes", value="all"),)),
     ):
         assert asked("tok-1").fingerprint() != changed.fingerprint()
+    # When it was asked is not what it asks (#5040).
+    assert asked("tok-1", asked_at=5.0).fingerprint() == asked("tok-2").fingerprint()
 
 
 async def test_only_a_lost_connection_marks_a_failed_write_as_unreachable():

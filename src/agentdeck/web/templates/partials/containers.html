@@ -1,0 +1,56 @@
+{# The /processes page's containers (#4884). `report` is a web.container_sweep.Report or
+   None; `now` is when the page was rendered; `notice` is the last Stop press's answer. #}
+{% from "partials/container_macros.html" import size, ran %}
+<section id="containers" class="containers">
+  <h2>Containers</h2>
+  {% if notice %}<p class="small" role="status">{{ notice }}</p>{% endif %}
+  {% if report is none %}
+  <p class="muted small">Not read yet: the deck reads the running containers every few minutes.</p>
+  {% else %}
+  <p class="muted small">
+    Read {{ report.at | reltime_ago }}. A container an agent chat started is stopped once every
+    Work it belongs to is finished, or its chats were idle a day; one with no owner, or whose
+    chats the deck no longer shows, is listed here and stopped only by a press.
+    {%- if report.error %} Last read failed: {{ report.error }}{% endif %}
+  </p>
+  {% if report.stopped %}<p class="small">Stopped by the last pass: {{ report.stopped | join(", ") }}</p>{% endif %}
+  <h3>No owner{% if report.unowned %} · {{ report.unowned | length }} · {{ size(report.unowned_bytes) }}{% endif %}</h3>
+  {% if report.unowned %}
+  <div class="process-table-scroll">
+  <table class="process-table container-unowned">
+    <thead><tr><th>Name</th><th class="num">Ran</th><th class="num">Memory</th><th>From</th><th></th></tr></thead>
+    <tbody>
+    {% for c in report.unowned %}
+      <tr><td>{{ c.name }}</td>
+        <td class="num">{{ ran(c, now) }}</td>
+        <td class="num">{{ size(c.memory_bytes) }}</td>
+        <td class="process-what"><code title="{{ c.hint }}">{{ c.hint_short or "—" }}</code></td>
+        <td><button type="button" hx-post="/processes/containers/{{ c.id }}/stop"
+                    hx-target="#containers" hx-swap="outerHTML" hx-disabled-elt="this"
+                    hx-confirm="Stop {{ c.name }}? One started with --rm is removed when it stops.">Stop</button></td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% else %}
+  <p class="muted small">None running for over a day.</p>
+  {% endif %}
+  {% set owned = report.verdicts | selectattr("owner.kind", "in", ["tag", "compose", "mount"]) | list %}
+  {% if owned %}
+  <h3>Started by agent chats</h3>
+  <div class="process-table-scroll">
+  <table class="process-table container-owned">
+    <thead><tr><th>Name</th><th class="num">Ran</th><th class="num">Memory</th><th>Chats · kept because</th></tr></thead>
+    <tbody>
+    {% for v in owned %}
+      <tr><td>{{ v.container.name }}</td>
+        <td class="num">{{ ran(v.container, now) }}</td>
+        <td class="num">{{ size(v.container.memory_bytes) }}</td>
+        <td class="process-what">{% for key in v.owner.session_keys %}<a href="{{ chat_path(key) }}">{{ titles.get(key, key) }}</a>{% if not loop.last %}, {% endif %}{% endfor %} · {{ v.why or "—" }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+  {% endif %}
+  {% endif %}
+</section>

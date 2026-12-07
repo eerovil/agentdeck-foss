@@ -269,7 +269,51 @@ async def test_a_held_answer_goes_to_the_box_once_the_runtime_is_back(tmp_path):
     assert box.answered == [("tok-1", {"q1": ["yes"]}, None)]
     assert _row(store).state == "delivered"
     assert injector.calls == []  # never an ordinary chat message
+    # #4980: the replay took the question's claim, so a different answer is refused.
+    from agentdeck import step_questions
+
+    other = step_questions.answer_claims(_asked(), {"q1": ["no"]})
+    assert store.claim_answers("chat-1", other)[0].answer == "yes"
     store.close()
+
+
+async def test_a_held_answer_loses_to_an_answer_sent_as_the_runtime_returns(tmp_path):
+    """#4980: the owner's direct answer and a held one both admitted by one claim."""
+    from agentdeck import step_questions
+    from agentdeck.scheduled_messages import QUESTION_TAKEN_REASON
+
+    now = datetime.now(UTC)
+    box = _Box(_asked(), up=True)
+    store, service = _answer_service(tmp_path, box)
+    service.schedule(_answer_row(now))
+    direct = step_questions.answer_claims(_asked(), {"q1": ["no"]})
+    assert store.claim_answers("chat-1", direct)[0] is None
+
+    await _sweep(service, now)
+
+    row = _row(store)
+    assert (row.state, row.reason) == ("failed", QUESTION_TAKEN_REASON)
+    assert box.answered == []
+    store.close()
+
+
+async def test_a_refused_held_answer_frees_its_question_and_an_uncertain_one_does_not(tmp_path):
+    from agentdeck import step_questions
+
+    now = datetime.now(UTC)
+    other = step_questions.answer_claims(_asked(), {"q1": ["no"]})
+    for result, freed in (
+        (InjectResult(False, "refused"), True),
+        (InjectResult(False, "uncertain", write_uncertain=True), False),
+    ):
+        box = _Box(_asked(), up=True)
+        box.result = result
+        store, service = _answer_service(tmp_path / str(freed), box)
+        service.schedule(_answer_row(now))
+        await _sweep(service, now)
+        assert _row(store).state == "failed"
+        assert (store.claim_answers("chat-1", other)[0] is None) is freed
+        store.close()
 
 
 async def test_a_web_process_that_has_not_reached_the_runtime_keeps_an_answer_waiting(tmp_path):
@@ -403,8 +447,11 @@ async def test_a_cancelled_answer_is_not_delivered(tmp_path):
     box = _Box(_asked())
     store, service = _answer_service(tmp_path, box)
     service.schedule(_answer_row(now))
+    assert service.state_of("answer-1") == "scheduled" and service.state_of("nope") is None
 
     assert service.cancel("answer-1", "chat-1") is True
+    # A cancelled row is still stored, and says so (#5028).
+    assert service.exists("answer-1") and service.state_of("answer-1") == "cancelled"
     box.up = True
     await _sweep(service, now)
 

@@ -1800,7 +1800,11 @@ async def test_the_first_message_says_whether_the_project_merges_on_its_own(
         )
     else:
         wanted += " " + work_start.OPEN_PULL_TEXT.format(pulls=pull)
-        wanted += " " + work_start.OTHER_CHECKOUTS_TEXT.format(paths="`~/store`, `~/robot`")
+        wanted += " " + work_start.OTHER_CHECKOUTS_TEXT.format(
+            paths="`~/store`, `~/robot`",
+            # #5098: a Work from a code repository pairs with its own branch name.
+            branch_rule=work_start.PAIRED_BRANCH_TEXT.format(branch="agent/issue-7"),
+        )
         wanted += " " + work_start.BIG_GUIDE_TEXT.format(
             files="`AGENTS.md`, `CLAUDE.md`", size=GUIDE_LIMIT + 1, limit=GUIDE_LIMIT
         )
@@ -1825,6 +1829,55 @@ async def test_the_first_message_says_whether_the_project_merges_on_its_own(
     await asyncio.gather(*work_start._REFRESHING)
     others = [] if auto_release else ["~/store", "~/robot"]
     assert refreshed == [[str(startable), *others, "~/games"]]
+
+
+def test_a_work_from_an_issues_only_repository_names_its_own_sibling_branch(
+    tmp_path, monkeypatch
+):
+    """#5098: an issues-repo Work copied ``agent/issue-<n>`` into a sibling, matched another
+    repository's unrelated branch of that name, and the sibling's CI, which pairs same-named
+    branches, waited for an image that never existed. A Work from a code repository keeps its
+    own name, so CI pairs its changes, even when it started in a clone the overlay does not
+    name: the manifest's ``holds_code`` decides."""
+    from agentdeck import poller_ops
+
+    shop, engine, issues = tmp_path / "shop", tmp_path / "engine", tmp_path / "issues"
+    elsewhere = tmp_path / "elsewhere"
+    for folder in (shop, engine, issues, elsewhere):
+        folder.mkdir()
+    _manifest(
+        tmp_path / "poller",
+        "acme",
+        'contract = 1\n[board]\norg = "acme"\nproject_number = 1\n'
+        '[[repos]]\nid = "issues"\nholds_issues = true\n'
+        '[[repos]]\nid = "engine"\nholds_issues = true\nholds_code = true\n'
+        '[[repos]]\nid = "shop"\nholds_code = true\n',
+    )
+    (tmp_path / "poller" / "instances" / "acme" / "overlay.toml").write_text(
+        f'[checkouts]\nshop = "{shop}"\nengine = "{engine}"\n'
+    )
+    assert poller_ops.work_code_repositories(tmp_path / "poller") == {"acme/engine", "acme/shop"}
+    config = SimpleNamespace(poller=SimpleNamespace(root=str(tmp_path / "poller")))
+    app = SimpleNamespace(state=SimpleNamespace(config=config))
+
+    told = work_start._other_checkouts_text(app, "Acme/Issues", 1826, str(issues))
+    assert f"`{shop}`, `{engine}`" in told
+    assert "on branch `agent/issues-1826`, the same name in each" in told
+    assert "never `agent/issue-1826`" in told
+    # An open pull request's branch (taken over, or renamed) is the name every later sibling
+    # branch of this Work takes, so CI still pairs them; the usual name only when none exists.
+    assert (
+        "one branch name for this Work in every one of them: the name of a branch an open pull "
+        "request of this Work already has in one of them, if any, so CI pairs a new one with it; "
+        "otherwise on branch `agent/issues-1826`"
+    ) in told
+
+    paired = work_start.PAIRED_BRANCH_TEXT.format(branch="agent/issue-1826")
+    told = work_start._other_checkouts_text(app, "acme/engine", 1826, str(engine))
+    assert told.endswith(paired) and f"`{shop}`" in told and f"`{engine}`" not in told
+    # Started in a clone the overlay does not name: still a code repository, still paired.
+    told = work_start._other_checkouts_text(app, "acme/engine", 1826, str(elsewhere))
+    assert told.endswith(paired) and "agent/engine-" not in told
 
 
 def test_a_deck_with_no_reviewer_tells_the_agent_to_wait_for_merge(monkeypatch):

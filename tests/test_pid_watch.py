@@ -60,3 +60,26 @@ async def test_a_process_already_gone_counts_as_an_exit(pidfd_source):
         assert watches.unwatched == frozenset()
     finally:
         watches.close()
+
+
+def test_a_signal_through_the_pidfd_reaches_that_process_or_none(pidfd_source, monkeypatch):
+    """Also without ``signal.pidfd_send_signal``: once the process is reaped, its pidfd
+    answers ESRCH rather than signal whoever took the pid (#5107 review)."""
+    import os
+    import signal
+    import subprocess
+
+    if pidfd_source == "syscall":
+        monkeypatch.setattr(pid_watch, "_NATIVE_PIDFD_SEND_SIGNAL", None)
+    process = subprocess.Popen(["sleep", "30"])
+    fd = pid_watch._pidfd_open(process.pid)
+    try:
+        pid_watch.pidfd_send_signal(fd, signal.SIGKILL)
+        assert process.wait() == -signal.SIGKILL
+        with pytest.raises(ProcessLookupError):
+            pid_watch.pidfd_send_signal(fd, 0)
+    finally:
+        os.close(fd)
+        if process.poll() is None:
+            process.kill()
+            process.wait()

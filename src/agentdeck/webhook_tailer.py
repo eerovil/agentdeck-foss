@@ -989,6 +989,29 @@ def _stream_change(change: Change, path: str) -> bool:
     return change == Change.added and os.path.isdir(path)
 
 
+async def apply_off_loop[T](apply: Callable[..., T], *args: object) -> T:
+    """Run a consumer's batch ``apply(*args)`` in a worker thread, and outlive a cancel.
+
+    A consumer whose apply reads and writes SQLite stalled every page while the disk was
+    slow, 3 to 16 s at a time (#4876), so its batch runs in a thread. But cancelling the
+    awaiting task would not stop that thread: the task would go on to close its ``watch``,
+    which lets go of the consumer's lock, and a successor could take the lock and apply the
+    same deliveries while this thread still writes. So a cancel first waits for the thread
+    to end, then goes on; the batch is not committed, and the successor replays it.
+    """
+    future = asyncio.ensure_future(asyncio.to_thread(apply, *args))
+    try:
+        return await asyncio.shield(future)
+    except asyncio.CancelledError:
+        while not future.done():
+            # ``wait`` never cancels what it waits on; a second cancel waits on too.
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait((future,))
+        if not future.cancelled():
+            future.exception()  # read, so a failed batch is not logged as never retrieved
+        raise
+
+
 @contextlib.contextmanager
 def committing(tailer: WebhookTailer) -> Iterator[WebhookTailer]:
     """Commit the tailer on a clean exit from the block, and not on an exception.

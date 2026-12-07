@@ -749,8 +749,9 @@ async def heard(
 
 async def warm(app, key: str, run: str = "") -> None:
     """Voice mode is listening in chat ``key``: start its fast agent now, so a phrase
-    does not wait for a process to start (#3507). A web restart closes it, and the
-    page asks again with its next phrase, while that phrase is transcribed. ``run``
+    does not wait for a process to start (#3507). A web restart closes it and forgets
+    that voice mode is on, and the page asks again as its event stream reopens (#5009)
+    and with its next phrase, while that phrase is transcribed. ``run``
     names the voice mode spell; one already ended starts nothing."""
     if run and run in _ended_runs:
         return
@@ -1014,6 +1015,33 @@ async def dropped(key: str, phrase_id: str, text: str, why: str) -> None:
     Every final result is then either sent or saved here."""
     record = {"at": time.time(), "id": phrase_id, "dropped": text, "why": why}
     await asyncio.to_thread(_save, key, record)
+
+
+MAX_PRESS_ROWS = 60
+PRESS_FIELDS = ("source", "audio", "route")
+
+
+async def pressed(key: str, rows: list) -> None:
+    """AirPods press records for chat ``key`` (#5003): what the Android app saw of each
+    key (the media session going on or off, a key received, dropped, passed on) and
+    what the page did with it, so a press that started nothing shows where it was lost.
+    ``at`` is the row's own time in milliseconds, kept when plausible."""
+    now = time.time()
+    records = []
+    for row in rows[:MAX_PRESS_ROWS]:
+        if not isinstance(row, dict) or not isinstance(row.get("what"), str):
+            continue
+        at = row.get("at")
+        at = at / 1000 if isinstance(at, int | float) and abs(at / 1000 - now) < 86400 else now
+        record = {"at": at, "press": str(row["what"])[:200]}
+        for name in PRESS_FIELDS:
+            if isinstance(row.get(name), str):
+                record[name] = row[name][:200]
+        if isinstance(row.get("n"), int) and not isinstance(row.get("n"), bool):
+            record["n"] = row["n"]
+        records.append(record)
+    for record in records:
+        await asyncio.to_thread(_save, key, record)
 
 
 async def spoken(key: str, phrase_id: str, text: str) -> None:
@@ -1285,7 +1313,7 @@ def saved(keys) -> list[dict]:
                 }
             elif record.get("spoken_for"):
                 spoken_lines[record["spoken_for"]] = record.get("spoken")
-            elif "heard" in record or NARRATED in record or "dropped" in record:
+            elif any(name in record for name in ("heard", NARRATED, "dropped", "press")):
                 records.append(record)
     for record in records:
         record["report"] = reports.get(record.get("id")) if record.get("id") else None

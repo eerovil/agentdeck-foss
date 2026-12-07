@@ -391,14 +391,26 @@ def work_jobs(queue: Sequence[Mapping[str, Any]], chats: Sequence[WorkChat]) -> 
         if str(job.get("purpose") or ""):
             continue
         since = _job_time(job.get("started_at") if state == "running" else job.get("submitted_at"))
-        command = job.get("command") or ()
-        label = str(job.get("label") or "") or (
-            " ".join(str(part) for part in command) if isinstance(command, list) else ""
-        )
+        label = job_label(job.get("label"), job.get("command"))
         rank = (_PENDING_JOBS.index(state), since.timestamp() if since else 0.0)
         queued = _job_time(job.get("submitted_at"))
         found.append((*rank, WorkJob(state, label or "a job", since, queued)))
     return tuple(job for _, _, job in sorted(found, key=lambda item: item[:2]))
+
+
+# How long a job's label may run on a Work's lines (#2573), and its "Waiting on …" (#5035).
+JOB_LABEL = 40
+
+
+def job_label(label: Any, command: Any) -> str:
+    """A job in a few words: its own label, else its command with the program's path dropped,
+    cut to ``JOB_LABEL`` (#5035: a pytest run over a hundred files filled a phone's screen)."""
+    text = " ".join(str(label or "").split())
+    if not text and isinstance(command, list) and command:
+        program = str(command[0]).rstrip("/").rpartition("/")[2] or str(command[0])
+        text = " ".join([program, *(str(part) for part in command[1:])])
+        text = " ".join(text.split())
+    return text if len(text) <= JOB_LABEL else text[: JOB_LABEL - 1].rstrip() + "…"
 
 
 def _job_time(stamp: Any) -> datetime | None:
@@ -542,6 +554,11 @@ class WorkCard:
     deck_paused: bool = False
     # A person starred the Work (#3116): in the front page's Starred group, with a star mark.
     starred: bool = False
+    # What its agent left for a person (#5039), as "2 steps, 1 question": a ✋ on the row.
+    for_person: str = ""
+    for_person_count: int = 0
+    # Its emoji (#4969, ``work_emoji``): leads the front-page row's title. "" without one.
+    emoji: str = ""
     # No agent works on it (#3558): an open issue without its repository's ownership label.
     # The label the Start agent action adds; "" for every Work an agent has or had.
     start_label: str = ""
@@ -695,6 +712,9 @@ def build_work_card(
         label_paused=label_paused,
         deck_paused=deck_paused,
         starred=facts.starred,
+        for_person=facts.for_person,
+        for_person_count=facts.for_person_count,
+        emoji=facts.emoji,
         start_label=facts.start_label,
         staging=facts.staging,
         pause_label=paused_label,

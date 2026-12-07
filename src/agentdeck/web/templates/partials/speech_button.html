@@ -14,6 +14,16 @@
     <button type="button" role="menuitemradio" data-voice-mic-mode="jarvis">Jarvis</button>
     <button type="button" role="menuitemradio" data-voice-mic-mode="open">Always</button>
     <button type="button" role="menuitemradio" data-voice-mic-mode="off">Off</button>
+    {#- The Android app only (#5003): the app's AirPods press records go to the voice
+        log now. voice_mode.js shows it inside the app. #}
+    <button type="button" role="menuitem" data-voice-press-log hidden
+            title="Send the AirPods press records to the voice log">Send press log</button>
+    {%- if is_deck_chat is defined and is_deck_chat %}
+    {#- The deck chat only (#4959): voice mode stays here while another chat is open over
+        it (deck_voice_hold.js), kept on the device. Unticked until the script reads it. #}
+    <button type="button" role="menuitemcheckbox" aria-checked="false" data-deck-voice-hold
+            title="Other chats open over this one; your voice stays with the deck chat">Stay on deck chat</button>
+    {%- endif %}
   </span>
   {%- endif %}
 </span>

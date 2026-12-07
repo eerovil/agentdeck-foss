@@ -285,6 +285,8 @@ def test_an_earlier_rounds_pre_review_hold_is_no_wait_of_this_one(tmp_path, monk
     db.start_work_round(WORK, ["eerovil/agentdeck#9"], work_rounds.REOPENED)
     assert "on eerovil/agentdeck#12." in _pre_review_waits(app, None, WORK)
     assert "#9" not in _pre_review_waits(app, None, WORK)
+    # #5184: a pull request turned back to draft waits on no checklist on the page either.
+    assert _pre_review_waits(app, None, WORK, drafts=["eerovil/AgentDeck#12"]) == ""
     # The Work's design review asked and unanswered holds it instead (#4781).
     import json
     import time

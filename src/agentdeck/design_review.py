@@ -25,12 +25,25 @@ before any code:
   checked by ``WorkRouterService._design_gap`` at every start; ``pre-review-done`` and
   ``review-request`` refuse with it). Only the deck writes the record, so no comment on
   GitHub can pass a design.
+- **A design for a later pull request (#5181).** A design comment with a line
+  ``Not for: <owner/repo#n>, …`` does not hold the pull requests it names: for each of them
+  the gate reads the issue as if that comment were not there, and lets the review start when
+  what is left holds nothing (no design, or one whose series ended). When an older design is
+  still open the whole issue decides, as before, since the design-review ask reads only the
+  newest design. One Work's agent posted the
+  design of its second, unopened pull request, and the first one's finished review waited on
+  it. The reviewer of the design checks the line is true; the code reviewer of a named pull
+  request skips that design. Owner's choice (#5181): a per-pull-request gate. Assumed: an
+  opt-out line the agent writes, since the deck cannot tell which pull request a design is
+  for; rounds and series still count per issue, so two designs reviewed in turns share them.
 - **A withdrawn design (#4762).** When the owner picks a narrow fix over a redesign, the agent
   edits the design comment's first line to open with ``**Design (withdrawn`` instead. The
   newest design comment or withdrawn one decides: a withdrawn one ends its series, so no older
   design holds the code review any more, and the next review start records it as withdrawn so
   a later design's rounds count from one. Waiting for the owner's pick is the agent's rule, as
   waiting for their approval is (#4476); the edit stays on the issue for the owner to see.
+  Every design-gap message names the mark too (``DROPPED_ASK``, #5145): an owner who drops
+  the change after a design-review gap otherwise left the agent posting a new design for it.
 
 Owner's choices (#4332): a deck step, not only a guide rule, with an independent reviewer;
 started only by the agent's own mark (a check of the diff at ready would come after the code
@@ -105,7 +118,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .design_wait import OWNER_WAIT
+from .design_wait import DROPPED_ASK, OWNER_WAIT
 
 if TYPE_CHECKING:
     from .agent_review import IssueCopy
@@ -153,6 +166,12 @@ _VERDICT_RE = re.compile(
     r"(?P<verdict>pass|gap|notes)\b(?:[ \t]+(?P<comment>\d+)\b)?"
 )
 _COMMENT_ID_RE = re.compile(r"#issuecomment-(?P<id>\d+)$")
+#: How a design says which open pull requests of its Work it leaves alone (#5181).
+NOT_FOR_MARK = "Not for:"
+_NOT_FOR_RE = re.compile(r"(?mi)^[ \t]*" + re.escape(NOT_FOR_MARK) + r"(?P<refs>.*)$")
+_PULL_REF_RE = re.compile(
+    r"(?i)(?:github\.com/)?(?P<repo>[\w.-]+/[\w.-]+?)(?:#|/pull/)(?P<number>\d+)\b"
+)
 
 
 @dataclass(frozen=True)
@@ -232,6 +251,33 @@ def is_withdrawn(comment: str) -> bool:
     a live design or a reply, withdraws nothing."""
     first = next((line for line in (comment or "").splitlines() if line.strip()), "")
     return first.lstrip(" \t").startswith(WITHDRAWN_MARK)
+
+
+def not_for(comment: str) -> set[str]:
+    """The pull requests a design comment's ``Not for:`` lines name, as lower-case
+    ``owner/repo#n`` (#5181): its Work's open pull requests it does not change."""
+    found: set[str] = set()
+    for line in _NOT_FOR_RE.finditer(comment or ""):
+        for ref in _PULL_REF_RE.finditer(line.group("refs")):
+            found.add(f"{ref.group('repo').lower()}#{ref.group('number')}")
+    return found
+
+
+def for_pull(comments: list[dict], pull: str) -> list[dict]:
+    """``comments`` without the design comments, withdrawn ones too, whose ``Not for:`` line
+    names ``pull`` (#5181): those do not hold its code review. No ``pull``: all of them."""
+    if not pull:
+        return comments
+    pull = pull.lower()
+    return [c for c in comments if pull not in not_for(str(c.get("body") or ""))]
+
+
+def _settled(comments: list[dict], verdicts: dict[str, str]) -> bool:
+    """Whether ``comments`` hold no code review: no live design, or a newest one whose series
+    ended (#5181)."""
+    bodies = [str(item.get("body") or "") for item in comments]
+    urls = [str(item.get("url") or "") for item in comments]
+    return state(bodies, urls, verdicts) in (NONE, PASS, NOTES, OWNER)
 
 
 def newest_design(comments: list[dict]) -> dict | None:
@@ -348,6 +394,11 @@ def state(
 _ALLOWED = "owner-allowed"
 #: Where it keeps the design comments the series limit stopped (#4800): no issue has this name.
 _LIMITED = "series-limited"
+#: Each recorded verdict's message, by issue and design comment, for the Work page's review
+#: section (#5049); a verdict recorded before it has only its word.
+_TEXTS = "design-texts"
+#: A kept verdict message is clipped to this many characters.
+TEXT_LIMIT = 20_000
 
 
 class Verdicts:
@@ -374,10 +425,28 @@ class Verdicts:
         found = self._read().get(issue.lower())
         return {str(k): str(v) for k, v in found.items()} if isinstance(found, dict) else {}
 
-    def record(self, issue: str, comment: str, verdict: str) -> None:
+    def record(self, issue: str, comment: str, verdict: str, text: str = "") -> None:
+        """Record ``verdict`` on ``issue``'s design ``comment``, with the verdict's message
+        ``text`` when given (#5049): both in one whole-file write, so a crash keeps both or
+        neither. A text already kept for that comment stands."""
         data = self._read()
         data.setdefault(issue.lower(), {})[comment] = verdict
+        text = (text or "").strip()
+        if comment and text:
+            found = data.get(_TEXTS)
+            found = found if isinstance(found, dict) else {}
+            kept = found.get(issue.lower())
+            kept = kept if isinstance(kept, dict) else {}
+            kept.setdefault(comment, text[:TEXT_LIMIT])
+            found[issue.lower()] = kept
+            data[_TEXTS] = found
         self._write(data)
+
+    def texts(self, issue: str) -> dict[str, str]:
+        """The verdict messages kept of ``issue``'s design comments (#5049)."""
+        found = self._read().get(_TEXTS, {})
+        found = found.get(issue.lower()) if isinstance(found, dict) else None
+        return {str(k): str(v) for k, v in found.items()} if isinstance(found, dict) else {}
 
     def allowed(self, issue: str) -> set[str]:
         """The design comments the owner allowed one more series for (#4765)."""
@@ -433,6 +502,21 @@ class Verdicts:
         temporary.replace(self._path)
 
 
+#: What every code reviewer, the deck's own and ChatGPT's, is told about the line (#5181).
+NOT_FOR_REVIEW_NOTE = (
+    f"A `{DESIGN_MARK}` comment with a `{NOT_FOR_MARK}` line naming the pull request you review"
+    " is not for it (#5181): check that pull request's code against the newest passed design"
+    " without such a line, not against that one. But if its code does what that design"
+    f" describes, send a finding that the `{NOT_FOR_MARK}` line is wrong."
+)
+#: How a design for a later pull request lets the Work's open ones be reviewed (#5181).
+NOT_FOR_HINT = (
+    "If that design is for another, later pull request and leaves this one unchanged, add a"
+    f" line `{NOT_FOR_MARK} <owner/repo#n>` naming this one to the design comment; its review"
+    " then starts without waiting for that design"
+)
+
+
 def gap(state_now: str) -> str:
     """What the design round still needs before a code review, or "" (``DesignRound.missing``):
     a design passed with notes holds nothing (#4463)."""
@@ -444,10 +528,13 @@ def gap(state_now: str) -> str:
     if state_now == GAP:
         return (
             "the newest design review found a gap: post the fixed design as a new comment"
-            f" opening with `{DESIGN_MARK}`, then {how}"
+            f" opening with `{DESIGN_MARK}`, then {how}. {DROPPED_ASK}"
         )
     if state_now == UNREVIEWED:
-        return f"the issue's newest `{DESIGN_MARK}` comment has no design review after it: {how}"
+        return (
+            f"the issue's newest `{DESIGN_MARK}` comment has no design review after it: {how}."
+            f" {DROPPED_ASK} {NOT_FOR_HINT}"
+        )
     return ""
 
 
@@ -456,7 +543,8 @@ def gap(state_now: str) -> str:
 WAITING_GAP = (
     f"the review of the issue's newest `{DESIGN_MARK}` comment was asked for and its verdict"
     " has not come yet: wait for it, as it comes to this chat as a message, and write no code"
-    " until it passes; then call this again. Asking for the design review again adds nothing"
+    " until it passes; then call this again. Asking for the design review again adds nothing."
+    f" {NOT_FOR_HINT}"
 )
 
 #: What a round-1 reviewer works through (#4463, assumed): a case outside it is no gap.
@@ -482,6 +570,15 @@ COVERED_RULE = (
 )
 
 
+#: Both rounds (#5181): a ``Not for:`` line lets an open pull request's review start while
+#: this design waits, so the reviewer checks it is true.
+NOT_FOR_RULE = (
+    f"- A `{NOT_FOR_MARK}` line names open pull requests of the Work that this design leaves"
+    " unchanged, so their code review does not wait for it. If the design changes the code of"
+    " a pull request it names there, that is a gap."
+)
+
+
 def _rules(issue: str, number: str, earlier: str, line: str) -> tuple[str, str]:
     """What a round checks and how its verdict is written, as two lists of the brief: the
     same for the deck's own reviewer and for ChatGPT (#4722). ``line`` is how the verdict
@@ -500,7 +597,8 @@ gap open only in such a case counts as fixed.
 with notes, the Work starts coding (on a redesign answering a design finding, only what \
 the owner picked), and the code review checks the code for each note. So \
 write each one so a code reviewer can check it in code: the case, and what must hold.
-{COVERED_RULE}"""
+{COVERED_RULE}
+{NOT_FOR_RULE}"""
         lines = f"""  - If every gap from round 1 is fixed, its first line is exactly \
 `{line} {issue}: pass {number}`, and the next lines say in a few sentences \
 what you checked.
@@ -519,7 +617,8 @@ one row, a step a crash leaves half done, a retry that runs something twice, a p
 owns. Wording, tests, names, code style and function-level details are not gaps: a design \
 stays at the level of parts, rows, locks and failure paths, and the code review sees the \
 rest in real code.
-{COVERED_RULE}"""
+{COVERED_RULE}
+{NOT_FOR_RULE}"""
         lines = f"""  - If the design holds, its first line is exactly \
 `{line} {issue}: pass {number}`, and the next lines say in a few sentences \
 what you checked.
@@ -728,7 +827,7 @@ _NEXT = {
     OWNER: f"the owner let this design go without a review (#4765). {OWNER_WAIT} For any other"
     " design, build to it",
     GAP: f"the review found a gap: post the fixed design as a new `{DESIGN_MARK}` comment,"
-    " then `POST …/design-review`",
+    f" then `POST …/design-review`. {DROPPED_ASK}",
 }
 
 
@@ -814,20 +913,26 @@ class DesignRound:
             raise Refused(f"the comments of {issue} could not be read", 503, UNREAD)
         return newest_design(comments), comments
 
-    async def missing(self, issue: str, queued: dict | None = None) -> str:
+    async def missing(self, issue: str, queued: dict | None = None, pull: str = "") -> str:
         """What holds a code review of ``issue``'s pull requests back (#4332 review): the
         design gap, or "" when the newest design passed or there is none. Unread comments
         hold it too, so no start skips the design gate (``WorkRouterService._design_gap``).
 
         ``queued`` is the router's waiting entry for this issue's design review, or ``None``.
         While a review of the newest design runs or waits (``waits_for``), the gap says to wait
-        for its verdict, not to ask for it again (#4781)."""
+        for its verdict, not to ask for it again (#4781).
+
+        ``pull`` (``owner/repo#n``) is the pull request whose review would start: a design
+        whose ``Not for:`` line names it does not hold it (#5181), but only when that leaves
+        no design to review for it. Otherwise the whole issue decides, as with no ``pull``: the
+        review ``POST …/design-review`` starts and the series-limit note both read the issue's
+        newest design, so a gap about an older one could never be answered (#5183 helpers)."""
         comments = await self._read(issue)
         if comments is None:
             return f"the comments of {issue} could not be read to check its design review"
+        recorded = self.verdicts.of(issue)
         bodies = [str(item.get("body") or "") for item in comments]
         urls = [str(item.get("url") or "") for item in comments]
-        recorded = self.verdicts.of(issue)
         now = state(bodies, urls, recorded)
         found = gap(now)
         number = comment_id(str((newest_design(comments) or {}).get("url") or ""))
@@ -837,8 +942,12 @@ class DesignRound:
         elif now == UNREVIEWED and at_limit(recorded, number, self.verdicts.allowed(issue)):
             limited = True
             found = limit_text(issue)  # one next step, the one the POST would give (#4765)
-        # The release and the turn-end nudge read it with no GitHub call (#4800).
+        # The release and the turn-end nudge read it with no GitHub call (#4800): kept in step
+        # by every read, a pull request's exemption below too (#5183 review).
         self.verdicts.mark_limited(issue, number if limited else None)
+        mine = for_pull(comments, pull)
+        if found and len(mine) < len(comments) and _settled(mine, recorded):
+            return ""
         if found and await self.closed(issue):
             return f"the issue is closed, so reopen it first (#4675); {found}"
         return found
@@ -972,7 +1081,8 @@ class DesignRound:
         if now == GAP:
             raise Refused(
                 f"the newest design of {issue} already has a gap verdict: post the fixed design"
-                f" as a new comment opening with `{DESIGN_MARK}`, then call this again",
+                f" as a new comment opening with `{DESIGN_MARK}`, then call this again."
+                f" {DROPPED_ASK}",
                 why=DECIDED,
             )
         if now == OWNER:
@@ -1048,16 +1158,17 @@ class DesignRound:
         posted, so the post says the same."""
         return kept(self.verdicts.of(issue), verdict)
 
-    def record(self, issue: str, verdict: Verdict, token: str) -> str:
+    def record(self, issue: str, verdict: Verdict, token: str, text: str = "") -> str:
         """Record ``verdict`` once posted: the gate's evidence. The same sender rule as
         ``accept``, so no path records a verdict ``accept`` would refuse. Returns what it
-        recorded: a gap in the last round is notes (#4463, ``kept``)."""
+        recorded: a gap in the last round is notes (#4463, ``kept``). ``text``, the verdict's
+        message, is kept with it in the same write (#5049)."""
         self._sent_by_its_reviewer(issue, verdict, token)
         recorded = kept(self.verdicts.of(issue), verdict)
-        self.verdicts.record(issue, verdict.comment, recorded)
+        self.verdicts.record(issue, verdict.comment, recorded, text)
         return recorded
 
-    def take(self, issue: str, verdict: Verdict) -> str:
+    def take(self, issue: str, verdict: Verdict, text: str = "") -> str:
         """Record the verdict ChatGPT posted on the issue itself (#4722), once: what is
         already recorded for that design comment stands, so a second run after a crash
         records, and answers, the same, and it never replaces the deck's own reviewer's.
@@ -1067,7 +1178,7 @@ class DesignRound:
         recorded = self.verdicts.of(issue).get(verdict.comment)
         if not recorded:
             recorded = kept(self.verdicts.of(issue), verdict)
-            self.verdicts.record(issue, verdict.comment, recorded)
+            self.verdicts.record(issue, verdict.comment, recorded, text)
         return recorded
 
     async def stale(self, issue: str, verdict: Verdict) -> str:

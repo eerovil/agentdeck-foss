@@ -244,6 +244,30 @@ def test_a_needs_you_wake_on_tells_the_question_and_knows_the_work_s_own_chats()
     [stop] = needs_you_stops(overview, identity=lambda key: f"chat-of:{key.rsplit(':', 1)[-1]}")
     assert stop.reason == "Which colour?" and stop.issue == row.card.source_label
     assert stop.chats == ("chat-of:leg2",) and stop.stopped_at == 0.0
+    # #5060: how it asks, for the relay to an epic's chat: a question in the chat's text is
+    # answered by a message, one with an interaction in its box; an approval asks nothing.
+    from agentdeck.web.work_view import stop_asks
+
+    assert stop.asks == "chat"
+    boxed = _ask(question="Which colour?", interaction="question")
+    assert stop_asks(_work(attention=(boxed,)), (boxed,)) == ("box", "Which colour?")
+    assert stop_asks(_work(attention=(_approval(),)), (_approval(),)) == ("", "")
+    # An approval whose chat's last reply also asked something is still no question box.
+    approving = SimpleNamespace(derived=None, question="Shall I run it?")
+    assert stop_asks(approving, (_approval(),)) == ("", "")
+    # A Work the deck runs: its derived state decides.
+    asked = SimpleNamespace(kind="asked_in_chat", summary='answer in the chat: "A or B?"')
+    deck_run = SimpleNamespace(derived=asked, question="")
+    assert stop_asks(deck_run, ()) == ("chat", "A or B?")
+    question = SimpleNamespace(kind="question", summary="", approval_href="")
+    assert stop_asks(SimpleNamespace(derived=question, question="Ship it?"), ()) == (
+        "box", "Ship it?"
+    )
+    mac = SimpleNamespace(kind="question", summary="", approval_href="/mac/1")
+    assert stop_asks(SimpleNamespace(derived=mac, question=""), ()) == ("", "")
+    for other in ("spec_wait", "review_escalated", "live_failed", "unfinished"):
+        derived = SimpleNamespace(kind=other, summary="x")
+        assert stop_asks(SimpleNamespace(derived=derived, question=""), ()) == ("", ""), other
     # #4358: where a Work is now, for the note once it no longer needs the owner.
     from agentdeck.web.work_view import needs_you_where
 
@@ -1223,6 +1247,16 @@ def test_a_starred_work_is_listed_in_starred_and_in_its_own_group():
     # A quiet one has no group of its own: Starred alone lists it.
     assert _ids(front.idle) == [quiet.card.work_id]
     assert asking in front.needs_you_works and working in front.active
+    # Recently opened (#4962) lists the opened Works the page lists, newest first, each once,
+    # at most MAX_OPENED; a Work the page does not list is skipped.
+    opened = front.opened(
+        ["github_issue:o/r#999", working.card.work_id.upper(), asking.card.work_id,
+         working.card.work_id]
+    )
+    assert _ids(opened) == [working.card.work_id, asking.card.work_id]
+    assert _ids(front.opened([asking.card.work_id, working.card.work_id], limit=1)) == [
+        asking.card.work_id
+    ]
     assert dict((key, count) for key, count, _ in front.summary)["answer"] == 2
     assert quiet.section == QUIET and quiet.card.work_id in _ids(front.rows)
 
@@ -1302,6 +1336,12 @@ def test_a_star_folded_under_a_parent_brings_the_parent_row_to_starred():
     rows, parents = _tree_rows()
     parent_id = rows[10].card.work_id
     rows[12] = _star(rows[12])
+    # Steps a folded child left for a person (#5039) show on the parent row as well.
+    rows[11] = replace(
+        rows[11], card=replace(rows[11].card, for_person="1 step", for_person_count=1)
+    )
+    # The row's emoji (#4969) leads its title, ahead of the star.
+    rows[10] = replace(rows[10], card=replace(rows[10].card, emoji="🦊"))
     folded = fold(list(rows.values()), parents=parents, counts={parent_id: (1, 4)})
     front = front_sections(folded)
     assert _ids(front.starred) == [parent_id]
@@ -1313,6 +1353,16 @@ def test_a_star_folded_under_a_parent_brings_the_parent_row_to_starred():
     html = render_work_front(templates, overview, "starred")
     assert 'data-front-group="starred"' in html and 'data-front-in="starred"' in html
     assert 'class="fr-star"' in html
+    assert '<span class="fr-title"><span class="fr-emoji" aria-hidden="true">🦊</span>' in html
+    assert 'aria-label="1 step for you"' in html and "✋1<" in html
+    # Two questions-only lists add up without claiming steps: the label says "items".
+    asked = dict(rows)
+    for key in (11, 12):
+        card = replace(rows[key].card, for_person="1 question", for_person_count=1)
+        asked[key] = replace(rows[key], card=card)
+    folded_asked = fold(list(asked.values()), parents=parents)
+    (parent,) = [row for row in folded_asked if row.card.work_id == parent_id]
+    assert (parent.card.for_person, parent.card.for_person_count) == ("2 items", 2)
     # Under one header, the row names the category a group's header would have said.
     label = rows[11].attention.label
     assert f'<span class="fr-headline">{label}</span>' in html
@@ -1527,6 +1577,20 @@ def test_a_running_job_comes_first_and_the_rest_are_counted():
     assert jobs[0].queued < jobs[0].since and jobs[1].queued == jobs[1].since
     assert status.headline == "Job running"
     assert re.fullmatch("x" * 39 + r"… · running \d+ min \(\+1 more\)\.", status.summary)
+
+
+def test_a_job_without_a_label_reads_as_its_command_cut_short():
+    # #5035: a pytest run over a hundred files, by its venv's full path, filled the screen.
+    from agentdeck.work_overview import JOB_LABEL, work_jobs
+
+    chat = _chat("c:a:worker", "Worker")
+    command = ["/var/home/u/repo/.worktrees/issue-1/.venv/bin/pytest", "-q"] + [
+        f"tests/test_{n}.py" for n in range(120)
+    ]
+    (job,) = work_jobs([_queue_row(chat.session_key, command=command)], (chat,))
+
+    assert job.label.startswith("pytest -q tests/test_0.py")
+    assert len(job.label) == JOB_LABEL and job.label.endswith("…")
 
 
 def test_a_chat_mid_turn_reads_working_whatever_job_it_queued():
@@ -1843,12 +1907,26 @@ def test_the_parent_row_and_the_work_page_draw_the_tree():
     assert f'data-work-tree="{rows[11].card.work_id}"' in html
     assert f'href="{rows[11].card.href}"' in html and "1/4 done · 1 waits for you" in html
     assert f'data-work-id="{rows[11].card.work_id}"' not in html  # never a row of its own
-    # A phone opens the parent's Work page, never its chat (D8, review of 65786a2).
+    # A phone opens the parent's own chat on its row too (#4949, was its Work page under D8),
+    # even while the row shows a child; with no chat of its own, its Work page.
+    lead = folded[0].lead
+    shown = replace(lead, card=replace(lead.card, chat_href="/chats/child"))
     with_chat = replace(folded[0], card=replace(folded[0].card, chat_href="/chats/x"))
-    tapped = render_work_front(
-        templates, WorkOverview(front=front_sections([with_chat])), "needs"
-    )
-    assert "data-chat-href" not in tapped
+
+    def tap(row):
+        page = render_work_front(templates, WorkOverview(front=front_sections([row])), "needs")
+        return page.split('class="fr-body"', 1)[1].split(">", 1)[0]
+
+    assert 'data-chat-href="/chats/x"' in tap(replace(with_chat, lead=shown))
+    assert 'data-chat-href="/chats/x"' in tap(replace(with_chat, lead=None))
+    assert "data-chat-href" not in tap(replace(folded[0], lead=shown))
+    # Its Recently stopped shortcut opens the same chat (review of 0a2d65c).
+    stopped = replace(with_chat, lead=shown, stopped_at=datetime.now(UTC))
+    front = front_sections([stopped], now=datetime.now(UTC))
+    assert front.stopped == (stopped,)
+    page = render_work_front(templates, WorkOverview(front=front), "stopped")
+    assert 'class="fr fr-stopped' in page and 'data-chat-href="/chats/x"' in page
+    assert 'data-chat-href="/chats/child"' not in page
 
     home = WorkRef("eerovil/agentdeck", 10)
     tree = work_tree.WorkTree(
@@ -1871,6 +1949,22 @@ def test_the_parent_row_and_the_work_page_draw_the_tree():
     assert "Sub-issues" in section and "1/2 done" in section
     assert 'data-work-tree-child="github_issue:eerovil/agentdeck#11"' in section
     assert "Needs you · " in section and "store#5" in section and "Closed" in section
+    # The closed child folds shut under the open one (#4990).
+    shown, folded = section.split("data-work-tree-finished", 1)
+    assert "#11" in shown and "store#5" not in shown
+    assert "store#5" in folded and "1 finished" in folded and "<details" in shown[-200:]
+    assert ' open' not in shown[shown.rindex("<details"):]
+    open_only = replace(tree, children=tree.children[:1])
+    section = dict(render_work_sections(templates, replace(detail, tree=open_only)))["tree"]
+    assert "data-work-tree-finished" not in section and "#11" in section
+    # Finished goes by the child's own front-page row when it has one (helper check on #4991):
+    # a closed issue whose Work still runs stays out, an open one whose Work finished folds.
+    def line(n, state, section):
+        return work_tree.tree_line(WorkRef("eerovil/agentdeck", n), home, title="x",
+                                   state=state, row=replace(rows[11], section=section),
+                                   href="#")
+    assert not line(20, "closed", "active").finished
+    assert line(21, "open", work_tree.FINISHED).finished
     # The waiting child's own control, acting on its own Work (D9).
     button = rows[11].buttons[0]
     assert f'data-front-action="{button.action}"' in section
@@ -2109,6 +2203,13 @@ async def test_a_maps_pages_and_pushes_point_at_its_waiting_questions():
     assert "Make wayfinder great" in html and "Issue 10" not in html
     assert "Lists: Which lists does the deck keep?" in html and "never read" not in html
     assert 'class="fr-tree" href="/chats/t11#pending-interaction"' in html
+    # A phone tap on the map's row opens the map's own chat, not the one that asks (#4949).
+    assert 'data-chat-href="/chats/t11"' not in html
+    mapped = replace(row, card=replace(row.card, chat_href="/chats/map"))
+    mapped_html = render_work_front(
+        templates, WorkOverview(front=front_sections([mapped])), "needs"
+    )
+    assert 'data-chat-href="/chats/map"' in mapped_html
     # A parent that is not a map keeps its words.
     plain = work_tree.fold(
         [replace(rows[10], card=replace(rows[10].card, labels=())), *list(rows.values())[1:]],

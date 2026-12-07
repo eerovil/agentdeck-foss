@@ -70,6 +70,15 @@
     body.className = 'lt-text';
     if (markdown && typeof mdToHtml === 'function') {
       body.innerHTML = mdToHtml(text, sessionKey);
+      if (typeof mdChatIssueLinks === 'function') mdChatIssueLinks(body);
+      // The card is itself a link, and the page's click handler opens its chat from any
+      // click inside it, so a link in the expanded text never went anywhere (#5141 review).
+      // Kept from that handler, a link here follows its own address.
+      body.addEventListener('click', function (event) {
+        if (event.target instanceof Element && event.target.closest('a[href]')) {
+          event.stopPropagation();
+        }
+      });
       body.setAttribute('data-md', '');
     } else {
       body.textContent = text;

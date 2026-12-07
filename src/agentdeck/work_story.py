@@ -37,6 +37,7 @@ from .work_overview import (
     WorkChat,
     WorkspaceLine,
     continued_at,
+    job_label,
 )
 from .work_workspace import WorkWorkspace
 
@@ -281,6 +282,7 @@ _DERIVED_TONES = {
     "waiting": ACTIVE,
     "queued": ACTIVE,  # the deck's merge queue moves it on by itself (#3022)
     "ready": ATTENTION,  # a person's Merge (#2960)
+    "testing": ACTIVE,  # a person tests it; Merge waits until they are done (#5109)
     "ended": ACTIVE,  # the deck is asking the agent for its next step (#2960)
     "nudged": ACTIVE,
     "unfinished": PROBLEM,
@@ -290,13 +292,16 @@ _DERIVED_TONES = {
     "pr_stuck": ATTENTION,  # its pull request's hold has not moved for hours (#3097)
     "live_failed": ATTENTION,  # its merged change failed the agent's live check (#3141)
     "not_live": ATTENTION,  # part of its merge is not running yet (#3220)
+    "live_done": ACTIVE,  # checked live, its issue's close not seen yet (#5033)
     "review_escalated": ATTENTION,  # the reviewer asks the owner (#3216)
     "spec_wait": ATTENTION,  # a person approves the posted spec (#3247)
     "asked_in_chat": ATTENTION,  # the agent's reply asks the person something (#3887)
     "try_wait": ACTIVE,  # a person tries it when they can; it is not in Needs you (#4210)
 }
 # A review in progress is not one (#4311): its Work is listed under Working now, not Waiting.
-_DERIVED_WAITS = frozenset({"waiting", "queued", "scheduled", "parked", "reviving"})
+_DERIVED_WAITS = frozenset(
+    {"waiting", "queued", "scheduled", "parked", "reviving", "live_done", "testing"}
+)
 _DERIVED_HEADLINES = {
     "question": "Needs you",
     "working": "Working",
@@ -314,6 +319,7 @@ _DERIVED_HEADLINES = {
     "waiting": "Waiting",
     "queued": "In merge queue",
     "ready": "Ready for merge",
+    "testing": "In testing",
     "ended": "Working",
     "nudged": "Working",
     "unfinished": "Needs you",
@@ -323,6 +329,7 @@ _DERIVED_HEADLINES = {
     "pr_stuck": "Needs you",
     "live_failed": "Needs you",
     "not_live": "Needs you",
+    "live_done": "Waiting",
     "review_escalated": "Needs you",
     "spec_wait": "Needs you",
     "asked_in_chat": "Needs you",
@@ -520,16 +527,10 @@ def _paused(card: WorkCard, story: WorkStatus) -> WorkStatus:
     )
 
 
-# How much of a job's command a status line shows.
-_JOB_LABEL = 40
-
-
 def _job_line(job: Any, now: datetime | None = None) -> str:
     """A job in a few words (#2573): its label, else its command, cut short, and how long it
     has queued or run, e.g. ``pytest -q · running 6 min``."""
-    label = " ".join(job.label.split())
-    if len(label) > _JOB_LABEL:
-        label = label[: _JOB_LABEL - 1].rstrip() + "…"
+    label = job_label(job.label, None)
     if job.since is None:
         return label
     minutes = max(0, int(((now or datetime.now(UTC)) - job.since).total_seconds() // 60))
@@ -727,6 +728,8 @@ PAUSED = "paused"  # a person paused it (#2548): listed apart until they resume 
 MAX_FINISHED = 5
 # How many Works Recently stopped lists (#2283): a shortcut to where they landed, not a list.
 MAX_STOPPED = 5
+# How many rows Recently opened lists (#4962).
+MAX_OPENED = 5
 
 
 @dataclass(frozen=True)
@@ -1178,6 +1181,33 @@ class FrontSections:
             if row.starred
         )
 
+    def opened(self, visited: Sequence[str], limit: int = MAX_OPENED) -> tuple[FrontRow, ...]:
+        """The page's Recently opened group (#4962): the rows of the Works a person last
+        opened, in ``visited``'s order (newest first), at most ``limit``.
+
+        Only a display, like Starred: each row stays in its own group too. A Work folded
+        under a parent's row shows as its own row; one the page does not list (hidden, quiet,
+        finished over a week ago) is left out rather than built here."""
+        by: dict[str, FrontRow] = {}
+        for row in (
+            *self.needs_you, *self.active, *self.waiting, *self.live, *self.trying, *self.idle,
+            *self.recent, *self.paused, *self.parked,
+        ):
+            for item in (row, *row.children):
+                by.setdefault(item.card.work_id.casefold(), item)
+        found: list[FrontRow] = []
+        seen: set[str] = set()
+        for work_id in visited:
+            key = work_id.casefold()
+            row = by.get(key)
+            if row is None or key in seen:
+                continue
+            seen.add(key)
+            found.append(row)
+            if len(found) >= limit:
+                break
+        return tuple(found)
+
     @property
     def starred_new(self) -> int:
         return sum(1 for row in self.starred if row.unseen)
@@ -1243,6 +1273,17 @@ class FrontSections:
         return tuple(
             group for group in self._grouped(self.needs_you)
             if FRONT_PLACES.get(group.category, "cleanup") == place
+        )
+
+    def groups_of(self, part: str) -> tuple[FrontGroup, ...]:
+        """The groups one live part lists (#5131): its own category's, and in the last part
+        any category ``FRONT_ORDER`` does not know yet."""
+        from .work_attention import FRONT_ORDER
+
+        return tuple(
+            group for group in self._grouped(self.needs_you)
+            if group.category == part
+            or (part == FRONT_ORDER[-1] and group.category not in FRONT_ORDER)
         )
 
     @property

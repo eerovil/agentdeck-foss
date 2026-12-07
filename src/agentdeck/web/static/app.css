@@ -1335,14 +1335,16 @@ details.ev.deck-notice > .ev-text, details.deck-notes > .ev-text { margin-top: 4
   color: var(--muted); background: var(--panel2); font-size: 12px; cursor: pointer; }
 .image-picker:active { color: var(--fg); }
 .paste-hint { color: var(--muted); font-size: 11px; font-weight: 400; }
-/* 📋 pastes a clipboard image in one tap (#4345); shown only where the browser can read it. */
+/* 📋 pastes a clipboard image in one tap (#4345); shown only where the browser can read it,
+   or while the Android app has handed over a recent screenshot (#4896), marked then. */
 .clipboard-image-button { display: none; }
-.can-read-clipboard .clipboard-image-button { display: inline-flex; align-items: center;
+.can-read-clipboard .clipboard-image-button,
+.app-screenshot .clipboard-image-button { display: inline-flex; align-items: center;
   justify-content: center; box-sizing: border-box; width: 30px; height: 29px; margin: 8px 0 0 6px;
   padding: 0; border: 1px solid var(--line); border-radius: 7px; background: var(--panel2);
   font-size: 14px; line-height: 1; vertical-align: bottom; cursor: pointer; }
 /* Where Chrome reports what was copied, 📋 waits until it was an image (#4345). */
-.can-read-clipboard.clipboard-watch:not(.clipboard-has-image) .clipboard-image-button {
+.can-read-clipboard.clipboard-watch:not(.clipboard-has-image):not(.app-screenshot) .clipboard-image-button {
   display: none; }
 .clipboard-image-note { position: fixed; z-index: 60; max-width: 212px; padding: 5px 9px;
   border: 1px solid var(--line); border-radius: 7px; background: var(--panel2); color: var(--fg);
@@ -1447,6 +1449,26 @@ details.ev.deck-notice > .ev-text, details.deck-notes > .ev-text { margin-top: 4
    everything and takes every touch (pocket_mode.js). */
 .inject-form .voice-control .pocket-button { display: none; margin-left: 5px; }
 .voice-on .inject-form .voice-control .pocket-button { display: flex; }
+/* Another page open over the deck chat while voice mode stays there (#4959,
+   deck_voice_hold.js). Pocket mode's black screen still draws above it. */
+.deck-voice-frame { position: fixed; inset: 0; z-index: 2000; display: flex;
+  flex-direction: column; background: var(--bg); }
+.deck-voice-frame-head { display: flex; align-items: center; gap: 8px; min-height: 40px;
+  padding: 4px 8px; padding-top: max(4px, env(safe-area-inset-top));
+  border-bottom: 1px solid var(--line); background: var(--panel); font-size: 13px; }
+/* The label gives way before any button, so × stays on a narrow phone (#5008). */
+.deck-voice-frame-who { flex: 0 1 auto; min-width: 0; overflow: hidden; white-space: nowrap;
+  text-overflow: ellipsis; font-weight: 600; }
+.deck-voice-frame-status { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap;
+  text-overflow: ellipsis; color: var(--muted); }
+.deck-voice-frame-head button { flex: none; padding: 5px 10px; border: 1px solid var(--line);
+  border-radius: 6px; color: var(--fg); background: var(--panel2); font-size: 13px;
+  cursor: pointer; }
+.deck-voice-frame-head .deck-voice-frame-close,
+.deck-voice-frame-head .deck-voice-frame-front { padding: 2px 10px; font-size: 18px; }
+.deck-voice-frame-page { flex: 1; width: 100%; border: 0; background: var(--bg); }
+.deck-voice-framed, .deck-voice-framed body { overflow: hidden; }
+.voice-held-above .voice-control, .voice-held-above [data-speech-button] { display: none !important; }
 .pocket-on, .pocket-on body { overflow: hidden; overscroll-behavior: none; }
 .pocket-screen { position: fixed; inset: 0; z-index: 2147483000; display: flex;
   align-items: flex-end; justify-content: center; padding-bottom: 18vh; background: #000;
@@ -1561,9 +1583,13 @@ details.ev.deck-notice > .ev-text, details.deck-notes > .ev-text { margin-top: 4
   overflow: hidden; background: transparent; white-space: nowrap; font-size: 0; }
 .inject-form .composer-box .image-picker::before { content: "＋"; font-size: 18px; }
 .inject-form .composer-box .paste-hint { display: none; }
-.can-read-clipboard .inject-form .composer-box .clipboard-image-button { flex: none;
+.can-read-clipboard .inject-form .composer-box .clipboard-image-button,
+.app-screenshot .inject-form .composer-box .clipboard-image-button { flex: none;
   width: 30px; height: 30px; margin: 0 0 4px 0; border: 0; border-radius: 6px;
   background: transparent; font-size: 16px; }
+.app-screenshot .clipboard-image-button,
+.app-screenshot .inject-form .composer-box .clipboard-image-button {
+  box-shadow: inset 0 0 0 2px var(--remote); }
 /* The tools sit on the left and Send on the right, so nothing moves when Stop comes: the
    room once held for it (#3545) goes. Send and Stop are squares, ↑ and ■. */
 .inject-form .composer-actions { justify-content: flex-start; gap: 6px; margin-top: 6px; }
@@ -1767,6 +1793,30 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
   border-radius: 12px; background: color-mix(in srgb, #d79b27 10%, var(--panel)); }
 .pending-interaction:empty { display: none; }
 .pending-interaction:not(:has(h2)) { display: none; }
+.question-advice { margin: 8px 0; padding: 7px 10px; border-left: 3px solid var(--ok, #4ec9a3);
+  border-radius: 4px; background: color-mix(in srgb, var(--ok, #4ec9a3) 10%, var(--panel));
+  font-size: .9rem; }
+.question-advice-mark { display: inline !important; margin-left: 6px; padding: 0 6px;
+  border-radius: 6px; background: var(--ok, #4ec9a3); color: #fff; font-size: .7rem;
+  font-style: normal; font-weight: 600; vertical-align: middle; }
+.step-questions { margin: 14px 0; padding: 12px 14px; border: 1px dashed #d79b27;
+  border-radius: 12px; }
+.step-questions h2 { margin: 0 0 6px; font-size: 1rem; color: #d79b27; }
+.step-question + .step-question { margin-top: 12px; padding-top: 10px;
+  border-top: 1px solid var(--panel2); }
+.step-question-go { display: inline-block; margin-top: 6px; font-weight: 600; }
+.step-questions-toggle { display: none; }
+@media (max-width: 600px) {
+  .step-questions { margin: 8px 0; padding: 8px 12px; }
+  .step-questions h2 { display: none; }
+  .step-questions-toggle { display: block; width: 100%; padding: 0; border: 0;
+    background: none; color: inherit; font: inherit; font-weight: 600; text-align: left;
+    cursor: pointer; }
+  .step-questions-toggle::after { content: " ▸"; }
+  body.step-questions-open .step-questions-toggle::after { content: " ▾"; }
+  body:not(.step-questions-open) .step-question-list { display: none; }
+  body.step-questions-open .step-questions-toggle { margin-bottom: 8px; }
+}
 .pending-interaction h2 { margin: 0 0 8px; font-size: 1rem; color: #d79b27; }
 .pending-interaction p { margin: 7px 0; }
 .pending-interaction pre { overflow-x: auto; margin: 9px 0; padding: 9px;
@@ -2425,6 +2475,22 @@ body.local-file-page main { width: min(1100px, 100%); }
   color: white; background: var(--remote); font: inherit; font-weight: 650; }
 .account-save-ok { grid-column: 1 / -1; margin: 0; color: var(--live); font-size: 12px; }
 .account-capacity.stale { opacity: .65; }
+.week-chart { margin: 0; }
+.week-chart svg { display: block; width: 100%; height: 120px; overflow: visible; }
+.week-chart line { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.week-chart .week-chart-pace { fill: none; stroke: var(--muted); stroke-dasharray: 4 3;
+  vector-effect: non-scaling-stroke; }
+.week-chart .week-chart-now { stroke: var(--remote); stroke-dasharray: 3 3; }
+.week-chart-bar { fill: var(--remote); }
+.week-chart .week-chart-fell { stroke: var(--crit); stroke-width: 1.5; }
+.week-chart-nav { display: flex; justify-content: space-between; margin-bottom: 4px; }
+.week-chart-scale { display: flex; justify-content: space-between; margin-bottom: 2px;
+  color: var(--muted); font-size: 10px; }
+.week-chart .week-chart-line { fill: none; stroke: var(--fg); stroke-width: 1.5; opacity: .7;
+  vector-effect: non-scaling-stroke; }
+.week-chart-days { position: relative; height: 16px; margin-top: 4px; color: var(--muted);
+  font-size: 10px; }
+.week-chart-days span { position: absolute; top: 0; white-space: nowrap; transform: translateX(-50%); }
 .account-section .acct-auth { margin-top: 8px; }
 .account-section > p > a { color: var(--remote); }
 
@@ -2771,6 +2837,9 @@ button.fr-action:disabled { opacity: .5; cursor: progress; }
 .wd-mark + .wd-star { margin-left: auto; }
 /* A starred Work's front-page row leads its title with a star, on the same line. */
 .fr-star { color: var(--warn); margin-right: .25rem; }
+/* Steps its agent left for a person (#5039): a count before the title, no added height. */
+.fr-person { color: var(--warn); font-weight: 600; margin-right: .3rem; }
+.fr-emoji { margin-right: .3rem; }
 /* Nothing needs you: one calm line instead of a heading and an empty box. */
 .front-needs:has([data-front-empty]) .front-title { display: none; }
 .front-needs [data-front-empty]::before { content: "✓ "; color: var(--live); }
@@ -2782,6 +2851,11 @@ button.fr-action:disabled { opacity: .5; cursor: progress; }
 .front-board a { color: var(--muted); }
 .front-board-open { margin-left: auto; }
 .work-other { margin: .3rem 0 .5rem; }
+/* The front page's containers with no owner (#4884): one line each, the hint shortened. */
+.front-containers { margin: .3rem 0 .5rem; }
+.front-container > .fc-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.front-container > .fc-hint { flex: 1 1 4rem; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .8em; }
+.front-container > button { flex: none; margin-left: auto; }
 .work-other-fold > summary { cursor: pointer; font-size: .8rem; letter-spacing: .06em; text-transform: uppercase;
   color: var(--muted); list-style: none; }
 .work-other-fold > summary::before { content: "▸"; display: inline-block; margin-right: .35rem; }
@@ -2849,11 +2923,12 @@ button.fr-action:disabled { opacity: .5; cursor: progress; }
 .front-bar:has(> .front-tabs[hidden]):has(> .front-find[hidden]) { height: 0; margin-bottom: 0; }
 .front-bar:has(> .front-tabs[hidden]) > .front-find-open { position: absolute; right: .75rem; bottom: 0; padding: 0; text-align: right; }
 .front-top:has(~ .front-bar > .front-tabs[hidden]) { padding-right: 2.75rem; }
-/* While it searches, only what it searches shows. Recently stopped lists Works already above,
-   and Recently finished's count leaves out the older matches under it. */
-.front-top:has(~ .front-bar.finding), .front-bar.finding ~ :is(.front-stopped, .work-other),
-.front-bar.finding ~ .front-sec :is(.work-more, .front-rows:not(.front-older-rows) > .front-empty),
-.front-bar.finding ~ .front-sec [data-front-group="finished"] .fr-group-count { display: none; }
+/* While it searches, only what it searches shows. Recently stopped and Recently created (#5064)
+   list Works already above, and Recently finished's count leaves out the older matches under it. */
+.front-top:has(~ .front-bar.finding), .front-bar.finding ~ :is(.front-stopped, .front-created, .work-other),
+.front-bar.finding ~ :is(.front-sec, .front-cols .front-sec) :is(.work-more, .front-rows:not(.front-older-rows) > .front-empty),
+.front-bar.finding ~ :is(.front-sec, .front-cols .front-sec) [data-front-group="finished"] .fr-group-count,
+.front-bar.finding ~ .front-cols :is(.front-stopped, .front-created) { display: none; }
 .front-tabs[hidden] { display: none; }
 .front-tabs-row { display: flex; overflow-x: auto; border-bottom: 1px solid var(--line);
   scrollbar-width: none; }
@@ -2886,12 +2961,14 @@ button.fr-action:disabled { opacity: .5; cursor: progress; }
 .fr-group-label { color: var(--cat); }
 .fr-group-working .fr-group-label, .fr-group-waiting .fr-group-label,
 .fr-group-finished .fr-group-label, .fr-group-paused .fr-group-label,
-.fr-group-live .fr-group-label, .fr-group-parked .fr-group-label { color: var(--fg); }
+.fr-group-live .fr-group-label, .fr-group-parked .fr-group-label,
+.fr-group-opened .fr-group-label { color: var(--fg); }
 .fr-group-count { color: var(--muted); font-weight: 400; }
 .fr-group-note { margin-left: auto; color: var(--muted); font-weight: 400; letter-spacing: 0; text-transform: none;
   text-decoration: none; }
 a.fr-group-note:hover, a.fr-group-note:focus-visible { color: var(--fg); }
 .fr-group-starred { --cat: var(--warn); }
+.fr-group-opened { --cat: var(--muted); }
 .fr-group-finished { --cat: var(--cat-finished); }
 .fr-group-working { --cat: var(--cat-working); }
 .fr-group-working .fr-group-mark { box-shadow: 0 0 0 3px color-mix(in srgb, var(--cat) 20%, transparent); }
@@ -2930,6 +3007,8 @@ a.fr-tree:hover, a.fr-tree:focus-visible { color: var(--fg); text-decoration: un
 .wd-tree-item > a { flex: 1 1 12rem; min-width: 0; color: var(--fg); text-decoration: none; overflow-wrap: anywhere; }
 .wd-tree-item > a:hover, .wd-tree-item > a:focus-visible { text-decoration: underline; }
 .wd-tree-item.is-closed > a { color: var(--muted); }
+.wd-tree-finished { margin-top: .35rem; }
+.wd-tree-finished > summary { cursor: pointer; color: var(--muted); font-size: .85rem; padding: .25rem 0; }
 .wd-tree-ref { font-family: ui-monospace, monospace; font-size: .75rem; color: var(--muted); }
 .wd-tree-status { color: var(--muted); font-size: .78rem; overflow-wrap: anywhere; }
 .wd-tree-item.is-needs-you .wd-tree-status { color: var(--warn); }
@@ -3054,6 +3133,10 @@ a.fr-tree:hover, a.fr-tree:focus-visible { color: var(--fg); text-decoration: un
    small capitals it must not take; `work_view.ISSUE_PREVIEW_LINES` says the same three. */
 .wd-issue-text { overflow-wrap: anywhere; }
 .wd-issue-text pre { overflow-x: auto; }
+/* The review section (#5049): each finding's first line, its whole text a tap away. */
+.wd-review-item > details > summary { cursor: pointer; overflow-wrap: anywhere; }
+.wd-review-text { margin: .3rem 0; padding-left: .6rem; border-left: 2px solid var(--line); }
+.wd-review-item.is-waiting .wd-review-outcome { color: var(--warn); }
 .wd-issue-text > :first-child { margin-top: 0; }
 .wd-issue-text > :last-child { margin-bottom: 0; }
 .wd-issue-preview { max-height: 4.35em; overflow: hidden; margin-top: .2rem; color: var(--fg);
@@ -3151,6 +3234,14 @@ a.fr-tree:hover, a.fr-tree:focus-visible { color: var(--fg); text-decoration: un
 .wd-new-chat-start { height: 2.1rem; padding: 0 .9rem; color: var(--fg); background: var(--panel2);
   border: 1px solid var(--remote); border-radius: var(--radius); font: inherit; font-size: .85rem; cursor: pointer; }
 .wd-new-chat-slot { margin: 0 0 .55rem; }
+/* The Work keeper (#4865): the side chat's look, and its step list in small print. */
+.wd-keeper-what { margin: 0 0 .5rem; color: var(--muted); font-size: .78rem; }
+.wd-keeper button { height: 2.1rem; margin: 0 0 .55rem; padding: 0 .9rem; color: var(--fg); background: var(--panel2);
+  border: 1px solid var(--line); border-radius: var(--radius); font: inherit; font-size: .85rem; cursor: pointer; }
+.wd-keeper button[data-work-keeper-start] { border-color: var(--remote); }
+.wd-keeper-steps { margin: 0; padding-left: 1.1rem; font-size: .8rem; overflow-wrap: anywhere; }
+.wd-keeper-steps li { margin: .15rem 0; }
+.wd-keeper-steps li.wd-keeper-needs { color: var(--warn); font-weight: 600; }
 .wd-new-chat-slot:empty { display: none; }
 /* Side chat (#4199): shares the "Goes to" line below the text box as a small text control, so it
    adds no row on a phone, where Send and New chat already fill the box's row. A link while the
@@ -3204,6 +3295,11 @@ a.wd-side-chat { text-decoration: none; }
 .wd-fold .run-trace { margin-top: .35rem; }
 /* The Work's issue conversation is a link to GitHub (#2591). */
 .wd-conv-link-row { margin: 0 0 .35rem; font-size: .85rem; }
+/* The Work's screenshots (#4992): one row of thumbnails that scrolls sideways. */
+.wd-shots-src { color: var(--muted); font-weight: normal; letter-spacing: 0; text-transform: none; margin-left: .35rem; }
+.wd-shots-row { display: flex; gap: .5rem; overflow-x: auto; padding-bottom: .25rem; }
+.wd-shots-row a { flex: 0 0 auto; }
+.wd-shots-row img { display: block; height: 7.5rem; width: auto; max-width: 16rem; object-fit: cover; object-position: top left; border: 1px solid var(--line); border-radius: 4px; }
 .wd-title-xs { margin: .5rem 0 .2rem; font-size: .72rem; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); }
 /* /processes: who is using the host's CPU (#2663). */
 .processes { padding: 0 12px 24px; max-width: 960px; }
@@ -3321,3 +3417,41 @@ details.ev.chat-note > summary .ev-time { margin-left: auto; flex: none; }
 .inject-form[data-cold-new-chat] .image-picker,
 .inject-form[data-cold-new-chat] .clipboard-image-button,
 .inject-form[data-cold-new-chat] .issue-post-menu { display: none !important; }
+/* A tapped page link shows at once that it was taken (nav_feedback.js, #4876): a thin
+   moving bar fixed along the top of the screen, which adds no height, and the link dimmed. */
+html.nav-pending body::before {
+  content: ""; position: fixed; top: 0; left: 0; right: 0; height: 3px; z-index: 2147482000;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent 0, var(--remote) 40%, var(--remote) 60%, transparent 100%);
+  background-size: 50% 100%; background-repeat: no-repeat;
+  animation: nav-pending-bar 1s linear infinite; }
+@keyframes nav-pending-bar { from { background-position: -100% 0; } to { background-position: 200% 0; } }
+.nav-pending-link { opacity: .55; }
+@media (prefers-reduced-motion: reduce) {
+  html.nav-pending body::before { animation: none; background: var(--remote); } }
+/* The front page as columns on a wide screen (#5131, `front_board.js`): a column per group,
+   each Needs you group its own; a column scrolls by itself and the board sideways. An empty
+   group draws no column, and columns do not fold. Below 1000 px nothing here applies. */
+.front-layout { display: none; }
+@media (min-width: 1000px) {
+  body.front-page:not(.front-columns-page) .front-layout { display: inline-flex; flex: none; margin-left: auto;
+    border: 1px solid var(--line); border-radius: 999px; overflow: hidden; }
+  .front-layout button { padding: 3px 11px; border: 0; background: none; color: var(--muted); font: inherit;
+    font-size: 12px; cursor: pointer; }
+  .front-layout button[aria-pressed="true"] { background: var(--panel2); color: var(--fg); }
+  body.front-page[data-front-layout="columns"] main { max-width: none; padding: 12px 16px; }
+  body.front-page:not(.front-columns-page) .front-top:not(:has(> .front-summary > *)) { display: flex; }
+  .front-cols { display: flex; align-items: flex-start; gap: 12px; overflow-x: auto; padding-bottom: 8px; }
+  .front-cols > .front-place[hidden] { display: none; }
+  .front-lane { flex: 0 0 320px; display: flex; flex-direction: column; max-height: calc(100vh - 150px);
+    background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); }
+  /* A lane that keeps its header (Recently finished, with Show older) or holds the Hidden link
+     stays without rows; one that the search sets aside goes with what it holds. */
+  .front-lane:not(:has(.fr, .fr-group[data-front-keep], [data-hidden-link])),
+  .front-lane:has(.fr-group[hidden]:not([data-front-keep])):not(:has([data-hidden-link])),
+  .front-bar.finding ~ .front-cols > .front-lane:has(> .front-lane-body > :is(.front-stopped, .front-created)) { display: none; }
+  .front-lane-body { flex: 1; min-height: 0; overflow-y: auto; padding: 0 10px 10px; }
+  .front-lane .fr-group { position: sticky; top: 0; z-index: 1; margin-top: 0; padding-top: .55rem;
+    background: var(--panel); cursor: default; }
+  .front-cols .fr-chev { display: none; }
+}

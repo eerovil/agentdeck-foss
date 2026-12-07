@@ -78,7 +78,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from . import live_check_scope, mechanism_check, review_history, work_rounds
-from .design_wait import OWNER_WAIT
+from .design_wait import DROPPED_ASK, OWNER_WAIT
 from .shared_file import SharedFile
 from .watch_retry import Backoff
 
@@ -166,14 +166,14 @@ VERIFY_TEXT = (
     "Run this Work's verification job on that head now, as a test run the deck can see; the"
     " deck merges once it is green."
 )
-#: A light pull request (#4399) whose bench said no worse, with no green ``bin/test.sh`` run
-#: the deck could start itself.
+#: A light pull request (#4399) whose bench said no worse, with no green run of its test
+#: command (``Policy.light_command``, #5068) the deck could start itself.
 LIGHT_TESTS_TEXT = (
     "AgentDeck: the bench verdict for {ref} at {head} is no worse than master, so it merges with"
-    " no reviewer once a run of exactly `bin/test.sh` is green there. Run it as a verification"
+    " no reviewer once a run of exactly `{command}` is green there. Run it as a verification"
     " job from a checkout of that head: `~/agentdeck/.venv/bin/agentdeck job submit"
     ' --verification --session-token "$AGENTDECK_SESSION_TOKEN" --work {work} --cwd'
-    " <checkout> -- bin/test.sh`, with no arguments and no shell around it."
+    " <checkout> -- {command}`, with no other arguments and no shell around it."
 )
 REVIEW_PASSED_TEXT = "AgentDeck: the review of {ref} passed at {head}. " + VERIFY_TEXT
 #: A pass whose digest could not be read at the new head: no answer, so a place in the merge
@@ -290,7 +290,7 @@ SHARED_CAUSE_ASK = (
     "When a finding repeats an earlier round's finding (the same flaw, or the same code or"
     " mechanism flagged again), fix the cause they share, not only the place named, and say in"
     " your reply which cause that was; a finding whose line starts"
-    f' "{DESIGN_FINDING_MARK}" is not fixed this way: it gets a redesign the owner approves'
+    f' "{DESIGN_FINDING_MARK}" is not fixed this way: the owner picks how it is answered'
     " first."
 )
 #: The one message to a Work's agent once its last open pull request merged (#3141): check the
@@ -563,6 +563,17 @@ class Pull:
         return int(self.ref.partition("#")[2])
 
 
+#: The light path's command where a repository names none (#4399).
+LIGHT_SCRIPT = ("bin/test.sh",)
+
+
+def command_text(command: Iterable[str]) -> str:
+    """A command as the chat should type it (#5068)."""
+    import shlex
+
+    return shlex.join(list(command))
+
+
 @dataclass(frozen=True)
 class Policy:
     """What a project's manifest says about merging (``poller_ops.release_policies``)."""
@@ -594,6 +605,10 @@ class Policy:
     #: repositories, lowercased ``owner/repo``, that deploy into them.
     staging: object | None = None
     staging_repos: frozenset[str] = frozenset()
+    #: The manifest's ``[testing] marker`` (#5109): the newest ``<!-- <marker>=<email> -->`` the
+    #: deck's own account posted on a Work's issue hands it to that person for testing, and an
+    #: empty value takes it back. ``""`` when the project hands nothing over.
+    testing_marker: str = ""
     #: The repositories that merge on their own (``[[repos]] auto_release = true``, #4172),
     #: lowercased ``owner/repo``, in a project whose own ``auto_release`` is off: a pass there
     #: merges with nobody pressing Merge, while the project's other repositories still wait.
@@ -608,6 +623,28 @@ class Policy:
     #: The repositories with lighter review outside their guarded code (#4399): ``(lowercased
     #: owner/repo, guarded list's path, review point limit, checkout on this host or "")``.
     light_review: tuple[tuple[str, str, int, str], ...] = ()
+    #: The repositories that name their pull-request test command (``[[repos]]
+    #: test_command``, #5068): ``(lowercased owner/repo, command)``. After a base update the
+    #: deck runs it itself, and a light pull request merges on it in place of ``bin/test.sh``.
+    test_commands: tuple[tuple[str, tuple[str, ...]], ...] = ()
+
+    def test_command(self, repository: str) -> tuple[str, ...]:
+        """The command ``repository`` names for its pull requests, ``()`` when none (#5068)."""
+        return dict(self.test_commands).get(repository.lower(), ())
+
+    def light_command(self, repository: str) -> tuple[str, ...]:
+        """The command a light pull request in ``repository`` merges on (#4399, #5068)."""
+        return self.test_command(repository) or LIGHT_SCRIPT
+
+    def light_commands(self, repository: str) -> tuple[tuple[str, ...], ...]:
+        """Every command whose run counts for a light head there: the named one and plain
+        ``bin/test.sh``, the stronger run (#5068 design). The deck's own rerun of a bare
+        ``pytest`` goes through ``uv run`` in its fresh checkout, so that form counts too."""
+        from .jobs import _fresh_checkout_command
+
+        named = self.light_command(repository)
+        fresh = tuple(_fresh_checkout_command(list(named)) or named)
+        return tuple(dict.fromkeys((named, fresh, LIGHT_SCRIPT)))
 
     def light(self, repository: str) -> tuple[str, int, str] | None:
         """``(guarded path, limit, checkout)`` where lighter review is on, else ``None``."""
@@ -746,17 +783,35 @@ def deploy_sentence(policy: Policy, refs: Iterable[str]) -> str:
     return " ".join(said)
 
 
-def checks_state(rollup: object) -> str:
-    """``green``, ``red``, ``pending`` or ``none`` for a ``statusCheckRollup``."""
-    if not isinstance(rollup, list):
-        return "none"
+#: A deploy's status, not a test's (#4975): Drone's
+#: ``continuous-integration/drone/promote/<target>`` and ``.../rollback/<target>``, named for
+#: Drone's own promote and rollback events. A promote to staging read pending for good after
+#: Drone had finished it, and held the first in a merge queue for hours. Only Drone's own
+#: status paths: a check named ``deploy`` or ``ci/rollback/unit`` may well be a test (#4976
+#: helper checks and review).
+_DEPLOY_CHECK_RE = re.compile(r"^continuous-integration/drone/(?:promote|rollback)/", re.I)
+
+
+def _not_ci(item: object) -> bool:
+    """A rollup entry no merge waits on: the deck's own review check, or a deploy (#4975)."""
+    if not isinstance(item, dict):
+        return False
     # The deck's own review check is no CI: read as CI it would wait on itself, and tell an
     # agent its tests failed when a review only asked for changes (#4152).
-    rollup = [
-        item
-        for item in rollup
-        if not (isinstance(item, dict) and review_history.deck_check(item.get("name")))
-    ]
+    if review_history.deck_check(item.get("name")):
+        return True
+    name = item.get("context") or item.get("name")
+    return isinstance(name, str) and bool(_DEPLOY_CHECK_RE.search(name.strip()))
+
+
+def checks_state(rollup: object) -> str:
+    """``green``, ``red``, ``pending`` or ``none`` for a ``statusCheckRollup``; the deck's
+    review check and deploy statuses are left out (``_not_ci``)."""
+    if not isinstance(rollup, list):
+        return "none"
+    # Deploys alone read ``none`` (#4976 review): a green promote is no passing test, and a
+    # repository whose checks gate the merge holds on ``none`` as on no CI at all.
+    rollup = [item for item in rollup if not _not_ci(item)]
     if not rollup:
         return "none"
     states = []
@@ -777,13 +832,13 @@ def pending_since(rollup: object) -> float | None:
     seconds; ``None`` when none is pending or none says when (#4328).
 
     A commit status gives ``startedAt`` (its creation), a check run ``startedAt``; the deck's
-    own review check is left out, as in ``checks_state``.
+    own review check and deploy statuses are left out, as in ``checks_state``.
     """
     if not isinstance(rollup, list):
         return None
     found: list[float] = []
     for item in rollup:
-        if not isinstance(item, dict) or review_history.deck_check(item.get("name")):
+        if not isinstance(item, dict) or _not_ci(item):
             continue
         value = str(item.get("conclusion") or item.get("state") or "").upper()
         if value in _GREEN or value in _RED:
@@ -801,13 +856,18 @@ def pending_since(rollup: object) -> float | None:
     return min(found, default=None)
 
 
-def verifies(rows: Iterable[object], work_id: str, command: list[str] | None = None) -> bool:
+def verifies(
+    rows: Iterable[object], work_id: str, commands: Iterable[Iterable[str]] | None = None
+) -> bool:
     """Is a verification job of this Work queued or running among the queue's ``rows``?
 
     The queue's per-Work read answers every unfinished job (``jobs.rows_for_work``), so only
-    the ones naming this Work, compared case-folded, count. With ``command``, only a job of
-    exactly that command (#4401 review).
+    the ones naming this Work, compared case-folded, count. With ``commands``, only a job of
+    exactly one of them (#4401 review, #5068).
     """
+    wanted_commands = (
+        None if commands is None else {tuple(str(part) for part in c) for c in commands}
+    )
     from .jobs import QUEUED, RUNNING, VERIFICATION
 
     wanted = work_id.strip().casefold()
@@ -816,7 +876,10 @@ def verifies(rows: Iterable[object], work_id: str, command: list[str] | None = N
         and str(row.get("work_id") or "").strip().casefold() == wanted
         and row.get("purpose") == VERIFICATION
         and row.get("state") in {QUEUED, RUNNING}
-        and (command is None or [str(part) for part in row.get("command") or []] == command)
+        and (
+            wanted_commands is None
+            or tuple(str(part) for part in row.get("command") or []) in wanted_commands
+        )
         for row in rows
     )
 
@@ -841,12 +904,39 @@ ACCEPTED_ASK = (
     " Ask for a fresh review of the same commit (`review-request`) only when you changed"
     " something the reviewer should read again without a push, such as the pull request body."
 )
+#: When "Accept as is" is the recommended answer to a review finding (#5120, the owner's goal):
+#: on #5113 a rare case (a Work titled with a time word, plus that word spoken) was asked about
+#: with three fixes and no accept option, and the deck chat recommended the 40-line fix. The
+#: same line as ``RECOMMEND_JUDGEMENT``'s, for every question about a finding, not only a design
+#: finding's, and for the deck chat's view of one (``meta_chat``).
+ACCEPT_RECOMMEND = (
+    'Recommend "Accept as is", with how often the case happens, whenever the case is rare (a'
+    " few times a year or less), unless the case can lose or corrupt data, weakens security,"
+    " or costs money. This rule replaces the shared guide's narrower example (under about"
+    " once a year, a fix needing a redesign or a lot of code) for every question about a"
+    " finding."
+)
+#: Under a ``changes-needed`` verdict's message (#5120): the one message about a round that
+#: always reaches the agent. On #5113 the findings comment itself, which carries the full ask,
+#: reached no chat for four rounds, and the agent asked the owner with no accept option.
+ACCEPT_OPTION_ASK = (
+    'When you ask the owner about any finding, the question always offers "Accept as is" (no'
+    " code change for it: say which case stays open). " + ACCEPT_RECOMMEND
+)
 #: The owner's Ship now offered in the agent's own question (#4212): the owner chose it as
 #: one more choice beside the reviewer's options, with the Work page's button for findings
 #: the agent never asks about. It ships the commit with its findings left to this Work.
 SHIP_ASK = (
-    'Add one more choice to that question: "Ship now, fix later", which merges this commit as'
-    " it is once its tests are green and leaves the findings to a new pull request of this"
+    'That question always offers "Accept as is" (no code change for it: say which case'
+    ' stays open) and "Ship now, fix later", added when the options lack them. '
+    + ACCEPT_RECOMMEND
+    + " A question box"
+    " may hold only four options: then keep these two, fill the other two with your"
+    " recommendation and the next choice, and name every choice left out in the question"
+    " text, so the owner can type it as their own answer. Accept as is goes on as their"
+    ' answer that settles every finding without a code change, above. "Ship now, fix later"'
+    " merges this commit as it is once its tests are green"
+    " and leaves the findings to a new pull request of this"
     " same Work. When the owner picks it, post their decision on the issue and `POST"
     " $AGENTDECK_URL/api/sessions/<session-key>/ship-now` with"
     ' `{"pull_requests": [{"pull_request": "<owner/repo#number>", "head": "<full commit id>"}]}`,'
@@ -871,18 +961,35 @@ OWNER_CALL_TEST = (
     " with a cheap fix: those are ordinary findings the agent settles, fixing them or giving"
     " its reason in the pull request body"
 )
+#: Which option the agent recommends on a design finding is its own judgement (#5115, the
+#: owner's pick): no fixed yearly limit. #4966 had said never to recommend accepting, which beat
+#: the deck guide's rule from #5095; on #5109 the agent recommended a redesign for a rare case
+#: that only showed a wrong status for one pass and sent one notice, and the owner accepted it.
+RECOMMEND_JUDGEMENT = (
+    "For design findings there is no fixed yearly cutoff; use this judgement rather than"
+    " the guide's once-a-year example. Recommend the option you judge best: weigh how often"
+    " the case happens, the harm each"
+    " time (how long it lasts, who sees it, whether it undoes itself) and the size of each"
+    " fix, and say in the question why you recommend it. Do not recommend the redesign only"
+    " because it fixes the most: for a rare case (a few times a year or less), accepting it"
+    " as is is the usual recommendation (#5120, the owner's goal). Never recommend accepting a"
+    " case that can lose or corrupt data, weakens security, or costs money. When you"
+    " recommend anything but the redesign, keep it as the way forward if the case becomes"
+    " common."
+)
 DESIGN_FINDING_ASK = (
     f'A finding whose line starts "{DESIGN_FINDING_MARK}" (or "Design finding (...)", however'
     " numbered or bolded) is a problem that came back after"
     " an earlier fix. Do not patch the new case, and do not apply any standing rule to make the"
-    " narrow fix (such as doing the narrow fix you recommend). First, before you write"
+    " narrow fix without asking (such as doing the narrow fix you recommend). First, before"
+    " you write"
     " anything, estimate how many times a year the case the finding names will happen. Base"
     " it on real data or logs with one read-only read when the project allows it (how often"
     " the case has happened, or for a new feature how often the things that trigger it appear"
     " per month), say what the estimate rests on, and call it a guess when no read was"
     " possible; no past cases for a feature too new to have any is not an estimate of none."
-    " When the estimate is about none a year (under one) and simplify or the narrow fix is"
-    " smaller than the redesign, write no redesign and ask for no design review yet: ask the"
+    " When you would recommend anything but the redesign (below), write no"
+    " redesign and ask for no design review yet: ask the"
     " owner in your question box first, with a short sketch of the redesign and its size"
     " beside the other options below; write it only if they pick it, and then go on as"
     " below, asking again once it is posted. Otherwise write a"
@@ -890,27 +997,86 @@ DESIGN_FINDING_ASK = (
     " the patches it lists, listing every case the earlier rounds found. Post it on the issue"
     " as a comment opening with `**Design:**`, call `POST"
     " $AGENTDECK_URL/api/sessions/<session-key>/design-review`, and in the same turn ask the"
-    " owner in your question box: build this redesign, make a narrow fix, simplify, rethink"
-    " it together, or pause the Work. Put the yearly estimate and what it rests on in the"
+    " owner in your question box: build this redesign, make a narrow fix, simplify, accept"
+    " it as is, rethink it together, or pause the Work (with Ship now, fix later below, as"
+    " the limit below on how many fit says)."
+    " Put the yearly estimate and what it rests on in the"
     " question, and give each option its rough size in changed lines. Name the narrow fix so"
     " they can pick it without reading the code: the lines it changes, the test that proves"
     " it, and which case the finding named it leaves open. Simplify removes or narrows the"
     " behaviour that creates the problem; offer it when it is smaller than the redesign, and"
-    " say what the owner loses. When the case is rare, a few times a year or less, and"
-    " simplify or the narrow fix is smaller than the redesign, recommend the smallest and"
-    " keep the redesign as the way forward if the case becomes common. Change no code for"
+    " say what the owner loses. Accept as is changes no code for it: say which case stays"
+    f" open. {RECOMMEND_JUDGEMENT} Change no code for"
     " that problem until they answer (fix the message's other findings as usual), and post"
     " their answer on the issue. If they pick the narrow fix or simplify, make it and"
     " withdraw the redesign if you wrote one: edit its comment so its first line opens"
     " `**Design (withdrawn, the owner chose a narrow fix):**` (or"
     " `**Design (withdrawn, the owner chose to simplify):**`)"
-    " instead, and it no longer holds the code review. If the design review finds a gap, fix"
+    " instead, and it no longer holds the code review. If they accept it as is, change no"
+    " code for it, name the case left open in the pull request body, and withdraw the"
+    " redesign the same way if you wrote one"
+    " (`**Design (withdrawn, the owner chose to accept it as is):**`)."
+    " If the design review finds a gap, fix"
     " the design, and ask the owner again only if what they would approve changed."
+)
+#: What makes a finding a rare case, for the reviewer and the agent (#3574). Widened in #5144 to the
+#: rule the Work's agent uses to recommend "Accept as is" (``ACCEPT_RECOMMEND``): in 11 rounds
+#: the owner accepted as is on 2026-12-03..05, 4 (6 findings) were rare cases with no data,
+#: security or money at stake, each sent as a design finding and asked about, because the old
+#: test named only failures and races.
+EDGE_CASE_TEST = (
+    "it happens a few times a year or less, cannot lose or corrupt data, weaken security or"
+    " cost money, reaches no person (sends or posts nothing) and is not the owner's call"
+)
+#: What the Work's agent does with a rare edge case (#5144, the owner's word 2026-12-05):
+#: ``ACCEPT_RECOMMEND``'s rule, narrowed as the owner worded it to reach no person and not be
+#: the owner's call, so it is listed, not fixed, and the owner is asked only when the agent is
+#: unsure. Each message carrying it already says how a round with no push ends (draft and ready
+#: for ``minor``/``no-code``, ``ACCEPTED_ASK``'s ``review-request`` for findings), so it adds no
+#: step of its own (#5144 review). Before it, ``NO_CODE_TEXT`` said to accept these while
+#: ``REVIEW_FIX_PRICE_ASK`` sent every rare-case fix over 30 lines to the owner (#5048).
+EDGE_CASE_ASK = (
+    "A rare case (one where "
+    + EDGE_CASE_TEST
+    + ') is not fixed: list it under "Known limits" in the pull request body with how often'
+    " it happens. Ask the owner only when unsure it is rare or safe."
+)
+#: The most changed lines a review fix of a rare case may take without evidence or the owner's
+#: word (#5048, chosen by the owner from #5047's sample: rare-case fixes over it were 46 % of
+#: all review-fix lines, and 10 of 14 started another review round on their own code).
+REVIEW_FIX_LINES = 30
+#: How the Work's agent prices each other finding's fix before making it (#5048), in its
+#: findings message and a ``minor`` verdict's. A bug in normal use is fixed whatever its size,
+#: and lines count as the ``minor`` push check counts them (``code_lines``: no test or doc
+#: file, no comment-only line): both assumed in #5048, not picked by the owner. An
+#: ``Edge case:`` finding over the limit was asked about too (#5048 helper checks) until
+#: the owner chose, on #5144, that a rare case is listed under Known limits (``EDGE_CASE_ASK``).
+REVIEW_FIX_PRICE_ASK = (
+    EDGE_CASE_ASK
+    + " For every other finding that is not a design finding, before you fix it, price its fix in"
+    " changed lines: added plus removed, not counting test files, doc files or lines that"
+    f" hold only a comment. Make a fix of {REVIEW_FIX_LINES} lines or less as usual, and fix"
+    " a bug that happens in normal use, or make a fix that only removes code (such as a"
+    ' "Simplify:" finding), whatever its size. Make any other fix over'
+    f" {REVIEW_FIX_LINES} lines (hardening or a refactor) without asking only on evidence: it"
+    " closes a security hole, prevents lost data or money or fixes a broken live system, or"
+    " production data shows the case happens; name that evidence in your reply. Otherwise do"
+    " not fix it yet: ask the owner in your question box, with the price in lines, an"
+    " estimate of how many times a year the case happens and what it rests on, and the harm"
+    " when it does, offering: fix it, a smaller fix (name it and its size), or a note in the"
+    ' pull request ("Accept as is"). '
+    + ACCEPT_RECOMMEND
+    + " Fix the message's other findings meanwhile. If they pick the note, write"
+    ' one line per such finding under "Known limits" in the pull request body, with its'
+    " reason; that settles it"
+    " without a code change."
 )
 #: Under every reviewer's findings the Work's agent hears (#3314): a finding only the owner can
 #: settle, sent as one to fix, held a Work in review for two days until it repeated.
 OWNER_CALL_ASK = (
     DESIGN_FINDING_ASK
+    + " "
+    + REVIEW_FIX_PRICE_ASK
     + " A finding is the owner's call only when "
     + OWNER_CALL_TEST
     + ". For such a finding, do not work around it: ask the owner in your question box"
@@ -963,14 +1129,15 @@ MINOR_TEST = (
     " reaches a person (sends, posts, emails), changes a database migration, locking or"
     " concurrency, is the owner's call, or is a design finding (#4858)"
 )
-#: How a reviewer marks a rare edge case (#3574): a finding not worth a fix round unless the
-#: agent chooses one. The owner's standing rule is to accept these as documented limits, so
-#: the reviewer leaves the choice to the agent rather than escalating each one.
-EDGE_CASE_MARK = "Edge case:"
-EDGE_CASE_TEST = (
-    "it happens only when something else has already failed (a failed request, being"
-    " offline, a deck or GitHub outage) or in a race faster than a person can act, and it"
-    " loses no data and reaches no person (sends nothing twice, posts nothing)"
+#: In every reviewer's brief (#3574, #5144): the owner chose (2026-12-05) that the reviewer
+#: leaves out what the Work's agent would accept as is, not even marked, as a human reviewer
+#: would not dig up findings the other side then ignores. The chat reviewer's ``chat_review``
+#: and the deck's own reviewer's ``agent_review`` both send it.
+EDGE_CASE_NOTE = (
+    "Do not report a finding where "
+    + EDGE_CASE_TEST
+    + ": the Work's agent would accept it as is. When unsure, report it; when unsure only"
+    " whether it is rare, it counts as minor."
 )
 #: The one message a ``no-code`` verdict sends the Work's chat (#3322).
 #: Why a ``changes`` or ``no-code`` verdict about a settled round moves nothing (#4386).
@@ -984,10 +1151,7 @@ NO_CODE_TEXT = (
     " pull request body, staging evidence) or in doc files (" + DOC_FILES_TEXT + ") and push."
     " If you pushed nothing, turn the pull request to draft and mark it ready again. No new"
     " review runs: that review then counts as a pass. A push that changes any other file is"
-    ' reviewed again as usual. A finding marked "' + EDGE_CASE_MARK + '" is a rare edge'
-    ' case (#3574): fix it, or accept it as a known limit by naming it under "Known limits"'
-    " in the pull request body, which needs no new review either. The owner's standing rule"
-    " is to accept rare edge cases; ask them in your question box only when you doubt it."
+    " reviewed again as usual. " + EDGE_CASE_ASK + " " + ACCEPT_OPTION_ASK
 )
 
 #: The one message a ``minor`` verdict sends the Work's chat (#4474).
@@ -1000,10 +1164,11 @@ MINOR_TEXT = (
     " still waits for the tests wherever it does. A bigger push, or one that adds a new code"
     " file, is reviewed again as usual: the deck then tells you why, and that head's review"
     " starts only once you call `pre-review-done`. If you pushed nothing, turn the pull request"
-    ' to draft and mark it ready again. A finding marked "'
-    + EDGE_CASE_MARK
-    + '" is a rare edge case (#3574): fix it, or accept it as a known limit under'
-    ' "Known limits" in the pull request body. '
+    " to draft and mark it ready again. "
+    + REVIEW_FIX_PRICE_ASK
+    + " "
+    + ACCEPT_OPTION_ASK
+    + " "
     + OUTSIDE_DEFAULTS_ASK
     + " "
     + EXISTING_GUARD_ASK
@@ -1012,6 +1177,15 @@ MINOR_TEXT = (
 
 #: The data key of a pass a doc-only push kept from a standing pass (#4257): that pass's head.
 DOC_ONLY = "doc-only"
+#: Per pull request, ``[head, proven]``: whether that head is the deck's base update of a
+#: doc-only pull request, which merges with no new test run (#5066).
+DOC_UPDATES = "doc_updates"
+
+
+def _doc_update_known(entry: dict, pull: Pull) -> bool:
+    """Did a look prove ``pull``'s head a doc-only base update (#5066, ``_doc_update``)?"""
+    row = (entry.get(DOC_UPDATES) or {}).get(pull.ref)
+    return isinstance(row, list) and len(row) == 2 and row[0] == pull.head and row[1] is True
 
 
 def is_doc_path(path: str) -> bool:
@@ -1395,6 +1569,12 @@ class Ports:
     #: (chat id, message id, text). ``False`` is a store that holds nothing under the id: not
     #: told, so asked again; anything else (``None`` too) is taken as stored.
     tell: Callable[[str, str, str], bool | None]
+    #: ``(ref)``: the deck just merged ``ref``, or first read it live as merged (a merge by
+    #: hand, auto-merge or the agent); read its cached pull request row again, once (#5032). GitHub
+    #: may send no ``pull_request`` webhook for a merge, and the row then reads open for up to
+    #: the backfill's hour, so a closed, verified Work reads as ending without a next step.
+    #: It should return at once and read off the release's lock. ``None`` reads nothing.
+    reread_pull: Callable[[str], Awaitable[object]] | None = None
     #: (chat id, note id, text): keep a note for the chat's next message without waking it
     #: (#4303). Whether it is held; ``None`` stores nothing.
     note: Callable[[str, str, str], bool] | None = None
@@ -1450,6 +1630,11 @@ class Ports:
     #: ``(pull, old, new)``: whether ``new`` only merged the base into ``old`` and left every
     #: file as it was (#4635, ``work_router.same_files_merge``): a Merge press then stands.
     same_files: Callable[[str, str, str], Awaitable[bool]] | None = None
+    #: ``(pull, old, new)``: whether ``new`` is one merge of a base-branch commit into ``old``
+    #: that differs from that commit only in doc files (#5066,
+    #: ``work_router.doc_only_base_merge``): the deck's base update of a doc-only pull request
+    #: then waits for no new test run. ``None`` when unread.
+    doc_base_merge: Callable[[str, str, str], Awaitable[bool | None]] | None = None
     #: The heads a settled, failed verification job of this Work proves red (#3022): the first
     #: pull request in the merge queue leaves it when its re-test fails there.
     failed_heads: Callable[[str], Awaitable[set[str]]] | None = None
@@ -1482,8 +1667,8 @@ class Ports:
     note_evidence: Callable[[str, str], bool] | None = None
     #: Run this Work's last verification of a repository again at a head (#4253); whether a
     #: run was queued. ``None`` or ``False``: the chat is told to run it.
-    #: Called as ``(work_id, repository, head)``, and with ``command=["bin/test.sh"]`` for a
-    #: light pull request (#4399).
+    #: Called as ``(work_id, repository, head)``, and with ``command=[...]``: a light pull
+    #: request's command (#4399), or the repository's ``test_command`` (#5068).
     rerun_verification: Callable[..., Awaitable[bool]] | None = None
     #: Whether a design review of the Work's issue was asked for and has not answered yet
     #: (#4781), a local read: its review then waits on that, not on ``pre-review-done``,
@@ -1491,12 +1676,13 @@ class Ports:
     design_waits: Callable[[str], bool] = lambda work_id: False
     #: Lighter review (#4399, ``light_review.LightReview``): ``None`` where it is off.
     light: object | None = None
-    #: The heads a green verification of exactly ``bin/test.sh`` proves (#4399).
-    script_green_heads: Callable[[str], Awaitable[set[str]]] | None = None
-    #: The heads a verification of exactly ``bin/test.sh`` failed at, and whether one runs
+    #: The heads a green verification of exactly one of the commands proves (#4399), called
+    #: as ``(work_id, commands)``: ``Policy.light_commands`` of the pull request's repository.
+    script_green_heads: Callable[[str, tuple], Awaitable[set[str]]] | None = None
+    #: The heads a verification of one of the commands failed at, and whether one runs
     #: (#4401 review): only these hold off the light rerun and its tell, never another run.
-    script_failed_heads: Callable[[str], Awaitable[set[str]]] | None = None
-    script_verifying: Callable[[str], Awaitable[bool]] | None = None
+    script_failed_heads: Callable[[str, tuple], Awaitable[set[str]]] | None = None
+    script_verifying: Callable[[str, tuple], Awaitable[bool]] | None = None
     #: Run a coroutine function after a delay in seconds (#3033 review): the one wake on a
     #: clock, for a branch update that has not shown on GitHub. ``None`` uses the event loop.
     later: Callable[[float, Callable[[], Awaitable[object]]], object] | None = None
@@ -1936,6 +2122,7 @@ class WorkReleaseService:
                         f"AgentDeck: the review of {pull} at {head[:12]} ({reviewer}) asks for"
                         f" changes, but {pull} had already merged before it finished. Fix the"
                         f" findings in a follow-up pull request. {SIBLING_SWEEP_ASK}"
+                        f" {ACCEPT_OPTION_ASK}"
                     )
                 elif held and verdict == MINOR:
                     text = MINOR_TEXT.format(
@@ -1947,7 +2134,7 @@ class WorkReleaseService:
                     text = (
                         f"AgentDeck: the review of {pull} at {head[:12]} ({reviewer}) asks for"
                         f" changes, so it will not merge. Fix the findings. {SIBLING_SWEEP_ASK}"
-                        " Then push and mark it ready again."
+                        f" {ACCEPT_OPTION_ASK} Then push and mark it ready again."
                     )
                     if verdict == "changes-needed" and told:
                         # The reviewer's findings came first, before it said this round is not
@@ -2972,7 +3159,8 @@ class WorkReleaseService:
                 " $AGENTDECK_URL/api/sessions/<session-key>/design-review` again. A gap only"
                 " the owner can settle is their call: ask them in your question box. "
                 + EXISTING_GUARD_ASK
-                + " For a design gap, say so in the fixed design instead of adding the guard."
+                + " For a design gap, say so in the fixed design instead of adding the guard. "
+                + DROPPED_ASK
             )
         elif notes:
             head = f"AgentDeck: the design review of {ref} passed with notes."
@@ -3787,7 +3975,9 @@ class WorkReleaseService:
                 continue
             if green is None:
                 green = {sha.lower() for sha in await self.ports.green_heads(work_id)}
-            if not any(same_commit(sha, pull.head) for sha in green):
+            if not any(same_commit(sha, pull.head) for sha in green) and not (
+                await self._doc_update(work_id, entry, pull, green)
+            ):
                 # Only a Work stopped here is looked at again when a job finishes.
                 entry["waiting_tests"] = True
                 if not await self._tested(work_id, pull.head):
@@ -3802,7 +3992,7 @@ class WorkReleaseService:
                     key = f"{ref}@{pull.head[:12]}"
                     # The deck runs the Work's last verification again there itself when it
                     # can (#4253): its result tells the chat, so nothing is told now.
-                    rerun = await self._rerun(work_id, entry, pull, key)
+                    rerun = await self._rerun(work_id, entry, pull, key, policy)
                     if not rerun and tell_untested:
                         # "Merges once it is green" was all one agent heard while its
                         # unreviewed sibling held it too (#4589).
@@ -3861,7 +4051,7 @@ class WorkReleaseService:
         self, work_id: str, entry: dict, pull: Pull, seen: dict, policy: Policy
     ) -> str | None:
         """A light pull request's hold (#4399): ``None`` when its head is not light, "" when
-        its bench said no worse and exactly ``bin/test.sh`` is green there with checks not
+        its bench said no worse and its test command is green there with checks not
         pending, else what holds it. No reviewer is asked or waited for."""
         ref, head = pull.ref, pull.head
         try:
@@ -3899,12 +4089,17 @@ class WorkReleaseService:
         if pull.checks == "red":
             self._tell_red(work_id, entry, pull)
             return f"{ref}'s checks are red at {head[:12]}"
+        commands = policy.light_commands(pull.repository)
+        command = policy.light_command(pull.repository)
         green = set()
         if self.ports.script_green_heads is not None:
-            green = {sha.lower() for sha in await self.ports.script_green_heads(work_id)}
-        if not any(same_commit(sha, head) for sha in green):
+            green = {sha.lower() for sha in await self.ports.script_green_heads(work_id, commands)}
+        # A doc-only base update needs no new test run either (#5067 review).
+        if not any(same_commit(sha, head) for sha in green) and not (
+            await self._doc_update(work_id, entry, pull, green, light=True, commands=commands)
+        ):
             entry["waiting_tests"] = True
-            if not await self._script_tested(work_id, head):
+            if not await self._script_tested(work_id, head, commands):
                 key = f"{ref}@{head[:12]}"
                 told = entry.setdefault("told", [])
                 rerun = False
@@ -3914,23 +4109,24 @@ class WorkReleaseService:
                     try:
                         rerun = bool(
                             await self.ports.rerun_verification(
-                                work_id, pull.repository, head, command=["bin/test.sh"]
+                                work_id, pull.repository, head, command=list(command)
                             )
                         )
                     except Exception:  # noqa: BLE001 - the chat is told to run it instead
-                        log.warning(
-                            "work-release: bin/test.sh of %s not queued", ref, exc_info=True
-                        )
+                        log.warning("work-release: test run of %s not queued", ref, exc_info=True)
                 if not rerun:
                     self._tell(
                         work_id,
                         entry,
                         f"light-tests:{key}",
                         LIGHT_TESTS_TEXT.format(
-                            ref=ref, head=head[:12], work=work_id.partition(":")[2]
+                            ref=ref,
+                            head=head[:12],
+                            work=work_id.partition(":")[2],
+                            command=command_text(command),
                         ),
                     )
-            return f"{ref} has no green bin/test.sh run at {head[:12]}"
+            return f"{ref} has no green {command_text(command)} run at {head[:12]}"
         if pull.checks == "pending":
             return self._checks_pending(work_id, entry, pull, seen)
         if pull.repository in policy.checks_required and pull.checks != "green":
@@ -4004,6 +4200,7 @@ class WorkReleaseService:
         facts: dict[str, Pull],
         open_pulls: list[str],
         seen: dict | None = None,
+        entry: dict | None = None,
     ) -> list[dict[str, str]]:
         """What each open pull request lacks now, as ``{"pull": ref, "lacks": "not reviewed"}``
         (#4089); ``hold_line`` words it.
@@ -4024,7 +4221,7 @@ class WorkReleaseService:
             elif pull.conflicting:
                 missing = "conflicts with its base"
             elif self._light_now(policy, pull):
-                missing = await self._light_lacks(work_id, pull, policy)
+                missing = await self._light_lacks(work_id, pull, policy, entry)
             elif not review_history.passed(self._verdict_at(ref, pull.head)):
                 missing = (
                     (DESIGN_WAIT_WORDS if self._design_waits(work_id) else PRE_REVIEW_WORDS)
@@ -4052,7 +4249,9 @@ class WorkReleaseService:
                         unread = True
                 if green is None:
                     continue
-                if not any(same_commit(sha, pull.head) for sha in green):
+                if not any(same_commit(sha, pull.head) for sha in green) and not (
+                    _doc_update_known(entry or {}, pull)  # its look's answer (#5066)
+                ):
                     missing = "tests are not green"
                 elif pull.checks == "pending" and self._checks_stuck(pull, seen):
                     missing = CHECKS_NEVER_REPORTED_WORDS
@@ -4198,7 +4397,9 @@ class WorkReleaseService:
         except Exception:  # noqa: BLE001 - unread: not light, so its review holds it
             return False
 
-    async def _light_lacks(self, work_id: str, pull: Pull, policy: Policy) -> str:
+    async def _light_lacks(
+        self, work_id: str, pull: Pull, policy: Policy, entry: dict | None = None
+    ) -> str:
         """``_pull_waits``' words for a light pull request (#4399)."""
         from .light_review import head_cases, head_state
 
@@ -4209,11 +4410,16 @@ class WorkReleaseService:
         if pull.checks == "red":
             return "checks are red"
         green: set[str] = set()
+        commands = policy.light_commands(pull.repository)
         if self.ports.script_green_heads is not None:
             with contextlib.suppress(Exception):
-                green = {sha.lower() for sha in await self.ports.script_green_heads(work_id)}
-        if not any(same_commit(sha, pull.head) for sha in green):
-            return "bin/test.sh is not green"
+                green = {
+                    sha.lower() for sha in await self.ports.script_green_heads(work_id, commands)
+                }
+        if not any(same_commit(sha, pull.head) for sha in green) and not (
+            _doc_update_known(entry or {}, pull)
+        ):
+            return f"{command_text(policy.light_command(pull.repository))} is not green"
         if pull.checks == "pending" or (
             pull.repository in policy.checks_required and pull.checks != "green"
         ):
@@ -4229,8 +4435,74 @@ class WorkReleaseService:
             since = float(first) if isinstance(first, (int, float)) else None
         return since is not None and self.ports.clock() >= since + CHECKS_STUCK_S
 
-    async def _rerun(self, work_id: str, entry: dict, pull: Pull, key: str) -> bool:
+    async def _doc_update(
+        self,
+        work_id: str,
+        entry: dict,
+        pull: Pull,
+        green: set[str],
+        light: bool = False,
+        commands: tuple = (),
+    ) -> bool:
+        """Is ``pull``'s head the deck's base update of a tested head, with nothing but doc
+        files changed from the base (#5066)? Then no file it touches is run, so it merges once
+        the update lands with no new test run (its CI checks still count), rather than holding
+        the merge queue for a whole re-test turn.
+
+        The head it was updated from must be green, or itself such an update: a test may read
+        a doc file, and that run tested the pull request's own doc changes (#5067 helpers). A
+        failed run at the new head still holds it, and drops the head's stored answer so the
+        Work page says what it lacks. ``green`` is the runs that count: the Work's
+        verification, or one of ``commands`` for a ``light`` pull request (#5067 review, #5068).
+        Each head is asked once; an unread answer is not kept, so the next look asks again,
+        waiting for its test run meanwhile."""
+        old = str((entry.get("updated") or {}).get(pull.ref) or "")
+        if self.ports.doc_base_merge is None or not old or same_commit(old, pull.head):
+            return False
+        if light:
+            script_failed = self.ports.script_failed_heads
+            failed = None if script_failed is None else lambda w: script_failed(w, commands)
+        else:
+            failed = self.ports.failed_heads
+        if failed is not None:
+            red = await failed(work_id)
+            if any(same_commit(sha.lower(), pull.head) for sha in red):
+                (entry.get(DOC_UPDATES) or {}).pop(pull.ref, None)
+                return False
+        if _doc_update_known(entry, pull):
+            return True
+        known = entry.setdefault(DOC_UPDATES, {})
+        row = known.get(pull.ref)
+        if isinstance(row, list) and len(row) == 2 and row[0] == pull.head:
+            return False  # proven not one
+        tested = any(same_commit(sha, old) for sha in green) or (
+            isinstance(row, list) and len(row) == 2 and row[0] == old and row[1] is True
+        )
+        if not tested:
+            return False
+        try:
+            proven = await self.ports.doc_base_merge(pull.ref, old, pull.head)
+        except Exception:  # noqa: BLE001 - unread: it waits for its test run
+            log.warning("work-release: base update of %s unread", pull.ref, exc_info=True)
+            proven = None
+        if proven is None:
+            return False
+        known[pull.ref] = [pull.head, bool(proven)]
+        if proven:
+            log.info(
+                "work-release: %s at %s is a doc-only base update: no re-test",
+                pull.ref,
+                pull.head[:12],
+            )
+        return bool(proven)
+
+    async def _rerun(
+        self, work_id: str, entry: dict, pull: Pull, key: str, policy: Policy | None = None
+    ) -> bool:
         """Have the runtime run this Work's last verification again at ``pull``'s head (#4253).
+
+        Where the repository names its pull-request test command (``test_command``, #5068),
+        that command runs in place of the last one, whatever the last one was.
 
         Once per head: asked only while nothing runs there and nothing failed (``_tested``), so
         a second ask means the first run ended with no result (cut off), and the chat is then
@@ -4245,6 +4517,13 @@ class WorkReleaseService:
         told.append(mark)
         del told[:-200]
         try:
+            named = policy.test_command(pull.repository) if policy is not None else ()
+            if named:
+                return bool(
+                    await self.ports.rerun_verification(
+                        work_id, pull.repository, pull.head, command=list(named)
+                    )
+                )
             return bool(await self.ports.rerun_verification(work_id, pull.repository, pull.head))
         except Exception:  # noqa: BLE001 - the chat is told to run it instead
             log.warning("work-release: re-run of %s not queued", work_id, exc_info=True)
@@ -4263,14 +4542,16 @@ class WorkReleaseService:
         red = await self.ports.failed_heads(work_id)
         return any(same_commit(sha.lower(), head) for sha in red)
 
-    async def _script_tested(self, work_id: str, head: str) -> bool:
-        """``_tested`` for exactly ``bin/test.sh`` (#4401 review): a run of another command
-        proves nothing about the script, so it neither runs it nor tells the agent to."""
-        if self.ports.script_verifying is not None and await self.ports.script_verifying(work_id):
+    async def _script_tested(self, work_id: str, head: str, commands: tuple) -> bool:
+        """``_tested`` for exactly one of ``commands`` (#4401 review, #5068): a run of another
+        command proves nothing about them, so it neither runs one nor tells the agent to."""
+        if self.ports.script_verifying is not None and await self.ports.script_verifying(
+            work_id, commands
+        ):
             return True
         if self.ports.script_failed_heads is None:
             return False
-        red = await self.ports.script_failed_heads(work_id)
+        red = await self.ports.script_failed_heads(work_id, commands)
         return any(same_commit(sha.lower(), head) for sha in red)
 
     async def _moved(self, work_id: str, head: str) -> bool:
@@ -4336,6 +4617,11 @@ class WorkReleaseService:
                 # rather than turning into an ending nobody asked about (#2960 review).
                 return f"{ref} could not be read"
             facts[ref] = read
+        for ref in refs:
+            if facts[ref].state == "MERGED":
+                # Read live as merged: by the deck, by hand, by auto-merge or by the agent, and
+                # maybe with no webhook to rewrite the Work's cached row (#5032). Once per ref.
+                await self._reread(ref, entry)
         # Whether a pass merges by itself is decided by the repositories of the pull requests
         # offered (#4172), the same ones as ``open_pulls`` below, so a draft next step elsewhere
         # holds nothing and every reader below sees the Work's own answer.
@@ -4367,6 +4653,7 @@ class WorkReleaseService:
             for key in (
                 "updated",
                 "update_at",
+                DOC_UPDATES,
                 "unlanded",
                 "waiting_tests",
                 "waiting_turn",
@@ -4445,7 +4732,7 @@ class WorkReleaseService:
                 entry["awaiting_bases"] = bases
         if reason:
             entry["pull_waits"] = await self._pull_waits(
-                work_id, policy, facts, open_pulls, entry.get(PENDING_SEEN)
+                work_id, policy, facts, open_pulls, entry.get(PENDING_SEEN), entry
             )
             if sayable:
                 self._tell_pre_review(work_id, entry, policy, facts, open_pulls)
@@ -4493,6 +4780,7 @@ class WorkReleaseService:
                 "asked_cleared",
                 "updated",
                 "update_at",
+                DOC_UPDATES,
                 "unlanded",
                 "press_waits",
             ):
@@ -4603,6 +4891,7 @@ class WorkReleaseService:
         outcome, words = await self.ports.merge(ref, policy.merge_method, pull.head)
         if outcome in (MERGED, ALREADY_MERGED):
             self._leave(work_id, refs=[ref])
+            await self._reread(ref, entry)
         if outcome == MERGED and light:
             with contextlib.suppress(Exception):
                 await self.ports.light.merged(ref, pull.head)
@@ -4622,6 +4911,20 @@ class WorkReleaseService:
             " event; fix what holds it, or merge it by hand.",
         )
         return False, f"GitHub refused to merge {ref}"
+
+    async def _reread(self, ref: str, entry: dict) -> None:
+        """Have ``ref``'s cached row read again once after its merge (#5032), kept in the
+        Work's ``reread`` so later looks read nothing more; a failure only leaves it to the
+        overview's backfill."""
+        done = entry.setdefault("reread", [])
+        if self.ports.reread_pull is None or ref in done:
+            return
+        done.append(ref)
+        del done[:-200]
+        try:
+            await self.ports.reread_pull(ref)
+        except Exception:  # noqa: BLE001 - the merge stands; the row is only late
+            log.warning("work-release: row of merged %s not read again", ref, exc_info=True)
 
     async def _unlanded(
         self, work_id: str, entry: dict, pull: Pull, queued: bool
@@ -4822,11 +5125,43 @@ class WorkReleaseService:
         places = self.store.place(work_id)
         if not places:
             return reason
-        pending = any(
-            facts[pull].checks == "pending"
+        checked = [
+            facts[pull]
             for pull, *_ in places
-            if pull in facts and facts[pull].repository not in policy.review_only
-        )
+            if pull in facts
+            and facts[pull].repository not in policy.review_only
+            and facts[pull].checks == "pending"
+        ]
+        seen = entry.get(PENDING_SEEN) or {}
+        # Only the pull request the hold itself names as never reported (#4976 helper checks):
+        # a Work paused, busy or waiting on its own tests is held by that, not by its CI.
+        stuck = [
+            pull
+            for pull in checked
+            if reason.startswith(f"{pull.ref}'s checks are pending at ")
+            and reason.endswith(CHECKS_NEVER_REPORTED)
+            and self._checks_stuck(pull, seen)
+        ]
+        if stuck:
+            # Checks that never reported wait on a person (#4328), so one held first in line
+            # held every pull request behind it for good (#4975): out of line, the next goes,
+            # and it joins the end again once its checks report green. The Work's other pull
+            # requests leave too (#4976 review): its hold names the stuck one, so a sibling
+            # first in another repository's line would hold that line instead.
+            self._leave(work_id)
+            for pull in stuck:
+                self._tell(
+                    work_id,
+                    entry,
+                    f"queue-stuck:{pull.ref}@{pull.head[:12]}",
+                    f"AgentDeck: {pull.ref}'s checks have read pending for over an hour at"
+                    f" {pull.head[:12]}, so it left the merge queue and the next pull request"
+                    " goes. Its CI likely lost the status that ends it: ask the owner to"
+                    " re-run that CI or merge it by hand. Once its checks report green it"
+                    " joins the end of the queue.",
+                )
+            return reason
+        pending = bool(checked)
         waiting = entry.get("waiting_tests") or entry.get("waiting_turn")
         unreadable = _failed_read(reason)
         if not (waiting or pending or unreadable):

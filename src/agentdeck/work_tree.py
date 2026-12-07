@@ -284,9 +284,17 @@ def _folded(
             key=lambda row: _PLACE.get(_place(row), len(_PLACE)),
         )
     activity = [row.card.last_activity for row in (own, *children) if row.card.last_activity]
+    # Steps left for a person in a folded child show on the row too (#5039), like a star.
+    # Several lists add up to one count; the label says "items", since it no longer knows
+    # whether they are steps or questions.
+    asking = [row.card for row in (own, *children) if row.card.for_person_count]
+    count = sum(card.for_person_count for card in asking)
+    for_person = asking[0].for_person if len(asking) == 1 else f"{count} items" if asking else ""
     card = replace(
         own.card,
         starred=any(row.card.starred for row in (own, *children)),
+        for_person=for_person,
+        for_person_count=count,
         last_activity=max(activity) if activity else None,
     )
     if lead is not own and lead.section == FINISHED:
@@ -427,6 +435,9 @@ class TreeLine:
     status: str  # the Work's front-page line, else the issue's own state
     needs_you: bool = False
     closed: bool = False
+    # Its Work stands in the front page's Finished section, else (no row) its issue closed:
+    # folded shut under the open ones on the Work page (#4990).
+    finished: bool = False
     # A child that needs the owner: its own strongest control, acting on its own Work (D9).
     card: Any = None
     button: Any = None
@@ -448,6 +459,16 @@ class WorkTree:
     @property
     def done(self) -> str:
         return f"{self.counts[0]}/{self.counts[1]} done" if self.counts else ""
+
+    @property
+    def finished(self) -> tuple[TreeLine, ...]:
+        """The finished sub-issues: folded shut under the open ones (#4990), so a long epic's
+        list leads with the work still going."""
+        return tuple(child for child in self.children if child.finished and not child.needs_you)
+
+    @property
+    def unfinished(self) -> tuple[TreeLine, ...]:
+        return tuple(child for child in self.children if not child.finished or child.needs_you)
 
 
 def label_in(ref: WorkRef, home: WorkRef) -> str:
@@ -475,9 +496,11 @@ def tree_line(
         needs = row.section == NEEDS_YOU
         controls = row.buttons if needs else ()
         button = controls[0] if controls else None
+        finished = row.section == FINISHED
     else:
         status = "Closed" if closed else "Open"
         needs = False
+        finished = closed
     return TreeLine(
         work_id=ref.work_id,
         href=href,
@@ -486,6 +509,7 @@ def tree_line(
         status=status,
         needs_you=needs,
         closed=closed,
+        finished=finished,
         card=row.card if button is not None else None,
         button=button,
     )

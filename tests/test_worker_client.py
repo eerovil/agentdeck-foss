@@ -14,6 +14,7 @@ from agentdeck.action_context import client_action_context
 from agentdeck.models import (
     SNAPSHOT_CONTEXT_MANAGEMENT_V1,
     SNAPSHOT_KEEP_WARM_V1,
+    SNAPSHOT_VOICE_DENY_V1,
     Account,
 )
 from agentdeck.providers.claude_code.worker_client import ClaudeWorkerClient
@@ -468,3 +469,31 @@ async def test_a_dead_worker_owing_an_answer_reads_as_cut_off(tmp_path):
     await client.refresh()
     assert client.revival_due("sid-cut")
     assert not client.revival_due("sid-reopened")
+
+
+async def test_live_questions_only_from_a_runtime_that_can_turn_one_down(tmp_path):
+    """#4927: the question a turn is inside, by its live request id; none from a runtime
+    without the ``voice`` decision, which would read it as an empty answer."""
+    capabilities: list[str] = []
+    question = {"id": "req-1", "kind": "question", "questions": []}
+    gate = {"id": "req-2", "kind": "permission"}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "workers": {
+                    "chat-1": {"session_id": "sid-1", "pending_interaction": question},
+                    "chat-2": {"session_id": "sid-2", "pending_interaction": gate},
+                    "chat-3": {"session_id": "sid-3"},
+                },
+                "snapshot_capabilities": capabilities,
+            },
+        )
+
+    client = ClaudeWorkerClient(_account(tmp_path), transport=httpx.MockTransport(handler))
+    await client.refresh()
+    assert client.live_questions() == {}
+    capabilities.append(SNAPSHOT_VOICE_DENY_V1)
+    await client.refresh()
+    assert client.live_questions() == {"sid-1": "req-1"}

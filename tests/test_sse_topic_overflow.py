@@ -32,7 +32,8 @@ def streams(monkeypatch):
     monkeypatch.setattr(sse, "SessionView", SimpleNamespace)
     monkeypatch.setattr(sse, "SESSION_FRAGMENTS", ())
     monkeypatch.setattr(sse, "SESSION_FRAGMENTS_BY_NAME", {
-        "interaction": SimpleNamespace(name="interaction", signature=lambda _view: ())
+        "interaction": SimpleNamespace(name="interaction", signature=lambda _view: ()),
+        "step-questions": SimpleNamespace(name="step-questions", signature=lambda _view: ()),
     })
     for name in (
         "session_issue_chips", "session_pull_request_chips",

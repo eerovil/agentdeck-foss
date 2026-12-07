@@ -817,6 +817,9 @@
   }
 
   window.addEventListener('popstate', function (event) {
+    // Back out of a page open over the deck chat (#4959): the deck chat stays as it is.
+    var hold = window.AgentDeckDeckVoiceHold;
+    if (hold && hold.claims(event)) return;
     var path = location.pathname;
     if (/^\/(sessions|chats)\//.test(path)) openSession(null, path + location.search, false);
     else if (path === '/') closeOrLoad();

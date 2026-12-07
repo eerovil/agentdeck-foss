@@ -7,6 +7,7 @@ refused rather than mixed in, and concurrent appends that cannot interleave.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import gzip
 import json
@@ -291,8 +292,21 @@ def test_signature_verification_matches_githubs_scheme():
 # --- the route ------------------------------------------------------------------------
 
 
-def test_route_stores_one_record_per_delivery(client, stream):
+def test_route_stores_one_record_per_delivery(client, stream, monkeypatch):
+    append, on_loop = stream.append, []
+
+    def recording(**kwargs):
+        # The append's fsync runs off the event loop (#4881).
+        try:
+            asyncio.get_running_loop()
+            on_loop.append(True)
+        except RuntimeError:
+            on_loop.append(False)
+        return append(**kwargs)
+
+    monkeypatch.setattr(stream, "append", recording)
     response = post(client, body_for("owner/repo-a"), delivery="d-a")
+    assert on_loop == [False]
     assert response.status_code == 200
     assert response.json()["repository"] == "owner/repo-a"
     assert response.json()["status"] == "stored"
