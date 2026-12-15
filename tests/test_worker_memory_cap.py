@@ -14,6 +14,9 @@ import os
 import shutil
 import subprocess
 import sys
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from worker_harness import claude_host as _host
@@ -21,7 +24,10 @@ from worker_harness import settle as _settle
 
 from agentdeck import worker_limits
 from agentdeck.config import ClaudeWorkersConfig
+from agentdeck.job_view import build_view
+from agentdeck.memory_retry import message_id_for
 from agentdeck.models import SessionStatus
+from agentdeck.scheduled_messages import ScheduledMessage
 from agentdeck.web.render import worker_exit_message
 
 
@@ -154,12 +160,21 @@ async def test_cap_kill_is_attributed_to_the_chat(monkeypatch, tmp_path):
     host, spawned = _capped(monkeypatch, tmp_path)
     cleared = _reads_scope(monkeypatch, worker_limits.RESULT_OOM_KILL)
     record = await _spawn(host, spawned, tmp_path)
+    # What the runtime feed would publish on each change mark (#5204): the reason is set
+    # after the reader's own mark, so a mark must follow it or the web never hears.
+    published: list[str] = []
+    host.on_state_change = lambda _key: published.append(
+        host.snapshot()["workers"]["issue-1"]["exit_reason"]
+    )
 
     await _die(record, -9)
 
     worker = host.snapshot()["workers"]["issue-1"]
     assert worker["live"] is False
     assert worker["exit_reason"] == worker_limits.EXIT_MEMORY_CAP
+    assert published[-1] == worker_limits.EXIT_MEMORY_CAP
+    # When it died, for the deck's wake (#5204): a long turn is fed hours before its death.
+    assert worker["exit_at"] > 0
     # The failed scope is tidied away rather than left in `systemctl --failed`.
     assert len(cleared) == 1
     await host.stop()
@@ -206,6 +221,7 @@ def test_the_reason_reads_as_a_sentence():
 @pytest.mark.asyncio
 async def test_the_chat_page_says_why_the_worker_died(tmp_path):
     """The point of the reason: a person opening the chat can read it."""
+    from test_job_queue_topbar import _wire
     from test_web import _app_with_state, _client
 
     app = _app_with_state(tmp_path)
@@ -215,13 +231,105 @@ async def test_the_chat_page_says_why_the_worker_died(tmp_path):
     session.worker_exit_reason = worker_limits.EXIT_MEMORY_CAP
     app.state.app_state.update_session(session)
 
+    # Its own stop's wake is already planned: the page says so and asks for no message
+    # (#5204, where the owner read the old sentence, cancelled the wake and wrote by hand).
+    now = datetime.now(UTC)
+    session.turn_cut_off_at, session.show_when_idle = now, True  # as an owned chat is
+    app.state.app_state.update_session(session)
+    scheduled = app.state.scheduled_messages
+    wake = ScheduledMessage(
+        id=message_id_for(session, "github_issue:owner/repo#1"),
+        chat_id=app.state.app_state.chat_identity_key(key),
+        text="wake", due_at=now + timedelta(minutes=5), created_at=now,
+    )
+    scheduled.schedule(wake)
+
     async with _client(app) as client:
+        waking = await client.get(f"/sessions/{key}")
+        # A job it queued outlives the worker and makes the chat look busy: same sentence.
+        app.state.app_state.set_job_queue(build_view([_wire("a", "running", session_key=key)]))
+        assert app.state.app_state.session_presentation().display(session).thinking
+        with_job = await client.get(f"/sessions/{key}")
+        assert scheduled.cancel(wake.id, wake.chat_id)
         page = await client.get(f"/sessions/{key}")
 
+    assert "AgentDeck starts it again by itself" in waking.text
+    assert "AgentDeck starts it again by itself" in with_job.text
+    assert "Send another message to start it again." not in waking.text
+    assert "AgentDeck starts it again by itself" not in page.text
     assert "worker-exit-notice" in page.text
     # The sentence itself, not just its container (HTML-escaped apostrophe aside).
     assert "using far more memory than a worker may" in page.text
     assert "Send another message to start it again." in page.text
+
+
+@pytest.mark.asyncio
+async def test_an_open_chat_page_follows_the_wake(tmp_path):
+    """The sentence promises a restart only while one is planned, without a reload (#5275)."""
+    from test_web import _app_with_state
+
+    from agentdeck.web.routes_sse import _session_stream
+
+    app = _app_with_state(tmp_path)
+    key = "claude_code:test:sid1"
+    state, scheduled = app.state.app_state, app.state.scheduled_messages
+    now = datetime.now(UTC)
+
+    def stop(died_at):
+        state.update_session(replace(
+            state.sessions[key], status=SessionStatus.IDLE, show_when_idle=True,
+            worker_exit_reason=worker_limits.EXIT_MEMORY_CAP, turn_cut_off_at=died_at,
+        ))
+        wake = ScheduledMessage(
+            id=message_id_for(state.sessions[key], "github_issue:owner/repo#1"),
+            chat_id=state.chat_identity_key(key),
+            text="wake", due_at=now + timedelta(minutes=5), created_at=now,
+        )
+        scheduled.schedule(wake)
+        return wake
+
+    async def connected():
+        return False
+
+    request = SimpleNamespace(app=app, query_params={}, is_disconnected=connected)
+    stream = _session_stream(request, key)
+
+    async def notice(expected):
+        """The stream's next notices, up to the one with ``expected`` in it."""
+        for _ in range(40):
+            event = await asyncio.wait_for(stream.__anext__(), timeout=5.0)
+            if "event: worker-exit\n" in event and expected(event):
+                return
+        pytest.fail("the open page never got the notice")
+
+    def restarts(event):
+        return "AgentDeck starts it again by itself" in event
+
+    def asks(event):
+        return "Send another message to start it again." in event
+
+    def empty(event):
+        return "worker-exit-notice" not in event
+
+    try:
+        await notice(empty)
+        # It dies while the page is open, then the person cancels the wake.
+        wake = stop(now)
+        await notice(restarts)
+        assert scheduled.cancel(wake.id, wake.chat_id)
+        await notice(asks)
+        # The next death's wake could not be sent.
+        wake = stop(now + timedelta(seconds=1))
+        await notice(restarts)
+        scheduled._give_up(wake, "refused", "refused")
+        await notice(asks)
+        # The worker runs again: nothing left to say.
+        state.update_session(replace(
+            state.sessions[key], status=SessionStatus.LIVE, worker_exit_reason=""
+        ))
+        await notice(empty)
+    finally:
+        await stream.aclose()
 
 
 @pytest.mark.asyncio

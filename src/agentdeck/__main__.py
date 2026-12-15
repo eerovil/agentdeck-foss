@@ -43,6 +43,7 @@ from .jobs import RUNNING as JOB_RUNNING
 from .jobs import (
     canonical_lane,
     default_lane,
+    is_helpers_command,
     kube_image_notice,
     lane_label,
     lane_settings,
@@ -82,6 +83,10 @@ def main() -> None:
         from .pre_review_helpers import main as pre_review_helpers
 
         raise SystemExit(pre_review_helpers(sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] == "review-package":
+        from .review_package import main as review_package
+
+        raise SystemExit(review_package(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == "research":
         raise SystemExit(_research(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == "read":
@@ -167,6 +172,7 @@ def main() -> None:
             host=config.server.bind,
             port=config.server.port,
             log_level="info",
+            loop=loop_watchdog.EVENT_LOOP,
             timeout_graceful_shutdown=2,
         )
     )
@@ -731,11 +737,16 @@ def _job(argv: list[str]) -> int:
     )
     submit.add_argument("--label", default="", help="short name for the job in listings")
     submit.add_argument(
+        "--if-needed",
+        action="store_true",
+        help="reuse a matching queued, running or green verification of this Work",
+    )
+    submit.add_argument(
         "--verification",
         action="store_true",
         help=(
-            "this is the run that proves a poller card's work: the job is attached to the "
-            "chat's Run, and a green run on a clean, committed tree is that commit's release "
+            "attach the job to this chat's Work or poller Run. "
+            "A green run on a clean, committed tree is that commit's release "
             "evidence. Needs --session-token"
         ),
     )
@@ -869,6 +880,17 @@ def _job_submit(parser: argparse.ArgumentParser, socket_path: Path, args) -> int
     if args.max_minutes is not None and args.max_minutes < 0:
         parser.error("--max-minutes is 0 (no limit) or more")
     work_id, run_id = _job_run(args, binding)
+    helper = is_helpers_command(command)
+    conditional = getattr(args, "if_needed", False)
+    if conditional and (
+        not args.verification or not work_id or run_id or args.workspace or args.wait or helper
+    ):
+        raise JobClientError(
+            "--if-needed requires a single Work --verification without --workspace or --wait"
+        )
+    if helper and binding and len(binding.get("works", ())) > 1:
+        # --issue selects the owning Work, not the submitting leg's most recent Run.
+        work_id = run_id = ""
     if args.workspace and not records_other_workspaces(socket_path):
         # Queued anyway, the job would record only --cwd and still read as complete
         # one-repository evidence, crediting a tree whose other repositories nobody proved.
@@ -905,6 +927,8 @@ def _job_submit(parser: argparse.ArgumentParser, socket_path: Path, args) -> int
             workspaces=[os.path.abspath(path) for path in args.workspace],
             max_minutes=args.max_minutes,
             progress=args.progress,
+            **({"if_needed": True} if conditional else {}),
+            **({"helper_token": args.session_token} if helper and args.session_token else {}),
         )
 
     try:
@@ -925,6 +949,13 @@ def _job_submit(parser: argparse.ArgumentParser, socket_path: Path, args) -> int
             lane = KUBE_LANE
         job = submit(lane)
         lane = canonical_lane(lane)
+    if job.get("reused"):
+        print(
+            f"Verification job {job['id']} already counts ({job['reused']}). "
+            "No new job or notification was requested. "
+            "Release requires green on the reviewed commit."
+        )
+        return 0
     # Printed with the submission line, while whoever submitted it is still
     # reading: a dependency bump makes the dev-cluster lane take the slow path,
     # and it used to say so only in the log (#1590). Keyed off the lane this
@@ -999,7 +1030,7 @@ def _job_announcement(job: dict, *, progress: bool) -> str:
     said += ", and one with its progress every five minutes while it runs." if progress else "."
     if job.get("purpose") == "verification" and job.get("work_id") and not job.get("run_id"):
         said += (
-            " Mark your pull requests ready now: once all of them are, a green run that proves "
+            " Once all your pull requests are ready, a green run that proves "
             "its commit sends no message, because the deck reads the result itself."
         )
     return said
@@ -1369,6 +1400,9 @@ def _job_wait(socket_path: Path, job: dict) -> int:
             sys.stdout.write(text[seen:])
             sys.stdout.flush()
             seen = len(text)
+        if current["state"] == "unresolved":
+            print(f"agentdeck job: unresolved: {current.get('note', '')}", file=sys.stderr)
+            return 1
         if current["state"] in ("done", "failed", "cancelled", "interrupted"):
             code = current.get("exit_code")
             if current["state"] != "done" and not code:
@@ -1448,7 +1482,9 @@ def _codex_runtime(argv: list[str]) -> None:
     config = load_config(config_path())
     logging.getLogger(__name__).info("Codex runtime listening on %s", socket)
     app = create_runtime_app(config)
-    server = uvicorn.Server(uvicorn.Config(app, uds=str(socket), log_level="info"))
+    server = uvicorn.Server(
+        uvicorn.Config(app, uds=str(socket), log_level="info", loop=loop_watchdog.EVENT_LOOP)
+    )
     handle_exit = server.handle_exit
 
     def stop(sig, frame) -> None:

@@ -41,7 +41,7 @@ requires-dist = [
     { name = "python-multipart" },
     { name = "pywebpush", specifier = ">=2.3.0" },
     { name = "sentry-sdk", specifier = ">=2.68.1" },
-    { name = "uvicorn", extras = ["standard"], specifier = ">=0.30" },
+    { name = "uvicorn", extras = ["standard"], specifier = ">=0.36.0" },
     { name = "watchfiles", specifier = ">=0.22" },
 ]
 

@@ -25,6 +25,7 @@ from .. import (
 from ..chat_transcript import chat_event_id, load_chat_transcript
 from ..composer_phrases import composer_phrases
 from ..composer_suggestions import composer_suggestions
+from ..memory_retry import wake_pending as memory_wake_pending
 from ..providers import PROVIDERS
 from ..providers.base import DETAIL_WINDOW, SessionProvider
 from ..usage_week_chart import WEEK, summed_week_chart, week_chart, week_start
@@ -44,7 +45,6 @@ from .render import (
     render_chat_transcript,
     render_session_fragments,
     session_labels,
-    worker_exit_message,
 )
 from .routes_actions import (
     _inject_failure,
@@ -568,11 +568,10 @@ async def accounts_page(request: Request) -> HTMLResponse:
                 ),
             }
         )
-    # The Claude accounts' week meters summed by hour (#5167, the owner's ask; Codex
-    # left out at their word): their weeks reset at different times, so this is the
-    # last 7 days.
-    claude_keys = [a.key for a in accounts if a.provider_id == "claude_code"]
-    week_chart = _week_chart_view(request, claude_keys, None, summed=True)
+    # Every account's week meter summed by hour (#5167; Codex too since #5410, the
+    # owner's ask): their weeks reset at different times, so this is the last 7 days.
+    # An account with no week reading drops out of the sum by itself.
+    week_chart = _week_chart_view(request, [a.key for a in accounts], None, summed=True)
     return get_templates(request).TemplateResponse(
         request, "accounts.html", {"account_rows": account_rows, "week_chart": week_chart}
     )
@@ -1004,8 +1003,7 @@ async def _render_session_detail(
         _usage_rows,
         pending_injection_messages,
         resolve_activity_label,
-        session_head_review_chip,
-        session_issue_chips,
+            session_issue_chips,
         session_pull_request_chips,
     )
 
@@ -1049,7 +1047,9 @@ async def _render_session_detail(
         interaction=interaction,
         issues=session_issue_chips(session),
         pull_requests=pull_requests,
-        head_review=session_head_review_chip(session, git_context, state),
+        memory_waking=memory_wake_pending(
+            session, request.app.state.scheduled_messages.pending_ids()
+        ),
         **step_questions.view_parts(request.app, session, interaction),
     )
     times.lap("chips")
@@ -1111,9 +1111,6 @@ async def _render_session_detail(
             "session_fragments": render_session_fragments(templates, fragment_view),
             "inject_failure_message": inject_failure_message,
             "inject_failure_resets_at": inject_failure_resets_at,
-            "worker_exit_message": worker_exit_message(
-                effective_session.worker_exit_reason
-            ),
             "detail": detail,
             "rendered_transcript": render_chat_transcript(
                 templates,

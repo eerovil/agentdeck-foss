@@ -131,6 +131,14 @@ class WorkAttention:
     # Why Deckhand says the chat stopped (``triage.CAUSE_*``): only a turn that died or failed
     # makes a stopped chat an AgentDeck bug (#2888).
     cause: str = ""
+    # Which question this is (#5341): a box's interaction id, or ``chat:<asking chat>:<source>:
+    # <asked_seq>`` for a question in the chat's text, from its ``OpenQuestion`` row; "" when
+    # not known. A row's answer is bound to it, so a changed question refuses the send.
+    question_key: str = ""
+    # Each question on its own (#5341): a box of a chat's open questions has one
+    # ``question_key`` for the set, so a put-off compares these instead, and answering one of
+    # them brings nothing back. Empty when not known.
+    question_ids: tuple[str, ...] = ()
 
     @property
     def answered_by_message(self) -> bool:
@@ -528,6 +536,12 @@ class WorkCard:
     # The issue closed and no person has finished the Work yet (``work_facts.awaiting_finish``,
     # #2510): the front page keeps it in Needs you rather than Recently finished.
     awaiting_finish: bool = False
+    # A part that waits for its epic's release, why Finish is held, and an epic whose merge
+    # button is Release, or why it is Merge (``WorkFacts``, #5269, #5317).
+    release_wait: str = ""
+    finish_held: str = ""
+    epic_release: bool = False
+    epic_merges: str = ""
     # A finished ChatGPT review chat on the chat board covered the head of every pull request
     # that is, or was merged as, the Work's result (``chat_reviewed``, #2411).
     chatgpt_reviewed: bool = False
@@ -701,6 +715,10 @@ def build_work_card(
         finished_at=finished_at,
         comments=issue_comments(facts.record),
         awaiting_finish=facts.awaiting_finish,
+        release_wait=facts.release_wait,
+        finish_held=facts.finish_held,
+        epic_release=facts.epic_release,
+        epic_merges=facts.epic_merges,
         question=question(_last_word(chats)),
         project=project,
         chatgpt_reviewed=chat_reviewed(facts.outputs, chat_reviews or {}),

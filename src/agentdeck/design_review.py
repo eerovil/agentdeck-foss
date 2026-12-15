@@ -52,7 +52,7 @@ is written); each verdict names the design comment it reviewed.
 Assumed (#4332), looked at again after the first ten design rounds: the marker
 ``**Design:**``; the deck's own design reviewer is Claude (or Codex, when that is the code
 reviewer). The design reviewer shares the code reviewer's
-places (``review.max_reviewers``) and ledger.
+places (``review.max_reviewers``, no cap unless set) and ledger.
 
 **When every place is taken (#4342)** the request is not refused: ``ask`` raises ``Busy``, and
 the Work router keeps it in its saved retry list (``work_router.PendingActions``, one
@@ -115,6 +115,7 @@ import logging
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -414,22 +415,34 @@ class Verdicts:
         and the web reads it (``GET …/design-review``)."""
         return cls(ledger.with_name("design-verdicts.json"))
 
-    def _read(self) -> dict:
+    def _read(self, *, strict=False) -> dict:
         try:
             data = json.loads(self._path.read_text())
-        except (OSError, ValueError):
+            if not isinstance(data, dict):
+                raise ValueError("invalid design verdicts")
+            return data
+        except FileNotFoundError:
             return {}
-        return data if isinstance(data, dict) else {}
+        except (OSError, ValueError) as exc:
+            if strict:
+                raise Refused("cannot read design verdicts", 503, UNREAD) from exc
+            return {}
 
-    def of(self, issue: str) -> dict[str, str]:
-        found = self._read().get(issue.lower())
+    @staticmethod
+    def valid(found) -> bool:
+        return isinstance(found, dict) and all(v in (*_ENDS, GAP) for v in found.values())
+
+    def of(self, issue: str, *, strict=False) -> dict[str, str]:
+        found = self._read(strict=strict).get(issue.lower(), {})
+        if strict and not self.valid(found):
+            raise Refused("invalid design verdicts", 503, UNREAD)
         return {str(k): str(v) for k, v in found.items()} if isinstance(found, dict) else {}
 
     def record(self, issue: str, comment: str, verdict: str, text: str = "") -> None:
         """Record ``verdict`` on ``issue``'s design ``comment``, with the verdict's message
         ``text`` when given (#5049): both in one whole-file write, so a crash keeps both or
         neither. A text already kept for that comment stands."""
-        data = self._read()
+        data = self._read(strict=True)
         data.setdefault(issue.lower(), {})[comment] = verdict
         text = (text or "").strip()
         if comment and text:
@@ -455,7 +468,7 @@ class Verdicts:
         return {str(n) for n in numbers} if isinstance(numbers, list) else set()
 
     def allow(self, issue: str, comment: str) -> None:
-        data = self._read()
+        data = self._read(strict=True)
         found = data.get(_ALLOWED)
         found = found if isinstance(found, dict) else {}
         numbers = found.get(issue.lower())
@@ -480,7 +493,7 @@ class Verdicts:
     def mark_limited(self, issue: str, comment: str | None) -> None:
         """Note that the series limit stops ``comment``'s review (#4800), or with ``None`` that
         it stops none of ``issue``'s now. Written only on a change: the gate calls it often."""
-        data = self._read()
+        data = self._read(strict=True)
         found = data.get(_LIMITED)
         found = found if isinstance(found, dict) else {}
         numbers = found.get(issue.lower())
@@ -557,6 +570,11 @@ CHECKLIST = (
     " twice",
     "for a large change, its parts and which one owns each row, file or step",
     "parts or lines of the design that contradict each other",
+    # #5384: about 1 in 6 real findings (#5365) were written into the plan, of these kinds.
+    "what the plan reads that can be missing, unread or failed: it must not count as the safe"
+    " or finished answer; two limits or rules that want different things in one case, with no"
+    " winner named; a list of cases or states that misses a mix of its inputs; a field left"
+    " out of a change check, so a change to it alone never goes out",
 )
 
 
@@ -614,9 +632,10 @@ details: only what would break the change.
 {listed}
   A gap is a case on that list the design leaves open or gets wrong: two things racing for \
 one row, a step a crash leaves half done, a retry that runs something twice, a part nobody \
-owns. Wording, tests, names, code style and function-level details are not gaps: a design \
-stays at the level of parts, rows, locks and failure paths, and the code review sees the \
-rest in real code.
+owns, a missing row read as the safe answer, a field the change check leaves out. Wording, \
+tests, names, code style and function-level details are not gaps: a design stays at the \
+level of parts, rows, locks, data and failure paths, and the code review sees the rest in \
+real code.
 {COVERED_RULE}
 {NOT_FOR_RULE}"""
         lines = f"""  - If the design holds, its first line is exactly \
@@ -625,6 +644,12 @@ what you checked.
   - Otherwise its first line is exactly `{line} {issue}: gap {number}`, and \
 each next line is one gap: the line of the design it breaks, or that the design missed it, \
 and the case that shows it."""
+    scope += """
+- Within this round's scope, contribute concrete acceptance cases even on a pass.
+  Cite stable case IDs where available. Give a failure sequence, alternate delivery
+  routes and the expected observable outcome. Distinguish owner decisions from
+  assumptions. Mark unreadable evidence unknown. Include examples in the pass
+  explanation or on the relevant gap or note line, never as extra gaps."""
     return scope, lines
 
 
@@ -738,6 +763,12 @@ class ChatRoute:
     open: Callable[[str, str], Awaitable[tuple[str, bool]]]
     #: Close the chat ``owner/repo#n`` with a comment saying why; whether it closed.
     close: Callable[[str, str], Awaitable[bool]]
+    astra: Callable[[str], dict | None] = lambda repository: None
+    complete: Callable[[], bool] = lambda: True
+
+
+class AstraUnavailable(Exception):
+    """The web definitively declined before launch. Continue with ordinary review."""
 
 
 #: Why ``Refused`` (#4342): the router drops a waiting request only on ``DECIDED``,
@@ -780,6 +811,20 @@ async def read_comments(issue: str) -> list[dict] | None:
     except (OSError, TimeoutError, ValueError, AttributeError):
         return None
     return [item for item in found if isinstance(item, dict)] if isinstance(found, list) else None
+
+
+async def managed_closed(issue: str) -> bool:
+    """A managed request must establish that the issue is open before queueing."""
+    from .review_refs import target_closed
+
+    repository, _, number = issue.partition("#")
+    try:
+        result = await target_closed(repository, int(number))
+    except Exception:  # noqa: BLE001 -- any failed closure check is inconclusive
+        result = None
+    if result is None:
+        raise Refused("Cannot confirm whether the issue is open", 503, UNREAD)
+    return result
 
 
 async def read_closed(issue: str) -> bool:
@@ -838,6 +883,7 @@ async def status(
     read: Read = read_comments,
     queued: dict | None = None,
     closed: Callable[[str], Awaitable[bool]] = _never_closed,
+    database=None,
 ) -> dict:
     """Where the design round of ``issue`` stands, for ``GET …/design-review`` (#4337): an
     agent told "not confirmed" reads here whether its review started, without asking again.
@@ -854,16 +900,56 @@ async def status(
     url = str((design or {}).get("url") or "")
     number = comment_id(url)
     found = reviewer(number) if number else None
+    if database is not None:
+        from . import managed_design
+
+        if design and not number:
+            raise Refused("Unreadable design comment", 503, UNREAD)
+        if await managed_closed(issue):
+            return {
+                "issue": issue,
+                "design": url,
+                "state": verdicts.of(issue).get(number, UNREVIEWED) if number else NONE,
+                "reviewer": None,
+                "closed": True,
+                "next": CLOSED_NEXT,
+            }
+        closed = _never_closed
+        attempt = managed_design.read(database, issue).get(issue.lower(), {}).get(number)
+        recorded = verdicts.of(issue, strict=True)
+        if number in recorded:
+            found = None
+        elif attempt:
+            answer = attempt.answer()
+            found = None
+            if answer["state"] == REVIEWING:
+                found = {
+                    "running": True,
+                    "starting": attempt.status != "running",
+                    "started_at": datetime.fromtimestamp(attempt.started, UTC).isoformat(),
+                }
+            if answer["state"] == QUEUED:
+                answer["queue"] = {
+                    "since": datetime.fromtimestamp(attempt.started, UTC).isoformat()
+                }
+            return {"issue": issue, "design": url, "reviewer": found, **answer}
+    else:
+        recorded = verdicts.of(issue)
     if design is None:
         now = NONE
     else:
-        now = verdicts.of(issue).get(number, UNREVIEWED) if number else UNREVIEWED
+        now = recorded.get(number, UNREVIEWED) if number else UNREVIEWED
         if now == UNREVIEWED and found and found.get("running"):
             now = REVIEWING
         elif now == UNREVIEWED and queued and queued.get("comment") == number:
             # ChatGPT was asked for this design (#4722): the entry is the record of it.
             now, found = REVIEWING, {"running": True, "chat": queued.get("chat") or ""}
-        elif now == UNREVIEWED and queued and not queued.get("comment"):
+        elif (
+            now == UNREVIEWED
+            and queued
+            and not queued.get("comment")
+            and queued.get("astra_comment", number) == number
+        ):
             now = QUEUED
     step = _NEXT[now]
     if now != REVIEWING and await closed(issue):
@@ -913,7 +999,9 @@ class DesignRound:
             raise Refused(f"the comments of {issue} could not be read", 503, UNREAD)
         return newest_design(comments), comments
 
-    async def missing(self, issue: str, queued: dict | None = None, pull: str = "") -> str:
+    async def missing(
+        self, issue: str, queued: dict | None = None, pull: str = "", *, database=None
+    ) -> str:
         """What holds a code review of ``issue``'s pull requests back (#4332 review): the
         design gap, or "" when the newest design passed or there is none. Unread comments
         hold it too, so no start skips the design gate (``WorkRouterService._design_gap``).
@@ -930,14 +1018,22 @@ class DesignRound:
         comments = await self._read(issue)
         if comments is None:
             return f"the comments of {issue} could not be read to check its design review"
-        recorded = self.verdicts.of(issue)
+        from . import managed_design
+
+        rows = managed_design.read(database, issue).get(issue.lower(), {})
+        recorded = self.verdicts.of(issue, strict=database is not None)
         bodies = [str(item.get("body") or "") for item in comments]
         urls = [str(item.get("url") or "") for item in comments]
         now = state(bodies, urls, recorded)
         found = gap(now)
         number = comment_id(str((newest_design(comments) or {}).get("url") or ""))
         limited = False
-        if now == UNREVIEWED and self.waits_for(issue, number, queued):
+        if now == UNREVIEWED and number in rows:
+            attempt = rows[number]
+            found = (
+                WAITING_GAP if attempt.status in managed_design.ACTIVE else attempt.answer()["next"]
+            )
+        elif now == UNREVIEWED and self.waits_for(issue, number, queued):
             found = WAITING_GAP  # a review asked for waits on its verdict, not on the owner
         elif now == UNREVIEWED and at_limit(recorded, number, self.verdicts.allowed(issue)):
             limited = True
@@ -999,7 +1095,7 @@ class DesignRound:
         if not number:
             return False
         if queued is not None:
-            comment = str(queued.get("comment") or "")
+            comment = str(queued.get("comment") or queued.get("astra_comment") or "")
             if not comment or comment == number:
                 return True
         try:
@@ -1008,7 +1104,7 @@ class DesignRound:
             log.warning("design-review: reviewer of %s unread", issue, exc_info=True)
             return False
 
-    async def ask(self, issue: str, checkout: str = "") -> dict:
+    async def ask(self, issue: str, checkout: str = "", *, target=None, astra=None) -> dict:
         """Start the review of ``issue``'s newest design (``POST
         /api/sessions/<key>/design-review``); ``checkout`` is the asking chat's directory: its
         repository is the code reviewed, whichever repository holds the issue. Raises
@@ -1016,8 +1112,10 @@ class DesignRound:
         when every reviewer place is taken (the router then keeps it and tries again, #4342)."""
         from .review_refs import ReviewBusy, ReviewError
 
-        url, _number, earlier = await self.target(issue)
+        url, _number, earlier = target or await self.target(issue)
         asks = {"earlier": earlier} if earlier else {}
+        if astra:
+            asks["astra"] = astra
         try:
             started = await self._start(issue, url, checkout=checkout, **asks)
         except ReviewBusy as exc:
@@ -1054,7 +1152,7 @@ class DesignRound:
         if not number:
             raise Refused(f"the newest design comment of {issue} has no readable URL", 503)
         # A withdrawn design ends its series (#4762): this design's rounds count from one.
-        recorded = self.verdicts.of(issue)
+        recorded = self.verdicts.of(issue, strict=True)
         for gone in withdrawn_numbers(comments):
             if recorded.get(gone) != WITHDRAWN:
                 self.verdicts.record(issue, gone, WITHDRAWN)
@@ -1156,7 +1254,7 @@ class DesignRound:
     def kept(self, issue: str, verdict: Verdict) -> str:
         """What the deck would record for ``verdict`` now (#4463, ``kept``): read before it is
         posted, so the post says the same."""
-        return kept(self.verdicts.of(issue), verdict)
+        return kept(self.verdicts.of(issue, strict=True), verdict)
 
     def record(self, issue: str, verdict: Verdict, token: str, text: str = "") -> str:
         """Record ``verdict`` once posted: the gate's evidence. The same sender rule as
@@ -1164,7 +1262,7 @@ class DesignRound:
         recorded: a gap in the last round is notes (#4463, ``kept``). ``text``, the verdict's
         message, is kept with it in the same write (#5049)."""
         self._sent_by_its_reviewer(issue, verdict, token)
-        recorded = kept(self.verdicts.of(issue), verdict)
+        recorded = kept(self.verdicts.of(issue, strict=True), verdict)
         self.verdicts.record(issue, verdict.comment, recorded, text)
         return recorded
 
@@ -1175,9 +1273,10 @@ class DesignRound:
         Who may send it is the router's check, against the chat it opened; here is no
         session token to ask. The deck's own reviewer never meets a ChatGPT verdict on its
         design: no chat opens on a design it is on (``reviewing``)."""
-        recorded = self.verdicts.of(issue).get(verdict.comment)
+        history = self.verdicts.of(issue, strict=True)
+        recorded = history.get(verdict.comment)
         if not recorded:
-            recorded = kept(self.verdicts.of(issue), verdict)
+            recorded = kept(history, verdict)
             self.verdicts.record(issue, verdict.comment, recorded, text)
         return recorded
 

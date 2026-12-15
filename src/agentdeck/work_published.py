@@ -138,6 +138,23 @@ def request(work_ids: Iterable[object]) -> list[str]:
     return keys
 
 
+def put(key: str, fields: dict, delay: float) -> bool:
+    """Write one entry of another kind into this process's configured pending file, due in
+    ``delay`` seconds; whether it was written (never where ``configure`` was not called)."""
+    import time
+
+    if _pending is None:
+        return False
+    now = time.time()
+    try:
+        _pending.put(key, fields, now, at=now + delay)
+    except Exception:  # noqa: BLE001 - the caller decides what goes without it
+        log.warning("work-published: %s not recorded", key, exc_info=True)
+        return False
+    _wake()
+    return True
+
+
 def request_into(
     pending: Any, work_ids: Iterable[object], now: float | None = None, *, strict: bool = False
 ) -> list[str]:

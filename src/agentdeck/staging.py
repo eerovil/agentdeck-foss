@@ -211,6 +211,10 @@ def check_isolation(
     """
     prod = {**config_paths(prod_config), **_env_paths(PROD_UNITS, unit_dir)}
     staging = {**config_paths(staging_config), **_env_paths(STAGING_UNITS, unit_dir)}
+    # Staging must keep the epic preview off (below), and off it never opens its clone folder,
+    # so production's default folder in it is no overlap (#5259).
+    if not staging_config.epic_preview.enabled:
+        staging.pop("epic_preview.clone_dir", None)
     refusals = [
         f"staging {s_name} = {s_path} overlaps production {p_name} = {p_path}"
         for s_name, s_path in sorted(staging.items())
@@ -252,6 +256,8 @@ def check_isolation(
     settings = {
         "github_webhook.enabled": (staging_config.github_webhook.enabled, False),
         "chat_board.enabled": (staging_config.chat_board.enabled, False),
+        # It would force-push production's epic preview branches and comment on their issues.
+        "epic_preview.enabled": (staging_config.epic_preview.enabled, False),
         # Production's podman containers are on this host too; staging holds none of its chats.
         "containers.enabled": (staging_config.containers.enabled, False),
         "poller.issue_refresh_interval_s": (staging_config.poller.issue_refresh_interval_s, 0),

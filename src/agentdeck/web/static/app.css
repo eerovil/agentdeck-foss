@@ -86,16 +86,21 @@ body {
    at, which the Mac's amber already means for the Mac alone. */
 .topbar-live, #needs-you-slot { display: contents; }
 .needs-you-menu { position: relative; }
-.needs-you-nav-link { display: inline-flex; align-items: center; justify-content: center;
+.needs-you-nav-link, .inbox-nav-link { display: inline-flex; align-items: center; justify-content: center;
   gap: 3px; min-width: 28px; height: 28px; padding: 0 4px; border: 1px solid transparent;
   border-radius: 7px; color: var(--muted); cursor: pointer; list-style: none;
   user-select: none; box-sizing: border-box; }
 .needs-you-nav-link::-webkit-details-marker { display: none; }
 .needs-you-nav-link:hover, .needs-you-nav-link:focus-visible,
+.inbox-nav-link:hover, .inbox-nav-link:focus-visible, .inbox-page .inbox-nav-link,
 .needs-you-menu[open] > .needs-you-nav-link { color: var(--fg); border-color: var(--line);
   background: var(--panel2); }
 .needs-you-menu:not([data-new="0"]) > .needs-you-nav-link { color: var(--remote);
   border-color: var(--remote); background: color-mix(in srgb, var(--remote) 14%, transparent); }
+/* The Inbox link (#5349): its count in the text colour, no accent: the tray beside it says
+   what is new, and amber is the Mac's. Drawn pressed on the Inbox page itself. */
+.inbox-nav-link { text-decoration: none; }
+.inbox-nav-link:not([data-needs="0"]) { color: var(--fg); }
 .needs-you-count { font-size: 10px; font-weight: 700; font-variant-numeric: tabular-nums; }
 .needs-you-panel { position: absolute; z-index: 20; top: calc(100% + 7px); right: 0;
   width: 22rem; max-height: 60vh; overflow-y: auto;
@@ -302,7 +307,7 @@ a.job-queue-chat:hover, a.job-queue-chat:focus-visible { color: var(--fg);
     .mac-runner-nav-link[data-waiting="0"] { display: none; }
   /* The Needs you list (#3239) the same way: dark it stands down where width is short,
      lit it stays — and the list it opens is what the back arrow reaches anyway. */
-  .needs-you-nav-link { min-width: 26px; height: 26px; padding: 0 2px; gap: 1px; }
+  .needs-you-nav-link, .inbox-nav-link { min-width: 26px; height: 26px; padding: 0 2px; gap: 1px; }
   body:not(.session-list-page) .topbar-row:has(> .back)
     .needs-you-menu[data-new="0"] { display: none; }
 }
@@ -395,8 +400,7 @@ main { padding: 12px; max-width: 760px; margin: 0 auto; }
    lets both become peers without an empty slot adding height. */
 .session-action-bar { display: flex; flex-wrap: wrap; justify-content: center; align-items: center;
   gap: 6px; }
-.session-action-bar .issue-link, .session-action-bar .pr-link,
-.session-action-bar .head-review { margin: 4px 0 10px; }
+.session-action-bar .issue-link, .session-action-bar .pr-link { margin: 4px 0 10px; }
 .session-related-links { display: contents; }
 /* The chat's Work buttons (#2972): their own line under the Issue/PR chips. A desktop with the Work column beside the
    chat hides them, as it hides the header's Work link. */
@@ -498,6 +502,13 @@ body.usage-open .limit-bars { display: flex; }
 .bar-row { display: grid; grid-template-columns: 22px minmax(0, 1fr) 36px auto auto;
   align-items: center; gap: 6px; margin: 3px 0; }
 .bar-kind { color: var(--muted); font-size: 12px; }
+/* The host card's rows share one grid (#5212): its label column is as wide as the longest
+   disk name, up to a third of the card, which then wraps rather than hides. */
+.host-bars { display: grid; grid-template-columns: minmax(22px, max-content) minmax(0, 1fr) 36px auto auto;
+  column-gap: 6px; }
+.host-bars > .bar-row { grid-column: 1 / -1; grid-template-columns: subgrid; }
+.host-bars .disk-row .bar-kind { max-width: 33vw; overflow-wrap: anywhere; }
+.host-bars .disk-row.stale { opacity: .55; }
 .bar { position: relative; background: var(--line); border-radius: 5px; height: 8px; overflow: hidden; min-width: 0; }
 /* Elapsed share of the window (#2181): a translucent layer over the usage fill,
    absolutely placed inside the same 8px track so the bar keeps its height. Its
@@ -821,18 +832,6 @@ body.session-list-page .session-sidebar-head { display: none; }
 .chip.issue-link.issue-merged, .chip.issue-link.issue-done { color: var(--wt-cloud); }
 .chip.issue-link.issue-closed { color: var(--crit); }
 .chip.issue-link.issue-dropped { color: var(--muted); }
-/* The current commit and its review state (#1127). Same size and shape as the
-   chips beside it whether it is a span, a link or a button, so the row keeps one
-   height and the pressable state is told by its border rather than by growing. */
-.chip.head-review { border: 1px solid transparent; font-family: inherit; line-height: inherit; }
-.chip.head-review-start { border-color: currentColor; color: var(--remote); cursor: pointer; }
-.chip.head-review-running { border-color: currentColor; color: var(--wt-cloud);
-  text-decoration: none; }
-.chip.head-review-pass { color: var(--live); }
-.chip.head-review-changes { color: var(--crit); }
-.chip.head-review-refused { color: var(--crit); max-width: min(100%, 42ch); overflow: hidden;
-  text-overflow: ellipsis; white-space: nowrap; }
-.head-review-control { display: contents; }
 .session-permission-prompts { display: inline-flex; align-items: center; gap: 5px; }
 .session-permission-prompts label { display: inline-flex; align-items: center; gap: 5px;
   cursor: pointer; }
@@ -1116,6 +1115,7 @@ details.ev.deck-notice > .ev-text, details.deck-notes > .ev-text { margin-top: 4
 /* #1171: a refused send has to say why. It only exists on a failed row, so it
    costs no vertical space in the normal composer/transcript flow. */
 .message-error { margin-top: 3px; color: var(--crit); font-size: 12px; }
+.send-retry { margin-left: auto; font-size: 12px; padding: 0 8px; }
 /* #2662: a send that failed after it was queued. Like the refused row above it
    only exists after a failure, so its button costs no space otherwise. */
 .ev.user.unsent-message { border-left-color: var(--crit); }
@@ -1792,7 +1792,7 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
 .pending-interaction { margin: 14px 0; padding: 14px; border: 1px solid #d79b27;
   border-radius: 12px; background: color-mix(in srgb, #d79b27 10%, var(--panel)); }
 .pending-interaction:empty { display: none; }
-.pending-interaction:not(:has(h2)) { display: none; }
+.pending-interaction:not(:has(h2)):not(.fr-panel-box) { display: none; }
 .question-advice { margin: 8px 0; padding: 7px 10px; border-left: 3px solid var(--ok, #4ec9a3);
   border-radius: 4px; background: color-mix(in srgb, var(--ok, #4ec9a3) 10%, var(--panel));
   font-size: .9rem; }
@@ -1804,12 +1804,14 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
 .step-questions h2 { margin: 0 0 6px; font-size: 1rem; color: #d79b27; }
 .step-question + .step-question { margin-top: 12px; padding-top: 10px;
   border-top: 1px solid var(--panel2); }
+.step-question .question-advice-mark { white-space: nowrap; }
 .step-question-go { display: inline-block; margin-top: 6px; font-weight: 600; }
 .step-questions-toggle { display: none; }
 @media (max-width: 600px) {
   .step-questions { margin: 8px 0; padding: 8px 12px; }
   .step-questions h2 { display: none; }
-  .step-questions-toggle { display: block; width: 100%; padding: 0; border: 0;
+  .step-questions-toggle { display: block; width: 100%; overflow: hidden;
+    white-space: nowrap; text-overflow: ellipsis; padding: 0; border: 0;
     background: none; color: inherit; font: inherit; font-weight: 600; text-align: left;
     cursor: pointer; }
   .step-questions-toggle::after { content: " ▸"; }
@@ -2919,10 +2921,20 @@ button.fr-action:disabled { opacity: .5; cursor: progress; }
 .front-find-note[hidden] { display: none; }
 .front-find-note button { padding: 0; border: 0; background: none; color: var(--fg); font: inherit;
   text-decoration: underline; cursor: pointer; }
-/* No tabs (one project): no line of its own, the icon ends the counts line. */
-.front-bar:has(> .front-tabs[hidden]):has(> .front-find[hidden]) { height: 0; margin-bottom: 0; }
-.front-bar:has(> .front-tabs[hidden]) > .front-find-open { position: absolute; right: .75rem; bottom: 0; padding: 0; text-align: right; }
+/* No tabs (one project): no line of its own; the search icon ends the counts line, hanging up
+   out of the empty line (#5324). With no counts either, it keeps its line: there is nothing
+   to hang over but the top bar. */
+.front-top:has(> .front-summary > *) ~ .front-bar:has(> .front-tabs[hidden]):has(> .front-find[hidden]) {
+  height: 0; margin-bottom: 0; align-items: flex-end; }
+.front-bar:has(> .front-tabs[hidden]) > .front-find-open { margin-left: auto; padding: 0; text-align: right; }
+/* Room for the search icon that hangs into it (36px): down every line, as it is taller than
+   one line of counts (#5324). */
 .front-top:has(~ .front-bar > .front-tabs[hidden]) { padding-right: 2.75rem; }
+/* A word in the top bar's row of icons (GPT, #5324): as small as the icons beside it. */
+.nav-word { font-size: 10px; font-weight: 700; letter-spacing: .02em; }
+/* A count in the line at the top is a link to its group (#5324): it reads as the count. */
+a.fs-item { color: inherit; text-decoration: none; }
+a.fs-item:hover .fs-words, a.fs-item:focus-visible .fs-words { text-decoration: underline; }
 /* While it searches, only what it searches shows. Recently stopped and Recently created (#5064)
    list Works already above, and Recently finished's count leaves out the older matches under it. */
 .front-top:has(~ .front-bar.finding), .front-bar.finding ~ :is(.front-stopped, .front-created, .work-other),
@@ -2993,6 +3005,129 @@ a.fr-group-note:hover, a.fr-group-note:focus-visible { color: var(--fg); }
 .front-page .fr-line > .fr-what { display: inline; overflow: visible; }
 /* A parent issue's progress line (#3622): under the detail line, in the body's column; the row's
    stripe runs down beside it. */
+/* A Needs you row opened in place (#5341, `inbox_rows.js`): the panel spans the text and the
+   button columns under the row's line, and shows only once tapped, so a shut row keeps its
+   height. */
+.fr-open { background: color-mix(in srgb, var(--line) 35%, transparent); }
+.fr-panel { grid-column: 2 / -1; margin: .35rem 0 .2rem; font-size: .82rem; line-height: 1.4; min-width: 0; }
+.fr-panel p { margin: .25rem 0; }
+.fr-panel-note { color: var(--muted); }
+.fr-panel-hold, .fr-panel-gone { color: var(--fg); font-weight: 600; }
+.fr-panel-summary summary { cursor: pointer; color: var(--muted); }
+.fr-panel-said { color: var(--muted); overflow-wrap: anywhere; }
+.fr-panel-who { font-weight: 600; }
+.fr-panel-question { font-weight: 600; overflow-wrap: anywhere; white-space: pre-wrap; }
+.fr-panel .pending-interaction { margin: .3rem 0; }
+.fr-reply textarea { width: 100%; box-sizing: border-box; font: inherit; }
+.fr-reply-bar { display: flex; flex-wrap: wrap; gap: .3rem; align-items: center; margin-top: .25rem; }
+.fr-reply-send { margin-left: auto; }
+.fr-panel-links { font-size: .78rem; display: flex; flex-wrap: wrap; align-items: center; gap: .3rem; }
+/* Later (#5341): its three times show only after a tap on it, under the links. */
+.fr-later-open { margin-left: auto; }
+.fr-later { display: flex; flex-wrap: wrap; gap: .3rem; margin: .25rem 0; }
+.fr-later[hidden] { display: none; }
+.fr-later-at { color: var(--muted); font-variant-numeric: tabular-nums; }
+.fr-later-result { flex-basis: 100%; }
+.fr-later-result:empty { display: none; }
+.front-page .fr-panel { grid-column: 3; }
+/* The Inbox page (#5349, `inbox.html`): a big count, the Needs you groups, each Work a card
+   with its main buttons; a tap on the head opens the card in place (the panel above). Sizes
+   are the #5322 prototype's Inbox variant, for a thumb on a phone, and apply on this page only.
+   Open, the card's own buttons follow its panel, as the prototype's do. */
+.ib-main.work-main { max-width: 46rem; margin: 0 auto; padding-left: 0; padding-right: 0; }
+.ib-h { margin: 4px 0; font-size: 22px; line-height: 1.45; }
+.ib-h b { color: var(--warn); }
+/* Done cards stay in place, greyed, so nothing moves under the reader (#5349): a shut one keeps
+   its height but not its buttons, says what was done here, and Tidy up takes them out. */
+.ib-tidy { float: right; margin-top: 4px; font-size: 14px; font-weight: 600; }
+.ib-list > article[data-fr-gone]:not(.fr-open), .ib-list > article[data-fr-stale]:not(.fr-open),
+.ib-list > article[data-fr-taken]:not(.fr-open),
+.ib-list > [data-work-finishing] { opacity: .45; }
+.ib-group[hidden] { display: none; }
+.ib-card[data-fr-gone]:not(.fr-open) .ib-actions > *,
+.ib-card[data-fr-stale]:not(.fr-open) .ib-actions > *,
+.ib-card[data-fr-taken]:not(.fr-open) .ib-actions > *,
+.ib-card[data-work-finishing] .ib-actions > * { visibility: hidden; }
+.ib-card[data-fr-gone] .ib-age,
+.ib-card[data-fr-taken]:not(.fr-open) .ib-age,
+.ib-card[data-work-finishing] .ib-age { font-size: 0; }
+.ib-card[data-fr-gone] .ib-age::before,
+.ib-card[data-fr-taken]:not(.fr-open) .ib-age::before,
+.ib-card[data-work-finishing] .ib-age::before { content: "✓ No longer needs you"; font-size: 12.5px; font-weight: 600;
+  color: var(--fg); }
+/* A kept heading of an emptied group stops counting rows it no longer has. */
+.ib-group[data-fr-gone] .ib-group-n { display: none; }
+.ib-card[data-fr-gone] .ib-age[data-fr-did]::before,
+.ib-card[data-fr-taken]:not(.fr-open) .ib-age[data-fr-did]::before,
+.ib-card[data-work-finishing] .ib-age[data-fr-did]::before { content: "✓ " attr(data-fr-did); }
+.ib-group { display: flex; align-items: center; gap: 8px; margin: 18px 0 6px; color: var(--muted);
+  font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; }
+.ib-list > .front-empty { margin: 12px 0; color: var(--muted); font-size: 15px; }
+.fr.ib-card { display: flex; flex-direction: column; align-items: stretch; margin: 6px 0; padding: 0; border: 1px solid var(--line);
+  border-radius: 12px; background: var(--panel); overflow: hidden; font-size: 15px; line-height: 1.45; }
+/* Its own display would beat `.fr[hidden]`: a card a pressed Finish holds back stays hidden. */
+.fr.ib-card[hidden] { display: none; }
+.fr.ib-card.fr-open { border-color: color-mix(in srgb, var(--remote) 55%, var(--line)); background: var(--panel); }
+.ib-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 10px; padding: 11px 12px;
+  min-height: 56px; box-sizing: border-box; color: var(--fg); text-decoration: none; }
+.ib-title { font-weight: 600; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ib-title .fr-dot { margin-left: 6px; }
+.ib-age { color: var(--muted); font-size: 12.5px; white-space: nowrap; }
+.ib-line { grid-column: 1 / -1; color: var(--muted); font-size: 13.5px; overflow: hidden;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; }
+.fr-open .ib-title { white-space: normal; font-size: 17px; line-height: 1.3; }
+.fr-open .ib-age, .fr-open .ib-reason { display: none; }
+/* An open card the push dropped says so over its source line, in that line's own box: the
+   line keeps its height, one line or two, so nothing below it moves; a note in the panel
+   would push down the field being typed in (#5349, #5374 review). */
+.ib-card.fr-open[data-fr-gone] .ib-line { position: relative; color: transparent; }
+.ib-card.fr-open[data-fr-gone] .ib-line > * { visibility: hidden; }
+.ib-card.fr-open[data-fr-gone] .ib-line::after { content: "✓ No longer needs you"; position: absolute;
+  left: 0; right: 0; top: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  color: var(--fg); font-weight: 600; }
+.ib-card.fr-open[data-fr-gone][data-fr-did] .ib-line::after { content: "✓ " attr(data-fr-did); }
+.ib-tree { padding: 0 12px 6px; }
+.ib-actions { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 12px 10px; }
+.ib-actions:empty { display: none; }
+.ib-actions .fr-action, .ib-card .fr-later-open { display: inline-flex; align-items: center; justify-content: center;
+  min-height: 44px; padding: 0 14px; border: 0; border-radius: 10px; background: var(--panel2); color: var(--fg);
+  font: inherit; font-weight: 600; text-decoration: none; }
+.ib-actions .op-form:first-child .fr-action { background: var(--live); color: #08140b; }
+.ib-card.fr-open > .ib-actions { order: 3; gap: 10px; padding: 0 12px 12px; }
+.ib-card.fr-open > .fr-panel { order: 2; }
+.ib-card.fr-open .ib-actions .op-form { flex: 2; }
+.ib-card.fr-open .ib-actions .op-form + .op-form { flex: 1; }
+.ib-card.fr-open .ib-actions .fr-action { width: 100%; min-height: 52px; border-radius: 12px; font-size: 16px; font-weight: 700; }
+/* A press the deck took (`inbox_rows.js`): its words stand where the button was, plainly not a
+   button, at the button's size so nothing moves. */
+.ib-actions .op-form .fr-action.fr-taken { background: transparent; color: var(--fg);
+  box-shadow: inset 0 0 0 1px var(--line); cursor: default; }
+.ib-card > .fr-panel { margin: 0; padding: 0 12px 12px; font-size: 14px; line-height: 1.45; }
+.ib-card .fr-panel-said { margin: 8px 0; padding-left: 10px; border-left: 3px solid var(--line); font-size: 14px; }
+.ib-card .fr-panel-summary summary { min-height: 40px; display: flex; align-items: center; color: var(--remote); }
+.ib-card .fr-panel-question { margin: 6px 0; font-size: 16.5px; line-height: 1.35; }
+.ib-card .fr-reply textarea { display: block; min-height: 92px; margin-top: 8px; padding: 12px; border: 1px solid var(--line);
+  border-radius: var(--radius); background: var(--panel); color: var(--fg); font-size: 16px; resize: vertical; }
+.ib-card .fr-reply-bar { gap: 8px; margin-top: 8px; }
+.ib-card .fr-quick { min-height: 40px; padding: 0 14px; border: 1px solid var(--line); border-radius: 999px;
+  background: var(--panel2); color: var(--fg); font: inherit; }
+.ib-card .fr-reply-send { min-height: 44px; padding: 0 18px; border: 0; border-radius: 10px; background: var(--live);
+  color: #08140b; font: inherit; font-weight: 700; }
+.ib-card .fr-reply-send:disabled { opacity: .45; }
+.ib-card .fr-panel-links { gap: 4px 14px; margin: 8px 0 0; font-size: 14px; }
+.ib-card .fr-panel-links a { display: inline-flex; align-items: center; min-height: 44px; color: var(--remote); }
+.ib-card .fr-later-open { flex: 0 0 33%; min-height: 52px; border-radius: 12px; font-size: 16px; font-weight: 700; }
+.ib-card .fr-later { display: grid; gap: 8px; margin: 12px 0 0; padding: 10px; border: 1px solid var(--line);
+  border-radius: 12px; background: var(--panel2); }
+.ib-card .fr-later[hidden] { display: none; }
+.ib-card .fr-later-pick { display: flex; justify-content: space-between; align-items: center; gap: 10px; min-height: 48px;
+  padding: 0 14px; border: 0; border-radius: 10px; background: var(--panel); color: var(--fg); font: inherit;
+  font-weight: 600; }
+.ib-card .fr-later-at { font-weight: 400; }
+.ib-rest { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 18px 0 0;
+  color: var(--muted); font-size: 13px; }
+.ib-rest .ib-chip { display: inline-flex; align-items: center; min-height: 36px; padding: 0 10px; text-decoration: none;
+  font-size: 13px; }
 .fr-tree { grid-column: 2; display: block; color: var(--muted); font-size: .74rem; line-height: 1.35;
   text-decoration: none; overflow-wrap: anywhere; }
 a.fr-tree:hover, a.fr-tree:focus-visible { color: var(--fg); text-decoration: underline; }
@@ -3031,6 +3166,9 @@ a.fr-tree:hover, a.fr-tree:focus-visible { color: var(--fg); text-decoration: un
   height: 1.05rem; margin-left: .5rem; overflow: hidden; visibility: hidden; }
 .front-page .fr-when > .fr-room { float: none; flex: none; margin-left: 0; }
 .front-page .fr-line > .fr-when:has(> .fr-room) { max-width: none; }
+/* The Hidden list is not the front page: its rows' unseen copy of their buttons (#4210) has no
+   float to make room for there, and showed as a second Bring back (#5341). */
+#works-hidden .fr-room { display: none; }
 .front-page .fr-side .fr-action, .front-page .fr-room .fr-action { min-height: 0; padding: .05rem .55rem;
   font-size: .72rem; line-height: 1.35; white-space: nowrap; }
 /* Waiting for a try (#4210): Doesn't work, after Works, close, is a plain link. */
@@ -3196,6 +3334,21 @@ a.fr-tree:hover, a.fr-tree:focus-visible { color: var(--fg); text-decoration: un
   align-self: baseline; }
 .wd-status-lines dd { margin: 0; overflow-wrap: anywhere; }
 .wd-status.is-attention .wd-you dd { color: var(--warn); font-weight: 600; }
+/* The way to the Work's chat (#5282): the width of the status box and a thumb high. The owner
+   asked for it large, so it is the one row the Work page spends on a control. */
+.wd-open-chat { display: flex; align-items: center; justify-content: center; gap: .4rem; min-height: 2.9rem;
+  margin: .55rem 0 .15rem; color: var(--fg); background: color-mix(in srgb, var(--remote) 22%, var(--panel2));
+  border: 1px solid var(--remote); border-radius: var(--radius); font-size: 1rem; font-weight: 600;
+  text-decoration: none; }
+.wd-open-chat:hover, .wd-open-chat:focus-visible { background: color-mix(in srgb, var(--remote) 34%, var(--panel2)); }
+/* Beside the Work a desktop already shows that chat (#2345), and a click would load it again
+   and drop what is typed in it, so the You line's small link stands in for the button: the
+   column beside may show another chat. */
+.wd-where-repeat { display: none; }
+@media (min-width: 1000px) {
+  .front-columns .wd-open-chat { display: none; }
+  .front-columns .wd-where-repeat { display: inline; }
+}
 .wd-mark { display: inline-block; min-width: .8em; margin-right: .25rem; text-align: center; }
 .wd-message { display: flex; flex-wrap: wrap; align-items: flex-end; gap: .35rem .45rem; margin: 0 0 .55rem; }
 .wd-message textarea { flex: 1 1 12rem; min-width: 0; min-height: 2.1rem; max-height: 10rem; resize: vertical;

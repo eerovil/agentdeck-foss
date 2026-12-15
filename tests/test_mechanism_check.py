@@ -110,6 +110,7 @@ def test_the_claiming_delivery_asks_and_its_resend_again_but_no_other():
     assert first.startswith("Mechanism check: these review findings cite `gate.py`")
     assert f"{PULL} round 3, heads {A[:12]}, {B[:12]}, {C[:12]}" in first
     assert 'opens with "Mechanism check: `gate.py`"' in first and "at most four" in first
+    assert "counting the review rounds it starts" in first  # #5539
     assert asks([store.target(PULL, C)], "gate.py:4", "comment:1") == first
     assert asks([store.target(PULL, C)], "gate.py:4", "findings:r1") == ""
     assert asks([store.target(PULL, D)], "gate.py:4", "comment:2") == ""

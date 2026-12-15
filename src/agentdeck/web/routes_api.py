@@ -690,6 +690,36 @@ async def note_filed_issue(request: Request, body: FiledIssueRequest) -> dict:
     return answer
 
 
+class CloseCheckRequest(BaseModel):
+    issue: str
+    session_key: str = ""
+    session_id: str = ""
+
+
+@router.post("/works/close-check")
+async def close_check(request: Request, body: CloseCheckRequest) -> dict:
+    """Advisory only. Never authorize a write based on a caller-supplied identity."""
+    from ..work_router import owner_of_issue
+
+    state = request.app.state.app_state
+    ref = _issue_ref(body.issue)
+    owner = owner_of_issue(state, ref.repository, ref.number)
+    if not owner:
+        return {"current": False}
+    # Includes the link before the first scan, and follows a later hand-back (#1501).
+    chat = state.chat_by_id(owner[0])
+    first = chat.legs[0] if chat and chat.legs else owner[0]
+    current = state.sessions.get(state.chat_current_session_key(first))
+    if current is None:
+        return {"current": None}
+    if body.session_key:
+        return {"current": current.key == body.session_key}
+    matches = [s.key for s in state.sessions.values() if s.session_id == body.session_id]
+    if not body.session_id or len(matches) != 1:
+        return {"current": None}
+    return {"current": matches[0] == current.key}
+
+
 class ReadyPressRequest(BaseModel):
     repository: str
     number: int | None = None
@@ -741,7 +771,7 @@ async def note_ready_press(request: Request, body: ReadyPressRequest) -> dict:
     answer: dict[str, Any] = {"repository": repository, "refreshed": 0, "checklist": ""}
     router_service = getattr(request.app.state, "work_router", None)
     issues = getattr(request.app.state, "issues", None)
-    if router_service is None or issues is None or not router_service.switched(repository):
+    if router_service is None or issues is None:
         return answer
     state = request.app.state.app_state
     registered = sorted(
@@ -771,6 +801,17 @@ async def note_ready_press(request: Request, body: ReadyPressRequest) -> dict:
         ]
         # No cached row names the branch: every open one is re-read, none pressed for.
         registered = named or registered
+    if not router_service.switched(repository):
+        # No project declares it: only a pull request of a Work in one that does (#5315).
+        run = [ref for ref in registered if router_service.runs_pull(*ref)]
+        for ref in registered:
+            if ref not in run:
+                log.info(
+                    "ready press on %s#%s left alone: no poller project declares its"
+                    " repository or its Work's",
+                    *ref,
+                )
+        registered, named = run, [ref for ref in named if ref in run]
     if not registered:
         return answer
     pulls = registered[-READY_PRESS_MAX:]
@@ -1326,6 +1367,7 @@ async def get_live_check(request: Request, session_key: str) -> dict:
 @router.put("/sessions/{session_key}/live-check")
 async def put_live_check(request: Request, session_key: str, body: LiveCheckRequest) -> dict:
     from ..work_resolution import ResolutionError, normalize_live_check
+    from .services_hooks import live_recorded
 
     _account, session, _provider = resolve_current_leg(request, session_key)
     binding = _session_run(request, session_key, session.key, work_id=body.work_id)
@@ -1338,6 +1380,7 @@ async def put_live_check(request: Request, session_key: str, body: LiveCheckRequ
     )
     if stored is None:
         raise HTTPException(status_code=503, detail="the live check could not be stored")
+    live_recorded(request.app, binding.work_id)
     await _refresh_works(request)
     return _live_check_payload(binding.work_id, stored)
 
@@ -1537,6 +1580,13 @@ def _nudge_registry(request: Request) -> RestartNudgeRegistry:
     return RestartNudgeRegistry(settings.path, ttl_s=settings.ttl_s)
 
 
+def _nudges_changed(request: Request) -> None:
+    """A Work waits on its chat's restart nudge (#5495): the Work cards rebuild on a change."""
+    from .work_view import WORK_INPUTS_TOPIC
+
+    get_state(request).bus.publish(WORK_INPUTS_TOPIC)
+
+
 def _nudge_payload(request: Request, session_key: str) -> dict:
     registry = _nudge_registry(request)
     entry = next(
@@ -1561,6 +1611,7 @@ async def put_session_restart_nudge(request: Request, session_key: str) -> dict:
     """Register this chat for one nudge after the next runtime restart."""
     session_key, _session = resolve_chat_key(request, session_key)
     _nudge_registry(request).register(session_key)
+    _nudges_changed(request)
     return _nudge_payload(request, session_key)
 
 
@@ -1568,6 +1619,7 @@ async def put_session_restart_nudge(request: Request, session_key: str) -> dict:
 async def delete_session_restart_nudge(request: Request, session_key: str) -> dict:
     session_key, _session = resolve_chat_key(request, session_key)
     _nudge_registry(request).unregister(session_key)
+    _nudges_changed(request)
     return _nudge_payload(request, session_key)
 
 
@@ -1832,12 +1884,14 @@ async def post_session_review_request(
         )
     except AgainBusy as exc:
         # The review already asked for is the one this wait is for: kept, and the chat is
-        # told to keep waiting rather than to ask a person (#3453 review).
+        # told to keep waiting rather than to ask a person (#3453 review). Its detail names
+        # what kept the start of that head back and the deck's next try, when known (#5532).
         return {
             "session_key": session_key,
             "pull_request": f"{ref.repository}#{ref.number}",
             "outcome": "already asked",
             "detail": str(exc),
+            **_hold_fields(getattr(exc, "hold", None)),
             "registered": live_wait(),
         }
     except AgainRefused as exc:
@@ -1848,6 +1902,16 @@ async def post_session_review_request(
             service.registry.update(held[registered.id])
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"session_key": session_key, **asked, "registered": live_wait()}
+
+
+def _hold_fields(hold: dict | None) -> dict:
+    """``held`` and ``retry_at`` (ISO) of the asked head's kept-back start (#5532)."""
+    if not hold:
+        return {}
+    fields = {"held": hold["held"]}
+    if hold.get("retry_at"):
+        fields["retry_at"] = datetime.fromtimestamp(hold["retry_at"], UTC).isoformat()
+    return fields
 
 
 class ReviewAcceptedBody(BaseModel):
@@ -2273,7 +2337,7 @@ async def get_session_design_review(request: Request, session_key: str) -> dict:
     while a request to it hangs."""
     import time
 
-    from .. import agent_review, design_review, issue_post, work_router
+    from .. import agent_review, design_review, issue_post, managed_design, work_router
     from ..work_services import work_reviewer
 
     session_key, _session = resolve_chat_key(request, session_key)
@@ -2308,8 +2372,10 @@ async def get_session_design_review(request: Request, session_key: str) -> dict:
 
     verdicts = design_review.Verdicts.beside(ledger)
     # Waiting in the merge service's retry list for a reviewer place (#4342), read from its file.
-    queued = work_router.design_queue(work_router.pending_path(config.github_webhook.path), issue)
+    database = managed_design.path(request.app)
     try:
+        path = work_router.pending_path(config.github_webhook.path)
+        queued = work_router.design_queue(path, issue, strict=database is not None)
         found = await design_review.status(
             issue,
             verdicts,
@@ -2317,6 +2383,7 @@ async def get_session_design_review(request: Request, session_key: str) -> dict:
             design_review.read_comments,
             queued,
             design_review.read_closed,
+            database=database,
         )
     except design_review.Refused as exc:
         raise HTTPException(status_code=exc.status, detail=str(exc)) from exc

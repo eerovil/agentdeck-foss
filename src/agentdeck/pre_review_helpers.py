@@ -65,9 +65,10 @@ import sys
 import time
 import uuid
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from . import github_identity
 from .github_identity import github_git_environment
 
 MODEL = "claude-haiku-5-5"
@@ -314,6 +315,16 @@ class NotRun(Exception):
     """The helpers cannot run; the message is the ``did not run`` reason."""
 
 
+class NoRoom(NotRun):
+    """A verified run whose head matched its job, with no attempt plan saved yet, stopped
+    because the submitting account has no room: the one stop that prints a receipt line
+    (#5418; other stops keep the plain message, the owner's pick on #5419)."""
+
+    def __init__(self, why: str, ref: str):
+        super().__init__(why)
+        self.ref = ref
+
+
 @dataclass
 class Pull:
     repository: str
@@ -323,6 +334,10 @@ class Pull:
     base_ref: str
     base_oid: str
     head_oid: str
+    # The head branch and its repository's clone URL, for the push check of #5533; empty
+    # when GitHub did not say (a deleted fork).
+    head_ref: str = ""
+    head_repo_url: str = ""
 
 
 @dataclass
@@ -367,9 +382,22 @@ def did_not_run(why: str, pull: str = "") -> str:
 
 
 def _gh_json(argv: list[str], cwd: str) -> dict:
+    # The queue's admission reads the pull request inside the runtime service, which has no
+    # GitHub login of its own: speak as the repository owner's authority, as the worker's
+    # shim would (#5379, #2289).
+    try:
+        env = github_identity.environment_for(owner=github_identity.owner_in_argv(argv))
+    except github_identity.Refusal as exc:
+        raise NotRun(f"github: {exc}") from exc
     try:
         done = subprocess.run(
-            argv, cwd=cwd, capture_output=True, text=True, timeout=_GH_TIMEOUT_S, check=False
+            argv,
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=_GH_TIMEOUT_S,
+            check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise NotRun(f"`{' '.join(argv[:3])}` failed: {exc}") from exc
@@ -409,35 +437,93 @@ def read_pull(spec: str, cwd: str) -> Pull:
     match = _PULL_RE.match(spec.strip())
     if match is None:
         raise NotRun(f"--pull must be `owner/repo#n` or a number, not {spec!r}")
-    argv = ["gh", "pr", "view", match.group("n")]
-    if match.group("repo"):
-        argv += ["--repo", match.group("repo")]
-    argv += ["--json", "title,body,baseRefName,baseRefOid,headRefOid,url"]
-    data = _gh_json(argv, cwd)
-    url = _URL_RE.search(str(data.get("url") or ""))
-    repository = match.group("repo") or (url.group("repo") if url else "")
+    # Always name the repository, so the call knows whose authority speaks (#5379).
+    named = match.group("repo") or spec_ref(spec, cwd).partition("#")[0]
+    if not named:
+        raise NotRun("cannot tell the pull request's repository: pass --pull owner/repo#n")
+    # REST, not `gh pr view`: GraphQL's ``headRefOid`` still named the old head over half a
+    # minute after a push, when REST and `git ls-remote` already had the new one (#5496).
+    data = _gh_json(["gh", "api", f"repos/{named}/pulls/{match.group('n')}"], cwd)
+    url = _URL_RE.search(str(data.get("html_url") or ""))
+    repository = match.group("repo") or (url.group("repo") if url else "") or named
     if not repository:
         raise NotRun("the pull request's repository is unreadable")
+    base = data.get("base") if isinstance(data.get("base"), dict) else {}
+    head = data.get("head") if isinstance(data.get("head"), dict) else {}
     return Pull(
         repository=repository,
         number=int(match.group("n")),
         title=str(data.get("title") or ""),
         body=str(data.get("body") or ""),
-        base_ref=str(data.get("baseRefName") or ""),
-        base_oid=str(data.get("baseRefOid") or ""),
-        head_oid=str(data.get("headRefOid") or ""),
+        base_ref=str(base.get("ref") or ""),
+        base_oid=str(base.get("sha") or ""),
+        head_oid=str(head.get("sha") or ""),
+        head_ref=str(head.get("ref") or ""),
+        head_repo_url=str((head.get("repo") or {}).get("clone_url") or "")
+        if isinstance(head.get("repo"), dict)
+        else "",
     )
 
 
-def issue_of(pull: Pull, given: str = "") -> tuple[str, int] | None:
-    """The Work's issue: ``given``, else the first ``Refs #n`` (or ``Closes``…) of the body.
+def checkout_ahead(checkout: str, pull: Pull) -> str | None:
+    """The checkout's ``HEAD`` when it strictly contains the pull request's reported head (the
+    head is an ancestor of it, and not the same commit): GitHub then still reports an older
+    head than the coder pushed or is about to push (#5496). Only a successful ancestry check
+    is evidence; ``None`` at the head, behind it, on a rewritten line, and on any git error,
+    such as a head this checkout lacks (``pull_head`` then says to fetch it)."""
+    if not pull.head_oid:
+        return None
+    try:
+        current = _git(checkout, "rev-parse", "HEAD")
+        if current.lower() == pull.head_oid.lower():
+            return None
+        _git(checkout, "merge-base", "--is-ancestor", pull.head_oid, current)
+    except (RuntimeError, OSError, subprocess.TimeoutExpired):
+        return None
+    return current
 
-    A bare number is the body's reference with that number, as a Work's issue may be in another
-    repository than its pull request (#4641); else the pull request's own repository's. A body
-    naming that number in two repositories is refused; a pull request's URL is no issue."""
+
+STALE_HEAD = (
+    "GitHub still reports {ref} at {head}; this checkout is at {current}, which contains it and"
+    " more, and the pull request's branch on GitHub {where}. The helpers checked nothing and"
+    " spent nothing, and there is no receipt to post. Push {current} to the pull request's"
+    " branch (or check out the branch's tip) and run this again. If this checkout is not the"
+    " pull request's own branch (a stacked branch, or the base after a merge), run from the"
+    " pull request's own checkout (#5496, #5533)."
+)
+
+
+def branch_tip(pull: Pull, cwd: str) -> str | None:
+    """The commit the pull request's branch is at on GitHub, from ``git ls-remote``: updated
+    by the push itself, before GitHub's pull request record. ``""`` when the read worked and
+    found no such branch (deleted after a merge). ``None`` when unknown (no branch or
+    repository named, or the read failed)."""
+    if not pull.head_ref or not pull.head_repo_url:
+        return None
+    ref = f"refs/heads/{pull.head_ref}"
+    try:
+        out = _git(cwd, "ls-remote", pull.head_repo_url, ref, env=github_git_environment())
+    except (RuntimeError, OSError, subprocess.TimeoutExpired):
+        return None
+    # ls-remote matches the pattern as a ref's tail, so `refs/heads/x/refs/heads/feat` matches
+    # too: only the row naming exactly this ref counts (#5562 review).
+    rows = [line.split() for line in out.splitlines()]
+    tip = next((row[0] for row in rows if len(row) == 2 and row[1] == ref), "")
+    if not tip:
+        return ""
+    return tip.lower() if re.fullmatch(r"[0-9a-fA-F]{40}", tip) else None
+
+
+AGAIN_VERIFIED = (
+    "{ref} at {head} was already checked{when}. A verified run checks each head once, so"
+    " --again does not check it again; a new push gets a new check. Its report follows.\n"
+)
+
+
+def issue_references(pull: Pull):
     from .review_paperwork import _REFERENCE_RE
 
-    references = [
+    return [
         (
             (
                 found.group("url_repo") or found.group("repo") or pull.repository,
@@ -447,6 +533,15 @@ def issue_of(pull: Pull, given: str = "") -> tuple[str, int] | None:
         )
         for found in _REFERENCE_RE.finditer(pull.body)
     ]
+
+
+def issue_of(pull: Pull, given: str = "") -> tuple[str, int] | None:
+    """The Work's issue: ``given``, else the first ``Refs #n`` (or ``Closes``…) of the body.
+
+    A bare number is the body's reference with that number, as a Work's issue may be in another
+    repository than its pull request (#4641); else the pull request's own repository's. A body
+    naming that number in two repositories is refused; a pull request's URL is no issue."""
+    references = issue_references(pull)
     if given:
         match = _PULL_RE.match(given.strip())
         if match is None:
@@ -736,6 +831,42 @@ def choose_account(usage: list[dict], own: str) -> str:
     return chosen
 
 
+def _reset(value) -> str:
+    from datetime import datetime
+
+    try:
+        when = datetime.fromisoformat(str(value)).astimezone()
+    except (TypeError, ValueError):
+        return ""
+    return f" (resets {when:%Y-%m-%d %H:%M})"
+
+
+def room_problem(row: dict | None, account: str) -> str | None:
+    """Why a verified run's account has no room, or ``None`` when it has some (#5418).
+
+    As everywhere else in the deck (``web_research.roomiest_account``, #3947), a ``null``
+    five-hour meter means the account has no such window and the weekly one decides alone.
+    The weekly reading itself must be there and fresh: a missing reading is never room."""
+    who = f"the submitting account {account}"
+    if not row:
+        return f"{who} has no usage row in the deck"
+    if row.get("stale"):
+        return f"{who}'s usage reading is stale"
+    week = row.get("seven_day_pct")
+    if week is None:
+        return f"{who} has no weekly usage reading"
+    if week >= 100:
+        return f"{who} has no room: weekly meter at {week:.0f}%" + _reset(
+            row.get("seven_day_resets_at")
+        )
+    five = row.get("five_hour_pct")
+    if five is not None and five >= 100:
+        return f"{who} has no room: five-hour meter at {five:.0f}%" + _reset(
+            row.get("five_hour_resets_at")
+        )
+    return None
+
+
 def read_usage(url: str) -> list[dict]:
     import httpx
 
@@ -900,8 +1031,12 @@ _HEAD_FILE_RE = re.compile(r".+-\d+-[0-9a-f]{12}\.(?:lock|report)(?:\.\d+\.part)
 def head_files(pull: Pull, root: Path | None = None) -> tuple[Path, Path]:
     """The lock and the report file of the run for this pull request's head."""
     root = ROOT if root is None else root
-    key = f"{pull.repository.replace('/', '--')}-{pull.number}-{pull.head_oid[:12].lower()}"
-    return root / f"{key}.lock", root / f"{key}.report"
+    key = f"{pull.repository.lower().replace('/', '--')}-{pull.number}-{pull.head_oid[:12].lower()}"
+    saved = root / f"{key}.report"
+    if root.is_dir() and not saved.exists():
+        # Before case normalization, the caller's spelling was part of the filename.
+        saved = next((p for p in root.glob("*.report") if p.name.lower() == saved.name), saved)
+    return root / f"{key}.lock", saved
 
 
 def take_head_lock(path: Path) -> tuple[int | None, str]:
@@ -915,8 +1050,31 @@ def take_head_lock(path: Path) -> tuple[int | None, str]:
         holder = os.read(fd, 32).decode(errors="replace").strip()
         os.close(fd)
         return None, holder or "?"
-    os.ftruncate(fd, 0)
-    os.write(fd, str(os.getpid()).encode())
+    # A stale-file sweep may have unlinked this inode between open and flock.
+    try:
+        if not os.path.samestat(os.fstat(fd), path.stat()):
+            raise OSError("the head lock changed")
+        # A previous release used the spelling supplied by the caller. Check after
+        # taking the canonical lock, then look for its report again after this check.
+        for old in path.parent.iterdir():
+            if old != path and old.name.lower() == path.name:
+                try:
+                    other = os.open(old, os.O_RDWR)
+                except FileNotFoundError:
+                    continue
+                try:
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    holder = os.read(other, 32).decode(errors="replace").strip()
+                    os.close(fd)
+                    return None, holder or "?"
+                finally:
+                    os.close(other)
+        os.ftruncate(fd, 0)
+        os.write(fd, str(os.getpid()).encode())
+    except OSError:
+        os.close(fd)
+        raise
     return fd, ""
 
 
@@ -983,6 +1141,11 @@ def helper_command(binary: str = "claude", repo: Path | None = None, part: int =
         "",
         "--strict-mcp-config",
         "--disable-slash-commands",
+        # Only the tools the prompt and sandbox are built for. Claude Code 2.1.339 gives ``-p``
+        # about fifteen more, and a helper that put its findings in ``ReportFindings`` left an
+        # empty reply, so the job log lost them (#5222).
+        "--tools",
+        "Bash,Read",
         "--settings",
         json.dumps(helper_settings(repo)),
         "--allowedTools",
@@ -1420,7 +1583,13 @@ def usage_log_path() -> Path:
 
 
 def log_usage(
-    pull: str, head: str, account: str, outcomes: Iterable[Outcome], why: str = ""
+    pull: str,
+    head: str,
+    account: str,
+    outcomes: Iterable[Outcome],
+    why: str = "",
+    *,
+    attempt: str = "",
 ) -> None:
     """Append one JSON line per helper to the usage log (#4510). Each line is one ``write`` on
     an ``O_APPEND`` file, so two runs at once do not mix their lines. A log that cannot be
@@ -1433,6 +1602,7 @@ def log_usage(
             json.dumps(
                 {
                     "at": at,
+                    **({"attempt": attempt} if attempt else {}),
                     "pull": pull,
                     "head": head,
                     "account": account,
@@ -1451,11 +1621,12 @@ def log_usage(
     try:
         path = usage_log_path()  # no home folder raises RuntimeError (#4510 helper check)
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as log:
-            for line in lines:
-                log.write(line)
-                log.flush()
+        from .helper_attempt import append_usage
+
+        append_usage(path, lines, attempt)
     except (OSError, RuntimeError) as exc:
+        if attempt:
+            raise
         _say(f"(the helpers' usage log {path} cannot be written: {exc})", stream=sys.stderr)
 
 
@@ -1542,10 +1713,8 @@ def report(
         if outcome.failed:
             lines.append(f"## Helper {outcome.part} ({title}): did not run ({outcome.failed})")
             continue
-        lines.append(
-            f"## Helper {outcome.part} ({title}), {outcome.minutes:.1f} min,"
-            f" ${outcome.cost_usd:.2f}"
-        )
+        cost = "cost unavailable" if account.startswith("codex:") else f"${outcome.cost_usd:.2f}"
+        lines.append(f"## Helper {outcome.part} ({title}), {outcome.minutes:.1f} min, {cost}")
         lines.append(outcome.findings)
         if outcome.dropped:
             lines.append(f"({outcome.dropped} more under confidence {CONFIDENCE_FLOOR} left out.)")
@@ -1616,20 +1785,75 @@ def run_helpers(args: argparse.Namespace) -> int:
     checkout = str(Path(args.cwd).expanduser().resolve())
     try:
         # First, so a Codex chat without escalation hears to escalate, not that gh failed.
-        check_network()
+        binding = getattr(args, "binding", None)
+        if not binding or not binding.account.startswith("codex:"):
+            check_network()
         pull = read_pull(args.pull, checkout)
-        found = issue_of(pull, args.issue or "")
+        if getattr(args, "check_policy", False) or binding:
+            from .config import load_config
+            from .db import open_db
+            from .helper_binding import Binding, owner
+
+            config = load_config()
+            if not Path(config.history.db_path).expanduser().is_file():
+                raise ValueError("the helper ownership database is unavailable")
+            db = open_db(
+                config.history.db_path,
+                config.history.usage_retention_days,
+                config.context_management.retention_days,
+            )
+            try:
+                work = owner(db, pull, args.issue)
+                found = (work.repository, work.number)
+            finally:
+                db.close()
+        else:
+            found = issue_of(pull, args.issue or "")
     except NotRun as exc:
+        if binding:
+            raise
         _say(did_not_run(str(exc), spec_ref(args.pull, checkout)))
         log_not_run(spec_ref(args.pull, checkout) or args.pull, str(exc))
         return 0
     ref = f"{pull.repository}#{pull.number}"
     if found is None:
+        if binding:
+            raise NotRun("could not establish the bound issue")
         why = "the pull request body names no issue: add `Refs #<issue>` or pass --issue"
         _say(did_not_run(why, ref))
         log_not_run(ref, why, pull.head_oid)
         return 0
     issue = f"{found[0]}#{found[1]}"
+    if getattr(args, "check_policy", False) and not binding:
+        from . import poller_ops
+
+        if poller_ops.codex_work(config.poller.root, found[0]) is not False:
+            raise NotRun("queue the checks with a verified Work session token")
+    if binding and (
+        binding.pull != ref.lower() or binding.issue != issue.lower() or not pull.head_oid
+    ):
+        raise NotRun("the checked PR or issue disagrees with the verified job")
+    # Before anything is read back or spent: a run on an older head than the coder has would
+    # check, or print the saved report of, a commit nobody asked about (#5496).
+    current = checkout_ahead(checkout, pull)
+    if current:
+        # GitHub's pull request record lags a push by a minute or two, while the branch itself
+        # moves with the push: when the branch is at the checkout's commit, check that commit
+        # (#5533). Anything else (elsewhere, gone, unreadable) is refused as before.
+        tip = branch_tip(pull, checkout)
+        if tip == current.lower():
+            pull = replace(pull, head_oid=current)
+            current = None
+    if current:
+        where = (
+            "could not be read" if tip is None else "is gone" if not tip else f"is at {tip[:12]}"
+        )
+        why = STALE_HEAD.format(ref=ref, head=pull.head_oid[:12], current=current[:12], where=where)
+        if binding:
+            raise NotRun(why)
+        _say(why)
+        log_not_run(ref, "the checkout is past the head GitHub reports", pull.head_oid)
+        return 1
     # Before the lock and the saved report: a head checked before its review would otherwise
     # print that whole report again, which is the reading this skip saves (#4739 review).
     if not getattr(args, "again", False) and review_asked(args.url, ref):
@@ -1642,13 +1866,20 @@ def run_helpers(args: argparse.Namespace) -> int:
         lock, saved = head_files(pull)
         try:
             lock_fd, holder = take_head_lock(lock)
+            _, saved = head_files(pull)
         except OSError as exc:
+            if lock_fd is not None:
+                os.close(lock_fd)
             # Fail closed: without the lock a second paid run could go at once (#4532 review).
+            if binding:
+                raise
             why = f"this head's lock {lock} cannot be taken: {exc}"
             log_not_run(ref, why, pull.head_oid)
             _say(did_not_run(why, ref))
             return 0
         if lock_fd is None and holder:
+            if binding:
+                raise NotRun("a verified run holds this head; read its report when it finishes")
             _say(
                 f"A helper run for {ref} at {pull.head_oid[:12]} is already running (pid"
                 f" {holder}): wait for it to end and post from its report. If its caller is"
@@ -1656,6 +1887,26 @@ def run_helpers(args: argparse.Namespace) -> int:
                 f" {saved}, or checks the head itself when that run checked nothing."
             )
             return 1
+        if binding:
+            from .helper_attempt import Attempt
+
+            try:
+                if saved.is_file():
+                    raise NotRun(f"this head already has a legacy report at {saved}")
+                args.attempt = Attempt(
+                    binding, pull.head_oid, continues=getattr(args, "continues", False)
+                )
+                if args.attempt.recover(pull, again=getattr(args, "again", False)):
+                    return 0
+                return _run_locked(args, checkout, pull, ref, issue, found)
+            finally:
+                os.close(lock_fd)
+        if (
+            getattr(args, "check_policy", False)
+            and Binding("", issue, ref.lower()).record(pull.head_oid).exists()
+        ):
+            os.close(lock_fd)
+            raise NotRun("this head belongs to a verified helper attempt")
         if lock_fd is not None and saved.is_file() and not getattr(args, "again", False):
             try:
                 earlier = saved.read_text(encoding="utf-8")
@@ -1696,15 +1947,30 @@ def _run_locked(
     started = time.monotonic()
     logged = False
     skipped: list[Outcome] = []
+    attempt = getattr(args, "attempt", None)
+    if attempt:
+        logged = True  # only the durable per-pass ledger exports these outcomes
+        account = attempt.binding.account
+    codex = account.startswith("codex:")
     for signum in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, _on_signal)
     try:
         try:
             data = read_issue(found[0], found[1], checkout)
             text = issue_text(found[0], found[1], checkout, data)
-            check_sandbox()
+            if not codex:
+                check_sandbox()
             roots = account_roots()
-            account = choose_account(read_usage(args.url), own_claude_account(roots))
+            usage = read_usage(args.url)
+            if attempt:
+                row = next((r for r in usage if r.get("account_key") == account), None)
+                why = room_problem(row, account)
+                if why and not (attempt.directory / "plan").exists():
+                    raise NoRoom(why, ref)
+                if why:
+                    raise NotRun(why)
+            else:
+                account = choose_account(usage, own_claude_account(roots))
             if account not in roots:
                 raise NotRun(f"the account {account} is not in this deck's config")
             head = pull_head(checkout, pull)
@@ -1715,7 +1981,7 @@ def _run_locked(
                 )
             base, warning = base_commit(checkout, pull, head)
             warnings += [warning] if warning else []
-            parts = list(active_parts())
+            parts = list(PASSES if codex else active_parts())
             rules: dict[str, str] = {}
             missing: list[str] = []
             if WHOLE in parts:
@@ -1747,13 +2013,17 @@ def _run_locked(
                 )
             bin_dir = directory / "bin"
             fake_gh(bin_dir)
-            env = helper_env(bin_dir, roots[account])
+            env = {} if codex else helper_env(bin_dir, roots[account])
         except NotRun as exc:
+            if attempt:
+                raise
             logged = True  # every helper's line, the skipped whole review's included
             log_not_run(ref, str(exc), pull.head_oid, account)
             _say(did_not_run(str(exc), ref))
             return 0
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+            if attempt:
+                raise NotRun(str(exc)) from exc
             logged = True
             log_not_run(ref, f"the run cannot be prepared: {exc}", pull.head_oid, account)
             _say(did_not_run(f"the run cannot be prepared: {exc}", ref))
@@ -1768,7 +2038,11 @@ def _run_locked(
             )
         longest = max(timeout_of(part) for part in prompts) // 60
         _say(f"Starting {len(prompts)} helpers on {account}; this takes up to {longest} minutes.")
-        run.transcripts = [transcript_dir(roots[account], repo) for repo in repos.values()]
+        if not codex:
+            run.transcripts = [transcript_dir(roots[account], repo) for repo in repos.values()]
+        if attempt:
+            attempt.launch(run, repos, prompts, env, roots[account], pull, base, warnings, skipped)
+            return 0
         started = time.monotonic()
         try:
             start_helpers(run, repos, prompts, env)
@@ -1810,9 +2084,11 @@ def _run_locked(
                 with contextlib.suppress(Exception):
                     log_usage(ref, head, account, skipped)
             stop(run)
+            if attempt and run.parts and not (attempt.directory / "report").exists():
+                attempt.export([attempt.restore(part) for part in run.parts])
 
 
-def main(argv: list[str]) -> int:
+def argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agentdeck pre-review-helpers",
         description="Three Haiku helpers check a pull request's change before its first review,"
@@ -1837,4 +2113,52 @@ def main(argv: list[str]) -> int:
         default=os.environ.get("AGENTDECK_URL", "http://127.0.0.1:8756"),
         help="running AgentDeck base URL",
     )
-    return run_helpers(parser.parse_args(argv))
+    return parser
+
+
+def main(argv: list[str]) -> int:
+    from . import job_client
+    from .helper_binding import Binding
+    from .providers.codex.runtime_client import runtime_socket_path
+
+    try:
+        if "--receipt" in argv:
+            parser = argparse.ArgumentParser()
+            parser.add_argument("--receipt", required=True)
+            parser.add_argument("--head", required=True)
+            parser.add_argument("--session-token", required=True)
+            args = parser.parse_args(argv)
+            if not re.fullmatch("[0-9a-f]{12}", args.receipt):
+                raise NotRun("invalid helper job id")
+            reply = job_client._call(
+                runtime_socket_path(),
+                "POST",
+                f"/jobs/{args.receipt}/helper-receipt",
+                json={"head": args.head, "text": sys.stdin.read(), "token": args.session_token},
+            )
+            _say(reply["url"])
+            return 0
+        args = argument_parser().parse_args(argv)
+        job_id = os.environ.get("AGENTDECK_JOB_ID", "")
+        args.check_policy = True
+        if os.environ.get("AGENTDECK_BOUND_HELPER"):
+            reply = job_client._call(runtime_socket_path(), "GET", f"/jobs/{job_id}/helper")
+            args.continues = bool(reply.pop("continues", False))
+            args.binding = Binding(**reply)
+            args.url = os.environ.get("AGENTDECK_URL", "http://127.0.0.1:8756")
+        return run_helpers(args)
+    except (
+        NotRun,
+        ValueError,
+        OSError,
+        subprocess.TimeoutExpired,
+        job_client.JobClientError,
+    ) as exc:
+        _say(f"Helper checks blocked: {exc}", stream=sys.stderr)
+        if isinstance(exc, NoRoom):
+            # The paperwork gate takes this line as the pull request's receipt (#5418).
+            _say(
+                did_not_run(str(exc), exc.ref) + "\nPost this line on the issue, or run the"
+                " job again once the account has room."
+            )
+        return 1

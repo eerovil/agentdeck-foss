@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import pytest
 
-from agentdeck.work_wording import QUESTION_LIMIT, blocked_reason, plain_reason, question
+from agentdeck.work_wording import (
+    QUESTION_LIMIT,
+    blocked_reason,
+    plain_reason,
+    plain_words,
+    question,
+)
 
 
 @pytest.mark.parametrize(
@@ -150,3 +156,34 @@ def test_a_bazaar_277_report_gives_its_question():
         "going through support?\n\n<!-- ignored -->"
     )
     assert question(report).startswith("Should self-service cancellation be limited to new orders")
+
+
+def test_a_chats_message_reads_as_plain_words_in_an_open_row():
+    """The open Needs-you row's last message (#5341): no markdown marks, a heading or list
+    item kept apart from the next line, a table's rule dropped, and cut to the limit."""
+    said = (
+        "I haven't opened the page itself.\n\n**What the page already does**\n"
+        "- It's in the cloud, has a login\n- See [the docs](https://x.test) and `run.sh`\n"
+        "| a | b |\n|---|---|\n| 1 | 2 |"
+    )
+    assert plain_words(said, 400) == (
+        "I haven't opened the page itself. What the page already does · It's in the cloud,"
+        " has a login · See the docs and run.sh · a | b · 1 | 2"
+    )
+    assert plain_words(said, 40) == "I haven't opened the page itself. What…"
+    assert plain_words("", 40) == ""
+    # Code keeps its own marks (review on #5348): inline code and a fenced block's lines.
+    code = "Pass `**kwargs` to `src/**/*.py`.\n```\n# a comment\n- not a list\n```\nDone."
+    assert plain_words(code, 200) == (
+        "Pass **kwargs to src/**/*.py. # a comment · - not a list · Done."
+    )
+    # What is not a mark stays (helper checks on #5348): an issue number, C#, a dunder name.
+    code = "#5341 is merged.\nUse C# and __init__.py, not my__var."
+    assert plain_words(code, 200) == "#5341 is merged. Use C# and __init__.py, not my__var."
+    # A code fence, an image, a horizontal rule; a wrapped sentence goes on; a list item in
+    # lower case still stands apart.
+    said = "See ![the plan](x.png)\n```python\nrun()\n```\n***\nI could not check the page\n"
+    said += "it runs in the cloud.\n- one thing\n- another"
+    assert plain_words(said, 200) == (
+        "See the plan run() · I could not check the page it runs in the cloud. one thing · another"
+    )

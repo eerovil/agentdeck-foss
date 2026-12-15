@@ -3,6 +3,7 @@ import base64
 import contextlib
 import html
 import json
+import logging
 import os
 import re
 import socket
@@ -10,6 +11,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import uvicorn
@@ -4091,6 +4093,40 @@ async def test_an_answer_during_a_restart_is_held_and_leaves_the_box(tmp_path, m
     assert forgotten == [{"q1"}]
 
 
+async def test_an_answer_for_a_box_that_changed_is_refused(tmp_path, monkeypatch):
+    """An opened front-page row's box (#5341) is bound by its interaction id: a row left open
+    while the chat asked something else cannot answer the new box."""
+    app = _web_app(tmp_path, max_message_chars=1000)
+    _restarting_box(app, monkeypatch, _box())
+
+    stale = await _answer(
+        app, {"interaction_id": "tok-old", "other__q1": "yes", "box_scope": "row"}
+    )
+
+    assert stale.status_code == 409 and "interaction changed" in stale.text
+    assert not _held_rows(app)
+
+
+async def test_a_rows_answer_is_drawn_back_into_its_own_box(tmp_path, monkeypatch):
+    """#5341: a row's box has no page-wide id, and its answer comes back the same way."""
+    app = _web_app(tmp_path, max_message_chars=1000)
+    box = _restarting_box(app, monkeypatch, _box())
+
+    answered = await _answer(
+        app, {"interaction_id": "tok-1", "other__q1": "yes", "box_scope": "row"}
+    )
+    assert box == [{"q1"}]
+    _restarting_box(app, monkeypatch, replace(_box(), id="tok-2"))
+    page = await _answer(app, {"interaction_id": "tok-2", "other__q1": "no"})
+
+    assert answered.status_code == 200
+    box = answered.text.split('id="held-messages"', 1)[0]
+    assert 'class="pending-interaction fr-panel-box"' in box
+    assert 'id="pending-interaction"' not in box
+    assert "data-fr-answered" in box
+    assert 'id="pending-interaction"' in page.text and "fr-panel-box" not in page.text
+
+
 async def test_the_same_answer_sent_twice_is_held_once(tmp_path, monkeypatch):
     app = _web_app(tmp_path, max_message_chars=1000)
     _restarting_box(app, monkeypatch, _box())
@@ -4403,6 +4439,19 @@ async def test_one_question_takes_one_answer_from_wherever_it_comes(tmp_path, mo
     assert (await _answer(app, {"interaction_id": "tok-1", "other__q1": "yes"})).status_code == 200
     assert sent == [{"q1": ["yes"]}, {"q1": ["yes"]}]
 
+    # Replacing the options under the same ID and prompt starts a new question.
+    from agentdeck import step_questions
+
+    before = box["now"]
+    original = before.questions[0]
+    changed = replace(before, questions=(replace(original, allow_other=True),))
+    claims = step_questions.answer_claims(changed, {"q1": ["no"]})
+    db = app.state.control_db
+    assert db.claim_answers(state.chat_identity_key(session.key), claims)[0] is None
+    legacy = next(iter(claims)).split(":")[1]
+    db.claim_answers("old", {legacy: (step_questions.answer_digest(["yes"]), "yes")})
+    assert db.claim_answers("old", claims)[0].answer == "yes"
+
     # That same answer refused outright, or a different one written uncertainly: neither
     # drops the claim the first answer holds.
     async def refused(*_args, **_kwargs):
@@ -4417,7 +4466,10 @@ async def test_one_question_takes_one_answer_from_wherever_it_comes(tmp_path, mo
         return InjectResult(False, "uncertain", write_uncertain=True)
 
     monkeypatch.setattr(provider, "answer_interaction", uncertain)
-    assert (await _answer(app, {"interaction_id": "tok-3", "other__q1": "A"})).status_code == 422
+    unsure = await _answer(app, {"interaction_id": "tok-3", "other__q1": "A"})
+    # Never "Not sent": it may have landed, and a box says so (#5409 review).
+    assert unsure.status_code == 504
+    assert unsure.json()["detail"].startswith("Delivery unknown — check the chat")
     monkeypatch.setattr(provider, "answer_interaction", slow)
     assert (await _answer(app, {"interaction_id": "tok-3", "other__q1": "B"})).status_code == 409
 
@@ -4492,17 +4544,58 @@ async def test_a_restart_holds_nothing_it_cannot_keep(tmp_path, monkeypatch):
         assert row.due_at == row.created_at
 
 
-async def test_a_chat_the_deck_does_not_run_is_still_refused(tmp_path, monkeypatch):
+@pytest.mark.parametrize("case", ["idle", "busy", "disabled", "report_fails"])
+async def test_a_chat_the_deck_does_not_run_is_still_refused(tmp_path, monkeypatch, caplog, case):
+    """A refusal reads no form, sends nothing, says why and reports only the checks (#5362)."""
+    from agentdeck.providers import PROVIDERS
+    from agentdeck.web import routes_actions
+
     app = _web_app(tmp_path)
     _restarting_runtime(app, monkeypatch, owned=False)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        refused = await client.post(
-            "/sessions/codex:test:sid/inject",
-            data={"message": "hello"},
-            headers={"origin": "http://test", "x-agentdeck-action-id": "not-owned"},
+    state = app.state.app_state
+    session = state.sessions["codex:test:sid"]
+    state.update_session(replace(session, thinking=case != "idle", subagent_count=2))
+    if case == "disabled":
+        app.state.config.inject.enabled = False
+    if case == "report_fails":
+        monkeypatch.setattr(
+            PROVIDERS["codex"],
+            "injection_diagnostics",
+            MagicMock(side_effect=RuntimeError),
+            raising=False,
         )
+    form_reads = []
+    monkeypatch.setattr(routes_actions, "_turn_form", AsyncMock(side_effect=form_reads.append))
+    started = []
+    app.state.injector.start = AsyncMock(side_effect=started.append)
+    with caplog.at_level(logging.ERROR, logger="agentdeck.web.routes_actions"):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            refused = await client.post(
+                "/sessions/codex:test:sid/inject",
+                data={"message": "very private draft " * 200},
+                headers={"origin": "http://test", "x-agentdeck-action-id": "not-owned"},
+            )
     assert refused.status_code == 403
-    assert _held_rows(app) == ()
+    assert _held_rows(app) == () and form_reads == [] and started == []
+    detail = refused.json()["detail"]
+    if case == "disabled":
+        assert detail == "Sending is turned off. This message wasn’t queued."
+    elif case == "idle":
+        assert detail == "message injection unavailable"
+    else:
+        assert detail.startswith("The deck can’t send to this chat right now.")
+    reports = [r.getMessage() for r in caplog.records if "Message send refused" in r.getMessage()]
+    if case == "report_fails":
+        assert reports == []
+        return
+    (report,) = reports
+    facts = json.loads(report.split(": ", 1)[1])
+    assert "private" not in report and "sid" not in report and "not-owned" not in report
+    assert facts["subagents"] == 2 and facts["parent"] is True
+    assert facts["reason"] == ("disabled" if case == "disabled" else "no_send_path")
+    assert facts["owns"] == "unchecked" or facts["owns"] is False
 
 
 async def test_inject_clears_attention_only_after_the_boss_message_is_accepted(tmp_path):
@@ -4678,14 +4771,6 @@ async def test_inject_route_validates_images_and_cleans_up(tmp_path, monkeypatch
         )
         assert invalid.status_code == 422
 
-        oversized = await client.post(
-            "/sessions/codex:test:sid/inject",
-            data={"message": "inspect"},
-            files={"images": ("large.png", png + b"xxxx", "image/png")},
-            headers={"origin": "http://test"},
-        )
-        assert oversized.status_code == 422
-
         # An empty box with an image sends the image alone (#3790).
         accepted = await client.post(
             "/sessions/codex:test:sid/inject",
@@ -4761,6 +4846,72 @@ async def test_generic_upload_path_is_private_opaque_and_retry_stable(
     assert list((tmp_path / "upload-spool").iterdir()) == []
 
 
+@pytest.mark.parametrize(
+    ("size", "cap", "as_file"),
+    [
+        ((1080, 2400), None, False),  # an ordinary phone screenshot
+        ((1080, 4321), None, True),  # a scrolling one, taller than four times its width
+        ((4321, 1080), None, True),
+        ((300, 1500), None, False),  # long, but never shrunk
+        ((1080, 2400), 100, True),  # over the picture cap
+        ((1600, 1601), "bomb", True),  # more pixels than Pillow opens, so never shrunk
+    ],
+)
+async def test_a_picture_too_big_or_too_long_is_handed_over_as_a_full_size_file(
+    tmp_path, monkeypatch, size, cap, as_file
+):
+    from PIL import Image
+
+    from agentdeck.web import uploads
+    from agentdeck.web.routes_actions import _message_with_files
+
+    monkeypatch.setattr(uploads, "GENERIC_UPLOAD_ROOT", tmp_path / "upload-spool")
+    buffer = BytesIO()
+    Image.new("RGB", size, "white").save(buffer, format="JPEG")
+    picture = buffer.getvalue()
+
+    def form(data, name="shot.jpg"):
+        return FormData(
+            [
+                (
+                    "images",
+                    UploadFile(
+                        BytesIO(data),
+                        filename=name,
+                        headers=Headers({"content-type": "image/jpeg"}),
+                    ),
+                )
+            ]
+        )
+
+    if cap == "bomb":
+        monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 1_000_000)
+        cap = None
+    limits = {"max_image_bytes": cap} if cap else {}
+    saved = await save_uploaded_files(
+        form(picture), InjectConfig(enabled=True, **limits), action_id="picture"
+    )
+    assert (len(saved.files), len(saved.images)) == ((1, 0) if as_file else (0, 1))
+    assert saved.paths[0].read_bytes() == picture
+    if as_file:
+        assert saved.files[0].name == "shot.jpg"
+        assert saved.paths[0].suffix == ".jpg"
+        assert display_message(_message_with_files("look", saved.files)) == "look"
+    cleanup_uploaded_files(saved.paths)
+
+    if cap:
+        with pytest.raises(UploadError, match="not the declared image type"):
+            await save_uploaded_files(
+                form(b"x" * 200), InjectConfig(enabled=True, **limits), action_id="fake"
+            )
+        with pytest.raises(UploadError, match="file is too large"):
+            await save_uploaded_files(
+                form(picture),
+                InjectConfig(enabled=True, max_file_bytes=200, **limits),
+                action_id="over-the-file-cap",
+            )
+
+
 def test_attachment_display_text_only_strips_a_generated_trailing_envelope(tmp_path):
     ordinary = f"quote this{ATTACHMENT_MARKER}\nnot a generated envelope"
     assert display_message(ordinary) == ordinary
@@ -4772,6 +4923,12 @@ def test_attachment_display_text_only_strips_a_generated_trailing_envelope(tmp_p
         "</agentdeck-attachments>"
     )
     assert display_message(generated) == "read this"
+    # Chats from before #5308 carry the old note, and it stays out of sight too.
+    old_note = (
+        "Temporary files attached by the user. Read them from these local paths "
+        "during this turn; save a copy elsewhere if they should persist."
+    )
+    assert display_message(generated.replace(ATTACHMENT_HEADER, old_note)) == "read this"
 
 
 def test_abandoned_generic_uploads_are_swept_without_a_new_upload(tmp_path, monkeypatch):
@@ -4799,8 +4956,6 @@ async def test_inject_route_keeps_an_arbitrary_file_through_the_turn(
     app.state.config.inject.max_image_bytes = 16
     app.state.config.inject.max_file_bytes = 64
     delivered = asyncio.Event()
-    waiting = asyncio.Event()
-    turn_done = asyncio.Event()
     seen = {}
 
     async def fake_cursor(account, session):
@@ -4821,9 +4976,7 @@ async def test_inject_route_keeps_an_arbitrary_file_through_the_turn(
         return InjectResult(True)
 
     async def fake_wait(account, session_id, *, timeout_s):
-        waiting.set()
-        await turn_done.wait()
-        return InjectResult(True)
+        return InjectResult(True)  # the turn that was running has ended
 
     from agentdeck.providers import PROVIDERS
 
@@ -4876,15 +5029,12 @@ async def test_inject_route_keeps_an_arbitrary_file_through_the_turn(
         assert saved.name.endswith(".upload")
         assert "brief" not in saved.name
         assert saved.read_bytes() == b"%PDF-content bigger than an image"
-        await asyncio.wait_for(waiting.wait(), timeout=1)
-        assert saved.exists()
-        turn_done.set()
         for _ in range(20):
             await asyncio.sleep(0)
-            if not saved.exists():
-                break
-        assert not saved.exists()
-        assert not saved.parent.exists()
+        # No turn's end removes it: a message sent mid-turn is read by the next one,
+        # so only the daily sweep does (#5308).
+        assert saved.exists()
+        cleanup_uploaded_files([saved])
     await app.state.injector.stop()
 
 
@@ -5102,8 +5252,6 @@ async def test_new_session_keeps_an_arbitrary_file_through_the_first_turn(
     app = _web_app(tmp_path)
     started = asyncio.Event()
     release_start = asyncio.Event()
-    waiting = asyncio.Event()
-    turn_done = asyncio.Event()
     seen = {}
 
     async def fake_start(account, cwd, message, *, images=None, **kwargs):
@@ -5114,10 +5262,7 @@ async def test_new_session_keeps_an_arbitrary_file_through_the_first_turn(
         return InjectResult(True, session_id="new-with-file")
 
     async def fake_wait(account, session_id, *, timeout_s):
-        assert session_id == "new-with-file"
-        waiting.set()
-        await turn_done.wait()
-        return InjectResult(True)
+        return InjectResult(True)  # the turn that was running has ended
 
     from agentdeck.providers import PROVIDERS
 
@@ -5162,14 +5307,12 @@ async def test_new_session_keeps_an_arbitrary_file_through_the_first_turn(
         assert attachment["name"] == "notes.txt"
         assert saved.read_text() == "hello"
         release_start.set()
-        await asyncio.wait_for(waiting.wait(), timeout=1)
-        assert saved.exists()
-        turn_done.set()
         for _ in range(20):
             await asyncio.sleep(0)
-            if not saved.exists():
-                break
-        assert not saved.exists()
+        # No turn's end removes it: a message sent mid-turn is read by the next one,
+        # so only the daily sweep does (#5308).
+        assert saved.exists()
+        cleanup_uploaded_files([saved])
     await app.state.injector.stop()
 
 
@@ -7019,6 +7162,16 @@ async def test_owned_session_question_shows_stop_beside_send(tmp_path, monkeypat
             "interaction_id": box["interaction"]["id"],
             "answers": {"r2.0": ["<the owner's answer>"], "r1.0": ["<the owner's answer>"]},
         }
+        answered.clear()
+        # A Work can withdraw one superseded question without a pick (#5423).
+        url = box["answer_url"]
+        current = (await client.get(url)).json()["interaction"]
+        withdrawn = await client.post(
+            url, json={"interaction_id": current["id"], "decision": "dismiss:r2.0"}
+        )
+        assert withdrawn.status_code == 200
+        assert answered["answers"] == {} and answered["decision"] == "dismiss:r2.0"
+        assert [q["id"] for q in withdrawn.json()["remaining"]["questions"]] == ["r1.0"]
         answered.clear()
         unchanged = await client.post(box["answer_url"], json=box["answer_body"])
         assert unchanged.status_code == 422 and "owner's answer" in unchanged.json()["detail"]
@@ -9302,52 +9455,154 @@ async def test_message_send_retries_a_frontend_restart_with_the_same_action_id(
 
 
 @pytest.mark.browser
-async def test_message_send_does_not_retry_an_uncertain_connection_reset():
+@pytest.mark.parametrize(
+    "case",
+    [
+        "lost",
+        "confirmed_first",
+        "newer_secret_draft",
+        "secret",
+        "fresh_send",
+        "prepared_then_retry",
+        "work_box",
+    ],
+)
+async def test_message_send_does_not_retry_an_uncertain_connection_reset(case):
     """A reset may hide an accepted write, so it remains a manual retry."""
+    confirmed_first = case == "confirmed_first"
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
-    html = """
-      <div class="transcript"></div>
-      <form data-agentdeck-action="send" hx-post="/sessions/test/inject">
-        <textarea name="message">already landed</textarea>
+    first = "/secret TOKEN hunter2" if case == "secret" else "already landed"
+    form_html = f"""
+      <form data-clear-on-send data-agentdeck-action="send" hx-post="/sessions/test/inject"
+            {"data-work-message" if case == "work_box" else ""}>
+        <textarea name="message">{first}</textarea>
         <button type="submit">Send</button>
       </form>
     """
-    request_count = 0
+    html = '<div class="transcript"></div>' + form_html
+    actions = []
+    received = asyncio.Event()
+    release = asyncio.Event()
 
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch()
         page = await browser.new_page()
 
         async def serve(route):
-            nonlocal request_count
             if route.request.url.endswith("/screen"):
                 await route.fulfill(status=200, content_type="text/html", body=html)
             elif route.request.url.endswith("/sessions/test/inject"):
-                request_count += 1
-                await route.abort("connectionreset")
+                actions.append(route.request.headers["x-agentdeck-action-id"])
+                if len(actions) == 1:
+                    received.set()
+                    await release.wait()
+                    await route.abort("connectionreset")
+                else:
+                    await route.fulfill(status=200, body="ok")
             else:
                 await route.fulfill(status=404)
 
         await page.route("http://agentdeck.test/**", serve)
         await page.goto("http://agentdeck.test/screen")
-        for name in ("htmx.min.js", "action_timing.js", "interaction_feedback.js"):
+        for name in (
+            "htmx.min.js",
+            "action_timing.js",
+            "interaction_feedback.js",
+            "session_bottom_follow.js",
+        ):
             await page.add_script_tag(content=(static_dir / name).read_text())
 
-        await page.locator("button", has_text="Send").click()
+        async def confirm(action):
+            await page.locator(".transcript").evaluate(
+                """(transcript, action) => {
+                    const row = document.createElement('div');
+                    row.dataset.observedActionId = action;
+                    transcript.appendChild(row);
+                    transcript.dispatchEvent(new CustomEvent('htmx:sseMessage', {bubbles:true}));
+                }""", action,
+            )
+
+        send = page.locator("button", has_text="Send")
+        await send.click()
+        await asyncio.wait_for(received.wait(), 5)
+        if case == "newer_secret_draft":
+            # A newer draft is not the send that was lost: it must not decide its fate.
+            await page.locator("textarea").fill("/secret OTHER value")
+        if case == "work_box":
+            # The Work page's box keeps its own retry (work_list.js); no second hold here.
+            release.set()
+            await expect(page.locator(".message-state")).to_contain_text("Failed")
+            await expect(page.locator(".send-retry")).to_have_count(0)
+            assert await page.evaluate("!document.querySelector('form')._agentdeckUncertain")
+            await browser.close()
+            assert len(actions) == 1
+            return
+        if case == "secret":
+            release.set()
+            state = page.locator(".message-state")
+            await expect(state).to_contain_text("check the transcript before re-entering")
+            await expect(page.locator(".send-retry")).to_have_count(0)
+            # The secret's value was never kept, so there is nothing to replay.
+            assert await page.evaluate("!document.querySelector('form')._agentdeckUncertain")
+            await browser.close()
+            assert len(actions) == 1
+            return
+        if case == "prepared_then_retry":
+            release.set()
+            await expect(page.locator(".send-retry")).to_be_visible()
+            # An Enter that submits nothing (an autocomplete pick swallows it) and a pointerdown
+            # left off the button must not take the Retry's record.
+            await page.evaluate(
+                """() => {
+                    const box = document.querySelector('textarea');
+                    box.addEventListener('keydown', e => e.preventDefault(), {once: true});
+                    box.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
+                    document.querySelector('form button').dispatchEvent(
+                        new PointerEvent('pointerdown', {bubbles: true}));
+                }"""
+            )
+            await page.locator(".send-retry").click()
+            await expect(page.locator(".message-state")).to_have_text("Accepted")
+            await browser.close()
+            assert actions == [actions[0], actions[0]]
+            return
+        if case == "fresh_send":
+            release.set()
+            await expect(page.locator(".send-retry")).to_be_visible()
+            # Sending something new is allowed: the lost row keeps its warning, not its Retry.
+            await page.locator("textarea").fill("a fresh message")
+            await send.click()
+            rows = page.locator(".optimistic-message .message-state")
+            await expect(rows.nth(1)).to_have_text("Accepted")
+            await expect(rows.nth(0)).to_contain_text("Delivery unknown")
+            await expect(page.locator(".send-retry")).to_have_count(0)
+            await browser.close()
+            assert len(actions) == 2 and actions[0] != actions[1]
+            return
+        if not confirmed_first:
+            release.set()
+            await expect(page.locator(".message-state")).to_contain_text("Delivery unknown")
+            await confirm("some-other-action")
+            await expect(page.locator(".send-retry")).to_be_visible()
+            await page.wait_for_timeout(1000)
+        assert len(actions) == 1
+        await confirm(actions[0])
+        release.set()
         await page.wait_for_function(
-            "document.querySelector('.optimistic-message .message-state')?.textContent "
-            "=== 'Failed · retry'"
+            "document.querySelector('form')._agentdeckActionTiming.marks.response !== undefined"
         )
-        await page.wait_for_timeout(1000)
-        button_disabled = await page.locator("button", has_text="Send").is_disabled()
+        await expect(page.locator(".optimistic-message, .send-retry")).to_have_count(0)
+        await page.locator("textarea").fill("next message")
+        await send.click()
+        await expect(page.locator(".message-state")).to_have_text("Accepted")
         await browser.close()
 
-    assert request_count == 1
-    assert button_disabled is False
+    assert len(actions) == 2 and actions[0] != actions[1]
 
 
 @pytest.mark.browser
-async def test_rendered_composer_retry_preserves_a_newer_draft_and_attachment(tmp_path):
+@pytest.mark.parametrize("manual", [False, True])
+async def test_rendered_composer_retry_preserves_a_newer_draft_and_attachment(tmp_path, manual):
     """The real composer replays its snapshot while keeping later operator work."""
     app = _web_app(tmp_path)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -9392,7 +9647,13 @@ async def test_rendered_composer_retry_preserves_a_newer_draft_and_attachment(tm
                     "body": route.request.post_data,
                 })
                 if len(requests) == 1:
+                    if manual:
+                        await route.abort("connectionreset")
+                        return
                     await route.fulfill(status=502, body="Bad Gateway")
+                elif manual and len(requests) == 2:
+                    # A refusal of the replay cannot settle the original request.
+                    await route.fulfill(status=403, json={"detail": "Sending disabled"})
                 else:
                     await route.fulfill(
                         status=200,
@@ -9414,17 +9675,31 @@ async def test_rendered_composer_retry_preserves_a_newer_draft_and_attachment(tm
         assert await page.locator(".attached-file-name").text_content() == "original.pdf"
         assert await page.locator(".paste-count").text_content() == "1 file attached"
         await page.locator("#composer-controls button", has_text="Send").click()
-        await page.wait_for_function(
-            "document.querySelector('.optimistic-message .message-state')?.textContent "
-            "=== 'Auto-retrying…'"
-        )
+        state = page.locator(".optimistic-message .message-state")
+        await expect(state).to_contain_text("Delivery unknown" if manual else "Auto-retrying…")
+        if manual:
+            await page.wait_for_function("!document.querySelector('form[data-sending]')")
+            assert await composer.input_value() == ""
+            assert "original message" not in await page.evaluate("JSON.stringify(sessionStorage)")
         await composer.fill("newer draft")
         await images.set_input_files(
             {"name": "newer.zip", "mimeType": "application/zip", "buffer": b"newer"}
         )
-        await composer.press("Enter")
+        if not manual:
+            # An automatic retry still owns the box: Enter sends nothing new.
+            await composer.press("Enter")
         await page.wait_for_timeout(100)
         assert len(requests) == 1
+        if manual:
+            retry = page.locator(".send-retry")
+            async with page.expect_response("**/inject"):
+                await retry.evaluate("button => { button.click(); button.click(); }")
+            await expect(retry).to_be_enabled()
+            await expect(state).to_contain_text("Delivery unknown")
+            note = page.locator(".optimistic-message .message-error")
+            await expect(note).to_contain_text("The retry was not accepted")
+            assert len(requests) == 2
+            await retry.click()
         await page.wait_for_function(
             "document.querySelector('.optimistic-message .message-state')?.textContent "
             "=== 'Accepted'",
@@ -9437,8 +9712,8 @@ async def test_rendered_composer_retry_preserves_a_newer_draft_and_attachment(tm
         }
         await browser.close()
 
-    assert len(requests) == 2
-    assert requests[0]["action_id"] == requests[1]["action_id"]
+    assert len(requests) == (3 if manual else 2)
+    assert len({request["action_id"] for request in requests}) == 1
     for request in requests:
         assert "original message" in request["body"]
         assert 'filename="original.pdf"' in request["body"]
@@ -9830,9 +10105,7 @@ async def test_deliver_now_defers_image_cleanup_until_turn_ends(tmp_path):
     assert not image.exists()  # cleaned once the turn finished
 
 
-async def test_web_shutdown_does_not_delete_a_file_from_an_active_turn(tmp_path):
-    waiting = asyncio.Event()
-
+async def test_a_steered_file_outlives_the_turn_and_a_web_shutdown(tmp_path):
     class Provider:
         async def transcript_cursor(self, account, session):
             return (0, 0)
@@ -9841,8 +10114,7 @@ async def test_web_shutdown_does_not_delete_a_file_from_an_active_turn(tmp_path)
             return InjectResult(True)
 
         async def wait_for_session(self, account, session_id, *, timeout_s):
-            waiting.set()
-            await asyncio.Event().wait()
+            return InjectResult(True)
 
     service = InjectionService(InjectConfig(enabled=True, timeout_s=1))
     account = Account("codex:test", "codex", "test", tmp_path)
@@ -9857,7 +10129,8 @@ async def test_web_shutdown_does_not_delete_a_file_from_an_active_turn(tmp_path)
         files=[attachment],
     )
     assert receipt.result.accepted
-    await asyncio.wait_for(waiting.wait(), timeout=1)
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
     await service.stop()
 
     assert attachment.read_bytes() == b"keep through restart"
@@ -9930,40 +10203,6 @@ async def test_web_shutdown_keeps_a_file_when_new_chat_handoff_is_uncertain(tmp_
     await service.stop()
 
     assert attachment.read_bytes() == b"keep uncertain start"
-    attachment.unlink()
-
-
-async def test_turn_wait_timeout_keeps_a_temporary_file_for_the_hard_ttl(tmp_path):
-    waited = asyncio.Event()
-
-    class Provider:
-        async def transcript_cursor(self, account, session):
-            return (0, 0)
-
-        async def steer(self, account, session, message, images=None):
-            return InjectResult(True)
-
-        async def wait_for_session(self, account, session_id, *, timeout_s):
-            waited.set()
-            return InjectResult(False, "still running")
-
-    service = InjectionService(InjectConfig(enabled=True, timeout_s=1))
-    account = Account("codex:test", "codex", "test", tmp_path)
-    attachment = tmp_path / "temporary.upload"
-    attachment.write_bytes(b"keep after timeout")
-
-    receipt = await service.deliver_now(
-        account,
-        _steer_session(account),
-        Provider(),
-        "read it",
-        files=[attachment],
-    )
-    assert receipt.result.accepted
-    await asyncio.wait_for(waited.wait(), timeout=1)
-    await asyncio.sleep(0)
-    assert attachment.read_bytes() == b"keep after timeout"
-    await service.stop()
     attachment.unlink()
 
 

@@ -48,8 +48,8 @@ def working_leg(standings: Sequence[LegStanding]) -> LegStanding | None:
     headroom and by affinity, not by chain position, and the process it left
     behind is never killed — so the leg appended last means "the leg added
     last", never "the leg that is working" (#1501). Liveness answers the real
-    question unless the leg's last turn failed: that process may survive, but
-    the conversation is no longer working there. Where two viable legs still
+    question unless an earlier leg's last turn failed: that process may survive,
+    but the conversation is no longer working there. Where two viable legs still
     look live the newest activity decides, because one conversation cannot be
     running in two places at once.
 
@@ -78,11 +78,17 @@ def working_leg(standings: Sequence[LegStanding]) -> LegStanding | None:
     # A provider process may survive a failed turn indefinitely. It remains
     # reachable, but it is not where the conversation is working and must not
     # reclaim the chat from a later leg that has already finished (#1713).
+    # The end of the chain is different once it has worked: a turn that failed
+    # there (a usage limit, a lost connection) leaves the conversation there,
+    # waiting on its retry, and handing the chat back to the leg it left sent
+    # that leg the Work's reminders and dropped the retry (#5364). Only an end
+    # that never did anything gives way to an earlier working leg.
     last = len(standings) - 1
     candidates = [
         (offset, leg)
         for offset, leg in enumerate(standings)
-        if not leg.failed and (leg.live or offset == last)
+        if (leg.live and not leg.failed)
+        or (offset == last and (not leg.failed or leg.activity is not None))
     ]
     if not candidates:
         return end

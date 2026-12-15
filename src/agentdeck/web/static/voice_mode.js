@@ -1025,6 +1025,11 @@
     v.noting = false;
     v.voicedAt = Date.now();
     var token = { clocks: clocks, open: !!open };
+    // A reading's sound begins: replies landing from now are heard in turn (#5232).
+    if (v.reading && !v.speaking) {
+      var shown = lastReply();
+      v.readFrom = shown ? shown.id : '';
+    }
     v.speaking = token;
     setMode('speaking');
     showStatus('Speaking…');
@@ -1468,6 +1473,7 @@
     var played = v.speaking && v.speaking.played;
     v.speaking = null;
     cutShort(v, v.reading, played);
+    if (v.reading) markReadEnd(v);
     v.reading = null;
     silence(v);
   }
@@ -1475,6 +1481,7 @@
   // A reading that ends was heard (#3520): only then is it the last line heard, so
   // no way of stopping one early can leave a line half heard as the last one.
   function heardOut(v, text) {
+    if (v.reading) markReadEnd(v);
     v.reading = null;
     v.cutReading = false;
     v.cutHeard = null;
@@ -3095,8 +3102,12 @@
       (v.mode !== 'resting' || v.appRetrying);
     if (what !== 'frozen' && what !== 'headphones' && !again) v.blocked[what] = true;
     if (v.reading) {
+      // The reply cut off is read again first, in turn with what landed meanwhile.
+      var cut = v.readFrom !== null && v.spokenId;
       v.spokenId = v.reading.before;
       if (v.reading.note) v.noted = false;
+      markReadEnd(v);
+      if (cut) v.landedReading[cut] = true;
     }
     v.reading = null;
     stopSpeaking(v);
@@ -4189,12 +4200,117 @@
     return !!reply && reply.id !== v.spokenId;
   }
 
+  // The turns of the log in order: each one's final reply, the last reply before the
+  // owner's next message or the deck's (#5228). The newest turn's is the newest reply.
+  // A message only queued behind the running turn (`data-queued`, as `phraseLine`
+  // has it) or not sent yet ends no turn.
+  function turnReplies() {
+    var log = onSide(voice) ? '[data-side-view-log]' : '.transcript';
+    var taken = ':not([data-queued]):not(.pending-message):not(.side-view-pending)';
+    var lines = document.querySelectorAll(
+      log + ' .ev.assistant:not(.sub):not(.failed), ' + log + ' .ev.user:not(.sub)' + taken +
+      ', ' + log + ' .ev.deck-notice' + taken);
+    var finals = [];
+    var last = null;
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i];
+      if (line.classList.contains('assistant')) {
+        if (line.querySelector('.ev-text')) last = line;
+      } else if (last) {
+        finals.push({ reply: last, ended: true });
+        last = null;
+      }
+    }
+    if (last) finals.push({ reply: last, ended: false });
+    return { finals: finals };
+  }
+
+  // The reply to read next (#5228): the final reply of the first turn after the last
+  // one read, so replies that land while one is read are each heard, oldest first.
+  // By the stable ids that survive a transcript swap; with the last one read gone
+  // from the page, the newest. None when the newest was read. Only replies that
+  // landed while a reading was heard are taken in turn (`landedReading`). Replies
+  // that sat on the page while nothing was heard, a pause included, give way to the
+  // newest, as before (#4360, #5232).
+  function nextReply(v) {
+    var newest = lastReply();
+    if (!newest || newest.id === v.spokenId) return null;
+    var seen = v.spokenId && document.getElementById(v.spokenId);
+    if (!seen) return newest;
+    var from = readFrom(v);
+    var finals = turnReplies().finals;
+    var unread = false;
+    // The earliest unread one that landed during a reading, past any that did not.
+    for (var i = 0; i < finals.length; i++) {
+      var reply = finals[i].reply;
+      if (!(seen.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING)) continue;
+      if (v.landedReading[reply.id] || (from && afterLine(from, reply))) return reply;
+      unread = true;
+    }
+    return unread ? newest : null;
+  }
+
+  // Where the reading being heard started: the newest reply when its sound began, or
+  // the log's top with none. Null while nothing is heard: no reading, or one whose
+  // sound never began (`speak` refused it before a token) (#5232).
+  function readFrom(v) {
+    if (!v.reading || v.readFrom === null) return null;
+    var log = document.querySelector(onSide(v) ? '[data-side-view-log]' : '.transcript');
+    return (v.readFrom && document.getElementById(v.readFrom)) || log;
+  }
+
+  // Strictly after: the reply on screen when the sound began is not one landing later.
+  function afterLine(from, line) {
+    return from === line ? false : from.contains(line) ||
+      !!(from.compareDocumentPosition(line) & Node.DOCUMENT_POSITION_FOLLOWING);
+  }
+
+  // A reading heard (#5232): the replies that landed since its sound began are kept,
+  // by id, as landed during a reading. One whose sound never began keeps nothing.
+  function markReadEnd(v) {
+    var from = readFrom(v);
+    v.readFrom = null;
+    if (!from) return;
+    var log = onSide(v) ? '[data-side-view-log]' : '.transcript';
+    var replies = document.querySelectorAll(log + ' .ev.assistant:not(.sub):not(.failed)');
+    for (var i = 0; i < replies.length; i++) {
+      if (afterLine(from, replies[i])) v.landedReading[replies[i].id] = true;
+    }
+  }
+
+  // Marks read every turn that ended before the running one (#5228): an unheard
+  // warning sent mid-turn stands in for them, so they are not read afterwards.
+  function skipEnded(v) {
+    var finals = turnReplies().finals;
+    var ended = null;
+    for (var i = finals.length - 1; i >= 0 && !ended; i--) {
+      if (finals[i].ended) ended = finals[i].reply;
+    }
+    if (!ended || nextReply(v) === null) return;
+    var seen = v.spokenId && document.getElementById(v.spokenId);
+    if (!seen || seen.compareDocumentPosition(ended) & Node.DOCUMENT_POSITION_FOLLOWING) {
+      v.spokenId = ended.id;
+    }
+  }
+
+  // The unread final reply of a turn that ended before the running one (#5228): read
+  // before anything of the running turn, so its note or draft never skips it.
+  function endedUnread(v) {
+    var reply = nextReply(v);
+    var finals = reply ? turnReplies().finals : [];
+    for (var i = 0; i < finals.length; i++) {
+      if (finals[i].reply === reply) return finals[i].ended ? reply : null;
+    }
+    return null;
+  }
+
   function speakReply(v) {
-    if (current() !== v || working()) return;
+    if (current() !== v || (working() && !endedUnread(v))) return;
     // Its sound not started yet (#4684): the reply stays unread, and going on reads it.
     if (v.carryPaused) { v.replyDeadline = 0; return; }
-    // A note still being read finishes first; its end listens, and this reads next.
-    if (v.speaking && v.noting) {
+    // A note or reply still being read finishes first; its end listens or reads the
+    // next, and this reads next. A reply landing meanwhile never cuts it off (#5228).
+    if (v.speaking && (v.noting || (v.reading && nextReply(v)))) {
       clearTimeout(v.replyTimer);
       v.replyTimer = setTimeout(function () { speakReply(v); }, 500);
       return;
@@ -4213,8 +4329,8 @@
       return;
     }
     if (questionForm()) { v.replyDeadline = 0; return; }
-    var reply = lastReply();
-    if (!reply || reply.id === v.spokenId) {
+    var reply = nextReply(v);
+    if (!reply) {
       // The reply may still be on its way: a transcript swap settles again, and the
       // deadline is the last look.
       var left = v.replyDeadline - Date.now();
@@ -4237,18 +4353,30 @@
     // 🎧 off (#3540): nothing is read, and Always mode listens now the turn ended.
     if (!v.reads) {
       v.spokenId = reply.id;
-      listen('answer');
+      listen(working() ? 'turn' : 'answer');
       return;
     }
     v.reading = { before: v.spokenId, last: v.lastAloud };
     v.spokenId = reply.id;
     var text = spokenPart(reply.querySelector('.ev-text'));
-    if (!text) { listen('answer'); return; }
+    if (!text) { listen(working() ? 'turn' : 'answer'); return; }
     replyRead(v, reply);
     readAloud(v, text);
     speak(text, function () {
       heardOut(v, text);
-      listen('answer');
+      // Replies that landed while this one was read follow it, in order (#5228).
+      // A turn running meanwhile reads its note after them.
+      if (current() === v && !questionForm() &&
+          (working() ? endedUnread(v) : nextReply(v))) {
+        speakReply(v);
+        return;
+      }
+      if (current() === v && working()) {
+        setMode('idle');
+        speakNote(v);
+        if (v.mode === 'speaking') return;
+      }
+      listen(working() ? 'turn' : 'answer');
     }, spokenLanguage(v, text));
   }
 
@@ -4285,6 +4413,8 @@
       v.noteTimer = setTimeout(function () { speakNote(v); }, 500);
       return;
     }
+    // An earlier turn's reply not read yet goes first; its end reads this note.
+    if (endedUnread(v)) { speakReply(v); return; }
     var asleep = v.mode === 'waiting';
     var idled = v.mode === 'resting';
     v.noted = true;
@@ -4308,8 +4438,7 @@
   // or a short turn whose reply was the note just read, listen at once as before.
   function replyIfEnded(v) {
     if (current() !== v || working() || !v.replyDeadline || v.interrupted) return false;
-    var reply = lastReply();
-    if (!reply || reply.id === v.spokenId) return false;
+    if (!nextReply(v)) return false;
     setMode('idle');
     showStatus('');
     settleReply(v);
@@ -4506,6 +4635,7 @@
     if (v.relaying) return 'relaying';
     if (v.question || questionForm()) return 'question';
     if (v.mode === 'resting' && !v.idled) return 'resting';
+    if (endedUnread(v)) return 'unread';
     return '';
   }
 
@@ -4568,6 +4698,8 @@
       draftOwn(v).forEach(function (clock) {
         if (!clock.waited) clock.waited = hold;
       });
+      // An earlier turn's reply is read first; its end reads this one's note (#5228).
+      if (hold === 'unread') speakReply(v);
       return;
     }
     var first = d.voice === 'first';
@@ -4770,6 +4902,8 @@
     v.seen[v.target].cutReading = v.cutReading;
     v.seen[v.target].cutHeard = v.cutHeard;
     v.seen[v.target].lastAloud = v.lastAloud;
+    // Each chat keeps where its own last reading ended (#5232).
+    v.seen[v.target].landedReading = v.landedReading;
     clearTimeout(v.replyTimer);
     clearTimeout(v.noteTimer);
     clearTimeout(v.quietTimer);
@@ -4790,6 +4924,7 @@
       v.cutReading = kept.cutReading;
       v.cutHeard = kept.cutHeard || null;
       v.unheardTurn = kept.unheardTurn || v.working;
+      v.landedReading = kept.landedReading || {};
     } else {
       // Only replies that arrive from now on are read, as when voice mode starts.
       var shown = lastReply();
@@ -4797,6 +4932,7 @@
       v.cutReading = false;
       v.cutHeard = null;
       v.unheardTurn = v.working;
+      v.landedReading = {};
     }
     showStatus('');
     function next() {
@@ -4862,7 +4998,8 @@
       skipClear: control.hasAttribute('data-voice-skip-clear'),
       audio: audio, mode: 'idle', phrases: [], base: '', working: working(),
       blocked: {}, run: Date.now().toString(36) + Math.random().toString(36).slice(2),
-      reads: false, hears: false, room: true, target: switchShown(), seen: {}
+      reads: false, hears: false, room: true, target: switchShown(), seen: {},
+      landedReading: {}, readFrom: null
     };
     document.documentElement.classList.add('voice-on');
     wakeLock();
@@ -5520,7 +5657,9 @@
       // A finished turn's reply still unread is not read after this send (#3771):
       // the agent is told the person did not hear it and says again what they need,
       // so reading it too would say it twice. It stays on screen.
+      // Mid-turn, the turns that ended before it are skipped the same way (#5228).
       if (!working() && unreadReply(v)) v.spokenId = lastReply().id;
+      else if (working()) skipEnded(v);
     }
     if (v.short && spoken && shortAnswer(message)) lines.push(v.short);
     if (v.reads) lines.push(v.answerLang === 'fi' ? v.lineFi : v.line);

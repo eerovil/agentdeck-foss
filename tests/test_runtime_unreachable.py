@@ -161,6 +161,25 @@ def test_a_codex_box_outlives_a_failed_refresh_until_its_answer_is_held():
     assert changes == ["sid"]
 
 
+def test_a_held_answer_to_one_codex_open_question_leaves_the_others_shown():
+    """A Codex chat's async questions are one dismissible box (#5400): answering one while
+    the runtime restarts hides only it, under the id the runtime would give the rest."""
+    provider, client, changes = _codex()
+    client._state = {"sid": {"interaction": _open_questions()}}
+    session = SimpleNamespace(session_id="sid", capabilities=frozenset())
+
+    provider.forget_held_interaction(ACCOUNT, session, {"q1"})
+
+    box = provider.pending_interaction(ACCOUNT, session)
+    assert [question.id for question in box.questions] == ["q2"]
+    assert box.id == open_questions_id(["q2"])
+    assert client._snapshot is None
+    assert changes == ["sid"]
+
+    provider.forget_held_interaction(ACCOUNT, session, {"q2"})
+    assert provider.pending_interaction(ACCOUNT, session) is None
+
+
 def test_a_prompt_replayed_under_a_new_id_keeps_its_fingerprint():
     def asked(interaction_id, prompt="Which one?", options=(), **details):
         return PendingInteraction(

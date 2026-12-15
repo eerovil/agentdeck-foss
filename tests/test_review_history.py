@@ -20,6 +20,7 @@ from agentdeck.review_history import (
     PASS,
     UNSTARTED,
     VERDICTS,
+    WAITS,
     HeadReview,
     ReviewEvent,
     answered,
@@ -154,6 +155,15 @@ def test_the_router_reads_its_checklist_digest_carry_and_answer_from_the_history
     assert last_digest(events[::-1]) == (new, "e" * 64)
     assert same_change(events, other, old[:12]) and same_change(events, new, new)
     assert not same_change(events, old, new) and not same_change(events, other, "1" * 6)
+    # A review asked at a head after its carry, or after it began to wait, is a round of its
+    # own: no older head's answer reaches it, nor any head past it (#5193 review).
+    asked_new = [*events, at(new, ASKED, 5)]
+    assert same_change(asked_new, new, new) and not same_change(asked_new, new, old)
+    assert not same_change(asked_new, other, old) and same_change(asked_new, other, new)
+    waited = [at(old, ASKED, 1), at(new, WAITS, 2, on=old), at(other, PASS, 3, carried_from=new)]
+    assert same_change(waited, other, old)
+    assert not same_change([*waited, at(new, ASKED, 4)], other, old)
+    assert not same_change([*waited, at(other, ASKED, 4)], other, old)
     assert answered(events, new[:7]) and not answered([at(old, ASKED, 1)], old)
     # The chat board's copy of an escalation the owner already accepted on its comment, dated
     # later, keeps the pass; a new ask opens a round whose escalation counts (#4069).

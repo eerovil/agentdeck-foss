@@ -259,6 +259,9 @@ def main(argv: list[str] | None = None) -> None:
         uvicorn.Config(
             app,
             log_level="info",
+            # Served by ``asyncio.run`` below, so uvicorn never picks the loop here; named
+            # anyway so a switch to ``Server.run`` cannot bring uvloop back (#5196).
+            loop=loop_watchdog.EVENT_LOOP,
             # Replacement activation is already complete before the old worker
             # drains. Give ordinary in-flight requests a bounded five-second
             # window instead of cancelling them after only two seconds;

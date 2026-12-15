@@ -7,6 +7,7 @@ import copy
 import logging
 import time
 import tomllib
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -40,6 +41,7 @@ from ...models import (
     runtime_control_capabilities,
     runtime_turn_state,
     turn_stalled,
+    waits_on_person,
 )
 from .. import instructions as instructions_mod
 from .. import transcript_reader as transcript_reader_mod
@@ -55,7 +57,7 @@ from ..base import (
     recency_deadline,
 )
 from . import transcripts as transcripts_mod
-from .appserver import usage_limit_refusal
+from .appserver import model_refusal, usage_limit_refusal
 from .inject import (
     inject_session,
     is_injectable_rollout,
@@ -106,6 +108,11 @@ _RETRY_HORIZON = timedelta(days=1)
 class _RuntimeScanRead:
     meta: transcripts_mod.TranscriptMeta
     last_event: TranscriptEvent | None
+
+
+@dataclass(frozen=True, slots=True)
+class _ReviewRead(_RuntimeScanRead):
+    usage: list
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,7 +200,8 @@ class _RolloutRole(Protocol):
 def _limit_stop(meta: transcripts_mod.TranscriptMeta) -> tuple[bool, datetime | None]:
     """Whether the account's usage limit refused this chat's latest turn, and its retry time.
 
-    Only a usage limit counts as a failed turn (#4118). A turn that stopped on a full model
+    Only a usage limit, and a model the account cannot use (#5358, read beside this), count
+    as a failed turn (#4118). A turn that stopped on a full model
     still reads as ended, because the deck's request for a next step is what restarts it.
     """
     refusal = usage_limit_refusal({"status": "failed", "error": meta.turn_error})
@@ -227,6 +235,8 @@ class _CorpusMeta:
     is_approval_review: bool
     is_subagent: bool
     is_spawned_subagent: bool
+    parent: str = ""
+    child: str = ""
 
     @classmethod
     def of(cls, meta: transcripts_mod.TranscriptMeta) -> _CorpusMeta:
@@ -235,7 +245,27 @@ class _CorpusMeta:
             is_approval_review=meta.is_approval_review,
             is_subagent=meta.is_subagent,
             is_spawned_subagent=meta.is_spawned_subagent,
+            parent=meta.parent_session_id or (meta.session_id if meta.is_subagent else "") or "",
+            child=meta.agent_id or meta.session_id or "",
         )
+
+
+def _review_usage(root, children, read):
+    """Include nested and aged-out helpers, even when they reuse the root's session id."""
+    todo = [root.session_id]
+    seen = set()
+    parts = [(root.model, root.tokens)]
+    while todo:
+        key = todo.pop()
+        if key in seen:
+            continue
+        seen.add(key)
+        for path, child in children.get(key, ()):
+            meta = read(path)
+            parts.append((meta.model, meta.tokens if not meta.task_active else None))
+            if child:
+                todo.append(child)
+    return parts
 
 
 def _is_helper_rollout(meta: _RolloutRole) -> bool:
@@ -279,6 +309,7 @@ class CodexProvider(SessionProvider):
         ModelChoice("gpt-6.1-sol", "GPT-6.1 Sol"),
         ModelChoice("gpt-6.2-sol", "GPT-6.2 Sol"),
         ModelChoice("gpt-6.2-astra", "GPT-6.2 Astra"),
+        ModelChoice("gpt-6.3-astra", "GPT-6.3 Astra"),
     )
     selectable_efforts = tuple(
         EffortChoice(value, label)
@@ -296,6 +327,7 @@ class CodexProvider(SessionProvider):
         # The GPT-6 family is listed but is not `_default_model`: the account's
         # own config.toml still wins, and which model the deck falls back to is
         # a spend decision, not a support one (#1913, #4099).
+        "gpt-6.3-astra": "low",
         "gpt-6.2-astra": "low",
         "gpt-6.2-sol": "low",
         "gpt-6.1-sol": "medium",
@@ -454,23 +486,36 @@ class CodexProvider(SessionProvider):
                     await client.refresh()
                 except Exception as exc:  # noqa: BLE001 -- retried on the fallback cadence
                     failed = True
-                    self._refresh_failed(account, state, client, exc)
+                    self._refresh_result(account, client, exc)
                 else:
                     failed = False
-                    was_ok = self._refresh_ok.get(account.key, True)
-                    self._refresh_ok[account.key] = True
-                    if not was_ok:
-                        self._reproject_runtime_sessions(account, state, client)
+                    self._refresh_result(account, client, None)
 
-    def _refresh_failed(self, account, state, client, exc: Exception) -> None:
+    def _refresh_result(self, account, client, exc: Exception | None, *, scan=False) -> None:
+        """The one place a refresh outcome changes account health (#5362).
+
+        The watcher and the full scan both report here, so whichever reader sees an
+        edge first moves the stored parents' controls with it, before anything yields.
+        """
         was_ok = self._refresh_ok.get(account.key, True)
-        self._refresh_ok[account.key] = False
-        if was_ok:
-            # Set the flag first so the reprojection withdraws controls,
+        ok = exc is None
+        self._refresh_ok[account.key] = ok
+        if ok == was_ok:
+            if exc is not None:
+                log.debug("Codex runtime refresh failed for %s: %s", account.key, exc)
+            return
+        state = self._states.get(account.key)
+        if state is not None:
+            # Set the flag first so the reprojection withdraws or restores controls,
             # then let AppState publish once if any session changed.
             self._reproject_runtime_sessions(account, state, client)
-            log_runtime_account_split(log, "Codex", account.key, exc)
-        log.debug("Codex runtime refresh failed for %s: %s", account.key, exc)
+        if ok:
+            log.info("Codex runtime refresh recovered for %s", account.key)
+        elif scan:
+            # A dead runtime client freezes cached liveness, so the edge is visible.
+            log.warning("Codex runtime unavailable during scan for %s: %s", account.key, exc)
+        elif not log_runtime_account_split(log, "Codex", account.key, exc):
+            log.debug("Codex runtime refresh failed for %s: %s", account.key, exc)
 
     def _reproject_runtime_sessions(
         self, account: Account, state, client: CodexRuntimeClient
@@ -485,6 +530,39 @@ class CodexProvider(SessionProvider):
         return state.apply_session_changes(
             targets, lambda session: self._project_runtime_session(account, session)
         )
+
+    def project_published(self, account: Account, sessions: Iterable[Session]) -> None:
+        """Bring scanned parents' controls up to the account's current state (#5362).
+
+        A scan builds its sessions before its last await; the runtime can fail,
+        recover or let a chat go meanwhile. The collector calls this synchronously
+        just before it publishes, so no stale grant outlives the watcher's change.
+        """
+        client = self._clients.get(account.key)
+        if client is None:
+            return
+        for session in sessions:
+            if session.parent_session_key is not None:
+                continue  # children never carry the parent's controls
+            # Owned now, or built as owned and let go since: the whole projection, so the
+            # turn state a runtime change set meanwhile matches the controls.
+            if client.owns(session.session_id) or session.kind == "appServer":
+                self._project_runtime_session(account, session)
+
+    def injection_diagnostics(self, account: Account, session: Session) -> dict[str, bool]:
+        """Read-only send facts for a refused message's report (#5362)."""
+        client = self._clients.get(account.key)
+        refresh_ok = self._refresh_ok.get(account.key, True)
+        owns = client is not None and client.owns(session.session_id)
+        return {
+            "client_present": client is not None,
+            "refresh_ok": refresh_ok,
+            "owns": owns,
+            "runtime_inject": Capability.INJECT
+            in self._runtime_capabilities(account, session.session_id)
+            if owns
+            else False,
+        }
 
     async def stop_account(self, account: Account) -> None:
         task = self._runtime_tasks.pop(account.key, None)
@@ -574,6 +652,7 @@ class CodexProvider(SessionProvider):
         session.last_event_seq = last_event.seq if last_event is not None else 0
         session.question = None
         session.turn_failed = False
+        session.turn_refusal = ""
         session.automatic_retry_at = None
         client = self._clients.get(account.key)
         if client is None or not client.owns(session.session_id):
@@ -597,15 +676,17 @@ class CodexProvider(SessionProvider):
         )
         session.status = SessionStatus.LIVE if active else SessionStatus.IDLE
         session.lifecycle_active = active
+        # Open async questions stay answerable during a turn without stopping it (#5400).
+        waiting = waits_on_person(interaction, active_turn=active)
         session.stalled, session.thinking = runtime_turn_state(
             active_turn=active,
-            actionable_interaction=interaction is not None,
+            actionable_interaction=waiting,
             stalled_evidence=stalled,
         )
         session.last_progress = progress
         session.activity = (
             "Waiting for you"
-            if interaction
+            if waiting
             else detailed_activity_label(
                 activity_label(
                     active,
@@ -624,6 +705,9 @@ class CodexProvider(SessionProvider):
         session.owned_role = client.role(session.session_id) if client is not None else None
         if path is not None and not session.thinking:
             session.turn_failed, session.automatic_retry_at = _limit_stop(meta)
+            session.turn_refusal = model_refusal({"status": "failed", "error": meta.turn_error})
+            if session.turn_refusal:
+                session.turn_failed = True
         return True
 
     @staticmethod
@@ -653,10 +737,9 @@ class CodexProvider(SessionProvider):
         return client.interaction(thread_id) if client is not None else None
 
     def forget_held_interaction(self, account, session, question_ids) -> None:
-        del question_ids  # a Codex box is answered whole
         client = self._clients.get(account.key)
         if client is not None:
-            client.forget_interaction(session.session_id)
+            client.forget_interaction(session.session_id, question_ids)
 
     def interactions_unknown(self, account: Account) -> bool:
         return account.key in self._clients and not self._refresh_ok.get(account.key, True)
@@ -801,7 +884,21 @@ class CodexProvider(SessionProvider):
         # so delegated sessions nest under the chat that spawned them.
         delegated_session_keys: set[str] = set()
         delegation_parent: dict[str, str] = {}
+        reviews = {
+            path: meta
+            for path, meta in rollouts
+            if only is None
+            and not meta.task_active
+            and not meta.is_subagent
+            and meta.session_id
+            and Path(meta.cwd or "").name.startswith(("review-", "design-"))
+        }
+        descendants = {}
         for path in all_rollout_paths:
+            if reviews:
+                role = self._corpus_meta(path)
+                if role.parent:
+                    descendants.setdefault(role.parent, []).append((path, role.child))
             children = self._cached_delegated_session_keys(path)
             if not children:
                 continue
@@ -817,6 +914,12 @@ class CodexProvider(SessionProvider):
             path: _RuntimeScanRead(meta, self._cached_last_event(path))
             for path, meta in rollouts
         }
+        for path, meta in reviews.items():
+            runtime_reads[path] = _ReviewRead(
+                meta,
+                runtime_reads[path].last_event,
+                _review_usage(meta, descendants, self._cached_meta),
+            )
         return (
             all_rollout_paths,
             rollout_paths,
@@ -1009,21 +1112,9 @@ class CodexProvider(SessionProvider):
             try:
                 await client.refresh()
             except Exception as exc:  # noqa: BLE001 -- transcript scan remains useful
-                # Warn only on the healthy->failing edge: a dead runtime client
-                # freezes cached liveness (finished sessions stay "working"), so
-                # it must be visible, but scan runs every few seconds and a real
-                # outage would otherwise flood the log.
-                if self._refresh_ok.get(account.key, True):
-                    log.warning(
-                        "Codex runtime unavailable during scan for %s: %s",
-                        account.key,
-                        exc,
-                    )
-                self._refresh_ok[account.key] = False
+                self._refresh_result(account, client, exc, scan=True)
             else:
-                if not self._refresh_ok.get(account.key, True):
-                    log.info("Codex runtime scan recovered for %s", account.key)
-                self._refresh_ok[account.key] = True
+                self._refresh_result(account, client, None, scan=True)
         sessions = []
         subagents: dict[str, list[SubagentProgress]] = {}
         turn_starts: dict[str, datetime] = {}
@@ -1196,18 +1287,16 @@ class CodexProvider(SessionProvider):
                 # it: the list colour follows the work, not the vendor.
                 worker_type="kanban" if kref is not None else "you",
                 is_delegated=(
-                    meta.kind == "exec"
-                    or f"{account.key}:{session_id}" in delegated_session_keys
+                    meta.kind == "exec" or f"{account.key}:{session_id}" in delegated_session_keys
                 ),
                 # An AgentDeck-delegated session nests under the chat that
                 # delegated it (same treatment as a spawned subagent).
-                parent_session_key=delegation_parent.get(
-                    f"{account.key}:{session_id}"
-                ),
+                parent_session_key=delegation_parent.get(f"{account.key}:{session_id}"),
                 started_at=meta.started_at,
                 last_activity=last_activity,
                 last_progress=last_progress,
                 tokens=meta.tokens,
+                review_usage=getattr(runtime_reads[path], "usage", None),
                 context_tokens=meta.context_tokens,
                 show_when_idle=True,
                 capabilities=self._capabilities(account, session_id, path, meta, status),
@@ -1450,6 +1539,8 @@ class CodexProvider(SessionProvider):
         session.last_activity = last_activity
         session.last_progress = last_progress
         session.tokens = meta.tokens
+        # A single-file refresh cannot certify the descendants of a new turn.
+        session.review_usage = None
         session.context_tokens = meta.context_tokens
         session.subagents = ()
         session.subagent_count = 0
@@ -1596,6 +1687,9 @@ class CodexProvider(SessionProvider):
             timeout_s=timeout_s,
             images=images,
         )
+
+    def delivery_client(self, account: Account):
+        return self._clients.get(account.key)
 
     async def delivery_spent(
         self, account: Account, session: Session, delivery_id: str

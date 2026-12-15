@@ -102,3 +102,44 @@ def overspend_pace(
     else:
         return None
     return OverspendPace(level=level, part=part, on_pace_pct=on_pace_pct, pct=pct)
+
+
+# Windows whose meter colour reads "will it last until the reset" rather than how
+# full it is (#5413). A week is long enough that 99% an hour before its reset is
+# a week well used while 40% on its first day runs out by mid-week; the 5h window
+# keeps the plain thresholds the issue did not ask to change.
+SUFFICIENCY_WINDOWS = frozenset({SEVEN_DAY})
+
+
+def sufficiency_level(
+    window: str,
+    *,
+    pct: float | None,
+    resets_at: datetime | None,
+    now: datetime,
+) -> str | None:
+    """The meter colour for a window paced against the time left in it (#5413).
+
+    ``""`` (green) while the meter is no further than the elapsed share of the
+    window, so what is left lasts until the reset at the rate used so far, with
+    one part (a tenth of the window) of headroom at the start, before a few
+    percent can say anything about the rate; ``"warn"`` when it is ahead of
+    pace; ``"crit"`` when it is full or past the projected-overspend flag's
+    critical ratio, measured on the flag's own ten coarse parts so the red
+    colour and the red flag always agree.
+    ``None`` when the window is not paced or its share is unknown: the caller
+    falls back to the plain thresholds.
+    """
+    if window not in SUFFICIENCY_WINDOWS or pct is None:
+        return None
+    share = elapsed_share(window, resets_at=resets_at, now=now)
+    if share is None:
+        return None
+    if pct >= 100:
+        return "crit"
+    if pct <= max(share * 100, 100 / PACE_PARTS):
+        return ""
+    flag = overspend_pace(window, pct=pct, resets_at=resets_at, now=now)
+    if flag is None or flag.level != "crit":
+        return "warn"
+    return "crit"

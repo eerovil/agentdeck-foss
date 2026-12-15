@@ -70,6 +70,14 @@ class _Injector:
         return SimpleNamespace(items=tuple(self.items))
 
 
+async def _wait_for_event(event, timeout=10.0):
+    """Hang guard judged by the event, not the clock: a stalled runner may wake late (#5540)."""
+    waiter = asyncio.ensure_future(event.wait())
+    await asyncio.wait({waiter}, timeout=timeout)
+    waiter.cancel()
+    assert event.is_set(), f"event not set after {timeout} s"
+
+
 def _message(identity="scheduled-retry-1"):
     now = datetime.now(UTC)
     return ScheduledMessage(identity, "chat-1", "Continue", now - timedelta(seconds=1), now)
@@ -107,7 +115,7 @@ async def test_unavailable_target_does_not_hot_loop(resolver_raises, caplog):
     service = ScheduledMessageService(store, injector, resolve)
     service.start()
     try:
-        await asyncio.wait_for(first_attempt.wait(), timeout=2.0)
+        await _wait_for_event(first_attempt)
         # Much shorter than the existing one-second tick. Allow one extra
         # attempt for a heavily delayed test runner, but never a busy loop.
         await asyncio.sleep(0.05)
@@ -140,7 +148,7 @@ async def test_a_waiting_row_is_tried_again_on_a_chat_change_not_a_tick():
     )
     service.start()
     try:
-        await asyncio.wait_for(attempted.wait(), timeout=2.0)
+        await _wait_for_event(attempted)
         target = _target()
         # Nothing retries on its own: no deadline is armed for the waiting row, so only a
         # wake can bring the loop back, and a short wait sees none.
@@ -148,7 +156,7 @@ async def test_a_waiting_row_is_tried_again_on_a_chat_change_not_a_tick():
         await asyncio.sleep(0.05)
         assert attempts == 1 and not delivered.is_set()
         bus.publish("sessions")
-        await asyncio.wait_for(delivered.wait(), timeout=3.0)
+        await _wait_for_event(delivered)
     finally:
         await service.stop()
     assert store.rows[message.id].state == "delivered"
@@ -178,7 +186,7 @@ async def test_the_loop_sleeps_until_the_next_row_is_due():
     assert service.next_due(now) == later.due_at
     service.start()
     try:
-        await asyncio.wait_for(delivered.wait(), timeout=3.0)
+        await _wait_for_event(delivered)
     finally:
         await service.stop()
     assert store.rows["later"].state == "delivered"

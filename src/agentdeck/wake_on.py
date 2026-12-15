@@ -95,6 +95,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
 import hashlib
 import json
 import logging
@@ -373,6 +374,8 @@ class WakeRequest:
     #: Which registration of this wait the check belongs to: registering it again bumps it,
     #: so a run started before that is ignored when it ends (it ran the old command).
     check_gen: int = 0
+    recovery_extended: bool = False
+    reask_started: bool = False
     #: A watch (#4466): its check's failed runs in a row; whether its check found the problem
     #: back and the Work's issue is still to reopen, with that run's output and time; the
     #: reopen's claim (``REOPEN_CLAIM_S``), its failed tries, and when it may run again.
@@ -916,6 +919,9 @@ def status_is_ci(deploy_name: str, context: str) -> bool:
 
 
 _WORD_RE = re.compile(r"[^\W_]+")
+#: Another word joined to this one in the same path part, as ``-chart`` in ``production-chart``.
+_JOINED_BEFORE_RE = re.compile(r"[^\W_][-_.]+$")
+_JOINED_AFTER_RE = re.compile(r"[-_.]+[^\W_]")
 
 
 def _words(text: str) -> list[str]:
@@ -929,10 +935,26 @@ def _name_matches(wanted: str, name: str) -> bool:
     ``continuous-integration/drone/promote/staging`` and be spent, so the real
     ``continuous-integration/drone/pr`` woke nobody (#3172). Matching whole words, with
     punctuation and case ignored, keeps ``drone/pr``, ``pr`` and ``Vercel`` working.
+
+    A name written as a path names whole path parts: ``promote/production`` is not
+    ``…/drone/promote/production-chart``, another deploy that puts no new app code live
+    (#5285). A plain word such as ``deploy`` still names ``deploy-cloudflare`` (#4662).
     """
-    want, have = _words(wanted), _words(name)
+    want, text = _words(wanted), name.lower()
+    have = list(_WORD_RE.finditer(text))
     size = len(want)
-    return bool(want) and any(have[i : i + size] == want for i in range(len(have) - size + 1))
+    if not want:
+        return False
+    for i in range(len(have) - size + 1):
+        run = have[i : i + size]
+        if [word.group() for word in run] != want:
+            continue
+        if "/" not in wanted or not (
+            _JOINED_BEFORE_RE.search(text[: run[0].start()])
+            or _JOINED_AFTER_RE.match(text[run[-1].end() :])
+        ):
+            return True
+    return False
 
 
 def _pull_request_outcome(request: WakeRequest, event: str, payload: dict) -> Outcome | None:
@@ -1179,7 +1201,8 @@ def stopped_message(request: WakeRequest) -> str:
         f' with `{{"pull_request": "{request.repository}#{request.number}", "no_verdict": true,'
         ' "note": "<what the last review chat said instead of a verdict>"}`. An answer with'
         ' `"outcome": "already asked"` means a review is still to come: end the turn on the'
-        " wait it kept. Ask the person in the question box only if the request is refused"
+        " wait it kept, and when its `held` names why the review has not started, tell the"
+        " person that blocker. Ask the person in the question box only if the request is refused"
         " (409). Never post the reviewer's verdict for it." + _merge_wait_note(request)
     )
 
@@ -1215,6 +1238,9 @@ def reask_refused_message(request: WakeRequest, refusal: str = "", down: str = "
             " nobody reads. Tell the person in the question box that reviews are down and why,"
             " and wait for them." + _merge_wait_note(request)
         )
+    if refusal.startswith(("outcome unknown", "the request failed")):
+        notice = f"{head} Review uncertain ({refusal}). Do not ask again. Check the Work once."
+        return notice + _merge_wait_note(request)
     return (
         f"{head} The deck already asked for a fresh review of"
         f" {request.repository}#{request.number} itself (the same request as `review-request`"
@@ -1957,8 +1983,8 @@ def review_timeout_message(
         " fresh review: `POST $AGENTDECK_URL/api/sessions/<session-key>/review-request` with"
         f' `{{"pull_request": "{pull}", "no_verdict": true, "note": "no review chat started'
         ' for this head"}`. Say in the note what you found, and do not ask the person first.'
-        ' An answer with `"outcome": "already asked"` means that review is queued: end the'
-        " turn on the wait it kept.\n"
+        ' An answer with `"outcome": "already asked"` means the deck has the request.'
+        " A queued review may have no open chat yet. End the turn on the wait it kept.\n"
         "3. Has the reviewer written anything there recently (a comment, or an `in-progress`"
         " label)? If so it is working: register this review wait again and end the turn. A"
         " `Claimed:` comment with nothing after it is a claim, not progress: when it goes"
@@ -2279,7 +2305,9 @@ class WakeOnRegistry:
         with self._file.locked():
             current = list(self.all())
             for index, held in enumerate(current):
-                if held.same_wait(request):
+                if held.same_wait(request) and not (
+                    held.kind in (KIND_REVIEW, KIND_PULL_REQUEST) and held.pending_text
+                ):
                     renewed = replace(
                         held,
                         # Keep the first registration time: a matching delivery that
@@ -2307,6 +2335,8 @@ class WakeOnRegistry:
                         # A reopen owed stays owed (#4466): its issue may already be reopened,
                         # and the chat must still hear of it.
                         check_gen=held.check_gen + 1,
+                        recovery_extended=False,
+                        reask_started=False,
                     )
                     current[index] = renewed
                     self._save(current)
@@ -2319,14 +2349,15 @@ class WakeOnRegistry:
             self._save(current)
             return request
 
-    def update(self, request: WakeRequest) -> None:
+    def update(self, request: WakeRequest, *, expected: WakeRequest | None = None) -> bool:
         with self._file.locked():
             current = list(self.all())
             for index, held in enumerate(current):
-                if held.id == request.id:
+                if held.id == request.id and (expected is None or held == expected):
                     current[index] = request
                     self._save(current)
-                    return
+                    return True
+        return False
 
     def answer_reviews(self, chat_id: str, pulls: Iterable[str] | None = None) -> int:
         """End this chat's review waits without a message: the deck just sent it a verdict.
@@ -2343,14 +2374,22 @@ class WakeOnRegistry:
         the verdict told the chat what the stop would have.
         """
         wanted = None if pulls is None else {str(pull).casefold() for pull in pulls}
-        if wanted is None and sum(i.kind == KIND_REVIEW for i in self.for_chat(chat_id)) > 1:
-            return 0
 
         def about(item: WakeRequest) -> bool:
             return wanted is None or f"{item.repository}#{item.number}".casefold() in wanted
 
         with self._file.locked():
             current = list(self.all())
+            active = [
+                item
+                for item in current
+                if item.kind == KIND_REVIEW
+                and item.chat_id == chat_id
+                and not item.pending_text
+                and about(item)
+            ]
+            if wanted is None and len(active) > 1:
+                return 0
             now = self.clock()
             for pull in ["*"] if wanted is None else sorted(wanted):
                 self._answered[f"{chat_id}|{pull}"] = now
@@ -2363,10 +2402,8 @@ class WakeOnRegistry:
                     and about(held)
                 ):
                     current[index] = replace(held, deadline=held.cut_from, stopped="", cut_from=0.0)
-            self._save(current)
-        return self.remove(
-            item.id for item in self.for_chat(chat_id) if item.kind == KIND_REVIEW and about(item)
-        )
+            self._save([item for item in current if item not in active])
+            return len(active)
 
     def claim_check(self, request_id: str, now: float) -> WakeRequest | None:
         """Take a time wait's due check run, moving its next run on; None when it is not due.
@@ -2481,14 +2518,21 @@ class WakeOnRegistry:
                     self._save(current)
                     return
 
-    def revise(self, request_id: str, due_by: float, **changes) -> WakeRequest | None:
+    def revise(
+        self, request_id: str, due_by: float, *, expected: WakeRequest | None = None, **changes
+    ) -> WakeRequest | None:
         """Change a wait the deck settled itself (#4253), on the wait as it is held now, and
         only while it is still due by ``due_by`` and owes no message: one renewed, answered or
         cancelled in between keeps what that write gave it. The wait as written, else None."""
         with self._file.locked():
             current = list(self.all())
             for index, held in enumerate(current):
-                if held.id == request_id and held.deadline <= due_by and not held.pending_text:
+                if (
+                    held.id == request_id
+                    and held.deadline <= due_by
+                    and not held.pending_text
+                    and (expected is None or held == expected)
+                ):
                     current[index] = replace(held, **changes)
                     self._save(current)
                     return current[index]
@@ -2783,6 +2827,7 @@ class WakeOnService:
         present: Callable[[WakeRequest], bool] = lambda request: True,
         skills_sha: Callable[[], str | None] = lambda: None,
         reviewer_down: Callable[[], str] = lambda: "",
+        review_progress: Callable[[WakeRequest], str | None] | None = None,
         live_read: Callable[[WakeRequest], Awaitable[Outcome | NothingToReport | None]]
         | None = None,
         ask_review: Callable[[str, int, str], Awaitable[str]] | None = None,
@@ -2831,7 +2876,7 @@ class WakeOnService:
         # URL of the comment taken in or "" (#4478). An uncertain call gets one retry: the
         # deadline it moved the wait to, by wait id.
         self._recover_review = recover_review
-        self._recovery_uncertain: dict[str, float] = {}
+        self._review_progress = review_progress
         self._ready_head = ready_head
         # The commit status a repository's manifest names as its production deploy, or ""
         # (#4726): its other green statuses on a ready head are CI the deck settles too.
@@ -2843,6 +2888,8 @@ class WakeOnService:
         self._owns_pull = owns_pull
         # Waits a read or a re-ask is settling now: ``expire_due`` and ``next_due`` leave them.
         self._settling: set[str] = set()
+        self._reasks: dict[str, tuple[WakeRequest, str]] = {}
+        self._settle_retry: dict[str, tuple[WakeRequest, float]] = {}
         self._side_tasks: set[asyncio.Task] = set()
         # What a chat's check runs with on top of the web's environment, by session key: its
         # own Claude account's ``CLAUDE_CONFIG_DIR``, so ``agentdeck mcp-call`` reads that
@@ -2985,6 +3032,16 @@ class WakeOnService:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
 
+    def _settle_delay(self, request: WakeRequest, now: float) -> float | None:
+        # A detached task bypasses the deadline loop's backoff. Delay only the failed
+        # snapshot, never a renewal, a new stop or an already claimed message.
+        failed = self._settle_retry.get(request.id)
+        if failed:
+            if failed[0] == request and failed[1] > now:
+                return failed[1]
+            self._settle_retry.pop(request.id)
+        return None
+
     def next_due(self) -> float | None:
         """When the next time-derived thing falls due, on ``clock``; None when nothing will.
 
@@ -3000,6 +3057,10 @@ class WakeOnService:
         for request in self.registry.all():
             if request.id in self._settling:
                 continue  # its read or re-ask re-plans when it ends
+            retry = self._settle_delay(request, now)
+            if retry is not None:
+                due.append(retry)
+                continue
             if request.pending_text:
                 due.append(self._retry_at.get(request.id, now))
                 continue
@@ -3162,6 +3223,7 @@ class WakeOnService:
                 request,
                 deadline=min(request.deadline, at + STOP_SETTLE_S),
                 stopped=stop.note,
+                reask_started=False,
                 cut_from=(
                     request.cut_from or request.deadline
                     if request.kind == KIND_PULL_REQUEST
@@ -3176,8 +3238,8 @@ class WakeOnService:
                     request.target,
                     datetime.fromtimestamp(cut.deadline, UTC).isoformat(timespec="seconds"),
                 )
-                self.registry.update(cut)
-                changed.append(cut)
+                if self.registry.update(cut, expected=request):
+                    changed.append(cut)
         if not changed:
             return waiting
         by_id = {request.id: request for request in changed}
@@ -3211,8 +3273,8 @@ class WakeOnService:
                 deadline = max(request.deadline, at + REVIEW_TIMEOUT_MINUTES * 60)
             back = replace(request, deadline=deadline, stopped="", cut_from=0.0)
             log.info("wake-on: review chat %s was replaced; %s waits on", url, request.target)
-            self.registry.update(back)
-            changed.append(back)
+            if self.registry.update(back, expected=request):
+                changed.append(back)
         if not changed:
             return waiting
         by_id = {request.id: request for request in changed}
@@ -3263,7 +3325,7 @@ class WakeOnService:
             stops, complete, _, where = self._needs_you_retry
             self.needs_you(stops, complete=complete, where=where)
         for request in self.registry.all():
-            if request.id in self._settling:
+            if request.id in self._settling or self._settle_delay(request, now) is not None:
                 continue
             if request.pending_text:
                 self._fire(request, request.pending_text)
@@ -3316,15 +3378,37 @@ class WakeOnService:
                     and self._settle(request, self._ask_again)
                 ):
                     continue
-                if (
-                    request.kind == KIND_REVIEW
-                    and request.number is not None
-                    and self._recover_review is not None
-                    and self._settle(request, self._recover_at_timeout)
-                ):
-                    continue
-                down = self._down() if request.kind == KIND_REVIEW else ""
-                self._fire(request, timeout_message(request, self._review_chats, down))
+                if request.kind == KIND_REVIEW:
+                    if (self._recover_review or self._review_progress) and self._settle(
+                        request, self._recover_at_timeout
+                    ):
+                        continue
+                    self._claim_review(request, self._review_text(request))
+                else:
+                    self._fire(request, timeout_message(request, self._review_chats))
+
+    def _claim_review(self, request: WakeRequest, text: str) -> None:
+        # Commit before scheduling. A concurrent renewal gets another ID once text is owed.
+        owed = self.registry.revise(request.id, self._clock(), expected=request, pending_text=text)
+        if owed:
+            self._fire(owed, text)
+
+    def _review_text(self, request: WakeRequest) -> str:
+        if not request.stopped and self._review_progress:
+            try:
+                progress = self._review_progress(request)
+            except Exception:
+                log.warning("wake-on: review progress unavailable", exc_info=True)
+                progress = (
+                    "Review progress unknown. Check the Work once and report unresolved delivery."
+                )
+            if progress is not None:
+                minutes = round((request.deadline - request.registered_at) / 60)
+                return (
+                    f"AgentDeck wake-on: no verdict reached this chat for {request.target}"
+                    f" within {minutes} minutes. {progress}"
+                )
+        return timeout_message(request, self._review_chats, self._down())
 
     def _settle(self, request: WakeRequest, work: Callable[[WakeRequest], Awaitable[None]]) -> bool:
         """Start ``work`` on a due wait off the deadline pass, once; False with no event loop,
@@ -3340,7 +3424,11 @@ class WakeOnService:
         async def run() -> None:
             try:
                 await work(request)
+                self._reasks.pop(request.id, None)
             except Exception:  # noqa: BLE001 - the wait is told on its next pass
+                failed = self._reasks.get(request.id, (request, ""))[0]
+                failed = failed if failed == replace(request, reask_started=True) else request
+                self._settle_retry[request.id] = (failed, self._clock() + PENDING_RETRY_S)
                 log.exception("wake-on: settling %s failed", request.id)
             finally:
                 self._settling.discard(request.id)
@@ -3370,34 +3458,32 @@ class WakeOnService:
 
         found = ""
         uncertain = False
-        try:
-            found = await self._recover_review(  # type: ignore[misc]
-                request.repository, int(request.number or 0)
+        if self._recover_review:
+            try:
+                found = await self._recover_review(request.repository, int(request.number or 0))
+            except ServicesUncertain:
+                uncertain = True
+            except Exception:
+                log.warning(
+                    "wake-on: reading back %s's verdict failed", request.target, exc_info=True
+                )
+        if uncertain and not request.recovery_extended:
+            now = self._clock()
+            self.registry.revise(
+                request.id,
+                now,
+                expected=request,
+                deadline=now + RECOVER_RETRY_S,
+                recovery_extended=True,
             )
-        except ServicesUncertain:
-            uncertain = True
-        except Exception:  # noqa: BLE001 - nothing found: the timeout says so as today
-            log.warning("wake-on: reading back %s's verdict failed", request.target, exc_info=True)
-        now = self._clock()
-        held = next((item for item in self.registry.all() if item.id == request.id), None)
-        retried = self._recovery_uncertain.pop(request.id, None)
-        if held is None or held.deadline > now or held.pending_text:
-            return  # answered, cancelled or renewed while it read
-        if uncertain and retried != held.deadline:
-            # The first uncertain call of this deadline: a renewal since is a fresh timeout.
-            deadline = now + RECOVER_RETRY_S
-            self._recovery_uncertain[request.id] = deadline
-            log.info("wake-on: %s's verdict read-back did not answer; again", request.target)
-            if self.registry.revise(held.id, now, deadline=deadline) is None:
-                self._recovery_uncertain.pop(request.id, None)
             return
         if found:
-            self._fire(held, recovered_message(held, found))
-            return
-        text = timeout_message(held, self._review_chats, self._down())
-        if uncertain:
-            text += RECOVER_UNCERTAIN_NOTE
-        self._fire(held, text)
+            text = recovered_message(request, found)
+        else:
+            text = await asyncio.to_thread(self._review_text, request)
+            if uncertain:
+                text += RECOVER_UNCERTAIN_NOTE
+        self._claim_review(request, text)
 
     async def _read_at_timeout(self, request: WakeRequest) -> None:
         """B1 of #4253: read a timed-out merge or CI wait from GitHub once. A result wakes
@@ -3456,6 +3542,18 @@ class WakeOnService:
         )
 
     async def _ask_again(self, request: WakeRequest) -> None:
+        # A durable claim alone cannot distinguish a crash from an overlapping web worker.
+        # Hold a separate lock through settlement, never the registry lock across the await.
+        path = self.registry.path.with_suffix(f".reask-{request.id}.lock")
+        with path.open("ab") as owner:
+            try:
+                fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                self._settle_retry[request.id] = (request, self._clock() + PENDING_RETRY_S)
+                return
+            await self._settle_reask(request)
+
+    async def _settle_reask(self, request: WakeRequest) -> None:
         """B2 of #4253: a review chat closed with no verdict, so ask for a fresh review the way
         ``review-request`` with ``no_verdict`` does. Accepted, the wait keeps waiting without
         a message; refused, or with the reviewer down, the chat hears what the deck tried."""
@@ -3465,7 +3563,17 @@ class WakeOnService:
         except Exception:  # noqa: BLE001 - a health read never blocks a wake
             log.warning("wake-on: reviewer health unreadable", exc_info=True)
         refusal = ""
-        if not down:
+        if request.reask_started:
+            down = ""
+            saved = self._reasks.get(request.id)
+            refusal = saved[1] if saved and saved[0] == request else "outcome unknown after restart"
+        elif not down:
+            # Claim before the external call. If its result cannot be saved, retry only
+            # settlement. After restart the claim alone prevents a duplicate request.
+            claimed = replace(request, reask_started=True)
+            if not self.registry.update(claimed, expected=request):
+                return
+            request = claimed
             note = (
                 "The deck asked again by itself: the last review ended with no verdict for this"
                 f" head. {request.stopped}"
@@ -3477,21 +3585,31 @@ class WakeOnService:
             except Exception as exc:  # noqa: BLE001 - an unclear ask is told, never retried
                 log.warning("wake-on: asking again for %s failed", request.target, exc_info=True)
                 refusal = f"the request failed ({str(exc).strip()[:200] or type(exc).__name__})"
+            self._reasks[request.id] = (request, refusal)
         now = self._clock()
         held = next((item for item in self.registry.all() if item.id == request.id), None)
         if held is None or held.deadline > now or held.pending_text or not held.stopped:
             return  # a verdict, a renewal or a cancel reached it meanwhile
         if down or refusal:
-            self._fire(held, reask_refused_message(held, refusal, down))
+            self._claim_review(request, reask_refused_message(request, refusal, down))
             return
         log.info("wake-on: asked again for %s; %s keeps waiting", request.target, held.session_key)
         if held.kind == KIND_REVIEW:
             deadline = now + REVIEW_TIMEOUT_MINUTES * 60
         else:
             deadline = max(held.cut_from, now)
-        self.registry.revise(
-            held.id, now, deadline=deadline, stopped="", cut_from=0.0, asked_at=now
-        )
+        if not self.registry.revise(
+            held.id,
+            now,
+            expected=request,
+            deadline=deadline,
+            stopped="",
+            cut_from=0.0,
+            asked_at=now,
+            recovery_extended=False,
+            reask_started=False,
+        ):
+            return
         # Once per stop (#4306): the cut deadline names it, and a later stop is news again.
         self._keep_note(
             held,
@@ -3509,6 +3627,8 @@ class WakeOnService:
         return next((item for item in self.registry.all() if item.id == request_id), None)
 
     def _forget(self, request_id: str) -> None:
+        self._settle_retry.pop(request_id, None)
+        self._reasks.pop(request_id, None)
         self._slot.pop(request_id, None)
         self._first_done.discard(request_id)
         self._read_tries.pop(request_id, None)

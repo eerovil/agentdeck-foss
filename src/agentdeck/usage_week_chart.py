@@ -128,11 +128,29 @@ def summed_week_chart(
     bar is every account's rise that hour, and the line is the meters' sum, its top
     100% per account that has a meter. ``before`` is each account's last reading
     before the window. A meter counts at its last reading until a new one: it only
-    falls at its reset, so a silent account's last figure is still its best. With
-    no earlier reading, an account joins the sum at its first reading: the line
-    never shows a figure from before anything was read."""
+    falls at its reset, so a silent account's last figure is still its best until
+    its known reset, where it drops to 0%. With no earlier reading, an account joins
+    the sum at its first reading: the line never shows a figure from before anything was read."""
+    series = [list(readings) for readings in series]
     charts = [week_chart(readings, start, now) for readings in series]
-    _, slots = _slots(start)
+    first_hour, slots = _slots(start)
+    # A reset with no zone is UTC, as in week_start (#5412 helper check).
+    resets = [
+        r.replace(tzinfo=UTC) if r is not None and r.tzinfo is None else r
+        for r in list(resets)[: len(charts)]
+    ]
+    resets += [None] * (len(charts) - len(resets))
+    # The hour each account's meter turns over inside the window: a silent account's
+    # held figure ends there, as its meter went back to 0% (#5412 helper check).
+    turns = [None if r is None else start + (r - start) % WEEK for r in resets]
+    turn_hour = [None if t is None else int((t - first_hour) // HOUR) for t in turns]
+    # A reading at or after the reset within its hour is already the new week's.
+    read_after = [
+        t is not None
+        and h is not None
+        and any(t <= at < first_hour + (h + 1) * HOUR for at, _ in readings)
+        for t, h, readings in zip(turns, turn_hour, series, strict=True)
+    ]
     used: list[float | None] = [None] * slots
     total: list[float | None] = [None] * slots
     fell: list[tuple[float, float] | None] = [None] * slots
@@ -152,6 +170,8 @@ def summed_week_chart(
                 used[i] = (used[i] or 0.0) + bar.used
             if bar.week_pct is not None:
                 held[n], seen = bar.week_pct, True
+            if i == turn_hour[n] and held[n] is not None and not read_after[n]:
+                held[n] = 0.0
             if bar.fell:
                 # Every meter that fell this hour, as one drop of the sum.
                 was = fell[i] or (0.0, 0.0)
@@ -162,7 +182,6 @@ def summed_week_chart(
     chart = _chart(used, total, fell, start, now, known_start=False, line_top=line_top)
     # Even use summed: each account with a meter rises from 0% to 100% by its own
     # reset and starts again there; only when every one of their resets is known.
-    resets = list(resets) + [None] * len(charts)
     metered = [
         resets[n]
         for n, (h, c) in enumerate(zip(held, charts, strict=True))

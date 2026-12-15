@@ -8,6 +8,11 @@ and maps each **tier** to a concrete model. `tier` is `cheap` (fast scan) or
 `strong` (deep reasoning). Read that primitive's definition in your `SKILL.md`
 first, then follow the steps below verbatim.
 
+**One chat, every effort (#5510).** No step calls `SPAWN_SUBREVIEWER` any more: every
+review runs as the **Solo shape** below. Wherever the text still speaks of a
+sub-reviewer, a lane or its brief, run that part yourself in this chat, as a separate
+pass with that brief, and start no other agent or chat.
+
 `rate-my-pr` is a **self-contained combined review**. It produces one report
 with two parts:
 
@@ -33,14 +38,32 @@ It never edits code and never merges. It only reports.
 
 Arguments (all optional, any order): `[effort] [PR#]`
 
-- **effort** ∈ `low | medium | high | max`. Default `high`. `ultra` is an
+- **effort** ∈ `solo | low | medium | high | max`. Default `solo`. `ultra` is an
   alias for `max` (this skill is local; there is no separate cloud engine).
-  Effort scales the **correctness** fan-out only. Both passes run at every level.
-  - `low` / `medium` → a narrow correctness scan with fewer sub-reviewers.
-  - `high` / `max` → a wider correctness scan; broader coverage, may surface
+  **Every effort runs as one chat, the Solo shape below (#5510): no level spawns
+  a sub-reviewer.** Effort only sets how widely you read for correctness yourself.
+  Both passes run at every level.
+  - `solo` / `low` / `medium` → the changed lines and the files they are in.
+  - `high` / `max` → also the callers and callees of changed code; may surface
     uncertain findings clearly labelled as such.
+  AgentDeck's reviewers ask for `solo`.
 - **PR#** — a GitHub PR number (or `#123`). If given, review that PR. If
   omitted, review the **working diff** of the current branch.
+
+### Solo shape
+
+At every effort the review asks its questions in this one chat, since each sub-reviewer
+costs a chat and quota of its own: on 2026-12-14 reviews with helpers cost $4–11 each and a
+one-chat review $0.73 (#5510). Spawn no sub-reviewer and no helper agent of any kind (no
+scout, investigator or reviewer), and start no other chat, `codex exec` or `claude -p`.
+Run the correctness pass yourself as its one correctness judgment (Step 2's brief,
+reading every changed file to its end, and its single-judgment gate), then rate all six
+dimensions yourself, each to its own rating line, with Step 3's read budget for each.
+*Over-engineering* comes last, as its own pass after correctness, never blended into it.
+
+Everything else is unchanged: both passes, the evidence rules, the gates, Step 4.5
+and the report. A dimension left without a rating still means the review did not
+finish.
 
 ## Step 1 — Acquire the diff and context
 
@@ -116,11 +139,9 @@ file or slice at a time after `--stat`, since a whole diff in one read is cut of
 
 ## Step 2 — Correctness pass (always)
 
-Spawn correctness sub-reviewers with `SPAWN_SUBREVIEWER(prompt, "cheap")` — the
-scan is broad and shallow, so it uses the cheap tier. Scale the count to
-effort: `low`→1, `medium`→2, `high`→3, `max`→4. Number them `correctness 1..N` and
-keep that name — it is how a lane is identified if it comes back unusable. Each
-gets the diff, the reviewed sha, the CLAUDE.md/AGENTS.md paths, the three quoted
+Run the correctness pass yourself, in this chat: every effort follows the **Solo
+shape** (#5510) and spawns no sub-reviewer. Call the pass `correctness 1` — it is
+how it is identified if it comes back unusable. It uses the diff, the reviewed sha, the CLAUDE.md/AGENTS.md paths, the three quoted
 rules from *Evidence rules* below verbatim, and this brief:
 
 > Review ONLY the changed lines for correctness bugs and regressions. Report
@@ -165,7 +186,7 @@ it (`conf` or `2-of-N`). Record any lane that returned
 
 When only one correctness judgment comes back — a runner that cannot spawn
 sub-reviewers and so runs correctness as one pass, `low` effort's single
-sub-reviewer, or a run where every other correctness lane returned `LANE
+sub-reviewer, the **Solo shape**, or a run where every other correctness lane returned `LANE
 UNRELIABLE` — no second report can ever agree with the first, and a ≥ 70 gate
 alone is the gate the benchmark above showed dropping real bugs. Such a run keeps an evidenced
 finding at confidence **≥ 35** and labels it `conf`: below the lowest rating a real
@@ -198,12 +219,11 @@ is still a finding to fix. Pre-existing problems on unmodified lines stay out.
 ## Step 3 — Architecture pass (always runs)
 
 This is the point of the skill: judge whether the change **should exist at all**
-and whether it was built the **right way**. Spawn **one sub-reviewer per
-dimension** below with `SPAWN_SUBREVIEWER(prompt, "strong")` — design judgement
-needs the strong tier. They run independently, and each is named by its dimension.
-Give each the diff, the reviewed sha, the ask and branch/PR intent from Step 1, the
+and whether it was built the **right way**. Every effort follows the **Solo shape** (#5510):
+rate **each dimension** below yourself, as a separate pass named by its dimension,
+and spawn no sub-reviewer for any of them. Each pass uses the diff, the reviewed sha, the ask and branch/PR intent from Step 1, the
 CLAUDE.md/AGENTS.md paths, the three quoted rules from *Evidence rules* below
-verbatim, and its dimension's question. Each sub-reviewer must read enough of the
+verbatim, and its dimension's question. Each pass must read enough of the
 surrounding codebase to judge, not just the diff, within a budget of about 12
 reads: rate once the seam and the main risk are found. Tell the *Use cases* lane
 to trace the flag-off or default path as well as the new one.

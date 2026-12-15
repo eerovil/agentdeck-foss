@@ -11,6 +11,7 @@ import subprocess
 import time
 import uuid
 from contextlib import asynccontextmanager, suppress
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -32,6 +33,7 @@ from . import (
     services_link,
     session_copy,
     shutdown,
+    spec_approval,
     wayfinder_map,
     work_endings,
     work_published,
@@ -54,6 +56,9 @@ from .collector import Collector
 from .config import AppConfig
 from .db import open_db
 from .deployment import current_deployment_status, skills_sha
+from .epic_prepare import EpicPrepareService
+from .epic_preview import EpicPreviewService
+from .epic_preview import layout as epic_preview_layout
 from .github_webhook_log import WebhookLog
 from .inject import InjectionService
 from .issue_context import IssueResolver
@@ -61,6 +66,10 @@ from .issue_latest_comment import LatestCommentService
 from .issue_marks import IssueMarksService
 from .issue_refresh import IssueRefreshService
 from .live_window import LiveWindow
+from .memory_retry import MemoryRetryService
+from .memory_retry import death_at as memory_death_at
+from .memory_retry import wake_wanted as memory_wake_wanted
+from .meta_chat import deck_chat_session_key
 from .pending_events import PendingEvents
 from .poller_wake import KEEPALIVE_S as WEBHOOK_KEEPALIVE_S
 from .poller_wake import PollerWakeService
@@ -75,9 +84,10 @@ from .review_fallback import deck_hooks as review_fallback_hooks
 from .review_fallback import person_check as review_fallback_person
 from .review_fallback import reviewer_down as review_reviewer_down
 from .review_fallback import starred_check as review_fallback_starred
+from .review_fallback import tell_model_change as review_fallback_tell_model_change
 from .review_fallback import tell_takeover as review_fallback_tell_takeover
 from .run_execution import MAX_CONTINUATIONS
-from .scheduled_messages import ScheduledMessageService, replaced_web_workers
+from .scheduled_messages import ScheduledMessage, ScheduledMessageService, replaced_web_workers
 from .shared_file import add_drained_hook
 from .staging_deploys import StagingDeployService
 from .state import AppState
@@ -129,6 +139,7 @@ from .web.work_view import (
 from .webhook_status_cache import WebhookStatusCacheService
 from .webhook_tailer import WebhookWatcher
 from .work_keeper import KeeperService, wake_wanted
+from .work_message import notice_wake_wanted
 from .work_message import on_delivered as work_message_delivered
 from .work_router import PendingActions, configured_own_logins, pending_path
 from .work_router import issue_owner_of_pull as work_issue_owner_of_pull
@@ -324,6 +335,9 @@ def create_app(config: AppConfig) -> FastAPI:
         return chat_target_for(session, collector.accounts) if session is not None else None
 
     made: dict[str, object] = {}
+    # The release reads review histories through the pool's resolution only while it runs;
+    # its reminder's delivery check reads them the same way (#5519).
+    reviews_pooled = work_services.reviews_managed(config)
     scheduled_messages = ScheduledMessageService(
         db,
         injector,
@@ -345,7 +359,32 @@ def create_app(config: AppConfig) -> FastAPI:
         ),
         # An epic's hourly wake goes only while it is still wanted (#5092). The app is
         # made below; a row is only ever sent once it runs.
-        still_wanted=lambda message, session: wake_wanted(made["app"], message, session),
+        # A memory wake goes only while its chat is still stopped by the same death (#5204).
+        # A Work notice's wake goes only while its note still waits (#5333).
+        # A spec approval goes only while its chat owns the Work and its spec is the same (#5383).
+        # A "waits on you" reminder goes only while its checklist is still owed (#5519).
+        still_wanted=lambda message, session: (
+            notice_wake_wanted(db, message)
+            and work_release.pre_review_notice_wanted(
+                db.review_events_or_raise, message, pooled=reviews_pooled
+            )
+            and spec_approval.still_wanted(made["app"], message)
+            and wake_wanted(made["app"], message, session)
+            and memory_wake_wanted(
+                message,
+                session,
+                current_key=state.chat_current_session_key,
+                work_of=memory_retry_work,
+                sent_since=scheduled_messages.ids_with_prefix_sent_since,
+            )
+        ),
+        # The deck chat's deck messages that arrive together go as one message, after its
+        # running turn, so a spoken reply is one coherent answer (#5228).
+        gathers=lambda chat_id: (
+            (deck_key := deck_chat_session_key(state, db)) is not None
+            and state.chat_identity_key(deck_key) == chat_id
+        ),
+        too_long=config.inject.too_long,
         # A due row waiting on its chat (no target yet, runtime restarting) is retried on
         # the next chat change rather than on a one-second tick (#2865).
         bus=state.bus,
@@ -359,6 +398,41 @@ def create_app(config: AppConfig) -> FastAPI:
         scheduled_messages.exists,
         bus=state.bus,
     )
+    def memory_retry_work(session) -> str | None:
+        """The Work this chat owns, or None (#5204): an older leg of the Work, or a chat a
+        poller Run holds (left to the poller), is not woken."""
+        try:
+            if db.chat_run_binding(session.key, max_legs=MAX_CONTINUATIONS) is not None:
+                return None
+            chat_id = state.chat_identity_key(session.key)
+            projection = state.work_projection()
+            refs = projection.works_chat_joined(chat_id)
+            if len(refs) != 1:
+                return None
+            owner = work_owner_of_issue(state, refs[0].repository, refs[0].number, projection)
+        except Exception:  # noqa: BLE001 - an unreadable Work wakes nothing
+            log.exception("memory retry: could not read the Work of %s", session.key)
+            return None
+        if owner is None or owner[0] != chat_id:
+            return None
+        # A Work a person finished since the death is not woken (#5204).
+        wanted, died = refs[0].work_id.casefold(), memory_death_at(session)
+        for key, (_closed, finished) in db.work_signoffs().items():
+            if key.casefold() == wanted and finished is not None:
+                if died is None or finished >= died:
+                    return None
+        return refs[0].work_id
+
+    memory_retries = MemoryRetryService(
+        lambda: tuple(state.sessions.values()),
+        state.chat_current_session_key,
+        memory_retry_work,
+        scheduled_messages.schedule,
+        scheduled_messages.exists,
+        scheduled_messages.ids_with_prefix_since,
+        bus=state.bus,
+    )
+
     def usage_move_repository(session) -> str | None:
         """The repository of the one Work this chat is the agent of, or None (#3362).
 
@@ -500,7 +574,7 @@ def create_app(config: AppConfig) -> FastAPI:
         router_service = getattr(app.state, "work_router", None)
         if router_service is None or not router_service.enabled or request.number is None:
             return False
-        if not router_service.switched(request.repository):
+        if not router_service.runs_pull(request.repository, request.number):
             return False
         owner = work_issue_owner_of_pull(state, request.repository, request.number)
         return owner is not None and owner[0] == request.chat_id
@@ -516,7 +590,7 @@ def create_app(config: AppConfig) -> FastAPI:
             for ref in state.pull_requests_for(request.session_key)
             if ref.identity[0] == request.repository
         }
-        refs = {ref for ref in refs if router_service.switched(ref[0])}
+        refs = {ref for ref in refs if router_service.runs_pull(*ref)}
         rows = issues.cached_pulls(refs).values() if refs else ()
         return any(settled_head(row, request.sha) for row in rows)
 
@@ -547,6 +621,9 @@ def create_app(config: AppConfig) -> FastAPI:
         # A deck-deploy wait also waits for the deploy's bundled skills (#3584).
         skills_sha=skills_sha,
         # A review wait's timeout says when no reviewer can start at all (#4064).
+        review_progress=lambda request: work_services.review_progress(
+            config, db, issues, state, request
+        ),
         reviewer_down=lambda: review_reviewer_down(config, config.build_accounts()),
         # The routine wakes the deck settles itself (#4253).
         live_read=lambda request: read_live(request, wake_fetch),
@@ -642,6 +719,35 @@ def create_app(config: AppConfig) -> FastAPI:
         on_change=lambda: state.bus.publish(WORK_INPUTS_TOPIC),
     )
 
+    # Each epic's preview branch for staging (#5259): only the deck whose config turns it on.
+    def epic_preview_send(repository: str, number: int, message_id: str, text: str):
+        from .epic_preview_store import SENT, SKIPPED
+
+        owner = work_owner_of_issue(state, repository, number)
+        if owner is None:
+            return SKIPPED
+        chat_id, target = owner
+        if scheduled_messages.exists(message_id):
+            return SENT
+        now = datetime.now(UTC)
+        body = f"AgentDeck: the epic's staging branch, about {target}.\n\n{text}"
+        stored = scheduled_messages.schedule(
+            ScheduledMessage(id=message_id, chat_id=chat_id, text=body, due_at=now, created_at=now)
+        )
+        return SENT if stored is not None or scheduled_messages.exists(message_id) else None
+
+    epic_preview = EpicPreviewService(
+        config.github_webhook.path if config.github_webhook.enabled else None,
+        store=db,
+        clone_dir=config.epic_preview.clone_dir,
+        layout=lambda: epic_preview_layout(config.poller.root),
+        send_to_work=epic_preview_send,
+        enabled=config.epic_preview.enabled,
+        watcher=webhook_watcher,
+        settle_s=config.epic_preview.settle_s,
+        sweep_s=config.epic_preview.sweep_s,
+    )
+
     # A comment the deck's own account posts on a chat's issue or pull request shows in that
     # chat as a note its agent never sees (#3227). Its own consumer name; a first start
     # skips the history.
@@ -695,6 +801,7 @@ def create_app(config: AppConfig) -> FastAPI:
             accounts=config.build_accounts(),
             providers=PROVIDERS,
             releases=work_release_service.handles,
+            strictness=work_release_service.review_strictness,
             # A chat whose every head already has a verdict starts no reviewer (#3584).
             answered=lambda pull, head: review_history.answered(state.review_events(pull), head),
         ),
@@ -706,6 +813,8 @@ def create_app(config: AppConfig) -> FastAPI:
         taken_over=review_fallback_tell_takeover(
             state, scheduled_messages, config.chat_board.repository
         ),
+        # A change of the ChatGPT reviewer's requested model is told to the deck chat (#5337).
+        model_changed=review_fallback_tell_model_change(state, db, scheduled_messages),
     )
 
     # Leftover weekly usage goes to /dream before the week resets (#3336).
@@ -790,6 +899,7 @@ def create_app(config: AppConfig) -> FastAPI:
         app.state.start_spares.start()
         scheduled_messages.start()
         quota_retries.start()
+        memory_retries.start()
         usage_moves.start()
         # Work keepers (#4865, #5092): each epic's hourly wake, while it is on.
         app.state.keeper_service.start()
@@ -798,6 +908,8 @@ def create_app(config: AppConfig) -> FastAPI:
         latest_comments.start()
         issue_marks.start()
         staging_deploys.start()
+        epic_preview.start()
+        app.state.epic_prepare.start()
         # Stops the containers agent chats leave running, and lists unowned ones (#4884).
         app.state.container_sweep = ContainerSweep(
             app, config.containers, config.claude_workers.state_path
@@ -860,12 +972,15 @@ def create_app(config: AppConfig) -> FastAPI:
             await latest_comments.stop()
             await issue_marks.stop()
             await staging_deploys.stop()
+            await epic_preview.stop()
+            await app.state.epic_prepare.stop()
             await app.state.container_sweep.stop()
             await chat_notes.stop()
             await webhook_status_cache.stop()
             await webhook_watcher.stop()
             await issue_refresh.stop()
             await quota_retries.stop()
+            await memory_retries.stop()
             await usage_moves.stop()
             await app.state.keeper_service.stop()
             await scheduled_messages.stop()
@@ -902,6 +1017,15 @@ def create_app(config: AppConfig) -> FastAPI:
     app.state.issue_refresh = issue_refresh
     app.state.webhook_status_cache = webhook_status_cache
     app.state.staging_deploys = staging_deploys
+    app.state.epic_preview = epic_preview
+    # Each epic's release pull requests, opened before its Release press (#5269); only where
+    # this deck releases the epic's Work.
+    app.state.epic_prepare = EpicPrepareService(
+        app,
+        config.github_webhook.path if config.github_webhook.enabled else None,
+        layout=lambda: epic_preview_layout(config.poller.root),
+        watcher=webhook_watcher,
+    )
     app.state.chat_notes = chat_notes
     app.state.github_image_cache = config.github_webhook.store_path / "github-images"
     app.state.poller_wake = poller_wake

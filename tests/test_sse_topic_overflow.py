@@ -35,10 +35,7 @@ def streams(monkeypatch):
         "interaction": SimpleNamespace(name="interaction", signature=lambda _view: ()),
         "step-questions": SimpleNamespace(name="step-questions", signature=lambda _view: ()),
     })
-    for name in (
-        "session_issue_chips", "session_pull_request_chips",
-        "session_head_review_chip",
-    ):
+    for name in ("session_issue_chips", "session_pull_request_chips"):
         monkeypatch.setattr(sse, name, lambda *args: ())
     monkeypatch.setattr(sse, "resolve_activity_label", lambda **kwargs: None)
     for name in (
@@ -80,7 +77,9 @@ def streams(monkeypatch):
         app_state = SimpleNamespace(
             app_state=state, shared=shared, auth_watch=None,
             assistant=SimpleNamespace(session_context=lambda value: None, contexts={}),
-            scheduled_messages=SimpleNamespace(visible=lambda key: ()),
+            scheduled_messages=SimpleNamespace(
+                visible=lambda key: (), pending_ids=frozenset
+            ),
             templates=SimpleNamespace(get_template=lambda name: SimpleNamespace(
                 render=lambda **kwargs: "<held></held>"
             )),

@@ -155,7 +155,8 @@ def pull(**fields) -> Pull:
 
 def test_each_helper_runs_isolated_and_bounded():
     """The design review's isolation: its own 10-minute ``timeout``, no transcript, no user
-    settings or hooks, no MCP, sandboxed Bash with no network, no edits or web tools."""
+    settings or hooks, no MCP, sandboxed Bash with no network, no edits or web tools, and only
+    Bash and Read exist (#5222)."""
     argv = helpers.helper_command(repo=Path("/var/tmp/x/repo"))
     assert argv[:4] == ["timeout", "-k", "10", "600"]
     assert argv[argv.index("--model") + 1] == "claude-haiku-5-5"
@@ -163,6 +164,7 @@ def test_each_helper_runs_isolated_and_bounded():
         argv
     )
     assert argv[argv.index("--setting-sources") + 1] == ""
+    assert argv[argv.index("--tools") + 1] == "Bash,Read"
     assert argv[argv.index("--output-format") + 1] == "stream-json" and "--verbose" in argv
     sandbox = json.loads(argv[argv.index("--settings") + 1])["sandbox"]
     assert sandbox["enabled"] and sandbox["allowUnsandboxedCommands"] is False
@@ -276,6 +278,32 @@ def test_the_chats_own_account_while_it_has_room_else_the_roomiest():
     assert helpers.choose_account(USAGE, "claude_code:gone") == "claude_code:alt"
     with pytest.raises(NotRun, match="no Claude account with room"):
         helpers.choose_account([full[0], USAGE[2]], "claude_code:main")
+
+
+_WEEK = "2026-12-20T06:05:06+00:00"
+
+
+@pytest.mark.parametrize(
+    ("row", "why"),
+    [
+        (None, "has no usage row"),
+        ({"five_hour_pct": None, "seven_day_pct": 7.0}, None),  # Codex answers weekly only
+        ({"five_hour_pct": 40.0, "seven_day_pct": 7.0}, None),
+        ({"five_hour_pct": 100.0, "seven_day_pct": 7.0}, "five-hour meter at 100%"),
+        (
+            {"five_hour_pct": None, "seven_day_pct": 100.0, "seven_day_resets_at": _WEEK},
+            "weekly meter at 100% (resets 2026-12-",
+        ),
+        ({"five_hour_pct": 40.0, "seven_day_pct": None}, "has no weekly usage reading"),
+        ({"five_hour_pct": None, "seven_day_pct": 7.0, "stale": True}, "is stale"),
+    ],
+)
+def test_a_verified_run_reads_a_missing_five_hour_meter_as_no_window(row, why):
+    found = helpers.room_problem(row, "codex:codex")
+    if why is None:
+        assert found is None
+    else:
+        assert why in found and "codex:codex" in found
 
 
 def test_the_own_account_is_the_chats_key_or_its_config_dir(tmp_path, monkeypatch):
@@ -879,8 +907,10 @@ def test_a_whole_run_prints_the_findings_and_leaves_nothing(
         real_stop(run)
 
     monkeypatch.setattr(helpers, "stop", stop)
-    # #4437 review: the checkout has moved on past the pushed head; the helpers still read the
-    # pull request's own head, not what happens to be checked out.
+    # #4437 review: the checkout has moved to another line; the helpers still read the pull
+    # request's own head, not what happens to be checked out. (A checkout strictly ahead of the
+    # head refuses instead, #5496.)
+    git(checkout, "checkout", "-q", "--detach", b1)
     later = commit(checkout, "later")
     args = argparse.Namespace(cwd=str(checkout), pull="9", issue="", url="http://deck")
     assert helpers.run_helpers(args) == 0
@@ -1237,3 +1267,160 @@ def test_no_helper_reads_diagrams():
     for prompt in (helpers.PROMPT, helpers.WHOLE_PROMPT):
         assert "Do not read or report on diagrams (`docs/diagrams/`)" in prompt
         assert "is never a finding (#4721)" in " ".join(prompt.split())
+
+
+def test_reading_the_pull_request_speaks_as_the_owners_authority(tmp_path, monkeypatch):
+    """#5379: the queue's admission reads the pull request inside the runtime service, which
+    has no GitHub login; a bare ``gh`` there failed every submit."""
+    from agentdeck import github_identity
+
+    bin_dir, calls = tmp_path / "bin", tmp_path / "calls"
+    bin_dir.mkdir()
+    gh = bin_dir / "gh"
+    pull = {
+        "title": "T",
+        "body": "",
+        "base": {"ref": "main", "sha": "b"},
+        "head": {"sha": "h", "ref": "feat", "repo": {"clone_url": "https://github.com/o/r.git"}},
+        "html_url": "",
+    }
+    gh.write_text(
+        "#!/bin/sh\n"
+        f'echo "$GH_TOKEN $*" >> {calls}\n'
+        '[ -n "$GH_TOKEN" ] || { echo "populate the GH_TOKEN environment variable" >&2; exit 4; }\n'
+        f"echo '{json.dumps(pull)}'\n"
+    )
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    owners = []
+
+    def environment_for(target=None, environment=None, *, owner=None):
+        owners.append(owner)
+        if owner != "o":
+            raise github_identity.Refusal(f"no authority for {owner}")
+        return {**os.environ, "GH_TOKEN": "app"}
+
+    monkeypatch.setattr(github_identity, "environment_for", environment_for)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    git(repo, "remote", "add", "origin", "https://github.com/o/r.git")
+    read = helpers.read_pull("o/r#1", str(repo))
+    assert (read.repository, read.base_ref, read.base_oid, read.head_oid) == (
+        "o/r",
+        "main",
+        "b",
+        "h",
+    )
+    assert (read.head_ref, read.head_repo_url) == ("feat", "https://github.com/o/r.git")
+    # A bare number takes its repository from the checkout's origin, so the owner is known.
+    assert helpers.read_pull("2", str(repo)).repository == "o/r"
+    # REST, not `gh pr view`: GraphQL lagged a push by over half a minute (#5496).
+    assert calls.read_text().splitlines() == [
+        "app api repos/o/r/pulls/1",
+        "app api repos/o/r/pulls/2",
+    ]
+    with pytest.raises(NotRun, match="^github: no authority for x"):
+        helpers.read_pull("x/r#3", str(repo))
+    git(repo, "remote", "set-url", "origin", "/elsewhere")
+    with pytest.raises(NotRun, match="pass --pull owner/repo#n"):
+        helpers.read_pull("4", str(repo))
+    assert owners == ["o", "o", "x"]
+
+
+def test_a_checkout_ahead_of_githubs_head_checks_nothing(tmp_path, monkeypatch, capsys, usage_log):
+    """#5496: GitHub still reported the old head after a push, so the helpers printed the old
+    report. A checkout that strictly contains the reported head refuses, on any branch or
+    detached, spending and saving nothing; at the head, behind it, rewritten past it, or
+    lacking it (a git error) it runs as before."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "feature")
+    first = commit(repo, "a")
+    old = commit(repo, "b")
+    new = commit(repo, "c")
+    monkeypatch.setattr(helpers, "ROOT", tmp_path / "heads")
+    monkeypatch.setattr(helpers, "check_network", lambda: None)
+    reported = pull(head_oid=old)
+    monkeypatch.setattr(helpers, "read_pull", lambda spec, cwd: reported)
+    # #5533: the branch on GitHub is elsewhere (nothing pushed), so it refuses.
+    monkeypatch.setattr(helpers, "branch_tip", lambda pull, cwd: first)
+    ran: list[str] = []
+    monkeypatch.setattr(helpers, "_run_locked", lambda *a: ran.append("ran") or 0)
+    args = argparse.Namespace(cwd=str(repo), pull="o/r#9", issue="", url="", again=True)
+    assert helpers.run_helpers(args) == 1
+    out = " ".join(capsys.readouterr().out.split())
+    assert f"GitHub still reports o/r#9 at {old[:12]}; this checkout is at {new[:12]}" in out
+    assert f"branch on GitHub is at {first[:12]}. The helpers checked nothing" in out
+    assert f"Push {new[:12]} to the pull request's branch" in out
+    assert "Helper checks: o/r#9" not in out and not ran and not (tmp_path / "heads").exists()
+    assert {line["why"] for line in logged(usage_log)} == {
+        "the checkout is past the head GitHub reports"
+    }
+    # #5533: the branch gone or unreadable: refused, saying which.
+    for tip, said in (("", "is gone"), (None, "could not be read")):
+        monkeypatch.setattr(helpers, "branch_tip", lambda pull, cwd, tip=tip: tip)
+        assert helpers.run_helpers(args) == 1 and not ran
+        assert f"branch on GitHub {said}." in " ".join(capsys.readouterr().out.split())
+    # #5533: pushed, GitHub's record not caught up yet: the branch is at the checkout's
+    # commit, so the helpers run on that commit, with the rest of the record unchanged.
+    monkeypatch.setattr(helpers, "branch_tip", lambda pull, cwd: new)
+    seen: list = []
+
+    def head_files(p):
+        seen.append(p)
+        raise LookupError("stop here")
+
+    real_head_files = helpers.head_files
+    monkeypatch.setattr(helpers, "head_files", head_files)
+    with pytest.raises(LookupError):
+        helpers.run_helpers(args)
+    assert seen == [pull(head_oid=new)], "only the head moves"
+    monkeypatch.setattr(helpers, "head_files", real_head_files)
+    monkeypatch.setattr(helpers, "branch_tip", lambda pull, cwd: first)
+    # Review of #5497: ancestry alone decides; a local alias or a detached HEAD is refused too.
+    git(repo, "checkout", "-q", "-b", "alias", new)
+    assert helpers.checkout_ahead(str(repo), reported) == new
+    git(repo, "checkout", "-q", "--detach", new)
+    assert helpers.checkout_ahead(str(repo), reported) == new
+    assert helpers.run_helpers(args) == 1 and not ran
+    # At the head, behind it, rewritten past it (amended), or lacking it: runs.
+    git(repo, "checkout", "-q", "--detach", old)
+    assert helpers.checkout_ahead(str(repo), reported) is None
+    git(repo, "checkout", "-q", "--detach", first)
+    assert helpers.checkout_ahead(str(repo), reported) is None
+    git(repo, "checkout", "-q", "--detach", old)
+    git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--amend", "-m", "x")
+    assert helpers.checkout_ahead(str(repo), reported) is None
+    assert helpers.run_helpers(args) == 0 and ran == ["ran"]
+    git(repo, "checkout", "-q", "--detach", new)
+    missing = pull(head_oid="f" * 40)
+    assert helpers.checkout_ahead(str(repo), missing) is None, "a git error is no evidence"
+    monkeypatch.setattr(helpers, "read_pull", lambda spec, cwd: missing)
+    assert helpers.run_helpers(args) == 0 and ran == ["ran", "ran"]
+    assert helpers.checkout_ahead(str(tmp_path), reported) is None, "not a checkout"
+
+
+def test_the_branch_tip_is_read_from_github_not_the_record(tmp_path):
+    """#5533: the branch's tip by `git ls-remote`, which a push moves at once: unknown when
+    nothing names the branch or the read fails, empty when the branch is gone."""
+    origin = tmp_path / "origin.git"
+    git(tmp_path, "init", "-q", "--bare", str(origin))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "feat")
+    old = commit(repo, "a")
+    new = commit(repo, "b")
+    git(repo, "push", "-q", str(origin), "feat")
+    reported = pull(head_oid=old, head_ref="feat", head_repo_url=str(origin))
+    assert helpers.branch_tip(reported, str(repo)) == new
+    assert helpers.branch_tip(pull(head_oid=old), str(repo)) is None, "no branch named"
+    gone = pull(head_oid=old, head_ref="feat", head_repo_url=str(tmp_path / "missing"))
+    assert helpers.branch_tip(gone, str(repo)) is None, "a failed read is unknown"
+    # ls-remote matches a ref's tail: a branch whose name ends in this ref, listed before it,
+    # is not this branch (#5562 review).
+    git(repo, "push", "-q", str(origin), f"{old}:refs/heads/archive/refs/heads/feat")
+    assert helpers.branch_tip(reported, str(repo)) == new
+    git(repo, "push", "-q", str(origin), "--delete", "feat")
+    assert helpers.branch_tip(reported, str(repo)) == "", "only the nested branch is left"

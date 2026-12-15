@@ -3508,6 +3508,21 @@ _ROW = """
 })
 """
 
+# A deck message as the deck renders one it delivered: a folded notice, not `.ev.user`;
+# `queued` while it waits behind the running turn.
+_DECK_ROW = """
+((queued) => {
+  const transcript = document.querySelector('.transcript');
+  const row = document.createElement('details');
+  row.id = 'event-' + Math.random().toString(36).slice(2);
+  row.className = 'ev deck-notice';
+  if (queued) row.dataset.queued = '';
+  row.innerHTML = '<summary>Merged #12</summary>';
+  transcript.appendChild(row);
+  transcript.dispatchEvent(new CustomEvent('htmx:sseMessage', { bubbles: true }));
+})
+"""
+
 
 # How long the chat may stay quiet before the fast agent speaks (#3799), as "<after a
 # send> <while it works>" in seconds.
@@ -4117,6 +4132,65 @@ async def test_voice_mode_speaks_the_marked_paragraph_and_sends_what_it_hears(tm
                      lambda: "The status came first." in said[said_before:])
         status_first = (said[said_before:], time.monotonic() - landed)
 
+        # Replies that land while one is read (#5228): two deck messages wake the chat
+        # while its reply is read. No reply cuts off the one being read, and each is read
+        # in order, the deck's rows between them and a re-rendered transcript included.
+        await wait_until(page, "it listens before the crowded turns", _LISTENING)
+        await page.evaluate(_TURN + "(['thinking', null])")
+        said_before = len(said)
+        host.hold = 1.5
+        await page.evaluate(_TURN + "(['idle', '🔊 First of three.'])")
+        await _until(page, "the first reply is being read",
+                     lambda: "First of three." in said[said_before:])
+        for reply in ("Second of three.", "Third of three."):
+            await page.evaluate(_DECK_ROW)
+            await page.evaluate(_TURN + "(['thinking', null])")
+            await page.evaluate(_TURN + f"(['idle', '🔊 {reply}'])")
+        # The stream re-renders the transcript: the same rows as new elements.
+        await page.evaluate("(t => { t.innerHTML = t.innerHTML; })"
+                            "(document.querySelector('.transcript'))")
+        await _until(page, "the crowded replies were read",
+                     lambda: "Third of three." in said[said_before:], timeout_ms=15000)
+        host.hold = False
+        crowded = said[said_before:]
+
+        # A reply landing while one is read, then a deck message starting a turn whose
+        # note streams in as a draft: the ended turn's reply is read before that note,
+        # never skipped by it, and the running turn's end is read last.
+        await wait_until(page, "it listens before the note turn", _LISTENING)
+        await page.evaluate(_TURN + "(['thinking', null])")
+        said_before = len(said)
+        host.hold = 1.5
+        await page.evaluate(_TURN + "(['idle', '🔊 Reply A.'])")
+        await _until(page, "reply A is being read", lambda: "Reply A." in said[said_before:])
+        await page.evaluate(_TURN + "(['thinking', null])")
+        await page.evaluate(_TURN + "(['idle', '🔊 Reply B.'])")
+        await page.evaluate(_DECK_ROW)
+        await page.evaluate(_TURN + "(['thinking', null])")
+        await page.evaluate(_DRAFT + "({message_id: 'c1', text: '🔊 Note of C.'})")
+        await page.evaluate(_LINE + "(['c1', '🔊 Note of C.'])")
+        await _until(page, "the note was read", lambda: "Note of C." in said[said_before:],
+                     timeout_ms=15000)
+        host.hold = False
+        await page.evaluate(_TURN + "(['idle', '🔊 C is done.'])")
+        await _until(page, "the running turn's end was read",
+                     lambda: "C is done." in said[said_before:])
+        noted_after = said[said_before:]
+
+        # A deck message only queued behind the running turn ends no turn: the line
+        # before it is not read as a final reply, and the turn's real end is.
+        await wait_until(page, "it listens before the queued turn", _LISTENING)
+        await page.evaluate(_TURN + "(['thinking', null])")
+        said_before = len(said)
+        await page.evaluate(_TURN + "(['thinking', 'Looking at the logs.'])")
+        await page.evaluate(_DECK_ROW + "(true)")
+        await page.evaluate(_TURN + "(['thinking', null])")
+        await page.wait_for_timeout(1200)
+        await page.evaluate(_TURN + "(['idle', '🔊 The real end.'])")
+        await _until(page, "the queued turn's end was read",
+                     lambda: "The real end." in said[said_before:])
+        queued_turn = said[said_before:]
+
         # Nothing is said at a send but its tone (#3799): the chat says it in its own
         # words. Only when it stays quiet while it works does the fast agent speak, here
         # 0.5 s after a send and then every 1.5 s, saying what the agent does; with
@@ -4486,6 +4560,9 @@ async def test_voice_mode_speaks_the_marked_paragraph_and_sends_what_it_hears(tm
     # Read at once, not after the 1.2 s settle; never the midway line.
     assert status_first[0] == ["The status came first."], status_first
     assert status_first[1] < 0.9, status_first
+    assert crowded == ["First of three.", "Second of three.", "Third of three."], crowded
+    assert noted_after == ["Reply A.", "Reply B.", "Note of C.", "C is done."], noted_after
+    assert queued_turn == ["The real end."], queued_turn
     ack = "Got it, working on it."
     assert idle_send == [] and own_note == ["Checking the tests."]
     assert quiet_turn == ["The readme, got it.", "I'm reading the readme.",
@@ -9828,6 +9905,61 @@ async def test_voice_mode_in_the_android_app_goes_on_in_the_background_only_with
             await wait_until(page, "it listens after the second return", _LISTENING)
             assert await page.evaluate(live) == 1
 
+            # Answers that sat on the page while paused (#5232): each one's reading is
+            # refused before any sound, so they did not land during a reading, and only
+            # the newest is read when headphones come back.
+            said_before = len(host.said)
+            await page.evaluate(answer(False, 50))
+            await wait_until(page, "it pauses for the backlog", f"""() => ({_BUBBLE}) ===
+                'Paused · no headphones in background'""")
+            for reply in ("Paused one.", "Paused two."):
+                await page.evaluate(_ROW + "('user:')")
+                await page.evaluate(_TURN + "(['thinking', null])")
+                await page.evaluate(_TURN + f"(['idle', '🔊 {reply}'])")
+                await page.wait_for_timeout(300)
+            await page.evaluate(answer(True, 51))
+            await _until(page, "the newest paused answer is read",
+                         lambda: "Paused two." in host.said[said_before:])
+            await wait_until(page, "it listens after the backlog", _LISTENING)
+            paused_backlog = host.said[said_before:]
+
+            # A reading paused midway: what landed while it was heard follows it in
+            # turn; what landed during the pause gives way to the newest (#5232).
+            said_before = len(host.said)
+            host.held = {"Mixed A."}
+            await page.evaluate(_ROW + "('user:')")
+            await page.evaluate(_TURN + "(['thinking', null])")
+            await page.evaluate(_TURN + "(['idle', '🔊 Mixed A.'])")
+            await _until(page, "A is being read", lambda: "Mixed A." in host.said[said_before:])
+            await page.evaluate(_ROW + "('user:')")
+            await page.evaluate(_TURN + "(['thinking', null])")
+            await page.evaluate(_TURN + "(['idle', '🔊 Mixed B.'])")
+            await page.evaluate(answer(False, 52))
+            await wait_until(page, "it pauses mid-reading", f"""() => ({_BUBBLE}) ===
+                'Paused · no headphones in background'""")
+            for reply in ("Mixed C.", "Mixed D."):
+                await page.evaluate(_ROW + "('user:')")
+                await page.evaluate(_TURN + "(['thinking', null])")
+                await page.evaluate(_TURN + f"(['idle', '🔊 {reply}'])")
+                await page.wait_for_timeout(300)
+            # Resumed, A is read again; E and F land while it is heard (#5235 review): D,
+            # newest when that sound began, is no answer landing after it, and E is not
+            # skipped for the newest because C and D before it are not taken in turn.
+            host.held = set()
+            host.hold = 3
+            await page.evaluate(answer(True, 53))
+            await _until(page, "A is read again",
+                         lambda: host.said[said_before:].count("Mixed A.") == 2)
+            for reply in ("Mixed E.", "Mixed F."):
+                await page.evaluate(_ROW + "('user:')")
+                await page.evaluate(_TURN + "(['thinking', null])")
+                await page.evaluate(_TURN + f"(['idle', '🔊 {reply}'])")
+            host.hold = False
+            await _until(page, "the newest mixed answer is read",
+                         lambda: "Mixed F." in host.said[said_before:], timeout_ms=15000)
+            await wait_until(page, "it listens after the mixed backlog", _LISTENING)
+            mixed_backlog = host.said[said_before:]
+
             # With headphones, the WebView stopping the page in the background is no
             # pause (#4904): woken, it listens again by itself.
             logs.clear()
@@ -9943,6 +10075,9 @@ async def test_voice_mode_in_the_android_app_goes_on_in_the_background_only_with
         finally:
             await browser.close()
     assert held not in ("listening", "speaking")
+    assert paused_backlog == ["Paused two."], paused_backlog
+    assert mixed_backlog == ["Mixed A.", "Mixed A.", "Mixed B.", "Mixed E.", "Mixed F."], (
+        mixed_backlog)
 
 
 @pytest.mark.browser
@@ -10864,3 +10999,75 @@ async def test_voice_mode_sends_words_heard_just_before_a_question_box(tmp_path)
                 slot.dispatchEvent(new CustomEvent('htmx:sseMessage', { bubbles: true }));
                 }""")
         await browser.close()
+
+
+@shipped("scripts/speech_server.py")
+def test_the_speech_service_reports_quiet_and_drains_on_stop(tmp_path):
+    """What the deploy reads before restarting it (#5323): the requests being answered
+    besides the asking one, and seconds since the last voice request, reading aloud
+    included; and a stop that finishes what it is answering before it exits."""
+    from types import SimpleNamespace
+    from unittest import mock
+
+    server = _speech_server(tmp_path / "s.sock")
+    module = server.module
+
+    def ask(method: str, path: str, body: bytes = b"") -> dict | bytes:
+        transport = httpx.HTTPTransport(uds=str(tmp_path / "s.sock"))
+        with httpx.Client(transport=transport, timeout=5) as client:
+            reply = client.request(method, f"http://speech{path}", content=body)
+        return reply.json() if path == "/status" else reply.content
+
+    try:
+        first = ask("GET", "/status")
+        ask("POST", "/say", json.dumps({"text": "hei"}).encode())
+        after = ask("GET", "/status")
+    finally:
+        server.shutdown()
+    assert first["in_flight"] == 0 and first["voice_quiet_s"] is None
+    assert first["engine"] == "parakeet"  # the speech status is still all there
+    assert after["voice_quiet_s"] == 0
+    assert set(module.VOICE_PATHS) == {"/transcribe", "/talk", "/warm", "/say"}
+    # The drain waits for the requests being answered, up to its limit.
+    busy = SimpleNamespace(in_flight=1)
+    clock = iter([0.0, 0.0, 0.1, 0.2])
+    with (
+        mock.patch.object(module.time, "monotonic", lambda: next(clock, 99.0)),
+        mock.patch.object(module.time, "sleep", lambda s: setattr(busy, "in_flight", 0)),
+    ):
+        assert module.SpeechServer.drain(busy, 60)
+    stuck = SimpleNamespace(in_flight=1)
+    with mock.patch.object(module.time, "sleep", lambda s: None):
+        assert not module.SpeechServer.drain(stuck, 0.01)
+    # Both read in one go under the lock their writers take: a voice request ending
+    # between the two reads can no longer look gone and long done at once.
+    held = SimpleNamespace(now=False)
+
+    class Lock:
+        def __enter__(self):
+            held.now = True
+
+        def __exit__(self, *exc):
+            held.now = False
+
+    class Watched:
+        in_flight_lock = Lock()
+
+        def __getattr__(self, name):
+            assert held.now, f"{name} read outside the lock"
+            return {"voice_done_at": 5.0, "in_flight": 1}[name]
+
+    with mock.patch.object(module.time, "monotonic", lambda: 7.0):
+        assert module.SpeechServer.activity(Watched()) == {"in_flight": 0, "voice_quiet_s": 2}
+    marked = SimpleNamespace(in_flight_lock=Lock())
+
+    def stamp() -> float:
+        assert held.now, "voice_done_at set outside the lock"
+        return 9.0
+
+    with mock.patch.object(module.time, "monotonic", stamp):
+        module.SpeechServer.voice_done(marked)
+    assert marked.voice_done_at == 9.0
+    source = (Path(__file__).resolve().parents[1] / "scripts/speech_server.py").read_text()
+    assert "signal.signal(signal.SIGTERM, lambda *_: stopping.set())" in source
+    assert "while not stopping.is_set():" in source and "drained = server.drain()" in source

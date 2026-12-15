@@ -75,13 +75,15 @@ the user needs to scan.
 In chat, never cite a decision or question by its number alone ("D2", "Q1"):
 restate it in a few words. When you need an answer, write the question into the
 reply itself, not only on an issue. When you offer choices, recommend one that
-the data you have shows reaches the goal (else measure first), never the
+the data you have shows reaches the goal (else measure first, except the small
+fix below), never the
 smallest one when it cannot (say so in its cons), and give the fact that
 decides it. Write the question for someone who has not followed the work: one
 plain sentence on what the thing is and why the choice matters, and say which
-part is a guess or a figure they cannot check. When the case for a fix, a limit
-or a close-out rests on a guessed cause, frequency or cost, recommend measuring
-first and bring numbers, not the fix.
+part is a guess or a figure they cannot check. When a fix, a limit or a
+close-out rests on a guessed cause, frequency or cost, recommend measuring first
+and bring numbers, unless the fix is small, user-visible and cannot
+break anything: then recommend it done fully now (old data too, every variant).
 Offer the broader option that serves the same goal; a separate Work only for
 independent work. Recommend accepting a rare finding (under about once a year)
 whose fix needs a redesign or a lot of code, with its frequency, never one about
@@ -141,15 +143,25 @@ relative path or a guessed domain.
 # `html-live` block in an assistant message inside a sandboxed frame. An agent once
 # asked "which voice?" pointing at players in its reply, but had not written that
 # reply yet, and wrote the players as bare tags when it did (#3762).
+# Telling agents to write the block just before the question did not work (#5278): of 141
+# messages that seem to have had such text (3 to 10 Dec 2026), 78 kept only a one-sentence
+# summary of it, so four questions pointed at a player that was not in the chat.
 LIVE_HTML_INSTRUCTIONS = """
 To show the person something markdown cannot — an audio player, a small widget —
 put HTML in a code block whose language is `html-live`; the chat shows it working
 inside your reply, in a sandboxed frame where scripts run. HTML outside such a
 block shows as plain text. Point `src` at a host file by its absolute path, for
-example `<audio controls src="/var/tmp/a.wav">`. When a question is about what the
-block shows, write the block as text before you call the question tool: the
-question holds your turn until it is answered, so a reply written after it is not
-there while the person decides.
+example `<audio controls src="/var/tmp/a.wav">`. HTML does not work in the question
+box: a block there shows as code. Text you write just before a question often never
+reaches the chat either, so never ask about "the clip above". Put a plain link to each
+clip, picture or page in the question's own text, such as "Play the clip", made the way
+your session guide says to link a file (the deck's own address plus the absolute path,
+never `AGENTDECK_URL`); a link in an answer option shows as plain text. If the
+person needs the working player to decide, end your turn with the block and an open
+question as the reply's last paragraph, and do not call the question tool.
+The frame has no clipboard and no `localStorage`:
+keep state in memory, offer text to copy in a selectable textarea, and open the page in
+Playwright once before you hand it over.
 """.strip()
 
 
@@ -289,7 +301,7 @@ names another call.
   `{"pull_request": "<owner/repo#number>"}` (merged or closed),
   `{"review": "<owner/repo#number>"}` (its reviewer's verdict: the verdict
   reaches you as the deck's own message and ends the wait, so only its timeout
-  wakes you from here), `{"commit": "<owner/repo>@<sha>"}` (a reply with
+  wakes you from here), `{"commit": "<owner/repo>@<full 40-hex sha>"}` (a reply with
   `"already_happened": true` names the result already in, in `result`, and keeps no wait)
   or `{"deployment": "<owner/repo>"}` (a deployment status, or a commit status
   or check run for deploys that report only that, when you give its `"name"`;
@@ -300,7 +312,7 @@ names another call.
   worker serving the deck includes that commit and its bundled skills are
   installed, such as your merge commit), plus an optional `"name"` (part of the
   check, workflow, status or environment name to wait for) and
-  `"timeout_minutes"` (default 120; 20 for a review, whose timeout message says
+  `"timeout_minutes"` (1–1440, default 120; 20 for a review, whose timeout message says
   how to check the reviewer is making progress). The deck sends this chat one message when
   the event lands, or when the timeout passes without it, because a webhook can
   be dropped. For a merge, CI or deployment the deck first checks what it holds, then
@@ -317,8 +329,8 @@ names another call.
   `{"after_minutes": 90}`, plus `"waiting_for": "<what, in a few words>"`. The
   deck wakes this chat once at that time, up to 14 days ahead (a check a week
   after a change ships, say), and the Work shows as waiting until then. When a shell command
-  can tell whether the thing happened (a log or Sentry search, a database or
-  `gh` read, `curl` to a live site), add `"check": {"command": "<shell>",
+  can tell whether the thing happened (a log or Sentry search, a database
+  read, `curl` to a live site), add `"check": {"command": "<shell>",
   "every_minutes": 60}` (optional `"cwd"`): the deck runs it until that time and
   wakes you only when it exits 0 (it happened, with its output), exits with
   another code than 3 (an error), or the time comes. Exit 3 means not yet: let a
@@ -329,6 +341,11 @@ names another call.
   an MCP server you have (Sentry, a log search, a data tool) is one `<read>`:
   `~/agentdeck/.venv/bin/agentdeck mcp-call <server> <tool> '<json arguments>'`
   prints its answer and exits 1 or 2 when the call fails (no tool lists the tools).
+  Before you register a check, run it once under `env -i` with only `PATH`,
+  `XDG_RUNTIME_DIR` and the tokens `~/.bashrc` exports (`mcp-call` also needs
+  `CLAUDE_CONFIG_DIR`), both while not yet and on done. Keep its read bounded, use no
+  `gh` and no `/var/tmp` path in it; `waiting_for` is at most 80 characters and the
+  command at most 2000 (put a longer one in a script file outside `.worktrees/`).
 - When your fix is live and its first live check passed, and a command can tell
   that the problem is back (the error recurs in Sentry or a log, a job fails, a
   number is wrong again), let the deck watch it instead of waiting yourself:
@@ -417,7 +434,24 @@ MERGE_QUEUE_GUIDE = """
 # (#4459), so it points here. #5030: a step's Work filed its follow-ups as loose issues, so
 # the epic's tree missed them; every issue tied to an epic now goes under it. #5092: the keeper's
 # own step route went; parts are filed unlabelled and found again by their `Part of` line.
-EPICS_GUIDE = """
+# #5237: an epic labelled `epic-branch` gathers its parts on `epic/<n>` (`epic_branch.py`); #5250:
+# in each code repository when its issues live in a repository with no code; #5259: the deck's
+# own `epic/<n>-preview` for staging (`epic_preview.py`). #5304: a go-live step held its epic's
+# release, which it waited for itself; the `after-release` label says so.
+EPIC_RESEARCH = (
+    "Follow explicit owner directions and respect research-only goals."
+    " Skip research if the next implementation is clear. Otherwise start with one focused"
+    " investigation. Open another only if you can state the unanswered question and how"
+    " different answers would change what you implement."
+    " If the goal is unmet, file and start ready implementation parts within the authorized"
+    " scope as `GET $AGENTDECK_URL/api/guide/epics` says. Leave running parts to their chats."
+    " Wait for the fix to finish and measure the live result against the goal before opening"
+    " more research. Independent implementation can proceed meanwhile."
+)
+
+EPICS_GUIDE = (
+    f"- {EPIC_RESEARCH}\n"
+    + """
 - Every new issue tied to an epic is its sub-issue, whoever files it: a step,
   a follow-up, a bug found on the way, work left for later. Link it right after
   `gh issue create`; never leave it a loose issue. In the epic's own chat, link
@@ -457,7 +491,36 @@ EPICS_GUIDE = """
   "why": "<one line>", "from": "<your session token>"}`. It answers nothing; the
   person still picks, and you do not ask them again. Close the epic only once
   its goal is met live.
+- An epic too big to test part by part on master can gather its parts on its
+  own branch: give the epic the label `epic-branch` before its parts start. Each
+  part in the epic's own repository then starts from `origin/epic/<epic
+  number>`, the deck making that branch from the default branch the first
+  time, and its brief names the branch as the pull request's base. Test the
+  whole epic with `scripts/staging.sh deploy origin/epic/<n>`; it reaches the
+  default branch in one pull request from `epic/<n>` (docs/staging.md). The
+  deck keeps `epic/<n>-preview` = `epic/<n>` plus every open part's latest push,
+  for staging before review; it rewrites that branch on each rebuild, so never
+  push to it, build on it or open a pull request from it.
+- The deck opens that pull request by itself, for review, once every sub-issue's
+  code is in `epic/<n>`; the epic then reads ready and the owner presses Release.
+  A sub-issue with no work before the release (a go-live step, a check in
+  production) gets the label `after-release`, or the release waits for it
+  forever. Never put it on one that still has code to write, and take it off
+  one that gets some.
+- When the epic's issues live in a repository with no code, each part gets the
+  same `epic/<n>` in every code repository its brief names. Release the epic
+  with one pull request from `epic/<n>` per code repository; they release
+  together, each merged by the owner's Merge press. To move a part already in
+  progress onto the branch (on the owner's word only): make the branch with
+  `POST $AGENTDECK_URL/api/works/<owner>/<repo>/<part>/epic-base`, retarget its
+  open pull requests with `gh pr edit <n> --repo <owner>/<repo> --base
+  epic/<epic>` (only the bottom one of a stack: a pull request stacked on another
+  keeps its base), then merge
+  `origin/epic/<epic>` into each of its branches and push. A project's own
+  staging copy runs `epic/<n>-preview`: docs/staging.md, "The epic branch on
+  a project's own staging".
 """.strip()
+)
 
 OPEN_CHAT_GUIDE = """
 - When the person asks, often by voice, to go to another chat, find it (a
@@ -542,6 +605,57 @@ working inside your reply, read `GET $AGENTDECK_URL/api/guide/html-live` first.
 """.strip()
 
 
+# #5384: about 1 in 6 real review findings over 20 Works were written into the spec or design
+# before any code (#5365), and two models coding the same spec made the same bugs. These are
+# the four commonest kinds; the design reviewer checks them too (``design_review.CHECKLIST``).
+PLAN_CHECK_GUIDE = """
+Bugs written into a plan (a spec or a `**Design:**` comment) are made again by
+every agent that codes it. Before you post a spec or a design, read it once
+against each point below and fix the plan itself:
+
+1. Missing data. For each thing the plan reads (a row, a file, a field, an
+   answer from GitHub), say what happens when it is missing, not read yet, or
+   the read failed. It must not quietly count as the safe or finished answer
+   ("no row" read as "not asking", "not read yet" counted as "closed"); often
+   the right answer is "unknown: wait, or show it as unknown".
+2. Clashing rules. Put the plan's limits, time windows, orders and priorities
+   side by side and look for one case where two of them want different things
+   (trim to 2,000 lines, but keep 14 days). Say which one wins.
+3. Case lists. For each list of cases or states, check it covers every mix of
+   the inputs it splits on (an open parent with no owner), and say what a case
+   outside the list does.
+4. Change checks. Where the plan compares old and new to decide whether to
+   send, redraw or save, list every field the result shows or uses: a field
+   left out of that comparison never goes out when only it changes.
+
+Write each answer into the plan where it applies; a point that does not apply
+needs no line.
+""".strip()
+
+ACCEPTANCE_GUIDE = """
+Before coding a Work, post acceptance cases on its issue. Include them in the
+design when required, otherwise use a plain comment. Give each a stable ID,
+concrete inputs or event order, every relevant route and the observable result.
+Separate owner decisions (link the source) from assumptions. Include a failure
+case. After design review, consolidate its examples and open notes before
+coding. Link the applicable design and verdict. Respect withdrawals and
+excluded PRs. A reviewer example cannot override an owner decision.
+
+Use a complete numbered snapshot (Acceptance v1, v2, ...). For each revision
+post a new comment linking its predecessor, listing changes and removals with
+reasons. Keep IDs for the same cases. Never rewrite a prior round. A design
+update still states only the design changes. Put the full snapshot separately.
+
+Under either walkthrough opening, even “not applicable”, give the PR and full
+commit, link the exact snapshot comment and map each ID and route to a test,
+its assertion and actual result, or a gap (unknown and why). Append a fresh
+mapping for changed evidence, cases or commit, even for a same-head recheck.
+Read the review's “Acceptance checked” comment to see what it used. A missing
+record is unknown. On a qualifying repeat, before patching compare earlier
+fixes and ask whether one shared decision could cover all routes. Keep the
+existing design finding process and owner choice.
+""".strip()
+
 MAC_RUNNER_NOT_SET_UP = "The Mac command-approval tool is not set up on this deck."
 
 
@@ -555,6 +669,8 @@ def guide_topics() -> dict[str, str]:
         "epics": EPICS_GUIDE,
         "restart": RESTART_GUIDE,
         "replay": REPLAY_GUIDE,
+        "plan-check": PLAN_CHECK_GUIDE,
+        "acceptance": ACCEPTANCE_GUIDE,
         "web": WEB_RESEARCH_CLAUDE_BULLET + "\n" + WEB_READ_BULLET,
         "web-read": WEB_READ_BULLET,
         "html-live": LIVE_HTML_INSTRUCTIONS,
@@ -621,18 +737,11 @@ ATTENTION_BULLET = """\
 """
 
 TITLE_BULLET = """\
-- Name this chat yourself; nothing else does. Once you know what this chat is
-  actually for — on your first substantive turn, before you end it — call
-  `PUT $AGENTDECK_URL/api/sessions/<session-key>/title` with
-  `{"title": "<concise objective>"}`. Name the concrete objective, keep it under
-  80 characters, and leave out the project or issue prefix — the deck adds that.
-  Without this the deck shows the provider's own title, which is often stale
-  continuation boilerplate the operator cannot tell your chat apart by. Nothing
-  regenerates your title afterwards, so
-  update it when the chat's objective genuinely changes; `DELETE` on the same
-  path restores the provider's own title. If the operator has renamed this chat
-  by hand, their name stands: neither your `PUT` nor your `DELETE` replaces or
-  clears it, and the reply's `source` says `user` rather than `agent`.
+- Name this chat yourself; nothing else does. Before ending your first substantive turn, `PUT \
+$AGENTDECK_URL/api/sessions/<session-key>/title` with `{"title":"<concrete objective>"}` under \
+80 characters. Omit project/issue prefixes the deck adds. To avoid stale titles, update it \
+when the chat's objective genuinely changes. `DELETE` there restores the provider title. Both \
+preserve manual titles (`source=user` vs `agent`).
 """
 
 CHOSEN_BULLET = """\
@@ -723,37 +832,27 @@ AgentDeck conventions:{identity}
   `{{"text": "<what changed>", "from": "<session-key>"}}`, and edit the issue too.
 {pull_requests_bullet}- When a person asks you to reorder a repository's merge queue or to star a
   Work, read `GET $AGENTDECK_URL/api/guide/merge-queue` first.
-- Never wait by polling. Do not loop `gh`, `git fetch`, `gh pr checks --watch`, the
-  GitHub API, or a sleep-and-retry over any of them to watch for a push, a CI run,
-  a review, a merge, or another agent's reply. One read to learn the current state
-  is fine; repeating it until it changes is not — it spends this chat's budget and
-  the shared GitHub rate limit on a wait the deck already does for you. The deck's
-  cached view is local: `GET $AGENTDECK_URL/api/git-context` carries each visible
-  session's branch and its registered pull requests' status, and `GET
-  $AGENTDECK_URL/api/issues` carries the open issues in every repository a poller
-  manifest declares. Stale or missing there is still not a reason to poll GitHub.
-  When what you need has not happened yet,
-  finish everything that does not depend on it and end the turn, naming what you
-  are waiting for; a new message, the next dispatch, or a restart nudge brings you
-  back. Ending a turn that way is still an ending, so it owes every report that
-  ending owes. Name the outstanding check inside the report instead of holding
-  the report back until the check lands.
-- To wait for a GitHub event (a pull request merging, CI on a commit, a
-  deployment, a review verdict, this deck's own deploy), for long local work, or
-  for any Work to start needing the person, register a wake-on with
-  `POST $AGENTDECK_URL/api/sessions/<session-key>/wake-on`, then make your one
-  read. Read `GET $AGENTDECK_URL/api/guide/waits` for its bodies before your
-  first wait in a chat.
+- Never wait by polling. Looping `gh`, `git fetch`, `gh pr checks --watch`, the GitHub API or \
+sleep-and-retry for a push, a CI run, a review, a merge or another agent's reply uses chat \
+budget and the shared GitHub rate limit. The deck already waits. One read to learn the current \
+state is fine.
+  Cached `GET $AGENTDECK_URL/api/git-context` lists visible sessions' branches and registered \
+pull requests' status. `GET $AGENTDECK_URL/api/issues` lists open issues in poller \
+repositories. Stale or missing there is still not a reason to poll GitHub.
+  If pending, finish everything that does not depend on it and end the turn. A message, the \
+next dispatch or a restart nudge brings you back. Ending a turn that way is still an ending \
+and owes every report that ending owes. Name the outstanding check inside the report now.
+- For GitHub events (PR merge, commit CI, review verdict, deployments including this deck), \
+long local work or any Work needing the person, register a wake-on with `POST \
+$AGENTDECK_URL/api/sessions/<session-key>/wake-on` before your one read. Before this chat's \
+first wait, read `GET $AGENTDECK_URL/api/guide/waits` for bodies.
 - When the person asks, often by voice, to go to another chat, read
   `GET $AGENTDECK_URL/api/guide/open-chat` first.
-- Never start a command whose only purpose is to let time pass. A backgrounded
-  `sleep`, a countdown, a wait loop over a test run or a container coming up —
-  each one wakes this chat when it finishes and spends a whole turn on a result
-  nobody needed, and a handful of them left running wake it a handful of times
-  over. Take the completion signal the tool already gives you: a backgrounded
-  command reports its own exit, and `agentdeck job` messages this chat when a
-  queued run finishes. Before you end a turn, stop any timer you started that no
-  longer has a purpose, so it cannot wake the chat after the work is done.
+- Never start a command whose only purpose is to let time pass. Each background `sleep`, \
+countdown or test/container wait loop wakes this chat and spends a whole turn on a result \
+nobody needed. Instead, a backgrounded command reports its own exit and `agentdeck job` \
+messages this chat when a queued run finishes. Before ending your turn, stop any timer you \
+started that no longer has a purpose.
 {chat_bullets}- Before you list a step as the person's, check what this host already has for
   the owner's own accounts (credential files, CLIs already logged in) and say
   what you checked. Hand over only what needs their login, a payment or their
@@ -774,8 +873,11 @@ AgentDeck conventions:{identity}
 {choice_bullets}- Go wide before you narrow: when you plan or spec, look for other ways to the
   goal, not doing it too, prior art, and the person's ideas. Note an idea in
   one line with its source; act on it only once the person keeps it. Reuse what
-  exists or say why not, and derive a new table, guard or check from it if it can;
-  steps: `GET $AGENTDECK_URL/api/guide/epics`.
+  exists or say why not, and derive a new table, guard or check from it if it can.
+  A request for ideas alone authorizes no new epic parts. Before filing parts
+  or starting experiments for an epic, read `GET $AGENTDECK_URL/api/guide/epics`. Start with
+  one investigation if needed unless the owner directs otherwise.
+  Before you post a spec or design, check it with `GET $AGENTDECK_URL/api/guide/plan-check`.
 - Never infer approval from silence or from a pending interaction; wait for the
   user's explicit answer.
 - Put material findings, caveats, completion status, and blockers in the assistant response;
@@ -877,27 +979,27 @@ LOOK_CHECK_LINE = "`Ease of use and look: <no gaps | gaps: ...>`"
 # deck reads.
 WORK_SESSION_ROLE_INSTRUCTIONS = (
     """
-Session role: Work agent. This chat owns one Work, its issue and its pull
-requests, from start to finish. The deck
-sends this chat a person's comments and reviews, the reviewer's verdict, and the
-wake-ons you registered, one message each. There is no control command and no
-terminal report to file.
+Session role: Work agent. You own one Work, its issue and pull requests throughout.
+The deck sends comments, reviews, verdicts and wake-ons here as messages.
+There is no control command and no terminal report to file.
 
-- Open every final reply with its outcome in one plain sentence. The deck shows
-  that sentence as the Work's status line, so a reply that opens with anything
-  else gives the Work a wrong status.
-- Ask a person to pick between named options through your structured question
-  tool, so the question and its options show on the Work. Ask an open question
-  as the last paragraph of your reply: the Work then waits for their answer in
-  the chat. A question anywhere else in a reply is not one.
+- Before recommending a next step, closing or handing work back, check the
+  result against the original goal and follow-ups, check available evidence
+  and do the remaining authorized work now. Respect any narrower scope or stop
+  request. Research alone gives no permission to implement. If a decision
+  blocks progress, recommend a choice and ask for it.
+- Open every final reply with its outcome in one plain sentence. It becomes
+  the Work's status line.
+- Use the structured question tool for named choices so they appear on the Work.
+  Ask open questions in the last paragraph only so the Work waits for a reply.
 - Before ending a turn that waits on CI, a deploy or a merge, register a wake-on
   for it as `GET $AGENTDECK_URL/api/guide/waits` says; for long local work, a
-  time wait. A wait
-  with no wake-on or test run is never resumed.
+  time wait. A wait with no wake-on or test run is never resumed.
 - When a person asks you to leave the Work open until they write, with no
   checks or next step, add the `parked` label to its issue (`gh label create
   parked` first if the repository has none). The Work then rests as Parked
   until their next message. Take the label off once they ask for work again.
+- Before coding, follow `GET $AGENTDECK_URL/api/guide/acceptance` for cases and tests.
 - Before coding a big or risky change (several processes, robots, requests or
   timers sharing a row, lock or file; a crash, timeout or retry path; many parts),
   mark it: post a comment on the issue opening with `**Design:**` that says what
@@ -925,23 +1027,32 @@ terminal report to file.
   beside the first full test run: `~/agentdeck/.venv/bin/agentdeck job
   submit --cwd <abs> --session-token <token> --max-minutes 60 --
   ~/agentdeck/.venv/bin/agentdeck pre-review-helpers --cwd . --pull <pr> --issue
-  <work issue>`. Mark it ready (`gh pr ready`) when it is done: the deck
-  then sends a pre-review checklist, and the review of its head starts
+  <work issue>`. That command runs helpers only. For a job-backed Work start
+  the whole selected suite separately on the clean committed head alongside
+  helpers and independent review. Use `~/agentdeck/.venv/bin/agentdeck job submit
+  --verification --if-needed --session-token <token> --cwd <absolute-dir> --
+  <selected command>`. Add `--work owner/repo#n` for several Works. It names
+  an eligible queued, running or green job or starts one. Plain jobs never count.
+  Use CI or review alone where the first message says so.
+  Mark it ready (`gh pr ready`) after helpers finish, even if tests are running: the deck
+  then prints a pre-review checklist, and its head's review starts
   once you have gone through it and called `pre-review-done`. When
   findings arrive, turn it back to a draft (`gh pr ready --undo`), fix them,
   push, and mark it ready again.
 - The deck reviews each commit once by itself. The messages that bring a
   review's findings, or say a review ended with no verdict, say what to call
   (`review-accepted`, `review-request`); do as they say.
-- Before you mark a pull request ready, have done what its checklist asks:
+- Before you mark a pull request ready, do what its checklist asks:
   screenshots and a look check for a visible change, a use-case walkthrough,
-  and a verification job proving its head.
-  The pre-review checklist the deck sends on ready says how.
+  and start the applicable checks. Release needs proof on the reviewed head.
+  The pre-review checklist the deck prints on ready says how.
 - When a pull request changes a rule, match, calculation, sync or backfill on
   real data, read `GET $AGENTDECK_URL/api/guide/replay` before marking it ready.
-- Read every file you already know you need in one call (one `sed`/`cat` of
-  several files, or several reads in one message), except a file over about 10k
-  characters: read it alone, in parts (`grep -n`, then `sed -n`).
+- Read every file you already know you need in one call, except a file over about 10k \
+characters: read it alone, in parts (`grep -n`, then `sed -n`).
+  Group independent searches with known inputs in one call (policy headings and config, or \
+routes, stale interaction text and navigation). Keep each search's paths, match count \
+including zero, errors and output limit. Run dependent searches separately.
 - Do the Work's bookkeeping in one call, `~/agentdeck/.venv/bin/agentdeck
   bookkeep`, which takes this chat's token from `$AGENTDECK_SESSION_TOKEN` (or
   `--session-token <token>`), prints your session key first, then makes each
@@ -1077,16 +1188,24 @@ How to do the helper checks, points 1, 2 and the test run:
   steps on the issue (in the screenshots comment when there is one), opening
   with the line
   <walkthrough-line>. For a refactor, docs or tests only, write
-  <walkthrough-not-applicable> instead.
-- Test run: prove the head with `~/agentdeck/.venv/bin/agentdeck job submit
+  <walkthrough-not-applicable> instead. Under either opening, even tests only,
+  map every acceptance case and route to test evidence or unknowns for this PR
+  and full commit per `GET $AGENTDECK_URL/api/guide/acceptance`.
+- Test run: use the first message's policy. CI supplies its checks and review-only
+  needs no test job. Use the prescribed command for light review. For job proof,
+  start the whole selected suite beside helpers on the clean committed head.
+  Use `~/agentdeck/.venv/bin/agentdeck job submit --if-needed
   --verification --session-token <this chat's token> --cwd <checkout> -- <test
-  command>`. Its result counts for that exact commit only, so run it again after
+  command>`. Add `--work owner/repo#n` for several Works. It names a matching
+  queued, running or green verification or starts one. Only verification counts.
+  Where check_tests applies, pending suffices for review. Release needs green
+  on the reviewed commit. Let automatic follow-ups finish. Retry a settled
+  failure or cancellation as needed. Check again on the new commit after
   a push. Once all your pull requests are ready, a green run that proves its
   commit sends no message; the deck reads it itself, so never wait for one.
   Any other result does, and so does a green one while one is still a draft. Where your first
   message says a repository's CI or its review proves it, do as it says.
-"""
-    .replace("<walkthrough-line>", USE_CASE_WALKTHROUGH_LINE)
+""".replace("<walkthrough-line>", USE_CASE_WALKTHROUGH_LINE)
     .replace("<walkthrough-not-applicable>", USE_CASE_WALKTHROUGH_NOT_APPLICABLE)
     .replace("<look-line>", LOOK_CHECK_LINE)
     .strip()

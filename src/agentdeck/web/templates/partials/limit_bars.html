@@ -23,7 +23,7 @@
     <span class="mini-windows">
       {% for w in row.windows %}
       <span class="mini-window">
-        <b class="mini-pct{% if w.pct is not none and w.pct >= 90 %} crit{% elif w.pct is not none and w.pct >= 70 %} warn{% endif %}">{% if w.pct is not none %}{{ w.pct | round | int }}%{% else %}—{% endif %}</b>
+        <b class="mini-pct{% if w.level %} {{ w.level }}{% endif %}">{% if w.pct is not none %}{{ w.pct | round | int }}%{% else %}—{% endif %}</b>
         <span class="mini-window-kind">{{ w.kind }}</span>
       </span>
       {% else %}<span class="mini-window"><b class="mini-pct">—</b></span>{% endfor %}
@@ -67,7 +67,7 @@
         <span class="bar-kind">{{ w.kind }}</span>
         <div class="bar">
           {% if pct is not none %}
-          <div class="fill {% if pct >= 90 %}crit{% elif pct >= 70 %}warn{% endif %}"
+          <div class="fill {{ w.level }}"
                style="width: {{ pct if pct <= 100 else 100 }}%"></div>
           {% endif %}
           {# How far through the window the clock is (#2181): a translucent layer
@@ -97,6 +97,9 @@
   {% if host %}
   <a class="acct host-acct" href="/processes" title="Which processes use the CPU">
     <div class="acct-label"><span>host processes →</span><span class="upd-tag">live</span></div>
+    {# One grid for every row (#5212), so a longer disk name widens the label column for
+       all of them and the bars stay lined up. #}
+    <div class="host-bars">
     {% for kind, pct in [('CPU', host.cpu_pct), ('MEM', host.memory_pct)] %}
     <div class="bar-row">
       <span class="bar-kind">{{ kind }}</span>
@@ -115,6 +118,28 @@
       </span>
     </div>
     {% endfor %}
+    {# Each disk on its own bar (#5212), only here in the opened panel so the
+       collapsed line keeps its width. Named by the shortest end of its mount path no
+       other disk shares, wrapping when long; the percent rounds up, as `df` shows it.
+       Figures from an earlier read say so: the latest read failed or is stuck. #}
+    {% for disk in host.disks %}
+    <div class="bar-row disk-row{% if host.disks_stale %} stale{% endif %}">
+      <span class="bar-kind" title="Disk mounted at {{ disk.mount }}">{{ disk.name or disk.mount }}</span>
+      <div class="bar">
+        <div class="fill {% if disk.pct >= 90 %}crit{% elif disk.pct >= 80 %}warn{% endif %}"
+             style="width: {{ disk.pct if disk.pct <= 100 else 100 }}%"></div>
+      </div>
+      <span class="bar-pct">{{ disk.pct | round(0, 'ceil') | int }}%</span>
+      <span class="bar-reset">
+        {%- if host.disks_stale %}<span class="stale-tag">not read now</span>
+        {%- else -%}
+        {{ (disk.used_bytes / 1073741824) | round | int }}G /
+        {{ (disk.total_bytes / 1073741824) | round | int }}G
+        {%- endif -%}
+      </span>
+    </div>
+    {% endfor %}
+    </div>
     {% if containers and containers.unowned %}
     {# #4884: containers no chat owns, stopped only by a person from /processes. #}
     <div class="containers-unowned small">

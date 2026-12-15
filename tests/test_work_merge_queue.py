@@ -129,7 +129,7 @@ class Deck:
         # The base merged in changes no diff the reviewer read, unless a test says it did.
         return self.changed.get((ref, head), DIGEST)
 
-    async def merge(self, ref, method, head):
+    async def merge(self, ref, method, head, **_guard):
         assert self.base == self.based[ref], "merged a branch behind its base"
         self.merged.append(ref)
         self.pulls[ref] = Pull(**{**self.pulls[ref].__dict__, "state": "MERGED"})
@@ -203,7 +203,23 @@ async def test_the_agent_is_not_woken_when_the_deck_updates_its_branch(deck):
 async def test_a_failed_retest_drops_the_first_and_the_next_goes(deck):
     await deck.review_all()
     deck.retest(2, ok=False)
+    failed = deck.service.ports.failed_heads
+
+    async def active(work_id):
+        return True
+
+    async def unread(work_id):
+        raise work_release.ProofUnreadable
+
+    # An active job skips the first failed-heads read. The queue checks again
+    # before dropping the first Work and must keep its place on a read failure.
+    deck.service.ports.verifying = active
+    deck.service.ports.failed_heads = unread
     await deck.service.on_tests()
+    assert deck.line() == [pull(102), pull(103)]
+    deck.service.ports.verifying = None
+    deck.service.ports.failed_heads = failed
+    await deck.tick(work_release.RETRY_FIRST_S)
     assert deck.line() == [pull(103)]
     assert deck.updated == [pull(102), pull(103)]
     assert any(":queue-red:" in key for key, _text in deck.told)
@@ -342,6 +358,8 @@ def test_only_a_settled_failure_of_the_works_verification_counts_as_red():
         return failed_head_for_work_alone(row, work_id=work(1).upper(), jobs=[row, *jobs])
 
     assert red(job) == head
+    assert red(dict(job, preparing=True)) == ""
+    assert red(job, [dict(job, id="j2", state="unresolved", follows="j1")]) == ""
     assert red({**job, "result_class": "infrastructure"}) == "", "the runner failed, not the code"
     assert red({**job, "work_id": work(2)}) == ""
     assert red({**job, "purpose": ""}) == ""
@@ -578,3 +596,252 @@ async def test_each_hold_in_line_is_logged_with_its_place(deck, caplog):
         f"{work(3)} held in the merge queue ({pull(103)} 2 of 2)" in record.message
         for record in caplog.records
     )
+
+
+# --- a base update's carried review pass (#5526) ---
+
+
+class _Pool:
+    """The review pool, as the release asks it: with it on, only the router carries a pass."""
+
+    def merged(self, ref):
+        return None
+
+    def suspend(self, ref):
+        return False
+
+
+def pooled(deck: Deck, answer: bool | None | Exception = True) -> list[tuple[str, str, str]]:
+    """Turn the review pool on, with ``answer`` as whether a new head is one merge on top of
+    the updated one; the asks are returned."""
+    asked: list[tuple[str, str, str]] = []
+
+    async def base_merge(ref, old, new):
+        asked.append((ref, old, new))
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    deck.service.review_pool = _Pool()
+    deck.service.ports.base_merge = base_merge
+    deck.service.ports.strict_reviews = lambda ref: deck.service.ports.reviews(ref)
+    return asked
+
+
+def counted_reads(deck: Deck) -> list[str]:
+    reads: list[str] = []
+    read = deck.read_pull
+
+    async def counting(ref):
+        reads.append(ref)
+        return await read(ref)
+
+    deck.service.ports.read_pull = counting
+    return reads
+
+
+def carry(deck: Deck, ref: str, old: str) -> None:
+    """The router writes the pass at ``old`` as the new head's own (``WorkRouter._carry``)."""
+    head = deck.pulls[ref].head
+    deck.note(
+        ref, head, "pass", f"carried:{ref}@{head}", data={"carried_from": old, "digest": DIGEST}
+    )
+
+
+@pytest.mark.parametrize("woken", [True, False])
+async def test_the_first_keeps_its_place_until_its_pass_is_carried_over(deck, woken):
+    """A1, A2, A8: #5520 lost its place five times while its pass was copied 10-26 s late.
+    The router's wake (``on_carried``) is the fast path; without it the 20 s look."""
+    asked = pooled(deck)
+    first = deck.pulls[pull(102)].head
+    await deck.review_all()
+    assert deck.updated == [pull(102)]
+    new = deck.pulls[pull(102)].head
+    answer = await deck.service.evaluate(work(3))
+    assert "merge queue, 2 of 2" in answer
+    answer = await deck.service.evaluate(work(2))
+    assert f"{pull(102)}{work_release.CARRY_WAIT}{new[:12]}" in answer
+    assert "merge queue 1 of 2" in answer
+    waits = deck.service.store.works[work(2)]["hold"]["pulls"]
+    assert waits == [{"pull": pull(102), "lacks": work_release.CARRY_LACKS}]
+    assert deck.line() == [pull(102), pull(103)] and deck.updated == [pull(102)]
+    assert asked == [(pull(102), first, new)], "the parents are read once per head"
+    # Nothing changed: the local look reads no pull request from GitHub.
+    reads = counted_reads(deck)
+    await deck.tick(work_release.CARRY_LOOK_S)
+    assert reads == [] and deck.updated == [pull(102)]
+    carry(deck, pull(102), first)
+    assert not deck.service.on_carried(work(3)), "only a Work that waits is woken"
+    if woken:
+        assert deck.service.on_carried(work(2))
+        await deck.tick(1)  # a timed look's shortest wait, not the 20 s one
+    else:
+        await deck.tick(work_release.CARRY_LOOK_S)
+    assert reads, "the carried pass is picked up at once, or by the next local look"
+    assert deck.line() == [pull(102), pull(103)] and deck.updated == [pull(102)]
+    deck.retest(2)
+    await deck.service.on_tests()
+    assert deck.merged == [pull(101), pull(102)]
+    assert deck.updated == [pull(102), pull(103)], "only then is the next brought up"
+
+
+async def test_a_review_started_at_the_update_lets_the_next_go_within_one_look(deck):
+    """A3: a start the web process or recovery writes wakes no one; the local look sees it."""
+    pooled(deck)
+    await deck.review_all()
+    await deck.service.evaluate(work(2))  # the update's head landed: its first look
+    new = deck.pulls[pull(102)].head
+    deck.note(pull(102), new, "dispatch", f"dispatch:{new}")
+    await deck.tick(work_release.CARRY_LOOK_S)
+    assert deck.line() == [pull(103)]
+    assert deck.updated == [pull(102), pull(103)]
+
+
+async def test_a_carry_that_never_comes_lets_the_next_go_at_the_limit(deck):
+    """A4."""
+    pooled(deck)
+    await deck.review_all()
+    await deck.service.evaluate(work(2))
+    await deck.tick(work_release.UPDATE_GRACE_S - 1)
+    assert deck.line() == [pull(102), pull(103)] and deck.updated == [pull(102)]
+    await deck.tick(1)
+    assert deck.line() == [pull(103)]
+    assert deck.updated == [pull(102), pull(103)]
+
+
+@pytest.mark.parametrize("answer", [False, None, OSError("no answer")])
+async def test_a_head_not_proven_the_decks_merge_leaves_at_once(deck, answer):
+    """A5, A7: an agent's push on top (parents not the updated head) or an unread answer."""
+    pooled(deck, answer)
+    await deck.review_all()
+    await deck.service.evaluate(work(2))
+    assert deck.line() == [pull(103)]
+    assert deck.updated == [pull(102), pull(103)]
+
+
+@pytest.mark.parametrize("strict", [True, False])
+async def test_an_unreadable_history_is_no_carry(deck, strict):
+    """A7: the carry is decided on one strict history read; a failed one, or none that can
+    tell a failure from no events, leaves as before."""
+    pooled(deck)
+    reviews = deck.service.ports.reviews
+
+    def failing(ref):
+        if ref == pull(102) and len(deck.updated) == 1:
+            raise OSError("locked")
+        return reviews(ref)
+
+    await deck.review_all()
+    deck.service.ports.strict_reviews = failing if strict else None
+    await deck.service.evaluate(work(2))
+    assert deck.line() == [pull(103)]
+
+
+async def test_red_checks_during_a_carry_wait_are_told_at_once(deck):
+    """Red checks lose the place whatever the pass says (#3163), carry or not."""
+    pooled(deck)
+    await deck.review_all()
+    await deck.service.evaluate(work(2))
+    assert deck.line() == [pull(102), pull(103)]
+    deck.pulls[pull(102)] = Pull(**{**deck.pulls[pull(102)].__dict__, "checks": "red"})
+    answer = await deck.service.evaluate(work(2))
+    assert "checks are red" in answer
+    assert any(key.startswith(f"red:{pull(102)}") or ":red:" in key for key, _ in deck.told)
+    assert not deck.service.store.works[work(2)].get(work_release.WAITING_CARRY)
+
+
+async def test_the_parents_answer_is_kept_per_updated_and_new_head(deck):
+    """A cached proof is reused only for the same pair of heads."""
+    asked = pooled(deck)
+    await deck.review_all()
+    await deck.service.evaluate(work(2))
+    await deck.service.evaluate(work(2))
+    assert len(asked) == 1
+    entry = deck.service.store.works[work(2)]
+    entry["updated"][pull(102)] = "e" * 40
+    deck.note(pull(102), "e" * 40, "pass", "pass:e", data={"digest": DIGEST})
+    await deck.service.evaluate(work(2))
+    assert asked[-1][1] == "e" * 40 and len(asked) == 2
+
+
+async def test_no_carry_wait_without_a_pass_at_the_updated_head(deck):
+    """A6."""
+    pooled(deck)
+    first = deck.pulls[pull(102)].head
+    await deck.review_all()
+    deck.events[:] = [e for e in deck.events if not (e.pull == pull(102) and e.head == first)]
+    await deck.service.evaluate(work(2))
+    assert deck.line() == [pull(103)]
+
+
+async def test_no_carry_wait_for_an_update_given_up_or_untimed(deck):
+    """A11: the deck gave up its update (``unlanded``, its time removed)."""
+    pooled(deck)
+    await deck.review_all()
+    entry = deck.service.store.get(work(2))
+    entry.setdefault("unlanded", {})[pull(102)] = entry["updated"][pull(102)]
+    entry["update_at"].pop(pull(102))
+    deck.service.store.put(work(2), entry)
+    await deck.service.evaluate(work(2))
+    assert deck.line() == [pull(103)]
+
+
+async def test_a_second_update_restarts_the_wait(deck):
+    """A9: master moved again after the carry; the next update is timed from its own ask."""
+    pooled(deck)
+    first = deck.pulls[pull(102)].head
+    await deck.review_all()
+    await deck.service.evaluate(work(2))
+    carry(deck, pull(102), first)
+    await deck.tick(500)
+    deck.base += 1  # something else landed on master as 102's re-test passed
+    deck.retest(2)
+    await deck.service.evaluate(work(2))
+    assert deck.updated == [pull(102), pull(102)]
+    answer = await deck.service.evaluate(work(2))
+    assert work_release.CARRY_WAIT in answer
+    await deck.tick(200)
+    assert deck.line() == [pull(102), pull(103)], "timed from the second update"
+
+
+@pytest.mark.parametrize("p2_first", [False, True])
+@pytest.mark.parametrize("why", ["asked", "expired"])
+async def test_one_works_carry_wait_lets_its_siblings_line_go(tmp_path, p2_first, why):
+    """A10: Work 2's 102 waits on its carry while its 202, in another repository, needs a
+    new review (asked) or its wait ran out: only 202's line moves, in either order."""
+    other = "eerovil/other"
+    deck = Deck(tmp_path, works=(2, 3))
+    pooled(deck)
+    deck.service.ports.switched = lambda repository: repository in (REPO, other)
+    p1, p2, p4 = pull(102), f"{other}#202", f"{other}#204"
+    for ref, head in ((p2, "2b" * 20), (p4, "4b" * 20)):
+        deck.pulls[ref] = Pull(ref, "OPEN", False, head, "MERGEABLE", "CLEAN", "green")
+        deck.based[ref] = 0
+    deck.owner[work(2)], deck.extra[work(2)] = (p2, (p1,)) if p2_first else (p1, (p2,))
+    deck.owner[work(4)] = p4
+    deck.green[work(4)] = {deck.pulls[p4].head}
+    for ref in (p1, p2, p4, pull(103)):
+        deck.note(ref, deck.pulls[ref].head, "pass", f"pass:{ref}", data={"digest": DIGEST})
+    deck.service.store.queues[REPO] = [
+        {"pull": p1, "work": work(2), "at": 0, "rounds": 1},
+        {"pull": pull(103), "work": work(3), "at": 0, "rounds": 0},
+    ]
+    deck.service.store.queues[other] = [
+        {"pull": p2, "work": work(2), "at": 0, "rounds": 1},
+        {"pull": p4, "work": work(4), "at": 0, "rounds": 0},
+    ]
+    entry = {"updated": {}, "update_at": {}}
+    for ref, new in ((p1, "1e" * 20), (p2, "2e" * 20)):
+        entry["updated"][ref] = deck.pulls[ref].head
+        entry["update_at"][ref] = [deck.now, 1]
+        deck.pulls[ref] = Pull(**{**deck.pulls[ref].__dict__, "head": new})
+    if why == "asked":
+        deck.note(p2, deck.pulls[p2].head, "asked", f"asked:{p2}")
+    else:
+        entry["update_at"][p2] = [deck.now - work_release.UPDATE_GRACE_S, 1]
+    deck.service.store.put(work(2), entry)
+    answer = await deck.service.evaluate(work(2))
+    assert work_release.NO_PASS in answer
+    assert deck.line() == [p1, pull(103)], "102 keeps its place"
+    assert p2 not in [row["pull"] for row in deck.service.queue(other)]
+    assert p4 in deck.merged, "202's line moved on"

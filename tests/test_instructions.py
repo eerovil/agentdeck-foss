@@ -66,6 +66,17 @@ def test_primary_session_guide_covers_agentdeck_action_contracts():
     assert "act on it only once the person keeps it" in flat
     assert "Reuse what exists or say why not" in flat
     epics = " ".join(guide_topics()["epics"].split())
+    assert "Skip research if the next implementation is clear" in epics
+    assert "Otherwise start with one focused investigation" in epics
+    assert "Open another only if you can state the unanswered question" in epics
+    assert "how different answers would change what you implement" in epics
+    assert "file and start ready implementation parts within the authorized scope" in epics
+    assert (
+        "Wait for the fix to finish and measure the live result against the goal before"
+        " opening more research" in epics
+    )
+    assert "Follow explicit owner directions and respect research-only goals" in epics
+    assert "Independent implementation can proceed meanwhile" in epics
     assert "sub-issue of the Work's issue" in epics and "AGENTDECK_NO_OWNER_LABEL=1" in epics
     # The link takes a database id, and only `gh issue create` adds the owner label (#4869).
     assert '-F sub_issue_id="$id"' in epics and "`gh issue create`" in epics
@@ -166,10 +177,14 @@ def test_session_guide_requires_concise_updates_and_handoffs_for_every_role():
         # #5095: lessons from 253 owner answers that overrode the recommendation.
         assert "Write the question for someone who has not followed the work" in flat
         assert "recommend measuring first" in flat
+        # #5571: owners overrode measure-first picks on small, visible fixes in 12 chats.
+        assert "recommend it done fully now (old data too, every variant)" in flat
+        assert "unless the fix is small, user-visible and cannot break anything" in flat
         assert "never one about data, security or money; review, tests and merging stay" in flat
         # #5099: a "guide text only" pick was recommended though tests showed it could not work.
+        # The fallback stays general; only the small, visible, safe fix is excepted (#5571).
         assert "recommend one that the data you have shows reaches the goal" in flat
-        assert "(else measure first)" in flat
+        assert "(else measure first, except the small fix below)" in flat
         assert "never the smallest one when it cannot (say so in its cons)" in flat
         codex = " ".join(agentdeck_session_instructions(provider="codex", role=role).split())
         for lesson in (
@@ -216,7 +231,11 @@ def test_session_guide_requires_concise_updates_and_handoffs_for_every_role():
 #: and what to recommend; they are needed at the moment of asking, in every chat.
 #: 26_800 since #5099: the owner asked that a recommended option be checked against the data
 #: to reach the goal; it is needed at the moment of asking, in every chat.
-SESSION_GUIDE_BUDGET_CHARS = 26_800
+#: 26_900 since #5384: the owner asked that every spec and design be checked for the bugs a
+#: plan writes in (about 1 in 6 real findings, #5365); the pointer is needed when one is posted.
+#: 27_000 since #5571: owners overrode measure-first picks on small, visible fixes in 12
+#: chats; the counter-rule sits beside "recommend measuring first" so both are read at once.
+SESSION_GUIDE_BUDGET_CHARS = 27_000
 
 
 def test_session_guide_stays_within_its_budget_and_points_at_every_topic(
@@ -670,7 +689,25 @@ def test_work_session_guide_says_what_the_deck_reads_and_names_no_poller():
         flat = " ".join(guide.split())
 
         assert WORK_SESSION_ROLE_INSTRUCTIONS in guide
+        assert "Before coding, follow `GET $AGENTDECK_URL/api/guide/acceptance`" in flat
+        cases = " ".join(guide_topics()["acceptance"].split())
+        assert "owner decisions (link the source) from assumptions" in cases
+        assert "listing changes and removals" in cases
+        assert "map each ID and route to a test" in cases
+        assert "same-head recheck" in cases
         assert "Session role: Work agent" in guide
+        # A direct close bypasses the reminder for a turn with no next step (#5468).
+        assert (
+            "Before recommending a next step, closing or handing work back, check the result "
+            "against the original goal and follow-ups, check available evidence and do the "
+            "remaining authorized work now."
+        ) in flat
+        assert "Respect any narrower scope or stop request" in flat
+        assert "Research alone gives no permission to implement" in flat
+        assert "If a decision blocks progress, recommend a choice and ask for it" in flat
+        assert WORK_SESSION_ROLE_INSTRUCTIONS in agentdeck_session_instructions(
+            provider=provider, role="keeper"
+        )
         # The status line is the first sentence of the final reply (work_derived).
         assert "Open every final reply with its outcome in one plain sentence" in flat
         assert "structured question tool" in flat
@@ -681,7 +718,7 @@ def test_work_session_guide_says_what_the_deck_reads_and_names_no_poller():
         assert "`gh pr ready --undo`" in flat
         # How to prove a head, draw, screenshot and walk through is in the checklist the
         # deck sends on ready, not in the guide every call carries (#4252).
-        assert "pre-review checklist the deck sends on ready says how" in flat
+        assert "pre-review checklist the deck prints on ready says how" in flat
         assert "--verification --session-token" not in flat
         # The Work page's summary (#3093): nothing but the Work agent writes it.
         assert "/work-resolution`, which `bookkeep --summary` makes for you" in flat
@@ -702,6 +739,12 @@ def test_work_session_guide_says_what_the_deck_reads_and_names_no_poller():
         assert "~/agentdeck/.venv/bin/agentdeck bookkeep" in flat
         assert "`--summary -`" in flat and "`--wake-on '<JSON body>'`" in flat
         assert "Read every file you already know you need in one call" in flat
+        assert "Group independent searches with known inputs in one call" in flat
+        assert "paths, match count including zero, errors and output limit" in flat
+        assert "Run dependent searches separately" in flat
+        assert "Both preserve manual titles" in flat
+        assert "under 80 characters" in flat
+        assert "/wake-on` before your one read" in flat
         # Big files in parts: about 2 % of a big read's lines are quoted later (#4767).
         assert "except a file over about 10k characters: read it alone, in parts" in flat
         assert "Never merge a pull request yourself" in flat
@@ -720,6 +763,7 @@ def test_work_session_guide_says_what_the_deck_reads_and_names_no_poller():
         # #4567: the helper checks start at the first push, beside the first full test run.
         assert "Post the use-case walkthrough, then start its helper checks" in flat
         assert "beside the first full test run" in flat
+        assert "--verification --if-needed" in flat and "Plain jobs never count" in flat
         # The Work's issue, not the body's first reference; and room to run (#4567 helpers).
         assert "pre-review-helpers --cwd . --pull <pr> --issue <work issue>`" in flat
         # As a queued job, which a runtime restart does not kill (#4662).
@@ -772,10 +816,34 @@ def test_the_replay_topic_says_when_to_suggest_one_and_stays_read_only():
     assert "the Work summary's `correctness`" in replay
 
 
+def test_every_chat_checks_a_spec_or_design_for_plan_made_bugs():
+    """#5384: about 1 in 6 real findings were written into the plan (#5365); every chat that
+    posts a spec or design is pointed at the four kinds, served on request."""
+    for provider in ("claude_code", "codex"):
+        for role in ("primary", "work"):
+            flat = " ".join(agentdeck_session_instructions(provider=provider, role=role).split())
+            assert "A request for ideas alone authorizes no new epic parts" in flat
+            assert (
+                "Before filing parts or starting experiments for an epic, read"
+                " `GET $AGENTDECK_URL/api/guide/epics`. Start with one investigation if needed"
+                " unless the owner directs otherwise." in flat
+            )
+            assert (
+                "Before you post a spec or design, check it with"
+                " `GET $AGENTDECK_URL/api/guide/plan-check`" in flat
+            )
+    check = " ".join(guide_topics()["plan-check"].split())
+    assert "must not quietly count as the safe or finished answer" in check
+    assert "two of them want different things" in check and "Say which one wins" in check
+    assert "covers every mix of the inputs it splits on" in check
+    assert "never goes out when only it changes" in check
+
+
 def test_the_pre_review_checklist_says_how_to_do_each_point():
     """#4252: what only a chat marking a pull request ready needs moved out of the guide
     into the checklist the deck sends then; each rule it held is still said there."""
     flat = " ".join(PRE_REVIEW_HOW.split())
+    assert "Under either opening, even tests only, map every acceptance case" in flat
     assert "--verification --session-token" in flat
     assert "Start it right after the pull request's first push" in flat  # #4567
     # A diagram only when the owner asked for one (#4721): a new feature draws nothing, and

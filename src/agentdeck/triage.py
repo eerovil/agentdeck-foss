@@ -34,6 +34,9 @@ CAUSE_TURN_FAILED = "turn_failed"
 # A turn that failed because its account's sign-in expired (#3354): a person signs in again,
 # so it is not counted with the failures that mean AgentDeck broke.
 CAUSE_LOGIN_EXPIRED = "login_expired"
+# A turn the provider refused because the account cannot use the chat's model (#5358): a
+# person restarts it on another model, so it is not counted with AgentDeck's failures either.
+CAUSE_MODEL_REFUSED = "model_refused"
 
 CAUSES = frozenset(
     {
@@ -46,6 +49,7 @@ CAUSES = frozenset(
         CAUSE_DIED_MID_TURN,
         CAUSE_TURN_FAILED,
         CAUSE_LOGIN_EXPIRED,
+        CAUSE_MODEL_REFUSED,
     }
 )
 
@@ -161,6 +165,8 @@ def stopped_card(
     # A turn that failed instead of replying (#778).
     if session.turn_failed:
         expired = session.last_role == "agent" and looks_like_auth_failure(session.last_text)
+        if getattr(session, "turn_refusal", ""):
+            return attention_card(key, KIND_WAITING, CAUSE_MODEL_REFUSED)
         return attention_card(
             key, KIND_WAITING, CAUSE_LOGIN_EXPIRED if expired else CAUSE_TURN_FAILED
         )

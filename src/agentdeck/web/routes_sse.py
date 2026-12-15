@@ -25,6 +25,7 @@ from ..chat_board import TOPIC as CHAT_BOARD_TOPIC
 from ..chat_jump import JUMP_TOPIC, jump_topic
 from ..chat_notes import TOPIC as CHAT_NOTES_TOPIC
 from ..chat_transcript import chat_event_id, parse_chat_event_id, switch_into_leg
+from ..memory_retry import wake_pending as memory_wake_pending
 from ..models import (
     ACTIVITY_LOOKBACK,
     STALL_S,
@@ -62,7 +63,6 @@ from .render import (
     render_mac_runner_link,
     render_transcript_events,
     resolve_activity_label,
-    session_head_review_chip,
     session_issue_chips,
     session_labels,
     session_pull_request_chips,
@@ -73,6 +73,7 @@ from .work_view import (
     FRONT_ROW_PARTS,
     NEEDS_YOU_TOPIC,
     WORKS_HIDDEN_VIEW,
+    WORKS_INBOX_VIEW,
     WORKS_INDEX_VIEW,
     WORKS_VIEWS,
     SentRows,
@@ -374,6 +375,25 @@ async def _stream(request: Request) -> AsyncIterator[str]:
                     "works-hidden",
                     render_work_front(templates, overview, "hidden", renders=rows, sent=sent),
                 ) + format_sse("works-hidden-count", str(len(overview.front.hidden)))
+            if view == WORKS_INBOX_VIEW:
+                # The Inbox page (#5349): its keyed cards, the heading's count and the rest of
+                # the deck's counts, all from the same overview as the front page.
+                return (
+                    format_sse(
+                        "works-inbox",
+                        render_work_front(templates, overview, "inbox", renders=rows, sent=sent),
+                    )
+                    + format_sse("works-inbox-count", str(len(overview.front.needs_you)))
+                    + format_sse(
+                        "works-inbox-rest",
+                        shared.get(
+                            "works-inbox-rest",
+                            ("works",),
+                            (),
+                            lambda: render_work_front(templates, overview, "inbox_rest"),
+                        ),
+                    )
+                )
             if view == WORKS_INDEX_VIEW:
                 if index_context is None:
                     return ""
@@ -1123,16 +1143,19 @@ async def _tail_session(
             _pending = connect_interaction[1]
         else:
             _pending = provider.pending_interaction(account, session)
-        # The page drew the epic's step questions too (#4980): seed both from one view.
+        # The page refreshes its own interaction on resume. Always prime the step panel,
+        # including an empty one: the browser may still show the pre-disconnect state.
+        watching_steps = set()
         connect_view = SessionView(
             current=session,
             effective=presentation.display(session),
             interaction=_pending,
-            **step_questions.view_parts(request.app, session, _pending),
+            **step_questions.view_parts(request.app, session, _pending, watching_steps),
         )
-        for name in ("interaction", "step-questions"):
-            fragment = SESSION_FRAGMENTS_BY_NAME[name]
-            last_fragment_signatures[name] = fragment.signature(connect_view)
+        chat_topics.update(map(chat_topic, watching_steps))
+        sidebar_sub.listen(*sorted(chat_topics))
+        fragment = SESSION_FRAGMENTS_BY_NAME["interaction"]
+        last_fragment_signatures["interaction"] = fragment.signature(connect_view)
         last_usage_sig = _usage_sig(accounts, state)
         last_usage_push = loop.time()
         forced_sidebar: set[str] = set()
@@ -1314,14 +1337,15 @@ async def _tail_session(
                     interaction=interaction,
                     issues=session_issue_chips(current),
                     pull_requests=pull_requests,
-                    # A dict read once this commit has been asked about, so the chip
-                    # goes live with the rest of the row rather than waiting for a
-                    # reload (#1127); ``reviews`` is what wakes it.
-                    head_review=session_head_review_chip(
-                        current, assistant.contexts.get(leg_key), state
+                    memory_waking=memory_wake_pending(
+                        current, request.app.state.scheduled_messages.pending_ids()
                     ),
-                    **step_questions.view_parts(request.app, current, interaction),
+                    **step_questions.view_parts(request.app, current, interaction, watching_steps),
                 )
+                added = set(map(chat_topic, watching_steps)) - chat_topics
+                if added:
+                    chat_topics.update(added)
+                    sidebar_sub.listen(*sorted(added))
                 # The revisions every input of the view moves with: a tab woken by the
                 # same change gets the HTML the first one built (#2865).
                 view_revision = state.bus.revision(

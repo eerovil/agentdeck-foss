@@ -158,6 +158,7 @@ from . import (
     code_lines,
     deck_notices,
     design_review,
+    review_authority,
     review_history,
     review_paperwork,
     wayfinder_lists,
@@ -180,6 +181,7 @@ from .work_release import (
     MINOR_LINES,
     NO_CODE,
     OWNER_CALL_ASK,
+    REVIEW_ROUND_COST,
     SHIP_ASK,
     SIBLING_SWEEP_ASK,
     _match_in,
@@ -261,7 +263,8 @@ GROWN_TEXT = """
 HELPERS_TEXT = """
 Before these, as this pull request has had no review yet, run the helper checks: queue\
  `~/agentdeck/.venv/bin/agentdeck pre-review-helpers --cwd . --pull {pull}{issue}` as an\
- `agentdeck job` run in the checkout (how: below). Fix each real find and push; then post one\
+ `agentdeck job` run in the checkout (how: below). Fix each real find and push. If the report\
+ gives a --receipt command, use only that to post. Otherwise post one\
  issue comment opening `Helper checks: {pull}` that lists each find as fixed, or dropped with a\
  one-line reason, or the `Helper checks: {pull} did not run (<why>)` line the command prints.\
  Already ran them on an earlier head and posted that comment? It stands when every push since\
@@ -280,8 +283,14 @@ RETRY_MAX_S = 30 * 60.0
 #: A pending action that has not happened within this long is dropped with a warning: the
 #: person or the worker will have asked again some other way by then.
 PENDING_MAX_AGE_S = 24 * 3600.0
-#: The pending kinds of the published label (``work_published``, #4794): never aged out.
-PUBLISHED_KINDS = frozenset({"published", "published-pass"})
+#: How often a head waiting on an older head's running review looks at it again (#5190), and
+#: how long it waits on one that neither answers nor stops before it is reviewed itself: the
+#: GitHub check calls a review that long without a verdict ended.
+WAIT_RETRY_S = 5 * 60.0
+WAIT_MAX_S = 6 * 3600.0
+#: The pending kinds of the published label (``work_published``, #4794) and of a pull request
+#: open again (``round_checks``, #5300): never aged out, and run beside the retry loop.
+PUBLISHED_KINDS = frozenset({"published", "published-pass", "reopened-pull"})
 #: How many times one unchanged head may be reviewed again on request (#3183); past that, the
 #: point is a person's to settle, not another reviewer run's.
 MAX_AGAIN = 2
@@ -375,6 +384,8 @@ ESCALATED_ASK = (
     + ACCEPTED_ASK
     + " "
     + SHIP_ASK
+    + " "
+    + REVIEW_ROUND_COST
 )
 
 
@@ -819,7 +830,7 @@ async def _gh_lines(repository: str, argv: list[str]) -> list[str] | None:
     return (out or b"").decode("utf-8", "replace").splitlines()
 
 
-async def compared_files(repository: str, old: str, new: str) -> set[str] | None:
+async def compared_files(repository: str, old: str, new: str, *, strict=False) -> set[str] | None:
     """The files the commits from ``old`` to ``new`` touch, renames under both names, or
     ``None`` when unread, cut short by GitHub (300 files) or ``new`` does not descend."""
     names = "[.files[] | .filename, (.previous_filename // empty)]"
@@ -834,6 +845,8 @@ async def compared_files(repository: str, old: str, new: str) -> set[str] | None
         ],
     )
     status, _, count = (compared or [""])[0].partition(" ")
+    if strict and (not count.isdigit() or (status == "ahead" and int(count) >= 300)):
+        raise ReviewBusy("Unread comparison")
     if status != "ahead" or not count.isdigit() or int(count) >= 300:
         return None
     return set(compared[1:])
@@ -874,15 +887,21 @@ async def late_read(
 
 async def compared_changes(
     repository: str, old: str, new: str
-) -> tuple[dict[str, int], frozenset[str]] | None:
-    """Lines added plus removed per file the commits from ``old`` to ``new`` touch, and both
-    names of the files they rename; ``None`` when unread, cut short by GitHub (300 files)
+) -> tuple[dict[str, int], frozenset[str], dict[str, str]] | None:
+    """Lines added plus removed per file the commits from ``old`` to ``new`` touch, both
+    names of the files they rename, and the files they change as a whole with how
+    (``code_lines.Counted.whole``, #5296); ``None`` when unread, cut short by GitHub (300 files)
     or ``new`` does not descend: the size of a fix after a ``minor`` verdict (#4474). A pure
     rename has no lines, so its names are reported apart rather than as a size: the new name
     too, as a file moved onto a path of the diff brings its whole content (#4594 review)."""
     rows = (
         '(.files[] | "\\(.additions + .deletions) \\(.filename)",'
-        ' (select(.previous_filename) | "renamed \\(.previous_filename)", "renamed \\(.filename)"))'
+        ' (select(.previous_filename) | "renamed \\(.previous_filename)", "renamed \\(.filename)"),'
+        ' (if .status == "added" or .status == "copied" then "created \\(.filename)"'
+        ' elif .status == "removed" then "deleted \\(.filename)"'
+        # No patch: a binary file, a mode alone, or a submodule GitHub sent no text for.
+        ' elif .patch == null or (.patch | contains("\\n-Subproject commit "))'
+        ' then "uncounted \\(.filename)" else empty end))'
     )
     compared = await _gh_lines(
         repository,
@@ -899,17 +918,31 @@ async def compared_changes(
         return None
     changes: dict[str, int] = {}
     renamed: set[str] = set()
+    whole: dict[str, str] = {}
     for line in compared[1:]:
         size, _, name = line.partition(" ")
         if not name:
             return None
         if size == "renamed":
             renamed.add(name)
+        elif size in _WHOLE_WHY:
+            whole[name] = size
         elif size.isdigit():
             changes[name] = changes.get(name, 0) + int(size)
         else:
             return None
-    return changes, frozenset(renamed)
+    return changes, frozenset(renamed), whole
+
+
+#: Why a ``minor`` fix that changes a code file the pull request did not have as a whole is
+#: reviewed (#5296), by ``code_lines.Counted.whole``'s word for how.
+_WHOLE_WHY = {
+    code_lines.CREATED: "it creates the code file `{name}` (a test file counts as one only"
+    " inside a test folder such as `tests/` or `testing/`, or when named like `a.test.ts`)",
+    code_lines.DELETED: "it deletes the code file `{name}`",
+    code_lines.UNCOUNTED: "it changes `{name}`, which the pull request did not change before,"
+    " in a way that has no lines to count (a binary file, a file's mode or a submodule)",
+}
 
 
 async def _diff_lines(
@@ -1027,7 +1060,9 @@ async def pull_files(repository: str, number: int) -> set[str] | None:
     return set(files) if files else None
 
 
-async def base_only_between(repository: str, number: int, old: str, new: str) -> bool:
+async def base_only_between(
+    repository: str, number: int, old: str, new: str, *, strict=False
+) -> bool:
     """Whether ``new`` descends from ``old`` through commits that touch no file of the pull
     request (#3314 review): then every line it contributes is byte for byte what was reviewed.
 
@@ -1035,10 +1070,16 @@ async def base_only_between(repository: str, number: int, old: str, new: str) ->
     unread, a comparison GitHub cut short (300 files) or a head that does not descend is
     ``False``: unproven is reviewed.
     """
-    touched = await compared_files(repository, old, new)
+    touched = (
+        await compared_files(repository, old, new, strict=True)
+        if strict
+        else await compared_files(repository, old, new)
+    )
     if touched is None:
         return False
     files = await pull_files(repository, number)
+    if strict and files is None:
+        raise ReviewBusy("Unread pull files")
     if not files:
         return False
     return not touched & files
@@ -1058,14 +1099,15 @@ async def ship_merge_between(repository: str, number: int, old: str, new: str) -
     The diffs are GitHub's comparisons of the pull request's base branch with each head, read
     with ``_contributed_diff``'s rule, file by file: the lines added and removed, in order,
     without the context around them or where they sit, the rule a digest carries any pass by.
-    Anything unread, a commit that is not a merge, a chain longer than
+    Each merged side must be in the base branch's history (#5509 review). Anything unread, a
+    commit that is not a merge, a side from elsewhere, a chain longer than
     :data:`SHIP_MERGE_STEPS`, a diff GitHub refuses or cuts at 300 files is ``False``: unproven
     is reviewed.
     """
     old, new = old.lower(), new.lower()
     if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (old, new)) or old == new:
         return False
-    current = new
+    current, merged = new, []
     for _ in range(SHIP_MERGE_STEPS):
         parents = await _gh_lines(
             repository,
@@ -1075,6 +1117,7 @@ async def ship_merge_between(repository: str, number: int, old: str, new: str) -
         if not parents or len(parents) < 2:
             return False  # unread, or a commit of its own: not only a base merge
         current = parents[0].strip().lower()
+        merged += [sha.strip().lower() for sha in parents[1:]]
         if current == old:
             break
     else:
@@ -1085,6 +1128,15 @@ async def ship_merge_between(repository: str, number: int, old: str, new: str) -
     ref = (base or [""])[0].strip()
     if not ref:
         return False
+    for sha in merged:
+        # #5509 review: each merged side must be in the base branch's history. A side
+        # branch's own commits can cancel out in the tree and still bring in code unreviewed.
+        status = await _gh_lines(
+            repository,
+            ["gh", "api", f"repos/{repository}/compare/{sha}...{ref}", "--jq", ".status"],
+        )
+        if (status or [""])[0].strip() not in ("ahead", "identical"):
+            return False
     before = await _code_diffs(repository, ref, old)
     if before is None:
         return False
@@ -1164,16 +1216,9 @@ async def same_files_merge(repository: str, number: int, old: str, new: str) -> 
     return True
 
 
-async def doc_only_base_merge(repository: str, number: int, old: str, new: str) -> bool | None:
-    """Whether ``new`` is one merge of a base-branch commit into ``old`` and differs from that
-    commit only in doc files (``is_doc_path``, #5066): the code it runs is then the base's,
-    so the deck's base update of a doc-only pull request needs no new test run.
-
-    ``None`` when a read failed or GitHub cut the comparison short, so the next look asks
-    again; ``False`` when it is not plainly so.
-    """
-    from .work_release import is_doc_path
-
+async def _merge_parents(repository: str, old: str, new: str) -> list[str] | bool | None:
+    """``new``'s two parents when it is one merge commit whose first parent is ``old``;
+    ``False`` when it is not, ``None`` when the read failed."""
     old, new = old.lower(), new.lower()
     if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (old, new)) or old == new:
         return False
@@ -1185,7 +1230,31 @@ async def doc_only_base_merge(repository: str, number: int, old: str, new: str) 
         return None
     parents = [line.strip().lower() for line in parents if line.strip()]
     if len(parents) != 2 or parents[0] != old:
-        return False  # not one merge of two commits on top of ``old``
+        return False
+    return parents
+
+
+async def base_merge_of(repository: str, old: str, new: str) -> bool | None:
+    """Whether ``new`` is one merge commit on top of ``old``, as the deck's base update makes
+    (#5526): ``None`` when the read failed."""
+    parents = await _merge_parents(repository, old, new)
+    return None if parents is None else bool(parents)
+
+
+async def doc_only_base_merge(repository: str, number: int, old: str, new: str) -> bool | None:
+    """Whether ``new`` is one merge of a base-branch commit into ``old`` and differs from that
+    commit only in doc files (``is_doc_path``, #5066): the code it runs is then the base's,
+    so the deck's base update of a doc-only pull request needs no new test run.
+
+    ``None`` when a read failed or GitHub cut the comparison short, so the next look asks
+    again; ``False`` when it is not plainly so.
+    """
+    from .work_release import is_doc_path
+
+    old, new = old.lower(), new.lower()
+    parents = await _merge_parents(repository, old, new)
+    if not parents:
+        return parents  # unread, or not one merge of two commits on top of ``old``
     base = parents[1]
     pull = ["gh", "api", f"repos/{repository}/pulls/{number}", "--jq", ".base.ref"]
     ref = ((await _gh_lines(repository, pull)) or [""])[0].strip()
@@ -1285,6 +1354,7 @@ async def no_code_between(
     before: Iterable[str] | None,
     *,
     minor: bool = False,
+    tests: bool = False,
     why: list[str] | None = None,
 ) -> bool:
     """Whether ``new`` descends from ``old`` through commits that change only doc files or
@@ -1296,8 +1366,13 @@ async def no_code_between(
     unread is ``False``, so it is reviewed.
 
     ``minor`` (#4474): the fix a ``minor`` review asked for may also change test files and,
-    by ``MINOR_LINES`` lines added plus removed at most, files of ``before``. A new code file
-    of the pull request is reviewed.
+    by ``MINOR_LINES`` lines added plus removed at most, code files that already existed, also
+    one the pull request had not changed before (#5296, the owner's choice). A code file the
+    fix creates is reviewed.
+
+    ``tests`` (#5509, the owner's choice): a push after a standing pass may change test files
+    as well as doc files, at any size, as a ``minor`` fix may; a deleted test file or any other
+    file is reviewed. 9 of 1,192 reviews in 1-14 Dec re-read such a push after a pass.
 
     ``why`` (#4575), when given, gets one plain reason appended whenever the answer is
     ``False``: the agent is told it, so it never believes the earlier verdict carried over.
@@ -1312,6 +1387,21 @@ async def no_code_between(
         reasons.append(_UNREAD_COMPARISON)
         return False
     if all(is_doc_path(name) for name in touched):
+        return True
+    if tests and all(_free_in_minor_fix(name) for name in touched):
+        # A deleted test file drops a check the pass relied on (#5509 helper review).
+        compared = await compared_changes(repository, old, new)
+        if compared is None:
+            reasons.append(_UNREAD_COMPARISON)
+            return False
+        gone = sorted(
+            name
+            for name, how in compared[2].items()
+            if how == "deleted" and not is_doc_path(name)
+        )
+        if gone:
+            reasons.append(f"it deletes the test file `{gone[0]}`")
+            return False
         return True
     if before is None:
         reasons.append(
@@ -1356,23 +1446,24 @@ async def _minor_between(
     why: list[str],
 ) -> bool:
     """``no_code_between`` for a ``minor`` verdict's fix (#4474): doc files and test files
-    (``_free_in_minor_fix``) any size, files of neither diff (a base merge) any size, files of
-    ``before`` up to ``MINOR_LINES`` lines in all; a code file of either diff renamed (#4593),
-    anything else, or anything unread, is reviewed, its reason appended to ``why`` (#4575)."""
+    (``_free_in_minor_fix``) any size, files of neither diff (a base merge) any size, other
+    files of either diff up to ``MINOR_LINES`` lines in all; a code file of either diff renamed
+    (#4593), one not in ``before`` changed as a whole (created, deleted, no lines to count,
+    #5296), or anything unread, is reviewed, its reason appended to ``why`` (#4575)."""
     from .work_release import is_doc_path
 
     # Code lines without whole-line comments, counted locally when a checkout here holds both
     # heads and ``new`` descends from ``old`` (#4812); GitHub's compare, ahead only, otherwise.
     local = await code_lines.COUNTER.count(repository, old, new, ancestor=True)
     compared = (
-        (local.sizes(), local.renamed)
+        (local.sizes(), local.renamed, local.whole)
         if local is not None
         else await compared_changes(repository, old, new)
     )
     if compared is None:
         why.append(_UNREAD_COMPARISON)
         return False
-    changes, renamed = compared
+    changes, renamed, whole = compared
 
     code_moved = any(not _free_in_minor_fix(name) for name in renamed)
     if not code_moved and all(is_doc_path(name) for name in changes):
@@ -1392,36 +1483,29 @@ async def _minor_between(
     if moved:
         why.append(f"it renames or moves the code file `{moved[0]}`")
         return False
-    lines = 0
-    for name, size in sorted(changes.items()):
-        if _free_in_minor_fix(name):
-            continue
-        if name in before:
-            lines += size
-        elif name in files:
-            # A code file the fix added to the pull request.
-            why.append(
-                f"it adds the code file `{name}` to the pull request (a test file counts as one"
-                " only inside a test folder such as `tests/` or `testing/`, or when named like"
-                " `a.test.ts`)"
-            )
+    # The pull request's code files the fix touches. One it had not changed before counts its
+    # lines too (#5296): ``before`` says what was in the diff, not what existed.
+    counted = {
+        name: size
+        for name, size in sorted(changes.items())
+        if not _free_in_minor_fix(name) and (name in before or name in files)
+    }
+    for name in counted:
+        if name not in before and name in whole:
+            why.append(_WHOLE_WHY[whole[name]].format(name=name))
             return False
+    lines = sum(counted.values())
     if lines > MINOR_LINES:
         # Lines a base merge brought into files of the diff are not the fix (#4743): count
         # again by what changed in the pull request's own diff.
-        counted = {
-            name: size
-            for name, size in changes.items()
-            if not _free_in_minor_fix(name) and name in before
-        }
         own = await own_changes(repository, number, old, new, counted)
         merged = ""
         if own is not None and own < lines:
             lines, merged = own, ", not counting lines merged in from the base branch"
         if lines > MINOR_LINES:
             why.append(
-                f"it changes {lines} lines of code (added plus removed) in files the pull"
-                f" request already had{merged}, over the limit of {MINOR_LINES}"
+                f"it changes {lines} lines of code (added plus removed) in files that already"
+                f" existed{merged}, over the limit of {MINOR_LINES}"
             )
             return False
     return True
@@ -1502,6 +1586,7 @@ class PendingActions:
 
     def __init__(self, path: Path | str) -> None:
         self.path = Path(path).expanduser()
+        self.unread = False
         self._file = SharedFile(
             self.path, prefix=".work-router.", on_foreign_write=self._foreign_write
         )
@@ -1513,31 +1598,39 @@ class PendingActions:
         self.changed.set()  # the retry loop re-plans on what the other worker left
 
     def _load(self) -> dict[str, dict]:
+        self.unread = True
         try:
             raw = self._file.read()
         except (OSError, ValueError):
             log.warning("work-router: ignoring unreadable %s", self.path)
             return {}
         entries = raw.get("pending") if isinstance(raw, dict) else None
+        self.unread = raw is not None and not isinstance(entries, dict)
         if not isinstance(entries, dict):
             return {}
         return {k: v for k, v in entries.items() if isinstance(k, str) and isinstance(v, dict)}
 
     @property
     def entries(self) -> dict[str, dict]:
-        if self._file.stale():
+        if self.unread or self._file.stale():
             self._entries = self._load()
         return self._entries
 
     def __contains__(self, key: str) -> bool:
         return key in self.entries
 
-    def put(self, key: str, fields: dict, now: float, *, at: float | None = None) -> None:
+    def put(
+        self, key: str, fields: dict, now: float, *, at: float | None = None, replace=False
+    ) -> None:
         """Write an action down as pending, or push its next attempt back if it already is.
         ``at`` names the next attempt's time itself, leaving the growing wait as it was: a
         wait with a deadline of its own (#4722)."""
         with self._file.locked():
-            entry = dict(self.entries.get(key) or {"since": now, "attempts": 0})
+            entries = self.entries
+            if self.unread:
+                raise OSError(f"cannot update unreadable {self.path}")
+            previous = None if replace else entries.get(key)
+            entry = dict(previous or {"since": now, "attempts": 0})
             entry.update(fields)
             entry["attempts"] = int(entry.get("attempts", 0)) + 1
             if at is None:
@@ -1545,7 +1638,7 @@ class PendingActions:
                 backoff.next_s = float(entry.get("delay", 0.0))
                 entry["delay"] = backoff.failed()
             entry["next_at"] = now + entry["delay"] if at is None else at
-            self._save({**self.entries, key: entry})
+            self._save({**entries, key: entry})
 
     def hurry(self, prefixes: Iterable[str], now: float) -> list[str]:
         """Make every entry whose key starts with one of ``prefixes`` due at ``now``; the
@@ -1628,6 +1721,39 @@ class SwitchedRepositories:
 #: registered pull request, or ``None`` when no chat does.
 Owner = tuple[str, str]
 
+
+def runs_pull(
+    switched: Callable[[str], bool], owner: Callable[[], Owner | None], repository: str
+) -> bool:
+    """Whether the deck runs a pull request: its checklist, reviews, carried passes and release.
+
+    Its repository is one a poller manifest declares, or its Work's issue is in one (#5315):
+    the release goes by the Work, so a pull request only its own repository was asked about
+    waited for a pass nothing would give. ``owner`` is read only for an undeclared repository.
+    """
+    if switched(repository):
+        return True
+    found = owner()
+    return found is not None and bool(switched(found[1].rpartition("#")[0]))
+
+
+def named_pulls(delivery: Delivery) -> list[int]:
+    """The numbers of the pull requests a delivery names itself, none for an issue's event."""
+    payload = delivery.payload
+    issue = payload.get("issue")
+    run = payload.get(delivery.event) if delivery.event in {"check_run", "check_suite"} else None
+    found: list[object] = [payload.get("pull_request")]
+    if isinstance(issue, dict) and isinstance(issue.get("pull_request"), dict):
+        found.append(issue)
+    if isinstance(run, dict) and isinstance(run.get("pull_requests"), list):
+        found.extend(run["pull_requests"])
+    numbers = [item.get("number") for item in found if isinstance(item, dict)]
+    return [number for number in numbers if isinstance(number, int)]
+
+
+#: Events about a commit or a branch, which can name no pull request at all.
+_COMMIT_EVENTS = frozenset({"push", "status", "check_run", "check_suite"})
+
 #: The key prefix of a Work whose issue went to another deck (#3731).
 HANDED_OVER = "handed-over:"
 #: What a Work's chat is told when its issue goes to another deck, or to nobody where this
@@ -1708,7 +1834,7 @@ class WorkRouterService:
         read_comment: Callable[[str, int], Awaitable[dict | None]] | None = None,
         read_comments: Callable[[str, int, str], Awaitable[list[dict] | None]] | None = None,
         busy: Callable[[str], bool] = lambda work_id: False,
-        on_verdict: Callable[[str, Iterable[str] | None], object] | None = None,
+        on_verdict: Callable[[str, Iterable[str] | None, str], object] | None = None,
         digest: Callable[[str, str], Awaitable[str]] | None = None,
         base_only: Callable[[str, int, str, str], Awaitable[bool]] | None = None,
         ship_merge: Callable[[str, int, str, str], Awaitable[bool]] | None = None,
@@ -1752,12 +1878,16 @@ class WorkRouterService:
         close_review: Callable[..., Awaitable[object]] | None = None,
         published: object | None = None,
         works_of_pull: Callable[[str, int], Iterable[str]] = lambda repository, number: (),
+        round_checks: object | None = None,
     ) -> None:
         self._enabled = bool(enabled)
         # The published label on a Work's issue (#4794, ``work_published.PublishedLabels``);
         # ``None`` labels nothing. ``works_of_pull`` names the Works that registered one.
         self._published = published
         self._works_of_pull = works_of_pull
+        # Brings an open pull request back from an earlier round (#5300,
+        # ``round_checks.RoundChecks``); ``None`` leaves it there.
+        self._round_checks = round_checks
         # ``(work, pull, head, settled, reason)``: close the Work's review chat once the one
         # pull request it waits on passed after a late minor verdict (#4474); ``None`` closes
         # nothing, and that chat's own verdict decides.
@@ -1800,6 +1930,9 @@ class WorkRouterService:
         self._chat_of_issue = owner_of_issue
         self._chat_of_pull = owner_of_pull
         self._schedule = schedule
+        self.managed_reviews = False
+        self.review_pool = None
+        self.legacy_reviews = lambda: ()
         self._start_review = start_review
         # No Work reviewer at all (#3849): a ready head asks for nothing and stays unasked.
         self.reviewer_off = bool(reviewer_off)
@@ -1905,6 +2038,9 @@ class WorkRouterService:
         self._sweep_wake = asyncio.Event()
         self._swept_at: float | None = None
         self._in_flight: set[str] = set()
+        # pull@head keys a ``pre_review_done`` call is starting, and those of them whose
+        # start stopped at the checklist hold: the answer reads the start's own outcome, not
+        # a second history read that can see other rows (#5544 review).
         #: ``owner/repo#n@head`` -> why a push after a ``minor`` or ``no-code`` verdict did not
         #: carry its pass (``NOT_SMALL_TEXT``), said once at the top of that head's checklist
         #: (#4575). In memory: a restart loses only the reason, never the checklist.
@@ -2067,7 +2203,8 @@ class WorkRouterService:
     def _history(self, pull: str) -> list[review_history.ReviewEvent]:
         """``pull``'s review history at every head; none when unreadable."""
         try:
-            return list(self._reviews(pull.lower()))
+            events = list(self._reviews(pull.lower()))
+            return review_authority.resolve(events) if self.review_pool else events
         except Exception:  # noqa: BLE001 - unread: nothing asked, as with no history
             log.warning("work-router: %s's review history unreadable", pull, exc_info=True)
             return []
@@ -2081,6 +2218,15 @@ class WorkRouterService:
             for event in review_history.at_head(self._history(pull), head)
         )
 
+    def _review_busy(self, key: str) -> bool:
+        """A start for pull@head, including repeats keyed by pull@head+request."""
+        return (
+            key in self._in_flight
+            or f"review:{key}" in self.pending
+            or any(item.startswith(f"{key}+") for item in self._in_flight)
+            or any(item.startswith(f"review:{key}+") for item in self.pending.entries)
+        )
+
     def _head_moving(self, pull: str, head: str) -> bool:
         """Whether something already moves ``pull`` at ``head`` towards a verdict: a review
         asked, answered or kept pending, this head's pre-review checklist sent or kept to
@@ -2088,17 +2234,17 @@ class WorkRouterService:
         key = f"{pull}@{head}"
         if self._light_moving(pull, head):
             return True
-        if (
-            key in self._in_flight
-            or f"review:{key}" in self.pending
-            or f"message:work-event:pre-review:{key}" in self.pending
-            or self._spent(pull, head)
-        ):
+        if self._review_busy(key) or f"message:work-event:pre-review:{key}" in self.pending:
             return True
         events = self._history(pull)
+        rows = review_history.at_head(events, head)
+        # A repeat can be the only ask after it supersedes a carried verdict (#5483).
+        # Recovery checks the whole head, while _spent checks one specific request.
+        if any(e.kind == review_history.ASKED or e.kind in review_history.VERDICTS for e in rows):
+            return True
         sent = any(
             event.kind == review_history.CHECKLIST and not event.data.get("covered")
-            for event in review_history.at_head(events, head)
+            for event in rows
         )
         return self.pre_review_on and sent and review_history.checklist_waits(events)
 
@@ -2154,7 +2300,9 @@ class WorkRouterService:
         for repository, number, cached in rows:
             repository, cached = repository.lower(), (cached or "").lower()
             pull = f"{repository}#{number}"
-            if not cached or not self._switched(repository) or self._head_moving(pull, cached):
+            if not cached or self._head_moving(pull, cached):
+                continue
+            if not self.runs_pull(repository, number):
                 continue
             owner = self._owner_of_pull(repository, number)
             if owner is None or self._is_paused(owner) or self._finished(_work_id(owner)):
@@ -2190,13 +2338,12 @@ class WorkRouterService:
                 "work-router: %s ready at %s with no checklist or review; starting it", pull,
                 head[:12],
             )
+            event = Event(REVIEW, repository, number, True, head=head)
             try:
-                await self._review(
-                    owner, Event(REVIEW, repository, number, True, head=head), checklist_again=True
-                )
+                await self._review(owner, event, checklist_again=True)
             except Exception:  # noqa: BLE001 - shown stuck; the other pull requests go on
                 log.warning("work-router: starting %s@%s failed", pull, head[:12], exc_info=True)
-            if not self._head_moving(pull, head):
+            if not self._head_moving(pull, head) and not self._left(event):
                 # Shown stuck on the Work until any later event at that head (#3956).
                 self._note(
                     pull, head, review_history.UNSTARTED, f"unstarted:{pull}@{head}@{now:.0f}"
@@ -2241,7 +2388,11 @@ class WorkRouterService:
         for key, entry in due:
             if entry.get("kind") in PUBLISHED_KINDS:
                 continue
-            elif now - float(entry.get("since", now)) > PENDING_MAX_AGE_S:
+            elif entry.get("kind") == DESIGN:
+                await self._retry_design(key, entry)
+            elif now - float(entry.get("since", now)) > PENDING_MAX_AGE_S and not (
+                self.managed_reviews and entry.get("kind") == REVIEW
+            ):
                 log.warning("work-router: dropping %s, still not done after a day", key)
                 self.pending.discard(key)
             elif entry.get("kind") == MESSAGE:
@@ -2256,8 +2407,6 @@ class WorkRouterService:
                 )
             elif entry.get("kind") == REVIEW:
                 await self._retry_review(key, entry)
-            elif entry.get("kind") == DESIGN:
-                await self._retry_design(key, entry)
             elif entry.get("kind") == START:
                 await self._retry_start(key, entry)
             elif entry.get("kind") == CLOSE:
@@ -2271,7 +2420,7 @@ class WorkRouterService:
                 self.pending.put(key, {}, self._clock())
 
     def _start_published(self, due: list[tuple[str, dict]], now: float) -> None:
-        """Hand the due published-label entries to one task, or, while one runs, look at
+        """Hand the due ``PUBLISHED_KINDS`` entries to one task, or, while one runs, look at
         them again a few seconds on. Either way each moves its ``next_at`` past ``now``, so
         the deadline loop never spins on them; a sync then ends or re-arms its own."""
         from . import work_published
@@ -2294,13 +2443,19 @@ class WorkRouterService:
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - logged; this entry backs off, the rest run
-                log.warning("work-router: published label sync %s failed", key, exc_info=True)
+                log.warning("work-router: %s failed", key, exc_info=True)
                 with contextlib.suppress(Exception):
                     self.pending.put(key, {}, self._clock())
 
     async def _retry_published(self, key: str, entry: dict) -> None:
-        from . import work_published
+        from . import round_checks, work_published
 
+        if entry.get("kind") == round_checks.KIND:
+            if isinstance(self._round_checks, round_checks.RoundChecks):
+                await self._round_checks.run(self.pending, key, entry)
+            else:
+                self.pending.discard(key)
+            return
         published = self._published
         if not isinstance(published, work_published.PublishedLabels):
             self.pending.discard(key)
@@ -2336,6 +2491,21 @@ class WorkRouterService:
         if works:
             work_published.request_into(self.pending, works, self._clock(), strict=True)
 
+    def _note_open_pull(self, delivery: Delivery) -> None:
+        """A pull request GitHub says is open, in a switched repository or not: one in an
+        earlier round is checked (#5300). Written and raised as ``_note_published``."""
+        if self._round_checks is None or delivery.event != "pull_request":
+            return
+        pull = delivery.payload.get("pull_request")
+        number = pull.get("number") if isinstance(pull, dict) else None
+        if isinstance(number, int):
+            self._round_checks.note(
+                self.pending,
+                f"{delivery.stream}#{number}".lower(),
+                _text(delivery.payload.get("action")),
+                _text(pull.get("state")),
+            )
+
     def note_published(self) -> None:
         """Another process wrote a published-label intent (#4794): the retry loop re-plans."""
         self.pending.changed.set()
@@ -2366,6 +2536,35 @@ class WorkRouterService:
         head = str(entry.get("head") or "").lower()
         again = str(entry.get("again") or "")
         owner = self._review_owner(repository, number) if isinstance(number, int) else None
+        pull = f"{repository}#{number}"
+        intent = entry.get("intent") if self.review_pool else None
+        if intent:
+            row = self.review_pool.get(intent)
+            if (row["target"], row["head"], row["generation"], row["status"]) != (
+                pull,
+                head,
+                again,
+                "waiting",
+            ):
+                self.pending.discard(key)
+                return
+            entry = self.review_pool.projection(row)
+        managed_claim = self.review_pool and again.startswith((NO_VERDICT, "diff-"))
+        if managed_claim and not re.fullmatch(NO_VERDICT + r"[0-9a-f]{12}", again):
+            if not self.review_pool.rows(
+                "SELECT 1 FROM review_retry WHERE target=? AND head=? AND generation=?",
+                (f"{repository}#{number}", head, again),
+            ):
+                self.pending.discard(key)
+                return
+        if (managed_claim or intent) and owner is None and isinstance(number, int):
+            owner = await self._managed_owner(repository, number)
+            if owner is None:
+                self.pending.put(key, {}, self._clock())
+                return
+        if intent and entry.get("work") and (not owner or entry["work"] != _work_id(owner)):
+            self.pending.put(key, {}, self._clock())
+            return
         if owner is None or not head:
             self.pending.discard(key)
             return
@@ -2377,6 +2576,13 @@ class WorkRouterService:
                 self.pending.put(key, {}, self._clock())
                 return
             if current != head:
+                if managed_claim or intent:
+                    self.pending.put(key, {}, self._clock())
+                    if current:
+                        await self._review(
+                            owner, Event(REVIEW, repository, number, True, head=current)
+                        )
+                    return
                 # Pushed past, turned back to draft or closed: this head is nobody's to review
                 # any more, and the current one (if ready) is asked for in its place. A request
                 # to ask again was about the old head only: the new one gets its own review.
@@ -2385,11 +2591,13 @@ class WorkRouterService:
                     return
                 head, again = current, ""
                 entry = {}
-        pull = f"{repository}#{number}"
+        if intent and entry.get("force_full"):
+            self._project_wait(owner, pull, head)
         # The agent's own request: no pass that was only carried here answers it (#4658).
         own = bool(entry.get("asked") or again) and not again.startswith(NO_VERDICT)
         if (
             entry
+            and not intent
             and not self._carry_unfinished(pull, head)
             and self._passed_since(pull, head, entry.get("since"))
             and not (own and self._carried_pass(pull, head))
@@ -2397,11 +2605,35 @@ class WorkRouterService:
         ):
             # Kept while another review of this head ran, which then passed it (#3324): a
             # review now would only re-open a release that already waits for a person's Merge.
+            if self.review_pool and again.startswith(NO_VERDICT):
+                self.review_pool.cancel_retry(pull, head, again)
             log.info("work-router: %s passed since it was asked for; not reviewed", key)
             if not again and self._carried_pass(pull, head):
                 self._stop_on_carried(owner, pull, head)
             self.pending.discard(key)
             return
+        if self.managed_reviews and (again.startswith(NO_VERDICT) or again.startswith("transfer-")):
+            try:
+                if not self._has_verdict(pull, head):
+                    await self._recover_verdict(owner, [(pull, head)], strict=True)
+            except Exception:
+                self.pending.put(key, {}, self._clock())
+                return
+            if self._has_verdict(pull, head) or (
+                again.startswith(NO_VERDICT)
+                and self._again_count(pull, head, no_verdict=True) >= MAX_NO_VERDICT
+            ):
+                if self.review_pool and (intent or again.startswith(NO_VERDICT)):
+                    self.review_pool.cancel_retry(pull, head, again)
+                self.pending.discard(key)
+                return
+            if self.review_pool and re.fullmatch(NO_VERDICT + r"[0-9a-f]{12}", again):
+                # Before cutover a manual retry had a random key. Adopt its legacy
+                # parent once. A stale copy must never retry a later managed start.
+                if not self._spent(pull, head, again):
+                    self.review_pool.claim_retry(pull, head, entry.get("note", ""), legacy=True)
+                self.pending.discard(key)
+                return
         if entry.get("request") and not self._request_due(key, entry, owner, pull, head):
             return
         if entry.get("request") and not self._spent(pull, head):
@@ -2417,6 +2649,7 @@ class WorkRouterService:
             owner,
             Event(REVIEW, repository, number, True, head=head, again=again, note=note),
             asked=bool(entry.get("asked")),
+            boundary=entry if self.review_pool or entry.get("force_full") else None,
         )
         if not own or not entry.get("asked"):
             return
@@ -2498,17 +2731,32 @@ class WorkRouterService:
         """End the chat's wait on ``pull``'s verdict quietly: none is coming. Not while the
         agent's own request for ``head`` is kept, whose review the wait is for, unless that
         request is the one ``refused``."""
+        if (
+            not refused
+            and self.review_pool
+            and self.review_pool.rows(
+                "SELECT 1 FROM review_attempt WHERE target=? "
+                "AND status IN ('waiting','prepared','dispatching') LIMIT 1",
+                (pull,),
+            )
+        ):
+            return
         if not refused and self._requests(pull, head):
             return
         if owner[0] and self._on_verdict is not None:
             with contextlib.suppress(Exception):
-                self._on_verdict(owner[0], [pull])
+                self._on_verdict(owner[0], [pull], _work_id(owner))
+
+    def _derived_review(self, verdict):
+        if self.review_pool:
+            return review_authority.derived(verdict)
+        return verdict.key.startswith("carried:")
 
     def _carried_pass(self, pull: str, head: str) -> bool:
         """Whether the pass standing at ``head`` was carried to it from an earlier head."""
         events = review_history.at_head(self._history(pull), head)
         verdict = review_history.standing_verdict(events)
-        return review_history.passed(verdict) and verdict.key.startswith("carried:")
+        return review_history.passed(verdict) and self._derived_review(verdict)
 
     def _stop_on_carried(self, owner: Owner, pull: str, head: str) -> None:
         """Every path that starts no review because a carried pass stands at ``head`` ends here
@@ -2543,6 +2791,62 @@ class WorkRouterService:
         """Whether ``repository``'s Works hear their own events: a poller manifest declares it."""
         return bool(self._switched(repository))
 
+    def runs_pull(self, repository: str, number: int) -> bool:
+        """Whether the deck runs this pull request (``runs_pull``), listed repository or not."""
+        repository = repository.lower()
+        return runs_pull(
+            self._switched, lambda: self._owner_of_pull(repository, number), repository
+        )
+
+    def _runs_delivery(self, delivery: Delivery) -> bool:
+        """Whether a delivery is this router's to act on.
+
+        Every one of a declared repository. Of any other, only one about a pull request the
+        deck runs (#5315): its issues start nothing there. A push or a commit status names no
+        pull request, so it counts while an open ready one there is the deck's.
+        """
+        repository = delivery.stream.lower()
+        if self._switched(repository):
+            return True
+        named = numbers = named_pulls(delivery)
+        if not numbers and delivery.event in _COMMIT_EVENTS and self._ready_pulls is not None:
+            try:
+                ready = self._ready_pulls()
+            except Exception:  # noqa: BLE001 - raised, it would hold up every later delivery
+                # Unknown: read on. Such an event starts nothing, and the release asks itself
+                # which pull requests are its own.
+                log.warning("work-router: ready pull requests unreadable", exc_info=True)
+                return True
+            numbers = [n for repo, n, _head in ready if repo.lower() == repository]
+        if any(self.runs_pull(repository, number) for number in numbers):
+            return True
+        for number in named:
+            if self._owner_of_pull(repository, number) is not None:
+                self._log_not_run(repository, number)
+        return False
+
+    def _left(self, event: Event, head: str = "") -> bool:
+        """Whether ``event``'s pull request is no longer one the deck runs: its registration can
+        move to another Work while a read is awaited. Asked again before anything is sent or
+        started. A start already pending goes on, as its retry always has."""
+        pull, head = f"{event.repository}#{event.number}", head or event.head
+        key = f"review:{pull}@{head}" + (f"+{event.again}" if event.again else "")
+        if not event.is_pull or key in self.pending:
+            return False
+        if self.runs_pull(event.repository, event.number):
+            return False
+        self._log_not_run(event.repository, event.number)
+        return True
+
+    @staticmethod
+    def _log_not_run(repository: str, number: int) -> None:
+        log.info(
+            "work-router: %s#%s left alone: no poller project declares its repository or its"
+            " Work's",
+            repository,
+            number,
+        )
+
     def _owner_of_issue(self, repository: str, number: int) -> Owner | None:
         """The chat working an issue's Work, or ``None``, also for one handed to another deck."""
         return self._working(self._chat_of_issue(repository, number))
@@ -2570,6 +2874,7 @@ class WorkRouterService:
         # read again with nothing done twice (#4794 review).
         for delivery in batch:
             self._note_published(delivery)
+            self._note_open_pull(delivery)
         own = self.own_logins()
         self._check_published()
         for delivery in batch:
@@ -2580,9 +2885,9 @@ class WorkRouterService:
                     log.warning(
                         "work-router: chat stop of %s failed", delivery.delivery_id, exc_info=True
                     )
-            if not self._switched(delivery.stream):
+            if not self._runs_delivery(delivery):
                 continue
-            # Any news from a switched repository is a reason for the backstop to look (#3903).
+            # Any news from a repository it runs is a reason for the backstop to look (#3903).
             self._sweep_wake.set()
             await self._load_owner(delivery)
             settled = False
@@ -2645,6 +2950,8 @@ class WorkRouterService:
                 if self._check is not None and event.kind == REVIEW:
                     await self._check_review(delivery, event)
                 continue
+            if self._left(event):
+                continue
             if event.kind == CLOSE:
                 self._hold_close(delivery, owner, event)
                 continue
@@ -2672,21 +2979,28 @@ class WorkRouterService:
                     # asked for. That used to ask again (#3183), with no reason the reviewer
                     # could read, so each such chat looked like a duplicate (#3344). The chat
                     # is told what is actually going on with that review (#3584).
-                    await self._ready_again(delivery, owner, event.repository, event.number, head)
+                    if not self._left(event):
+                        await self._ready_again(
+                            delivery, owner, event.repository, event.number, head
+                        )
                     continue
                 event = replace(event, head=head, confirm=False, again=again)
             if not event.author and self._is_paused(owner) and not await self._unpause(owner):
                 continue
             if event.kind == MESSAGE:
-                if event.author and not await self._may_instruct(event):
+                if event.author and not await self._may_instruct(event, owner):
                     continue
                 if not event.author and await self._stale_findings(delivery, owner):
+                    continue
+                if self._left(event):
                     continue
                 sent = self._send(delivery, owner, event)
                 # Only once the verdict's message is stored: a pending one keeps the wait.
                 if sent and event.verdict and self._on_verdict is not None:
                     try:
-                        self._on_verdict(owner[0], self._verdict_pulls(event, owner))
+                        self._on_verdict(
+                            owner[0], self._verdict_pulls(event, owner), _work_id(owner)
+                        )
                     except Exception:  # noqa: BLE001 - a stale wait times out on its own
                         log.warning("work-router: ending review waits failed", exc_info=True)
                 if sent and event.verdict:
@@ -2705,6 +3019,20 @@ class WorkRouterService:
         if owner is not None or self._check is None:
             return owner
         return self._no_work(repository, number)
+
+    async def _managed_owner(self, repository, number):
+        owner = self._review_owner(repository, number)
+        if owner is None and self._check and self.runs_pull(repository, number):
+            lines = await _gh_lines(repository, ["gh", "api", f"repos/{repository}/pulls/{number}"])
+            if lines:
+                try:
+                    facts = json.loads("\n".join(lines))
+                except ValueError:
+                    facts = None
+                if isinstance(facts, dict) and facts.get("number") == number:
+                    self._check_pull_event(repository, {"pull_request": facts}, "ready_for_review")
+                    owner = self._review_owner(repository, number)
+        return owner
 
     def _no_work(self, repository: str, number: int) -> Owner | None:
         pull = f"{repository}#{number}".lower()
@@ -2824,9 +3152,11 @@ class WorkRouterService:
         owned = self._owner_of_pull(repository, number) is not None
         if action == "closed":
             self._check.wake(ref)
+            if pull.get("merged") and self.review_pool:
+                self.review_pool.merged(ref)
             if not owned and self._no_work(repository, number) is not None:
-                # Nothing else ends a history no Work owns. Reopened, it starts again.
-                self._forget_reviews(ref)
+                if pull.get("merged") or not self.review_pool or not self.review_pool.suspend(ref):
+                    self._forget_reviews(ref)
             return
         if action not in _READY_ACTIONS or pull.get("draft") or pull.get("state") != "open":
             return
@@ -2840,7 +3170,7 @@ class WorkRouterService:
     def _note_seen(self, pull: str, head: str) -> None:
         """A ready head, so its check says it waits even while its ask does."""
         self._note(pull, head, review_history.SEEN, f"seen:{pull}@{head}")
-        self._check.wake()
+        self._check.wake(pull)
 
     async def _check_pressed(self, delivery: Delivery, repository: str, action: str) -> None:
         """A person's Re-run or Handled on the check."""
@@ -2883,7 +3213,18 @@ class WorkRouterService:
         elif action == "requested_action" and self._is_handled_press(payload):
             if self._owner_of_pull(repository, number) is None:
                 key = f"handled:{pull}@{head}:{delivery.delivery_id}"
-                self._note(pull, head, review_history.HANDLED, key, data={"by": login})
+                data = {"by": login}
+                if self.review_pool:
+                    events = self._history(pull)
+                    here = review_history.at_head(events, head)
+                    verdict = review_history.standing_verdict(here)
+                    if not verdict or verdict.kind not in (
+                        review_history.CHANGES,
+                        review_history.FINDINGS,
+                    ):
+                        return
+                    data["handled_result"] = review_history.result_key(events, verdict)
+                self._note(pull, head, review_history.HANDLED, key, data=data)
                 self._check.wake(pull)
 
     @staticmethod
@@ -2987,35 +3328,130 @@ class WorkRouterService:
         if not login or not isinstance(app, dict) or app.get("slug") != REVIEWER_CONNECTOR:
             return False
         head = await self._live_ready_head(repository, number)
+        history = self._history(f"{repository}#{number}")
+        # A live head waiting on an older head's running review speaks through its chat (#5190).
+        heads = [head, review_history.waiting_on(history, head)] if head else []
         chats = [
             _text(event.data.get("chat"))
-            for event in self._history(f"{repository}#{number}")
-            if event.kind == review_history.CHAT and head and same_commit(head, event.head)
+            for event in sorted(history, key=lambda event: (event.at, event.seq))
+            if event.kind == review_history.CHAT
+            and any(same_commit(event.head, sha) for sha in heads if sha)
         ]
         return bool(chats) and chats[-1].partition("/")[0].casefold() == login.casefold()
 
     async def check_request(
-        self, repository: str, number: int, command: str, action_id: str
+        self, repository: str, number: int, command: str, action_id: str, sender: str = ""
     ) -> dict | None:
-        """A reviewer's ``agentdeck deck-request`` on a pull request no Work owns (#4152).
+        """Save managed answers before checking live ownership or start eligibility."""
+        repository = repository.lower()
+        recipient = f"{repository}#{number}"
+        pool = self.review_pool
+        if pool:
+            from .poller_engine.intake import CommandKind, parse_verdicts
 
-        ``None`` when it is not that, so the Work's own handling answers. The answer is the
-        delivery, and nothing is posted: the check shows it.
-        """
+            attempts = pool.rows("SELECT * FROM review_attempt WHERE token=?", (sender,))
+            commands = parse_verdicts(command)
+            headed = heading_targets(command, repository)
+            legacy = None
+            if sender and not attempts and (commands or headed):
+                legacy = next(
+                    (
+                        line
+                        for line in self.legacy_reviews()
+                        if line["token"] == sender
+                        and not line.get("managed")
+                        and not (line.get("astra") or {}).get("managed")
+                        and not line["pull"].startswith("design:")
+                    ),
+                    None,
+                )
+            if legacy:
+                pull, head = legacy["pull"], legacy["head"]
+                repo, _, n = pull.partition("#")
+                owner = self._review_owner(repo, int(n))
+                work = _work_id(owner) if owner else ""
+                context = {}
+            elif attempts and not attempts[0]["target"].startswith("design:"):
+                row = attempts[0]
+                pull, head = row["target"], row["head"]
+                context = json.loads(row["context"])
+                work = context.get("work", "github_issue:" + pull)
+            else:
+                work = None
+            if work is not None:
+                # A package review with missing evidence says so in the same place (#5553).
+                plain = bool(re.match(r"Acceptance (?:not )?checked\b", command))
+                if plain:
+                    valid = (
+                        not commands
+                        and not headed
+                        and not legacy
+                        and recipient != pull
+                        and re.search(rf"(?<![\w./-]){re.escape(pull)}\b", command, re.I)
+                        and re.search(rf"\b{re.escape(head)}\b", command, re.I)
+                        and not re.search(r"(?m)^\s*/", command)
+                    )
+                elif commands:
+                    item = commands[0]
+                    valid = (
+                        len(commands) == 1
+                        and item.kind == CommandKind.REVIEWED
+                        and (not legacy or item.targets)
+                        and same_commit(head, item.head or "")
+                        and (not item.owner or item.owner == pull.partition("/")[0])
+                        and (
+                            not item.digest
+                            or not context.get("digest")
+                            or item.digest == context["digest"]
+                        )
+                        and (
+                            not item.targets
+                            or (
+                                len(item.targets) == 1
+                                and _match_in(pull.partition("#")[0], item.targets[0]) == pull
+                            )
+                        )
+                    )
+                else:
+                    valid = (
+                        command.lower().startswith("/claude ")
+                        and len(headed) == 1
+                        and same_commit(head, headed.get(pull, ""))
+                    )
+                if not valid or work.lower() != "github_issue:" + recipient:
+                    return {"outcome": "failed", "detail": "Answer does not name this review"}
+                if legacy:
+                    if recipient == pull:
+                        return await self._apply_answer(repository, number, command, action_id)
+                    return None
+                if not pool.save_answer(pull, sender, action_id, command, plain=plain):
+                    return {
+                        "outcome": "failed",
+                        "detail": "Unauthorized or conflicting review answer",
+                    }
+                if plain:
+                    return None  # Continue through the idempotent Work comment route.
+                return {"outcome": "done", "detail": "Answer saved pending live review validation."}
+            if (commands or headed) and pool.rows(
+                """SELECT 1 FROM review_attempt WHERE target NOT LIKE 'design:%'
+                AND (target=? OR lower(json_extract(context,'$.work'))=?) LIMIT 1""",
+                (recipient, "github_issue:" + recipient),
+            ):
+                return {"outcome": "failed", "detail": "Unknown managed reviewer"}
+        if self._check is None or self._owner_of_pull(repository, number) is not None:
+            return None
+        if self._no_work(repository, number) is None:
+            return None
+        return await self._apply_answer(repository, number, command, action_id)
+
+    async def _apply_answer(self, repository, number, command, action_id, at=None):
         from .poller_engine.intake import CommandKind, parse_verdicts
 
-        repository = repository.lower()
-        if (
-            self._check is None
-            or self._owner_of_pull(repository, number) is not None
-            or self._no_work(repository, number) is None
-        ):
-            return None
         key = f"request:{action_id}"
         commands = parse_verdicts(command)
         if commands:
             answers = [
-                await self._check_verdict(repository, number, item, key, by="", at=None)
+                await self._check_verdict(repository, number, item, key, by="", at=at)
                 if item.kind == CommandKind.REVIEWED
                 else f"a verdict that did not read as one was dropped ({item.reason})"
                 for item in commands
@@ -3026,7 +3462,7 @@ class WorkRouterService:
             or _ESCALATED_RE.match(command)
             or _headed_findings(command, repository)
         ):
-            detail = await self._check_findings(repository, number, command, key, at=None)
+            detail = await self._check_findings(repository, number, command, key, at=at)
         else:
             detail = "no Work owns this pull request, so a plain comment goes nowhere"
         return {"outcome": "done", "detail": f"{detail}. This answer is the delivery."}
@@ -3070,9 +3506,28 @@ class WorkRouterService:
             if digest.lower() != (command.digest or "").lower():
                 return f"{pull}'s diff is not the one reviewed, so this verdict was dropped"
             data["digest"] = digest.lower()
-        self._note(pull, head, kind, f"{key}:{pull}:{kind}", at=at, data=data)
+        if self.review_pool and not same_commit(head, about):
+            data["carried_from"] = about
+        self._linked_note(pull, head, kind, f"{key}:{pull}:{kind}", at=at, data=data)
         self._check.wake()
         return f"the verdict on {pull} at {head[:12]} is on its check"
+
+    def _linked_note(self, pull, head, kind, key, *, data, at=None, expected=None, request=None):
+        if self.review_pool and (data.get("carried_from") or kind == review_history.WAITS):
+            return review_authority.link(
+                self.review_pool,
+                pull,
+                head,
+                kind,
+                key,
+                data,
+                at if at is not None else self._clock(),
+                expected,
+                request,
+            )
+        return self._note(
+            pull, head, kind, key, data=data, **({"at": at} if at is not None else {})
+        )
 
     def _review_chat_name(self, pull: str, head: str) -> str:
         review = review_history.head_review(review_history.at_head(self._history(pull), head))
@@ -3089,12 +3544,16 @@ class WorkRouterService:
             return f"{pull} is not open and ready, so these findings were dropped"
         headed = {name.lower(): sha for name, sha in heading_targets(text, repository).items()}
         named = [headed.get(pull, "")] if headed else _SHA_RE.findall(text)
-        if not any(same_commit(head, token) for token in named):
+        # Or the head whose review the live one waits on (#5190): that review's findings.
+        waited = review_history.waiting_on(self._history(pull), head)
+        if not any(same_commit(head, token) or same_commit(waited, token) for token in named):
             return f"these findings do not name {pull}'s head {head[:12]}, so they were dropped"
         escalated = _ESCALATED_RE.match(text) is not None
         kind = review_history.ESCALATED if escalated else review_history.FINDINGS
         data = {"told": False, "text": review_history.clip_findings(text)}
-        self._note(pull, head, kind, f"{key}:{pull}:{kind}", at=at, data=data)
+        if not any(same_commit(head, token) for token in named):
+            data["carried_from"] = waited  # about the head waited on (#5193 review)
+        self._linked_note(pull, head, kind, f"{key}:{pull}:{kind}", at=at, data=data)
         self._check.wake()
         return f"the findings on {pull} at {head[:12]} are on its check"
 
@@ -4185,7 +4644,10 @@ class WorkRouterService:
         registration, when no Work owned it yet, so registering is itself a reason to look.
         Runs in the background so the registering call is not held up by a GitHub read.
         """
-        if not self._enabled or self._ready_head is None or not self._switched(repository):
+        if not self._enabled or self._ready_head is None:
+            return
+        if not self.runs_pull(repository, number):
+            self._log_not_run(repository, number)
             return
         self._sweep_wake.set()
         check = asyncio.create_task(
@@ -4214,7 +4676,10 @@ class WorkRouterService:
         """
         repository = repository.lower()
         pull = f"{repository}#{number}"
-        if not self._enabled or self._ready_head is None or not self._switched(repository):
+        if not self._enabled or self._ready_head is None:
+            return {"checklist": "", "heads": []}
+        if not self.runs_pull(repository, number):
+            self._log_not_run(repository, number)
             return {"checklist": "", "heads": []}
         claim: list[tuple[str, str]] = []
         self._printing[pull] = (caller, claim)
@@ -4326,19 +4791,18 @@ class WorkRouterService:
         """Why this head may not be reviewed again now, or ``""`` (#3183); raises
         ``AgainBusy`` when a review of it is already asked for."""
         key = f"{repository}#{number}@{head}"
-        busy = key in self._in_flight or f"review:{key}" in self.pending
-        busy = (
-            busy
-            or any(item.startswith(f"{key}+") for item in self._in_flight)
-            or any(item.startswith(f"review:{key}+") for item in self.pending.entries)
-        )
-        if busy:
-            # Not a refusal to escalate: that review starts on its own (#3453 review).
-            raise AgainBusy(
-                f"a review of {repository}#{number} at {head[:12]} is already asked for and"
-                " starts on its own once the open review chat closes; keep waiting for its"
-                " verdict"
+        if self._review_busy(key):
+            text = (
+                f"A review of {repository}#{number} at {head[:12]} is already asked for."
+                " The request is pending or being processed. Keep waiting for its verdict."
             )
+            hold = review_hold(
+                self.pending.entries, f"{repository}#{number}", head, now=self._clock()
+            )
+            if hold:
+                # What kept its start back last, so the agent can name it (#5532).
+                text += f" {hold_words(hold)}"
+            raise AgainBusy(text, hold=hold)
         asked = self._again_count(f"{repository}#{number}", head, no_verdict=no_verdict)
         if asked >= (MAX_NO_VERDICT if no_verdict else MAX_AGAIN):
             return _cap_refusal(repository, number, head, no_verdict)
@@ -4490,8 +4954,55 @@ class WorkRouterService:
             )
         )
 
+    async def managed_request(self, repository, number):
+        if not self.managed_reviews:
+            return {"refused": "Managed reviews are disabled"}
+        try:
+            result = await self.ask_again(repository, number, managed=True)
+        except AgainBusy as exc:
+            return {"busy": str(exc)}
+        except AgainRefused as exc:
+            return {"refused": str(exc)}
+        owner = self._review_owner(repository.lower(), number)
+        pull, head = result["pull_request"], result["head"]
+        outcome = self._project_wait(owner, pull, head)
+        if outcome:
+            result["outcome"] = outcome
+        return result
+
+    def _project_wait(self, owner, pull, head):
+        """Do not extend a wait on every replay or reopen a settled request."""
+        pool = self.review_pool
+        ctx, outcome = pool.disposition(pull, head) if pool else ({}, "")
+        if not owner or not owner[0] or outcome == "reviewed":
+            return outcome
+        revision = ctx.get("revision") or ctx.get("intent")
+        if revision and ctx.get("waited") == revision:
+            return outcome
+        if not self._wait_on_review(owner, pull, asked=True) or not pool:
+            return outcome
+        current, outcome = pool.disposition(pull, head)
+        if not self._same_request(ctx, current):
+            return outcome
+        if outcome == "reviewed":
+            self._end_wait(owner, pull, head)
+        elif revision:
+            with pool.write() as c:
+                c.execute(
+                    "UPDATE review_attempt SET context=json_set(context,'$.waited',?) "
+                    "WHERE token=? AND json_extract(context,'$.revision') IS ?",
+                    (revision, ctx["intent"], ctx.get("revision")),
+                )
+        return outcome
+
     async def ask_again(
-        self, repository: str, number: int, note: str = "", *, no_verdict: bool = False
+        self,
+        repository: str,
+        number: int,
+        note: str = "",
+        *,
+        no_verdict: bool = False,
+        managed: bool = False,
     ) -> dict:
         """Review the pull request's ready head again, even one already reviewed (#3183).
 
@@ -4504,13 +5015,18 @@ class WorkRouterService:
         """
         repository = repository.lower()
         pull = f"{repository}#{number}"
-        owner = self._review_owner(repository, number)
+        boundary = self._review_boundary(pull)
+        owner = (
+            await self._managed_owner(repository, number)
+            if managed
+            else self._review_owner(repository, number)
+        )
         if owner is None:
             raise AgainRefused(f"no Work's chat registered {pull}")
         if self.reviewer_off:
             raise AgainRefused(REVIEWER_OFF_TEXT)
-        if not self._switched(repository):
-            raise AgainRefused(f"{repository} is not a repository any poller project declares")
+        if not self.runs_pull(repository, number):
+            raise AgainRefused(f"no poller project declares {repository} or the Work of {pull}")
         head = await self._live_ready_head(repository, number)
         if not head:
             raise AgainRefused(
@@ -4518,7 +5034,14 @@ class WorkRouterService:
                 " mark it ready with `gh pr ready` instead"
             )
         if self._spent(pull, head) and not self._has_verdict(pull, head):
-            found = await self._recover_verdict(owner, [(pull, head)])
+            try:
+                found = await self._recover_verdict(
+                    owner, [(pull, head)], strict=bool(self.review_pool and no_verdict)
+                )
+            except Exception as exc:
+                if not (self.review_pool and no_verdict):
+                    raise
+                raise AgainBusy(f"Waiting for {pull}'s review evidence") from exc
             if found:
                 raise AgainRefused(
                     f"a verdict on {pull} at {head[:12]} was already posted ({found}), and"
@@ -4539,11 +5062,29 @@ class WorkRouterService:
                 f"{pull} at {head[:12]} has its verdict, so no review is missing: read it in"
                 " this chat or on the Work page, and do not ask a person about this refusal"
             )
+        if (
+            self.review_pool
+            and not no_verdict
+            and self.review_pool.join(
+                pull, head, _work_id(owner), note, boundary, redelivery=managed
+            )
+        ):
+            return dict(pull_request=pull, head=head, outcome="pending")
         key = f"{pull}@{head}"
         running = key in self._in_flight or f"review:{key}" in self.pending
         # A kept request left alone, its start ended, takes the newer note too (#4658).
         running = running or bool(self._requests(pull, head))
-        if running and not no_verdict:
+        if managed and (running or self._spent(pull, head)):
+            return dict(
+                pull_request=pull,
+                head=head,
+                outcome="pending"
+                if running
+                else "reviewed"
+                if self._has_verdict(pull, head)
+                else "already asked",
+            )
+        if running and not no_verdict and not managed:
             self._keep_request(pull, head, note)
         why = self._again_refusal(repository, number, head, no_verdict=no_verdict)
         if why and no_verdict and self._hand_closed_to_owner(pull, head, note):
@@ -4553,7 +5094,8 @@ class WorkRouterService:
                 " cites could be read back. The deck has handed this head to the owner as an"
                 " escalation, so Ship now and `review-accepted` work: ask the owner in your"
                 " question box whether to ship this commit as it is, accept it, or have you"
-                " change something, and act on their answer"
+                " change something, and act on their answer. "
+                + REVIEW_ROUND_COST
             )
         if why:
             raise AgainRefused(why)
@@ -4569,13 +5111,20 @@ class WorkRouterService:
         missing = await self._design_gap(owner, pull)
         if missing:
             raise AgainRefused(f"{pull} gets no code review before its design: {missing}")
+        if no_verdict and self.review_pool:
+            again = self.review_pool.claim_retry(pull, head, note)
+            if not again:
+                raise AgainBusy(f"{pull} has no eligible stopped review to retry")
         # Its ``asked`` event ends a checklist still waiting (#3933), so the Work page does not
         # say it waits on it for good.
-        await self._review(
-            owner,
-            Event(REVIEW, repository, number, True, head=head, again=again, note=note),
-            asked=True,
-        )
+        event = Event(REVIEW, repository, number, True, head=head, again=again, note=note)
+        # A poller delivery can request a full review of a light head without
+        # claiming the agent's right to supersede a carry or reset the boundary.
+        if managed:
+            boundary = dict(boundary or {}, force_full=True)
+        await self._review(owner, event, asked=not managed, boundary=boundary)
+        if not self._spent(pull, head, again) and self._left(event):
+            raise AgainRefused(f"{pull} moved to a Work no poller project declares")
         return {
             "pull_request": pull,
             "head": head,
@@ -4647,13 +5196,21 @@ class WorkRouterService:
             if review_history.replaced_round(history, review_history.round_stamp(body)):
                 continue
             asked = {e.head for e in history if e.kind == review_history.ASKED}
-            if {item for item in asked if any(item.startswith(t) for t in about)} == {head}:
+            sent = {item for item in asked if any(item.startswith(t) for t in about)}
+            # Or the head whose review the live one waits on (#5190): its findings are the
+            # live head's, written there as a verdict about it would be.
+            waited = review_history.waiting_on(history, head)
+            if sent == {head} or (waited and sent == {waited}):
                 escalated = ESCALATED_ASK in event.text
                 kind = review_history.ESCALATED if escalated else review_history.FINDINGS
                 at = posted.timestamp() if posted is not None else None
                 key = f"answered:{delivery.delivery_id}:{pull}"
                 data = {"told": True, "text": review_history.clip_findings(body)}
-                self._note(pull, head, kind, key, at=at, data=data)
+                if sent != {head}:
+                    # Named as a base merge's carry names it: the design-finding hold and
+                    # the mechanism check read a verdict about ``waited`` here (#5193 review).
+                    data["carried_from"] = waited
+                self._linked_note(pull, head, kind, key, at=at, data=data)
 
     def _closed_review(self, pull: str, head: str) -> str:
         """What to do when ``head``'s newest review chat ended with no verdict the deck took
@@ -4686,6 +5243,9 @@ class WorkRouterService:
         _chat, row = self._review_chat_of(pull, head)
         if row is None or not _review_ended(row, self._clock()):
             return False
+        return self._escalate_missing(pull, head, note)
+
+    def _escalate_missing(self, pull: str, head: str, note: str) -> bool:
         text = (
             f"The review of {pull} at {head} ended {MAX_NO_VERDICT + 1} times with no verdict"
             " the deck could take in. Its last closing line:\n\n"
@@ -4728,7 +5288,9 @@ class WorkRouterService:
                 continue
             body = _text(comment.get("body"))
             about = heading_targets(body, stream).get(pull, "")
-            if not same_commit(head, about):
+            # Or about the head whose review the live one waits on (#5190).
+            waited = review_history.waiting_on(self._history(pull), head)
+            if not same_commit(head, about) and not same_commit(waited, about):
                 continue
             # From a review chat a newer review replaced (#4386): an old round's findings,
             # which this round's owner must not accept, so neither sent nor recorded.
@@ -4760,7 +5322,7 @@ class WorkRouterService:
                 continue
             if self._on_verdict is not None:
                 try:
-                    self._on_verdict(owner[0], [pull])
+                    self._on_verdict(owner[0], [pull], _work_id(owner))
                 except Exception:  # noqa: BLE001 - a stale wait times out on its own
                     log.warning("work-router: ending review waits failed", exc_info=True)
             await self._note_answered(delivery, event, owner, now=True)
@@ -4792,7 +5354,27 @@ class WorkRouterService:
             key=lambda item: item[1].at,
             reverse=True,
         )[:RECOVER_PULLS]
-        return await self._recover_verdict(owner, [(pull, ask.head) for pull, ask in newest])
+        return await self._recover_verdict(
+            owner, [(pull, self._waiting_head(pull, ask.head)) for pull, ask in newest]
+        )
+
+    def _waiting_head(self, pull: str, head: str) -> str:
+        """The head of ``pull`` that still waits on the review asked at ``head`` (#5190), or
+        ``head`` itself: a verdict about ``head`` lands at the waiting head, so that is where
+        recovery reads it back (#5193 review). Only a live wait counts, the newest first."""
+        history = self._history(pull)
+        waits = sorted(
+            (e for e in history if e.kind == review_history.WAITS),
+            key=lambda event: (event.at, event.seq),
+            reverse=True,
+        )
+        for event in waits:
+            origin = str((event.data or {}).get("on") or "").lower()
+            if same_commit(origin, head) and same_commit(
+                review_history.waiting_on(history, event.head), head
+            ):
+                return event.head.lower()
+        return head
 
     def _newest_ask(self, pull: str) -> review_history.ReviewEvent | None:
         asks = [e for e in self._history(pull) if e.kind == review_history.ASKED]
@@ -4808,7 +5390,9 @@ class WorkRouterService:
             log.warning("work-router: could not list %s's pulls", owner[1], exc_info=True)
             return []
 
-    async def _recover_verdict(self, owner: Owner | None, candidates: list[tuple[str, str]]) -> str:
+    async def _recover_verdict(
+        self, owner: Owner | None, candidates: list[tuple[str, str]], *, strict=False
+    ) -> str:
         """The URL of a ``/reviewed`` comment about one of ``candidates`` (``pull``, ``head``)
         that the deck never took in, now taken in through ``apply``, as its webhook would have
         been, with every check that path makes; ``""`` when none (#4478).
@@ -4821,6 +5405,19 @@ class WorkRouterService:
         """
         from .poller_engine.intake import CommandKind, parse_verdicts
 
+        if strict and self.review_pool:
+            for ref, sha in candidates:
+                if self.review_pool.rows(
+                    """SELECT 1 FROM review_attempt WHERE target=? AND head=?
+                    AND status IN ('stopped','retried','running')""",
+                    (ref, sha),
+                ) and not any(
+                    e.kind == review_history.ASKED
+                    for e in review_history.at_head(self._history(ref), sha)
+                ):
+                    raise ReviewBusy("Review history unavailable")
+        if strict and self._read_comments is None:
+            raise ReviewBusy("Missing review comment reader")
         if self._read_comments is None or not candidates:
             return ""
         threads: dict[tuple[str, int], bool] = {}
@@ -4832,6 +5429,15 @@ class WorkRouterService:
             stream, _, number = pull.rpartition("#")
             if number.isdigit():
                 threads[(stream, int(number))] = True
+        # A head waiting on an older head's running review (#5190) takes that review's
+        # verdict, which names the older head and came after its ask.
+        # Only real waits: a pull request at the same commit that waits on nothing never
+        # overwrites another's (#5193 helper checks).
+        waited = {
+            (pull, head): origin
+            for pull, head in candidates
+            if (origin := review_history.waiting_on(self._history(pull), head))
+        }
         firsts = [
             min(event.at for event in asks)
             for pull, head in candidates
@@ -4839,6 +5445,7 @@ class WorkRouterService:
                 asks := [
                     event
                     for event in review_history.at_head(self._history(pull), head)
+                    + review_history.at_head(self._history(pull), waited.get((pull, head), ""))
                     if event.kind == review_history.ASKED
                 ]
             )
@@ -4849,8 +5456,7 @@ class WorkRouterService:
             since = moment.strftime("%Y-%m-%dT%H:%M:%SZ")
         own = self.own_logins()
         reviewers = reviewer_logins()
-        heads = [head for _pull, head in candidates]
-        found: dict[str, str] = {}  # head -> the URL of the comment about it
+        found: dict[tuple[str, str], str] = {}  # (pull, head) -> the URL of the comment
         # A comment the deck already took in is never handed on again: its verdict was told.
         taken = {
             event.key.rsplit(":", 1)[0]
@@ -4863,9 +5469,17 @@ class WorkRouterService:
             try:
                 comments = await self._read_comments(stream, number, since)
             except Exception:  # noqa: BLE001 - unread recovers nothing: today's path runs
+                if strict:
+                    raise
                 log.warning("work-router: %s#%s comments unread", stream, number, exc_info=True)
                 continue
+            if strict and comments is None:
+                raise ReviewBusy("Review comments unavailable")
             for comment in comments or ():
+                if strict and (
+                    not isinstance(comment, dict) or not comment.get("id") or "body" not in comment
+                ):
+                    raise ReviewBusy("Incomplete review comments")
                 if not isinstance(comment, dict) or comment.get("id") in seen:
                     continue
                 seen.add(comment.get("id"))
@@ -4881,11 +5495,12 @@ class WorkRouterService:
                 ):
                     continue
                 about = [
-                    head
+                    candidate
                     for command in parse_verdicts(_text(comment.get("body"))) or ()
                     if command.kind == CommandKind.REVIEWED
-                    for head in heads
-                    if same_commit(head, (command.head or "").lower())
+                    for candidate in candidates
+                    if same_commit(candidate[1], (command.head or "").lower())
+                    or same_commit(waited.get(candidate, ""), (command.head or "").lower())
                 ]
                 if not about:
                     continue
@@ -4918,14 +5533,18 @@ class WorkRouterService:
                 # wrong digest, a stale round) is no answer to the wait (#4479 review).
                 key = f"comment:{comment.get('id')}"
                 for pull, head in candidates:
-                    if head in about and any(
+                    if (pull, head) in about and any(
                         event.key.rsplit(":", 1)[0] == key
                         for event in review_history.at_head(self._history(pull), head)
                     ):
-                        found[head] = _text(comment.get("html_url")) or f"{stream}#{number}"
+                        found[(pull, head)] = (
+                            _text(comment.get("html_url")) or f"{stream}#{number}"
+                        )
+                    elif strict and (pull, head) in about and not self._has_verdict(pull, head):
+                        raise ReviewBusy("A posted review answer still needs reconciliation")
         for pull, head in candidates:
-            if head in found and self._has_verdict(pull, head):
-                return found[head]
+            if (pull, head) in found and self._has_verdict(pull, head):
+                return found[(pull, head)]
         return ""
 
     async def accept(self, repository: str, number: int, note: str) -> dict:
@@ -4942,7 +5561,7 @@ class WorkRouterService:
         owner = self._owner_of_pull(repository, number)
         if owner is None:
             raise AgainRefused(f"no Work's chat registered {pull}")
-        if not self._switched(repository) or self._release is None:
+        if not self.runs_pull(repository, number) or self._release is None:
             raise AgainRefused(f"the deck does not release {repository}'s Works")
         head = await self._live_ready_head(repository, number)
         if not head:
@@ -5020,7 +5639,7 @@ class WorkRouterService:
         if owner is None:
             raise AgainRefused(f"no Work's chat registered {pull}")
         ship = self._ship
-        if not self._switched(repository) or self._release is None or ship is None:
+        if not self.runs_pull(repository, number) or self._release is None or ship is None:
             raise AgainRefused(f"the deck does not release {repository}'s Works")
         shown = head.lower()
         recorded = self._recorded_ship(ship, owner, pull, shown)
@@ -5376,19 +5995,24 @@ class WorkRouterService:
             return False
         return record is not None and bool(record.shipped)
 
-    async def _may_instruct(self, event: Event) -> bool:
+    async def _may_instruct(self, event: Event, owner: Owner) -> bool:
         """Does the comment's author hold the project's Work tier, as the Poller requires?
 
         A switched Work's agent acts on what it hears, so a person's words reach it only from a
         login the Manifest's ``[authorization.work]`` admits (#2895 review): on a public
         repository anyone can comment. No port, an unreadable permission or an error is not a
         grant — the comment is dropped and logged, as the Poller refuses an unconfirmed one.
+        A pull request in a repository no Manifest declares has no such rule of its own: its
+        Work's project's is asked, against the author's live permission there (#5315).
         """
         if self._authorized is None:
             return False
+        rules = {}
+        if not self._switched(event.repository):
+            rules["rules_of"] = owner[1].rpartition("#")[0]
         try:
             allowed = bool(
-                await self._authorized(event.repository, event.author, event.association)
+                await self._authorized(event.repository, event.author, event.association, **rules)
             )
         except Exception:  # noqa: BLE001 - an unconfirmed author is not an authorized one
             log.warning("work-router: could not check %s", event.author, exc_info=True)
@@ -5483,7 +6107,9 @@ class WorkRouterService:
         log.info("work-router: %s not stored; kept pending", message.id)
         return False
 
-    async def _unchanged(self, owner: Owner, pull: str, head: str, *, skip: bool = True) -> str:
+    async def _unchanged(
+        self, owner: Owner, pull: str, head: str, *, skip: bool = True, request=None
+    ) -> str:
         """The digest of ``pull``'s diff at ``head``, or ``""`` once it was not reviewed (#3314).
 
         A head whose diff has the digest of the newest reviewed head, whose review came back with
@@ -5497,7 +6123,9 @@ class WorkRouterService:
         A Ship now pass carries further (#4576): to a head that only merged the base in, even
         one that touched the pull request's files or changed its doc lines, as long as every
         code file contributes the same lines (``ship_merge_between``). The owner shipped that
-        code; a conflict with the base must not send it back to a review.
+        code; a conflict with the base must not send it back to a review. Any other verdict
+        takes the same proof when its digest is also unchanged (#5509): the merge left the
+        pull request's own lines as they were reviewed.
         """
         if self._digest is None:
             return ""
@@ -5510,47 +6138,244 @@ class WorkRouterService:
             return ""
         events = self._history(pull)
         before, known = review_history.last_digest(events)
+        if self.review_pool and skip and before == head.lower():
+            wait = review_history.waiting_on(events, head)
+            if wait:
+                before, known = review_history.last_digest(review_history.at_head(events, wait))
         if not skip or not known or before == head.lower():
             return digest
         # Its standing verdict only: one a review was asked for again after is still awaited.
         verdict = review_history.standing_verdict(review_history.at_head(events, before))
+        # ``before`` waits on an older head whose answer came but was not carried to it yet
+        # (#5193 helper checks): that answer is the one to carry, through ``before``.
+        origin = review_history.waiting_on(events, before) if verdict is None else ""
+        if origin:
+            verdict = review_history.standing_verdict(review_history.at_head(events, origin))
+        if self.review_pool and verdict and verdict.data.get("proof") == "copy":
+            origin = verdict.data["carried_from"]
+            verdict = review_history.standing_verdict(review_history.at_head(events, origin))
         if verdict is None:
             # Its review has not come back (#3314 review): still running, failed or never
-            # started. No verdict stands yet, so the new head is reviewed as any other.
+            # started. One still running is waited on rather than replaced (#5190): the
+            # caller's ``_hold_on_wait`` then holds this head's start; else it is reviewed.
+            await self._start_wait(pull, head, digest, before, known, request)
             return digest
         # The digest leaves out where the change sits, so the same lines moved into another
         # function digest the same (#3314 review): only commits that touch none of the pull
         # request's files prove the change itself is what was reviewed.
         repository, _, number = pull.rpartition("#")
+        compare = verdict.head if self.review_pool else before
         proven = known == digest and await self._proven(
-            self._base_only, repository, int(number), before, head
+            self._base_only, repository, int(number), compare, head
         )
-        shipped = not proven and bool(review_history.ship_pass_head(events, before))
+        # Any verdict with the same digest carries too across a base merge that touched the
+        # pull request's files (#5509), once ``ship_merge_between`` proves every code file
+        # contributes the same lines: 9 of 1,192 reviews in 1-14 Dec re-read such a merge.
+        shipped = not proven and (
+            known == digest or bool(review_history.ship_pass_head(events, before))
+        )
         if shipped:
-            proven = await self._proven(self._ship_merge, repository, int(number), before, head)
+            proven = await self._proven(self._ship_merge, repository, int(number), compare, head)
         if not proven:
             return digest
         # Read again after the last wait, with none before the row is written: a review asked
         # for, or a newer verdict, meanwhile leaves nothing to carry (#4658).
         events = self._history(pull)
-        fresh = review_history.standing_verdict(review_history.at_head(events, before))
-        moved = review_history.last_digest(events) != (before, known)
+        fresh = review_history.standing_verdict(review_history.at_head(events, origin or before))
+        moved = (
+            not self.review_pool and review_history.last_digest(events) != (before, known)
+        ) or (
+            origin and not self.review_pool and review_history.waiting_on(events, before) != origin
+        )
         if moved or fresh is None or fresh.key != verdict.key or self._spent(pull, head):
             return digest
+        if self._left(Event(REVIEW, repository, int(number), True, head=head)):
+            return digest
+        self._carry(owner, pull, head, before, verdict, digest, request)
+        return digest if self.review_pool else ""
+
+    def _carry(
+        self,
+        owner: Owner,
+        pull: str,
+        head: str,
+        before: str,
+        verdict: review_history.ReviewEvent,
+        digest: str,
+        request=None,
+    ) -> None:
+        """Write ``before``'s standing ``verdict`` as ``head``'s own, carried from it, and tell
+        the chat (``_carried_told``): a proven base merge (#3314), or the end of a wait on
+        ``before``'s running review (#5190)."""
+        repository, _, number = pull.rpartition("#")
         key = f"{pull}@{head}"
         # Kept pending until the chat is told, so a crash between the row and the telling is
         # finished by the retry (#4576 design): the row alone spends the head.
-        self.pending.put(
-            f"review:{key}",
-            {"kind": REVIEW, "repository": repository, "number": int(number), "head": head},
-            self._clock(),
-        )
+        if not self.review_pool:
+            self.pending.put(
+                f"review:{key}",
+                {"kind": REVIEW, "repository": repository, "number": int(number), "head": head},
+                self._clock(),
+            )
         # Written as the head's own verdict, copied from the one it keeps: so the head needs no
         # review, and a later base merge of it compares with this digest.
-        data = {**verdict.data, "digest": digest, "carried_from": before}
-        self._note(pull, head, verdict.kind, f"carried:{key}", data=data)
-        self._carried_told(owner, pull, head)
-        return ""
+        data = {
+            **verdict.data,
+            "digest": digest,
+            "carried_from": verdict.head if self.review_pool else before,
+        }
+        if (
+            self._linked_note(
+                pull,
+                head,
+                verdict.kind,
+                f"carried:{key}",
+                data=data,
+                expected=verdict,
+                request=request,
+            )
+            is False
+        ):
+            return
+        if not self.review_pool:
+            self._carried_told(owner, pull, head)
+        elif owner[0] and (wake := getattr(self._release, "on_carried", None)) is not None:
+            # The fast path for a first pull request keeping its place in line meanwhile
+            # (#5526); best effort: its own 20 s look picks the row up anyway.
+            try:
+                wake(_work_id(owner))
+            except Exception:  # noqa: BLE001 - the carried row stands
+                log.warning("work-router: release not woken for %s", key, exc_info=True)
+
+    async def _start_wait(
+        self, pull: str, head: str, digest: str, before: str, known: str, request=None
+    ) -> None:
+        """Have ``head`` wait on the review still running for ``before``'s diff (#5190) rather
+        than replace it: an automatic start only, the same digest, the commits from ``before``
+        to ``head`` touching no file of the pull request (as a carried verdict's), and a review
+        that was asked, has not stopped and whose chat has not ended. ``before`` may itself
+        wait: ``head`` then waits on the same review, never on ``before``.
+
+        The held start is written first, then the ``waits`` row: a crash between leaves a
+        pending start, whose retry decides again. Anything unread or unproven writes nothing,
+        and ``head`` is reviewed as before."""
+        if known != digest:
+            return
+        events = self._history(pull)
+        origin = review_history.waiting_on(events, before) or before
+        if not self._wait_open(pull, origin, events):
+            return
+        repository, _, number = pull.rpartition("#")
+        if not await self._proven(
+            self._base_only, repository, int(number), origin if self.review_pool else before, head
+        ):
+            return
+        # Read again after the wait: an ask, or a newer digest meanwhile, decides instead.
+        events = self._history(pull)
+        if review_history.last_digest(events) != (before, known):
+            return
+        if review_history.waiting_on(events, before) != ("" if origin == before else origin):
+            return
+        if not self._wait_open(pull, origin, events) or self._spent(pull, head):
+            return
+        if self._left(Event(REVIEW, repository, int(number), True, head=head)):
+            return
+        if not self.review_pool:
+            self._hold_wait(repository, int(number), head)
+        chat = self._chat_at(pull, origin)
+        data = {"on": origin, "chat": chat, "digest": digest, "via": before}
+        self._linked_note(
+            pull, head, review_history.WAITS, f"waits:{pull}@{head}", data=data, request=request
+        )
+        log.info("work-router: %s@%s waits on the review of %s", pull, head[:12], origin[:12])
+
+    def _wait_open(self, pull: str, origin: str, events: list) -> bool:
+        """Whether a review of ``origin`` is out that a newer head may wait on (#5190): asked,
+        unanswered, not stopped, and its chat not ended."""
+        rows = review_history.at_head(events, origin)
+        asks = [event for event in rows if event.kind == review_history.ASKED]
+        if not asks:
+            return False
+        newest = max(asks, key=lambda event: (event.at, event.seq))
+        if (newest.data or {}).get("ended_without_verdict"):
+            return False
+        if (newest.data or {}).get("uncertain") and not any(
+            event.kind == review_history.CHAT for event in rows
+        ):
+            # A start that raised: no review may be out at all (#5193 helper checks).
+            return False
+        turns = [
+            event.at for event in rows if event.kind in (review_history.ASKED, review_history.CHAT)
+        ]
+        if self._clock() - max(turns) >= WAIT_MAX_S:
+            # Its own check already reads "No verdict after 6 hours" (#5193 helper checks).
+            return False
+        if review_history.standing_verdict(rows) is not None:
+            return False
+        if review_history.stopped_round(rows):
+            return False
+        _chat, row = self._review_chat_of(pull, origin)
+        return row is None or not _review_ended(row, self._clock())
+
+    def _chat_at(self, pull: str, head: str) -> str:
+        """The newest review chat recorded at ``head``, or ""."""
+        chats = [
+            event
+            for event in review_history.at_head(self._history(pull), head)
+            if event.kind == review_history.CHAT
+        ]
+        newest = max(chats, key=lambda event: (event.at, event.seq), default=None)
+        return str((newest.data or {}).get("chat") or "") if newest is not None else ""
+
+    def _hold_wait(self, repository: str, number: int, head: str) -> None:
+        """Keep ``head``'s start pending, tried again in ``WAIT_RETRY_S``: it decides again from
+        the history each time (``_hold_on_wait``). Its age starts again at every hold, so the
+        one-day drop of pending starts never leaves the head unreviewed while it waits."""
+        now = self._clock()
+        fields = {"kind": REVIEW, "repository": repository, "number": number, "head": head}
+        fields["since"] = now
+        key = f"review:{repository}#{number}@{head}"
+        self.pending.put(key, fields, now, at=now + WAIT_RETRY_S)
+
+    async def _hold_on_wait(self, owner: Owner, pull: str, head: str, *, digest="") -> bool:
+        """Whether ``head``'s automatic start ends here because it waits on an older head's
+        running review (#5190): still held, or that review's answer carried to it now. ``False``
+        once the wait is over with nothing to carry (its chat ended with no verdict, it waited
+        ``WAIT_MAX_S`` unstopped, or a review was asked at ``head``): reviewed as any head."""
+        events = self._history(pull)
+        origin = review_history.waiting_on(events, head)
+        if not origin:
+            return False
+        repository, _, number = pull.rpartition("#")
+        here = review_history.at_head(events, head)
+        if review_history.standing_verdict(here) is not None:
+            # Recorded at this head by the release, as the live head of that review (#5190).
+            self.pending.discard(f"review:{pull}@{head}")
+            return True
+        rows = review_history.at_head(events, origin)
+        verdict = review_history.standing_verdict(rows)
+        if self.review_pool and (
+            verdict is not None
+            or review_history.stopped_round(rows)
+            or digest != review_history.last_digest(rows)[1]
+        ):
+            # Only _unchanged may reuse the answer after checking the live diff.
+            return False
+        if verdict is not None:
+            # Written at the head the review was asked of (an escalation names it): carried.
+            waits = [event for event in here if event.kind == review_history.WAITS]
+            digest = str(waits[-1].data.get("digest") or "") if waits else ""
+            self._carry(owner, pull, head, origin, verdict, digest)
+            return True
+        if not review_history.stopped_round(rows):
+            # A stopped review waits for a person's Re-run, which asks at this head.
+            started = max(event.at for event in here if event.kind == review_history.WAITS)
+            if not self._wait_open(pull, origin, events):
+                return False
+            if self._clock() - started >= WAIT_MAX_S:
+                return False
+        self._hold_wait(repository, int(number), head)
+        return True
 
     async def _proven(
         self,
@@ -5564,25 +6389,64 @@ class WorkRouterService:
         if port is None:
             return False
         try:
+            if self.review_pool and port is base_only_between:
+                return await base_only_between(
+                    repository, number, before, head.lower(), strict=True
+                )
             return bool(await port(repository, number, before, head.lower()))
         except Exception:  # noqa: BLE001 - unproven is reviewed
+            if self.review_pool and port is self._base_only:
+                raise ReviewBusy("Base comparison unavailable") from None
             log.warning("work-router: could not compare %s#%s's heads", repository, number)
             return False
 
-    def _carried_told(self, owner: Owner, pull: str, head: str) -> None:
+    @staticmethod
+    def _same_request(a, b):
+        return all(a.get(k) == b.get(k) for k in ("intent", "revision"))
+
+    def _project_reuse(self, row):
+        pool = self.review_pool
+        ctx = pool.projection(row)
+        if not ctx.get("notice"):
+            return
+        pull, head = row["target"], row["head"]
+        repo, _, number = pull.partition("#")
+        owner = self._review_owner(repo, int(number))
+        if not owner or _work_id(owner) != ctx["work"]:
+            return
+        current, outcome = pool.disposition(pull, head)
+        if self._same_request(ctx, current):
+            if outcome != "reviewed":
+                return
+            verdict = review_history.standing_verdict(
+                review_history.at_head(self._history(pull), head)
+            )
+            if verdict and verdict.key == ctx["notice"] and self._newest_waited(pull, head):
+                if not self._carried_told(owner, pull, head, ctx["intent"]):
+                    return
+        with pool.write() as c:
+            c.execute(
+                "UPDATE review_attempt SET context=json_remove(context,'$.notice') WHERE token=?",
+                (ctx["intent"],),
+            )
+
+    def _carried_told(self, owner: Owner, pull: str, head: str, intent="") -> bool:
         """Tell the chat the verdict carried to ``head`` (``_unchanged``'s row) stands, end
         its wait on a verdict, and only then drop the head's pending start: the one hand-off
         a start that finds the row with its start still pending finishes again (#4576)."""
         key = f"{pull}@{head}"
+        notice = f"work-unchanged:{key}" + (f":{intent}" if intent else "")
+        if self.review_pool and not intent:
+            return False
         verdict = review_history.standing_verdict(review_history.at_head(self._history(pull), head))
         before = str((verdict.data or {}).get("carried_from") or "") if verdict else ""
         if verdict is None or not before:
             self.pending.discard(f"review:{key}")
-            return
+            return True
         if not owner[0]:
             # A pull request no Work owns: only its check says so, and no chat waits.
             self.pending.discard(f"review:{key}")
-            return
+            return True
         if verdict.kind in (review_history.PASS, review_history.ACCEPTED):
             # A pass (or one the owner accepted) carries over and nothing is left for the chat
             # to do (#4253): its wait on a verdict ends quietly, and the release merges or
@@ -5603,14 +6467,15 @@ class WorkRouterService:
                     " new review started. The deck merges it, or offers Merge, as for any pass;"
                     " a head that still needs its tests run is told on its own."
                 )
-            self._keep_note(owner[0], f"work-unchanged:{key}", text)
+            if not self._keep_note(owner[0], notice, text) and intent and self._pending_note:
+                return False
             self.pending.discard(f"review:{key}")
             log.info("work-router: %s has %s's passed diff; not reviewed again", key, before[:12])
-            return
+            return True
         now = datetime.now(UTC)
         delivered = self._deliver(
             ScheduledMessage(
-                id=f"work-unchanged:{key}",
+                id=notice,
                 chat_id=owner[0],
                 text=(
                     f"AgentDeck: {pull} is now at {head[:12]}, but its own diff is the same as at"
@@ -5630,6 +6495,7 @@ class WorkRouterService:
             self._end_wait(owner, pull, head)
         self.pending.discard(f"review:{key}")
         log.info("work-router: %s has %s's diff; not reviewed again", key, before[:12])
+        return bool(delivered)
 
     def _keep_note(self, chat_id: str, note_id: str, text: str) -> bool:
         """Keep ``text`` for the chat's next message, waking nothing (#4306). A note not kept
@@ -5646,7 +6512,7 @@ class WorkRouterService:
         """Whether ``event``'s head answers a ``no-code`` verdict, which then counts as a pass
         there and no review starts (#3322), or keeps a standing pass through doc files alone
         (#4257: the release's ``no_code_head`` names either, with no files for a pass, so
-        ``no_code_between`` then takes doc files only).
+        ``no_code_between`` then takes doc files only, and test files since #5509).
 
         At the verdict's own head only a ready press says the fix is done (a walkthrough or
         the pull request body changes no file). A later head counts when ``no_code_between``
@@ -5668,8 +6534,14 @@ class WorkRouterService:
         if held is None or len(head) < 7:
             return False
         old, before, *rest = held
-        # A ``minor`` verdict's fix may change a little code too (#4474).
+        # A ``minor`` verdict's fix may change a little code too (#4474); a push after a
+        # standing pass may change test files as well as doc files (#5509).
         minor = {"minor": True} if rest and rest[0] else {}
+        # The held verdict's own kind, as ``_doc_fix_verdict`` reads it: a ``no-code`` one asked
+        # again at its head stands no more, yet still holds docs only (#5509 helper review).
+        newest = review_history.newest_verdict(self._history(pull))
+        held_no_code = newest is not None and newest.kind == review_history.NO_CODE
+        widen = minor or ({} if held_no_code else {"tests": True})
         if head.startswith(old) or old.startswith(head):
             if not event.explicit:
                 return False
@@ -5678,13 +6550,15 @@ class WorkRouterService:
             try:
                 proven = self._no_code is not None and bool(
                     await self._no_code(
-                        event.repository, event.number, old, head, before, **minor, why=why
+                        event.repository, event.number, old, head, before, **widen, why=why
                     )
                 )
             except Exception:  # noqa: BLE001 - unproven is reviewed
                 log.warning("work-router: could not compare %s's heads", pull, exc_info=True)
                 proven = False
                 why.append("the deck could not compare the two commits")
+            if self._left(event, head):
+                return False
             if not proven and (minor or self._no_code_verdict_at(pull, old)):
                 # Said in this head's checklist (#4575): the agent must not believe the
                 # earlier verdict carried over when the deck's record says it did not. A
@@ -5701,7 +6575,10 @@ class WorkRouterService:
             if not proven:
                 return False
         try:
-            answer = str(await release.no_code_fixed(work, pull, head) or "")
+            # Bound to the verdict the comparison was made for (#5509 review): one that
+            # replaced it meanwhile is not answered by this proof.
+            source = {"source": newest.key} if newest is not None else {}
+            answer = str(await release.no_code_fixed(work, pull, head, **source) or "")
         except Exception:  # noqa: BLE001 - not recorded: reviewed as usual
             log.warning("work-router: no-code pass of %s failed", pull, exc_info=True)
             return False
@@ -5721,16 +6598,39 @@ class WorkRouterService:
         verdict = review_history.standing_verdict(events)
         return verdict is not None and verdict.kind == review_history.NO_CODE
 
+    def _review_boundary(self, pull):
+        if self.review_pool:
+            return dict(
+                since=self._clock(),
+                seq=self.review_pool.rows(
+                    "SELECT coalesce(max(seq),0) FROM review_events WHERE pull=?", (pull,)
+                )[0][0],
+            )
+
     async def _review(
-        self, owner: Owner, event: Event, *, asked: bool = False, checklist_again: bool = False
-    ) -> None:
+        self,
+        owner: Owner,
+        event: Event,
+        *,
+        asked: bool = False,
+        checklist_again: bool = False,
+        boundary=None,
+    ) -> bool:
         """Start the review of ``event``'s head. ``asked`` is the agent's own request, which
         reviews even a diff an earlier head's review read (#3314). ``checklist_again`` sends a
-        new head its own checklist while an older head's waits, as a ready press does."""
+        new head its own checklist while an older head's waits, as a ready press does.
+        ``True`` only when this very start stopped at the checklist hold, so a caller answers
+        from its own start, never from state another call can change (#5544); every other
+        early return is falsy."""
         pull = f"{event.repository}#{event.number}"
         key = f"{pull}@{event.head}" + (f"+{event.again}" if event.again else "")
         pending_key = f"review:{key}"
-        if self._spent(pull, event.head, event.again):
+        if self._left(event):
+            return
+        boundary = boundary or self._review_boundary(pull)
+        force_full = bool(boundary and boundary.get("force_full"))
+        resuming = bool(boundary and boundary.get("intent"))
+        if not resuming and self._spent(pull, event.head, event.again):
             if not event.again and asked and self._unasked_verdict(pull, event.head):
                 # The agent's own request met a verdict carried here as it came in (#4658).
                 self._keep_request(pull, event.head, event.note)
@@ -5748,9 +6648,9 @@ class WorkRouterService:
             # A Ship now press of this pull request is still running (#4576 design): its pass
             # may not be written yet, so a base merge pushed meanwhile would be reviewed. The
             # start waits pending; the press's end makes it due at once.
-            self._hold_review(event, pending_key, asked=asked)
+            self._hold_review(event, pending_key, asked=asked, force_full=force_full)
             return
-        if not asked and self._is_light(pull, event.head):
+        if not (asked or force_full) and self._is_light(pull, event.head):
             # No reviewer for a light head (#4399): its bench verdict and test command decide.
             # A review the agent asks for still starts; its ``asked`` event makes the pull
             # request full for good (rule 2).
@@ -5781,16 +6681,80 @@ class WorkRouterService:
         self._in_flight.add(key)
         try:
             digest = ""
-            if not event.again and not asked and await self._no_code_fixed(owner, event):
+            if (
+                not resuming
+                and not event.again
+                and not asked
+                and await self._no_code_fixed(owner, event)
+            ):
                 settle = False  # no chat was opened for this head: nothing to close
                 return
-            if not event.again:
+            automatic = not event.again and not asked
+            if self.review_pool and automatic:
+                pool = self.review_pool
+                try:
+                    row = pool.request(
+                        pull,
+                        event.head,
+                        "",
+                        dict(
+                            work=_work_id(owner),
+                            asked=False,
+                            force_full=force_full,
+                            since=boundary.get("since", self._clock()),
+                            seq=boundary.get("seq", 0),
+                        ),
+                    )
+                except ReviewBusy:
+                    return
+                boundary = pool.projection(row)
+                if (
+                    row["status"] != "waiting"
+                    or row["generation"]
+                    or boundary.get("asked")
+                    or boundary.get("work") != _work_id(owner)
+                ):
+                    return
+                self.pending.put(
+                    pending_key,
+                    dict(
+                        boundary,
+                        kind=REVIEW,
+                        repository=event.repository,
+                        number=event.number,
+                        head=event.head,
+                    ),
+                    self._clock(),
+                    at=self._clock() + WAIT_RETRY_S,
+                )
+                if not pool.observe(row):
+                    return
+                try:
+                    digest = await self._unchanged(owner, pull, event.head, request=boundary)
+                except ReviewBusy:
+                    return
+                if not digest:
+                    # No network evidence is never proof of a matching source.
+                    return
+                if not pool.reconcile(row["token"], digest, request=boundary):
+                    self._project_reuse(pool.get(row["token"]))
+                    return
+                if await self._hold_on_wait(owner, pull, event.head, digest=digest):
+                    return
+            waits = automatic and not self.review_pool and not resuming
+            if waits and await self._hold_on_wait(owner, pull, event.head):
+                settle = False  # no chat was opened for this head: nothing to close
+                return
+            if not resuming and not event.again and not (self.review_pool and automatic):
                 digest = await self._unchanged(owner, pull, event.head, skip=not asked)
                 if not digest and self._spent(pull, event.head):
                     return
+            if waits and digest and await self._hold_on_wait(owner, pull, event.head):
+                settle = False  # waits on the review it found running (#5190)
+                return
             # A pass the release carried to this head while the start ran (#4658): an ask
             # over it would void it, and a checklist would hold a head that passed.
-            overtaken = not event.again and not asked
+            overtaken = not resuming and not event.again and not asked
             if overtaken and self._carried_pass(pull, event.head):
                 settle = False  # no chat was opened for this head: nothing to close
                 self._stop_on_carried(owner, pull, event.head)
@@ -5798,14 +6762,15 @@ class WorkRouterService:
             if (
                 self.pre_review_on
                 and owner[0]
-                and not asked
-                and not event.again
+                and ((not asked and not event.again) or event.again.startswith("diff-"))
                 and await self._held_for_checklist(
                     owner, pull, event, again=event.explicit or checklist_again
                 )
             ):
-                return
+                return not self._left(event)
             missing = await self._design_gap(owner, pull)
+            if self._left(event):
+                return
             if overtaken and self._carried_pass(pull, event.head):
                 settle = False
                 self._stop_on_carried(owner, pull, event.head)
@@ -5815,7 +6780,9 @@ class WorkRouterService:
                 self.pending.discard(pending_key)
                 self._tell_design_gap(owner, pull, event.head, missing)
                 return
-            await self._ask_reviewer(owner, event, pull, key, digest, asked=asked, settle=settle)
+            await self._ask_reviewer(
+                owner, event, pull, key, digest, asked=asked, settle=settle, boundary=boundary
+            )
         finally:
             self._in_flight.discard(key)
             # A reason no checklist took (pre-review off, a checklist already waiting) goes.
@@ -5831,7 +6798,7 @@ class WorkRouterService:
             return False
         events = self._history(pull)
         verdict = review_history.standing_verdict(review_history.at_head(events, head))
-        if verdict is None or not verdict.key.startswith("carried:"):
+        if verdict is None or not self._derived_review(verdict):
             return False
         return self._newest_waited(pull, head)
 
@@ -5844,7 +6811,8 @@ class WorkRouterService:
         waits = [
             event
             for event in events
-            if event.kind == review_history.ASKED or event.key.startswith("carried:")
+            if event.kind == review_history.ASKED
+            or (event.kind in review_history.VERDICTS and self._derived_review(event))
         ]
         newest = max(waits, key=lambda event: (event.at, event.seq))
         return newest.head.lower() == head.lower()
@@ -5854,13 +6822,17 @@ class WorkRouterService:
         runs = self.ship_runs
         return bool(runs.tasks or runs.resolved) and bool(runs.head_of(pull))
 
-    def _hold_review(self, event: Event, pending_key: str, *, asked: bool) -> None:
+    def _hold_review(
+        self, event: Event, pending_key: str, *, asked: bool, force_full: bool
+    ) -> None:
         """Keep ``event``'s review start pending, untried, until a press lets it go."""
         retry: dict = {
+            "force_full": force_full,
             "kind": REVIEW,
             "repository": event.repository,
             "number": event.number,
             "head": event.head,
+            "held": "",  # waiting on a press, not on a blocker (#5532)
         }
         if asked:
             retry.update(asked=True, note=event.note)
@@ -5973,6 +6945,8 @@ class WorkRouterService:
         grown = await self._growth(pull, event)
         if not event.again and self._carried_pass(pull, event.head):
             return False  # passed during the read (#4658): the start stops on it, unheld
+        if self._left(event):
+            return True
         # The read let other work run, which may have sent a checklist or cleared this head.
         settled = self._checklist_settled(pull, event, again=again)
         if settled is not None:
@@ -6048,7 +7022,7 @@ class WorkRouterService:
         if not review_history.checklist_waits(self._history(pull)):
             return  # cleared, so the review is asked as any other
         now = datetime.now(UTC)
-        text = reason.replace("{checklist}", "the pre-review checklist the deck already sent")
+        text = reason.replace("{checklist}", "the pre-review checklist the deck already gave you")
         self._deliver(
             ScheduledMessage(
                 id=f"work-event:not-small:{pull}@{head}",
@@ -6064,10 +7038,7 @@ class WorkRouterService:
         once the agent cleared the head, ``True`` for a push a waiting checklist covers, and
         ``None`` when this head's checklist is to be sent."""
         events = self._history(pull)
-        if any(
-            item.kind == review_history.CHECKLIST_DONE
-            for item in review_history.at_head(events, event.head)
-        ):
+        if _checklist_cleared(events, event.head):
             return False
         # Nothing to retry while the agent works through it: ``pre_review_done`` asks.
         self.pending.discard(f"review:{pull}@{event.head}")
@@ -6125,8 +7096,11 @@ class WorkRouterService:
 
         Raises ``AgainRefused`` with the reason when it is not ready, or its ready head was
         already asked about. Answers ``asked``, ``pending`` (the start is retried on its own,
-        or another call is starting it right now, #4208) or ``not reviewed`` (its diff was
-        already reviewed, and the chat was told so).
+        or another call is starting it right now, #4208) or ``not reviewed`` with its
+        ``reason`` (its diff was already reviewed, and the chat was told so). A
+        ``checklist_done`` row the database did not take, or a head still held for its
+        checklist at the end, is refused, never answered "not reviewed" (#5544); a history
+        that cannot be read there is "not reviewed" with a reason to call again.
 
         A ready head nobody asked about is asked about even with no checklist waiting: a
         reload that cut off an earlier call between dropping the hold and asking (#3893), or a
@@ -6138,6 +7112,8 @@ class WorkRouterService:
         owner = self._owner_of_pull(repository, number)
         if owner is None:
             raise AgainRefused(f"no Work's chat registered {pull}")
+        if not self.runs_pull(repository, number):
+            raise AgainRefused(f"no poller project declares {repository} or the Work of {pull}")
         head = await self._live_ready_head(repository, number)
         if not head:
             raise AgainRefused(
@@ -6156,7 +7132,7 @@ class WorkRouterService:
             }
         if self._carried_pass(pull, head):
             # Carried here before the checklist was done: no verdict is coming (#4658).
-            return {"pull_request": pull, "head": head, "outcome": "not reviewed"}
+            return _not_reviewed(pull, head, CARRIED_REASON)
         if self._spent(pull, head):
             # The agent's own review request asked first (#3933), and its ask ended the hold.
             raise AgainRefused(
@@ -6180,7 +7156,14 @@ class WorkRouterService:
                 f"{pull} at {head[:12]} is missing paperwork, so its review did not start:\n"
                 f"{listed}\nFix it, keep the pull request ready, then call this again."
             )
-        self._note(pull, head, review_history.CHECKLIST_DONE, f"checklist-done:{key}")
+        # Only the checklist hold reads the ``checklist_done`` row, and only a service with
+        # the deck's database keeps it: without either, its loss changes nothing (#5544).
+        held = self.pre_review_on and self._note is not review_history.no_note
+        if not await self._note_checklist_done(pull, head) and held:
+            # A lost write is not a done checklist: the head would stay held, and the
+            # answer below a bare "not reviewed" (#5544). Its key makes a call again safe.
+            log.warning("work-router: %s checklist-done not stored; refused", key)
+            raise AgainRefused(CHECKLIST_UNSTORED_TEXT.format(pull=pull, head=head[:12]))
         # Going through the checklist is the agent's word that it has it: one printed in a
         # ``gh pr ready`` reply whose receipt never came back is not sent after all.
         self.ready_received(repository, number, [head], caller=owner[0])
@@ -6200,12 +7183,12 @@ class WorkRouterService:
                         pull=pull, head=head[:12], command=self._light.command_text(pull)
                     ),
                 }
-        await self._review(owner, Event(REVIEW, repository, number, True, head=head))
+        stopped = await self._review(owner, Event(REVIEW, repository, number, True, head=head))
         if self._requests(pull, head):
             outcome = "pending"
         elif self._has_verdict(pull, head):
             # Its wait would be for a verdict that never comes (#4658).
-            return {"pull_request": pull, "head": head, "outcome": "not reviewed"}
+            return _not_reviewed(pull, head, VERDICT_REASON)
         elif self._spent(pull, head):
             outcome = "asked"
         elif f"review:{key}" in self.pending or key in self._in_flight:
@@ -6213,45 +7196,163 @@ class WorkRouterService:
             # very review, so ``_review`` returned at once. Twice on store#3943 that answered
             # "not reviewed" and the agent went to the logs to find its review (#4208).
             outcome = "pending"
+        elif not held:
+            return _not_reviewed(pull, head, NO_START_REASON)
+        elif stopped:
+            # The start itself stopped at the checklist hold: its row was not found then, so
+            # the head stayed held (#5544); the checklist receipt above was already taken.
+            raise AgainRefused(CHECKLIST_UNVERIFIED_TEXT.format(pull=pull, head=head[:12]))
+        elif not self._history(pull):
+            # Unreadable (``_history`` answers a failed read with no rows): nothing is
+            # promised, and the agent is told to call again (A6).
+            return _not_reviewed(pull, head, UNREAD_HISTORY_REASON)
         else:
-            return {"pull_request": pull, "head": head, "outcome": "not reviewed"}
+            return _not_reviewed(pull, head, NO_START_REASON)
         waits = self._wait_on_review(owner, pull, asked=True)
         return {"pull_request": pull, "head": head, "outcome": outcome, "waiting": bool(waits)}
+
+    async def _note_checklist_done(self, pull: str, head: str) -> bool:
+        """Store ``head``'s ``checklist_done`` row, trying once more after a short pause when
+        the write is lost (a busy database, #5544); whether it is stored. Only ``False`` is a
+        lost write: a service built without the database keeps no history (``no_note``)."""
+        key = f"checklist-done:{pull}@{head}"
+        if self._note(pull, head, review_history.CHECKLIST_DONE, key) is not False:
+            return True
+        await asyncio.sleep(CHECKLIST_RETRY_S)
+        return self._note(pull, head, review_history.CHECKLIST_DONE, key) is not False
 
     async def design_review(self, issue: str, checkout: str = "", owner: str = "") -> dict:
         """Start the design review of ``issue`` (#4332, ``DesignRound.ask``); a refusal is
         ``{"refused": why, "status": http status}``. With every reviewer place taken it is
         kept and tried again like a code review (#4342): ``{"queued": True, ...}``; asked again
         while it waits, the same answer, and nothing added. With ChatGPT as the code reviewer
-        it is asked of ChatGPT first (#4722, ``_design_by_chat``). ``owner`` is the owner's
+        eligible first rounds can use Astra before ChatGPT. ``owner`` is the owner's
         answer at the series limit (#4765, ``DesignRound.owner_answer``)."""
         if self._design is None:
             return {"refused": "reviews are off on this deck", "status": 409}
         key = f"{DESIGN}:{issue.lower()}"
-        if owner:
+        async with self._design_lock(key):
+            if owner:
+                try:
+                    skipped = await self._design.owner_answer(issue, owner)
+                except design_review.Refused as exc:
+                    return {"refused": str(exc), "status": exc.status}
+                if skipped is not None:
+                    return skipped
+            reserved = await self._design_reserve(key, issue, checkout)
+        if isinstance(reserved, tuple):
+            return await self._design_open(key, issue, *reserved)
+        return reserved
+
+    def _managed_answer(self, key, issue, number, entry):
+        """Under the issue lock. Only the timer may advance an existing waiting row."""
+        from . import managed_design
+
+        if not self.managed_reviews:
+            return None
+        rows = managed_design.read(self.review_pool.path, issue)
+        attempt = rows.get(issue.lower(), {}).get(number)
+        if not attempt:
+            return None
+        if attempt.status == "done" and number in self._design.verdicts.of(issue, strict=True):
+            raise design_review.Refused("Design already reviewed", why=design_review.DECIDED)
+        if attempt.status == "exhausted":
+            if (
+                entry.get("astra_comment") == number
+                and not entry.get("comment")
+                and not entry.get("verdict_comment")
+                and self.pending.entries.get(key) == entry
+            ):
+                self.pending.discard(key)
+            return {"refused": managed_design.EXHAUSTED, "status": 409}
+        return {"issue": issue, **attempt.answer()}
+
+    async def _retry_design(self, key: str, entry: dict) -> None:
+        """A due snapshot may already have been replaced by another ask."""
+        issue = str(entry.get("issue") or "")
+        repository, _, number = issue.partition("#")
+        async with self._design_lock(key):
+            if self.pending.entries.get(key) != entry:
+                return
+            if self._design_chat and not self._design_chat.complete():
+                self.pending.put(key, {}, self._clock())
+                return
+            age = self._clock() - float(entry.get("since", self._clock()))
+            if (
+                age > PENDING_MAX_AGE_S
+                and not entry.get("astra_comment")
+                and not self.managed_reviews
+            ):
+                self.pending.discard(key)
+                return
             try:
-                skipped = await self._design.owner_answer(issue, owner)
-            except design_review.Refused as exc:
-                return {"refused": str(exc), "status": exc.status}
-            log.info("work-router: the owner's answer at %s's series limit: %s", issue, owner)
-            if skipped is not None:
-                return skipped
-        asked = await self._design_by_chat(key, issue, checkout)
-        if asked is not None:
-            return asked
+                gone = (
+                    self._design is None
+                    or not number.isdigit()
+                    or self._owner_of_issue(repository, int(number)) is None
+                )
+                if self.managed_reviews and entry.get("comment"):
+                    if gone:
+                        self.pending.discard(key)
+                    elif entry.get("verdict_comment"):
+                        await self._finish_design_verdict(key, entry)
+                    else:
+                        self.pending.put(key, {}, self._clock())
+                    return
+                if self.managed_reviews and entry.get("astra_comment") and not gone:
+                    try:
+                        target = await self._design.target(issue)
+                    except design_review.Refused as exc:
+                        if exc.status >= 500:
+                            raise
+                        self.pending.discard(key)
+                        return
+                    if target[1] != entry["astra_comment"]:
+                        self.pending.discard(key)
+                        return
+                    answer = self._managed_answer(key, issue, target[1], entry)
+                    if not answer or answer.get("queued"):
+                        await self._local_design(key, issue, entry.get("checkout", ""), target)
+                    if self.pending.entries.get(key) == entry:
+                        self.pending.put(key, {}, self._clock())
+                    return
+                if entry.get("comment") and self._design_chat is not None:
+                    if await self._retry_design_chat(key, entry, gone):
+                        return
+                    entry = self.pending.entries.get(key)
+                    if not entry:
+                        return
+                if gone:
+                    self.pending.discard(key)
+                    return
+                if entry.get("close") and self._design_chat is not None:
+                    why = "No design verdict in time: the deck's own reviewer takes it."
+                    await self._design_chat.close(str(entry["close"]), why)
+                reserved = await self._design_reserve(key, issue, entry.get("checkout", ""))
+            except Exception:
+                log.exception("work-router: retrying design review of %s later", issue)
+                reserved = None
+            if self.pending.entries.get(key) == entry:
+                self.pending.put(key, {}, self._clock())
+        if isinstance(reserved, tuple):
+            await self._design_open(key, issue, *reserved)
+
+    async def _local_design(self, key, issue, checkout, target, astra=None):
+        """Under the issue lock, reserve one local start or retain its queue position."""
+        entry = self.pending.entries.get(key) or {}
         try:
-            answer = await self._design.ask(issue, checkout)
-        except design_review.Refused as exc:
-            if exc.why == design_review.CLOSED:
-                self.pending.discard(key)  # nothing is left to wait for (#4675)
-            if exc.why == design_review.LIMIT:  # the review point counts these (#4765)
-                log.info("work-router: %s reached the design series limit", issue)
-            return {"refused": str(exc), "status": exc.status}
+            answer = await self._design.ask(issue, checkout, target=target, astra=astra)
         except design_review.Busy as exc:
-            if key not in self.pending.entries:
-                log.info("work-router: design review of %s waits for a place (%s)", issue, exc)
+            existing = self._managed_answer(key, issue, target[1], entry)
+            if existing and not existing.get("queued"):
+                return existing
+            marker = target[1] if astra or self.managed_reviews else None
+            current = self.pending.entries.get(key)
+            if not current or current.get("astra_comment") != marker:
                 fields = {"kind": DESIGN, "issue": issue.lower(), "checkout": checkout}
-                self.pending.put(key, fields, self._clock())
+                if marker:
+                    fields["astra_comment"] = marker
+                self.pending.put(key, fields, self._clock(), replace=True)
             return {
                 "issue": issue,
                 "queued": True,
@@ -6264,109 +7365,74 @@ class WorkRouterService:
         self.pending.discard(key)
         return answer
 
-    async def _retry_design(self, key: str, entry: dict) -> None:
-        """One try of a design review waiting for a place (#4342): dropped once its Work is
-        gone, its issue closed, its design has a verdict or has no design; otherwise tried
-        again later."""
-        issue = str(entry.get("issue") or "")
-        repository, _, number = issue.partition("#")
-        gone = (
-            self._design is None
-            or not number.isdigit()
-            or self._owner_of_issue(repository, int(number)) is None
-        )
-        if entry.get("comment") and self._design_chat is not None:
-            async with self._design_lock(key):
-                entry = self.pending.entries.get(key) or {}
-                waits = bool(entry.get("comment")) and await self._retry_design_chat(
-                    key, entry, gone
-                )
-            if waits:
-                return
-            entry = self.pending.entries.get(key) or {}
-            if not entry:
-                return
-        if gone:
-            self.pending.discard(key)
-            return
-        if entry.get("close") and self._design_chat is not None:
-            # The chat ChatGPT gave no verdict in (#4722): closed again on each try, which is
-            # harmless, so a crash right after the fallback leaves none open.
-            why = "No design verdict in time: the deck's own reviewer takes it."
-            await self._design_chat.close(str(entry["close"]), why)
-        try:
-            started = await self._design.ask(issue, str(entry.get("checkout") or ""))
-        except design_review.Refused as exc:
-            over = (
-                design_review.DECIDED,
-                design_review.NO_DESIGN,
-                design_review.CLOSED,
-                design_review.LIMIT,
-            )
-            if exc.why in over:
-                self.pending.discard(key)
-            else:
-                log.warning("work-router: design review of %s refused: %s; kept", issue, exc)
-                self.pending.put(key, {}, self._clock())
-        except Exception:  # noqa: BLE001 - Busy, or a fault: the ledger stops a second reviewer
-            self.pending.put(key, {}, self._clock())
-        else:
-            self.pending.discard(key)
-            log.info("work-router: design review of %s started: %s", issue, started)
-
-    async def _design_by_chat(self, key: str, issue: str, checkout: str) -> dict | None:
-        """Ask ChatGPT for the design review of ``issue`` (#4722), or ``None`` when the deck's
-        own reviewer is to be asked: ChatGPT is not this deck's reviewer now, a request
-        already waits for a place, or the chat could not be opened.
-
-        The pending entry is the record that ChatGPT was asked, and it is reserved before the
-        chat is opened: a second ask, or a retry try, that finds it opens no second chat.
-        The entry's lock is held until the reservation, so no run finishing an earlier
-        verdict acts in between; the chat itself opens outside it."""
-        async with self._design_lock(key):
-            reserved = await self._design_reserve(key, issue, checkout)
-        if not isinstance(reserved, tuple):
-            return reserved
-        return await self._design_open(key, issue, *reserved)
-
     def _design_lock(self, key: str) -> asyncio.Lock:
         return self._design_locks.setdefault(key, asyncio.Lock())
 
     async def _design_reserve(self, key: str, issue: str, checkout: str):
-        """The first half of ``_design_by_chat``, under the entry's lock: its answer, or what
-        ``_design_open`` needs once the entry is reserved for the newest design."""
+        """Choose once under the issue lock, including queued attempts and handoffs."""
         route = self._design_chat
-        waiting = self.pending.entries.get(key) or {}
-        if route is not None and waiting.get("verdict_comment"):
-            # A verdict not yet told: told now if its design is still the newest, else
-            # dropped; the record keeps a recorded one for the round count.
-            await self._finish_design_verdict(key, waiting)
-            waiting = self.pending.entries.get(key) or {}
-        if route is None or (not waiting.get("comment") and (waiting or not route.wanted())):
-            return None
+        entry = self.pending.entries.get(key) or {}
+        if self.pending.unread:
+            return {"refused": "cannot read pending reviews", "status": 503}
+        if route and entry.get("verdict_comment"):
+            await self._finish_design_verdict(key, entry)
+            entry = self.pending.entries.get(key) or {}
         try:
-            url, number, earlier = await self._design.target(issue)
-        except design_review.Refused as exc:
-            if exc.why == design_review.CLOSED:  # nothing is left to wait for (#4675)
-                await self._drop_design_chat(key, "The Work's issue is closed.")
-            if exc.why == design_review.LIMIT:  # the review point counts these (#4765)
-                log.info("work-router: %s reached the design series limit", issue)
-            return {"refused": str(exc), "status": exc.status}
-        entry = dict(self.pending.entries.get(key) or {})
-        if entry.get("comment") and entry.get("comment") != number and not route.wanted():
-            # A newer design, and ChatGPT is no longer the reviewer: the deck's own takes it.
-            await self._drop_design_chat(key, "The Work posted a newer design.")
-            return None
-        # Nothing is awaited from here to the reservation: it decides between two asks.
-        entry = dict(self.pending.entries.get(key) or {})
-        if entry and not entry.get("comment"):
-            return None  # fell back to the deck's own reviewer meanwhile
-        if entry.get("comment") != number and self._design.reviewing(issue.lower(), number):
-            # The deck's own reviewer is already on this design (asked while the switch was
-            # on): one design has one reviewer, so it keeps it and no chat opens.
-            if entry:
+            target = await self._design.target(issue)
+            url, number, earlier = target
+            if self.managed_reviews and entry.get("comment"):
+                return {"issue": issue, "queued": True, "next": "Waiting for review handoff"}
+            if self.managed_reviews:
+                answer = self._managed_answer(key, issue, number, entry)
+                if answer:
+                    return answer
+                self.pending.put(
+                    key,
+                    dict(kind=DESIGN, issue=issue.lower(), checkout=checkout, astra_comment=number),
+                    self._clock(),
+                    replace=True,
+                )
+                return await self._local_design(key, issue, checkout, target)
+            if entry.get("comment") == number and route:
+                return self._reserve_chat(key, issue, checkout, target, entry)
+            if entry.get("comment"):
                 await self._drop_design_chat(key, "The Work posted a newer design.")
-            return None
+                entry = {}
+            if self._design.reviewing(issue.lower(), number):
+                self.pending.discard(key)
+                return {
+                    "issue": issue,
+                    "design": url,
+                    "started": f"a reviewer already reviews the design {url}",
+                    "next": "wait for its verdict before writing code",
+                }
+            # A plain entry includes the handoff after a ChatGPT timeout.
+            local = entry and not entry.get("astra_comment")
+            if local or not route or not route.wanted():
+                return await self._local_design(key, issue, checkout, target)
+            astra = None if earlier else route.astra(issue.partition("#")[0])
+            if astra:
+                try:
+                    return await self._local_design(key, issue, checkout, target, astra)
+                except design_review.AstraUnavailable:
+                    if not route.wanted():
+                        return await self._local_design(key, issue, checkout, target)
+            return self._reserve_chat(key, issue, checkout, target, entry)
+        except ReviewError as exc:
+            return {"refused": str(exc), "status": 503}
+        except design_review.Refused as exc:
+            if exc.why == design_review.CLOSED:
+                await self._drop_design_chat(key, "The Work's issue is closed.")
+            elif not entry.get("comment") and exc.why in (
+                design_review.DECIDED,
+                design_review.NO_DESIGN,
+                design_review.LIMIT,
+            ):
+                self.pending.discard(key)
+            return {"refused": str(exc), "status": exc.status}
+
+    def _reserve_chat(self, key, issue, checkout, target, entry):
+        url, number, earlier = target
         answer = {
             "issue": issue,
             "design": url,
@@ -6378,10 +7444,8 @@ class WorkRouterService:
         }
         if entry.get("comment") == number:
             return answer
-        replaced = str(entry.get("chat") or "")
         now = self._clock()
         mark = (key, number, now)
-        self.pending.discard(key)
         fields = {
             "kind": DESIGN,
             "issue": issue.lower(),
@@ -6390,9 +7454,9 @@ class WorkRouterService:
             "chat": "",
             "asked_at": now,
         }
-        self.pending.put(key, fields, now, at=now + RETRY_FIRST_S)
+        self.pending.put(key, fields, now, at=now + RETRY_FIRST_S, replace=True)
         self._design_opening.add(mark)
-        return answer, url, number, earlier, replaced, now, mark
+        return answer, url, number, earlier, now, mark
 
     async def _design_open(
         self,
@@ -6402,16 +7466,13 @@ class WorkRouterService:
         url: str,
         number: str,
         earlier: str,
-        replaced: str,
         now: float,
         mark: tuple,
     ) -> dict | None:
-        """The second half of ``_design_by_chat``: open the chat the entry was reserved for."""
+        """After reservation, open the chat the entry was reserved for."""
         route = self._design_chat
         chat, pressed = "", False
         try:
-            if replaced:
-                await route.close(replaced, "The Work posted a newer design: this one is over.")
             title = design_review.chat_title(issue, number)
             body = design_review.chat_brief(issue=issue, design_url=url, earlier=earlier)
             chat, pressed = await route.open(title, body)
@@ -6431,8 +7492,11 @@ class WorkRouterService:
             return answer
         opened = self._clock()
         if not chat:
-            self.pending.put(key, {"comment": "", "asked_at": 0}, opened)
-            return None
+            async with self._design_lock(key):
+                if self.pending.entries.get(key) != mine:
+                    return answer
+                self.pending.put(key, {"comment": "", "asked_at": 0}, opened)
+                return await self._design_reserve(key, issue, mine.get("checkout", ""))
         # ``pressed`` is kept for the log only: a start not pressed now is owed and pressed
         # by the run in flight, so every opened chat gets the whole limit.
         limit = opened + design_review.CHAT_LIMIT_S
@@ -6742,6 +7806,10 @@ class WorkRouterService:
         queued = self.pending.entries.get(f"{DESIGN}:{work.lower()}")
         try:
             queued = queued if isinstance(queued, dict) else None
+            if self.managed_reviews:
+                return await self._design.missing(
+                    work, queued, pull, database=self.review_pool.path
+                )
             return await self._design.missing(work, queued, pull)
         except Exception:  # noqa: BLE001 - an unread check holds the review, said so
             log.warning("work-router: design of %s unread", work, exc_info=True)
@@ -6774,7 +7842,7 @@ class WorkRouterService:
         except Exception:  # noqa: BLE001 - an unread check never holds a review back
             log.warning("work-router: verification jobs of %s unread", work, exc_info=True)
             return []
-        gap = review_paperwork.verification_gap(rows, work, head)
+        gap = review_paperwork.verification_gap(rows, work, head, repository)
         return [gap] if gap else []
 
     async def _ask_reviewer(
@@ -6787,6 +7855,7 @@ class WorkRouterService:
         *,
         asked: bool,
         settle: bool = False,
+        boundary=None,
     ) -> None:
         pending_key = f"review:{key}"
         _chat, work = owner
@@ -6795,19 +7864,75 @@ class WorkRouterService:
             "repository": event.repository,
             "number": event.number,
             "head": event.head,
+            # Each attempt clears the last blocker; ``_hold`` writes the new one (#5532).
+            "held": "",
         }
         if asked:
             retry.update(asked=True, note=event.note)
+        if boundary and boundary.get("force_full"):
+            retry["force_full"] = True
         asks: dict = {}
         if event.again:
             retry.update(again=event.again, note=event.note)
             asks = {"note": event.note, "again": True}
+        if self.review_pool:
+            work = _work_id(owner)
+            if boundary.get("intent"):
+                row = self.review_pool.get(boundary["intent"])
+                if self.review_pool.projection(row).get("revision") != boundary.get("revision"):
+                    return
+            else:
+                held = self._requests(pull, event.head)
+                if held and not event.again:
+                    boundary = self.pending.entries[held[0]]
+                    asked = True
+                ctx = dict(
+                    work=work,
+                    asked=asked,
+                    force_full=boundary.get("force_full", False),
+                    note=boundary.get("note", event.note),
+                    digest=digest,
+                    since=boundary.get("since", self._clock()),
+                    seq=boundary.get("seq", 0),
+                )
+                try:
+                    row = self.review_pool.request(pull, event.head, event.again, ctx)
+                except ReviewBusy:
+                    return
+            if row["status"] != "waiting" or row["generation"] != event.again:
+                if row["generation"] != event.again and not boundary.get("intent"):
+                    self.pending.put(
+                        pending_key, dict(retry, since=ctx["since"], seq=ctx["seq"]), self._clock()
+                    )
+                return
+            retry.update(self.review_pool.projection(row))
+            if retry.get("work") != work:
+                return
+            self.pending.put(pending_key, retry, self._clock())
+            if not event.again:
+                for copy in self._requests(pull, event.head):
+                    self.pending.discard(copy)
+            if event.again.startswith("diff-") and "observed" in retry:
+                if not self.review_pool.observe(row):
+                    return
+            if not digest:
+                digest = await self._unchanged(owner, pull, event.head, skip=False)
+            if not self.review_pool.reconcile(row["token"], digest, request=retry):
+                if self.review_pool.get(row["token"])["status"] == "cancelled":
+                    self._project_reuse(self.review_pool.get(row["token"]))
+                    self.pending.discard(pending_key)
+                return
+            asks["intent"] = row["token"]
+        if self.managed_reviews:
+            if not self.review_pool:
+                self.pending.put(pending_key, retry, self._clock())
+            asks.update(generation=event.again, expected_head=event.head, review_digest=digest)
         try:
             outcome = await self._start_review(pull, work, **asks)
-        except ReviewBusy:
+        except ReviewBusy as exc:
             # Somebody is mid-review of this Work's chat and nothing was pressed, so the
             # head is not spent: it is asked for again after the back-off.
-            self.pending.put(pending_key, retry, self._clock())
+            self._hold(pending_key, retry, str(exc) or "the reviewer is busy")
             log.info("work-router: review of %s is busy; kept pending", key)
         except ReviewOff:
             # No reviewer at all (#3849): it never starts, so nothing is kept to retry.
@@ -6816,9 +7941,12 @@ class WorkRouterService:
         except ReviewError as exc:
             # Refused before anything was written (``open_review`` finds the open chat
             # before it writes one), so asking again later is safe.
-            self.pending.put(pending_key, retry, self._clock())
+            self._hold(pending_key, retry, str(exc) or "the reviewer refused the start")
             log.warning("work-router: review of %s refused: %s; kept pending", key, exc)
         except Exception:  # noqa: BLE001 - one review that could not start must not stop routing
+            if self.managed_reviews:
+                log.exception("Managed review %s retained for reconciliation", key)
+                return
             # It may have written and pressed: spent, as an uncertain start always is.
             self.pending.discard(pending_key)
             if settle and self._overtaken(pull, event.head, asked=asked):
@@ -6834,7 +7962,7 @@ class WorkRouterService:
                 # The open chat is still about an older commit, held `in-progress` by a
                 # worker or otherwise busy, so it was kept rather than replaced: this head
                 # was not asked about yet, and is once the worker lets that chat go.
-                self.pending.put(pending_key, retry, self._clock())
+                self._hold(pending_key, retry, "an older review chat of it is still open")
                 log.info("work-router: %s left an older chat open; kept pending", key)
                 return
             if settle and self._overtaken(pull, event.head, asked=asked):
@@ -6844,9 +7972,19 @@ class WorkRouterService:
                 self.pending.discard(pending_key)
                 log.info("work-router: %s passed while its review started", key)
                 return
-            self.pending.discard(pending_key)
             self._note_asked(pull, event, digest, chat=str(getattr(outcome, "chat", "") or ""))
+            self.pending.discard(pending_key)
             log.info("work-router: review of %s asked for (Work %s)", key, work)
+
+    def _hold(self, pending_key: str, retry: dict, why: str) -> None:
+        """Keep a review start pending with why it did not start now (#5532): the agent's
+        ``already asked`` answer and the Work page name that blocker and the next try."""
+        now = self._clock()
+        self.pending.put(pending_key, dict(retry, held=why, held_at=now), now)
+
+    def review_hold(self, pull: str, head: str = "") -> dict | None:
+        """``review_hold`` over this router's pending file (#5532)."""
+        return review_hold(self.pending.entries, pull, head, now=self._clock())
 
     def _note_asked(
         self, pull: str, event: Event, digest: str, *, uncertain: bool = False, chat: str = ""
@@ -6868,6 +8006,39 @@ class WorkRouterService:
             # The review now asked for is the one the agent's own request wanted (#4658).
             for held in self._requests(pull, event.head):
                 self.pending.discard(held)
+
+
+def review_hold(
+    entries: dict[str, dict], pull: str, head: str = "", *, now: float | None = None
+) -> dict | None:
+    """Why the newest pending review start of ``pull`` (at ``head`` when given) did not start
+    yet, and when it is tried again (#5532): ``{"held", "retry_at"}`` (epoch seconds), or
+    ``None`` when no kept start of it says why. An entry due by ``now`` is being tried (or
+    about to be), so its last blocker no longer says why it waits."""
+    prefix = f"review:{pull}@{head}".lower()
+    found = [
+        entry
+        for key, entry in entries.items()
+        if key.lower().startswith(prefix)
+        and isinstance(entry.get("held"), str)
+        and entry["held"]
+        and (now is None or float(entry.get("next_at") or 0) > now)
+    ]
+    if not found:
+        return None
+    entry = max(found, key=lambda item: float(item.get("held_at") or 0))
+    return {"held": entry["held"], "retry_at": float(entry.get("next_at") or 0) or None}
+
+
+def hold_words(hold: dict) -> str:
+    """The agent's words for a ``review_hold``: the blocker, and the deck's next try."""
+    from .work_derived import clock
+
+    text = f"It has not started yet: {hold['held'].rstrip('.')}."
+    if hold.get("retry_at"):
+        when = clock(datetime.fromtimestamp(hold["retry_at"], UTC))
+        text += f" The deck tries again by itself at {when}."
+    return text + " Tell the person this blocker if it keeps the review from starting."
 
 
 def _grown(before: object, after: object) -> str:
@@ -7014,6 +8185,41 @@ SHIP_NOTE = review_history.SHIP_NOTE
 
 
 #: ``pre-review-done``'s answer for a light head (#4399).
+# ``pre_review_done`` (#5544): a ``checklist_done`` row the database did not take is tried
+# once more after this pause, then refused with ``CHECKLIST_UNSTORED_TEXT``.
+CHECKLIST_RETRY_S = 0.5
+CHECKLIST_UNSTORED_TEXT = (
+    "{pull} at {head}: the deck could not record that you went through the checklist (its"
+    " database was busy), so its review did not start. Nothing changed; call this again."
+)
+# Why a ``pre_review_done`` answered "not reviewed" (#5544): every such answer says.
+CARRIED_REASON = "a pass carried from an earlier head stands; no review is coming"
+VERDICT_REASON = "its verdict already stands; no review is coming"
+NO_START_REASON = (
+    "no review started and none is queued; the deck keeps no stop reason here. Usual causes:"
+    " no reviewer is set, a design gap holds it, or the pull request left its Work"
+)
+CHECKLIST_UNVERIFIED_TEXT = (
+    "{pull} at {head}: the deck could not find its record that you went through the"
+    " checklist after writing it, so it cannot confirm the review started. Call this again."
+)
+UNREAD_HISTORY_REASON = "could not read its review history; call this again"
+
+
+def _checklist_cleared(events: Iterable[review_history.ReviewEvent], head: str) -> bool:
+    """Whether ``head``'s checklist was gone through: the test that lets a review start past
+    the checklist hold (``_checklist_settled``)."""
+    return any(
+        event.kind == review_history.CHECKLIST_DONE
+        for event in review_history.at_head(events, head)
+    )
+
+
+def _not_reviewed(pull: str, head: str, reason: str) -> dict:
+    """``pre_review_done``'s "not reviewed" answer, with why (#5544)."""
+    return {"pull_request": pull, "head": head, "outcome": "not reviewed", "reason": reason}
+
+
 LIGHT_NEXT_TEXT = (
     "{pull} at {head} stays outside the guarded code, so it takes lighter review: no reviewer."
     " The deck runs the bench verdict now and sends its answer to this chat; it merges once the"
@@ -7029,7 +8235,12 @@ class AgainRefused(ValueError):
 
 class AgainBusy(AgainRefused):
     """A review of the head is already asked for and still to start or finish: the asker
-    keeps waiting rather than going to a person (#3453 review)."""
+    keeps waiting rather than going to a person (#3453 review). ``hold`` is that head's
+    ``review_hold`` when its start was kept back (#5532)."""
+
+    def __init__(self, message: str = "", hold: dict | None = None) -> None:
+        super().__init__(message)
+        self.hold = hold or None
 
 
 def _review_ended(row, now: float) -> bool:
@@ -7058,13 +8269,16 @@ def _cap_refusal(repository: str, number: int, head: str, no_verdict: bool) -> s
     return (
         f"{repository}#{number} at {head[:12]} was already reviewed again {MAX_AGAIN}"
         " times. Ask a person in your question box how to settle the finding, rather"
-        " than asking the reviewer once more"
+        " than asking the reviewer once more. " + REVIEW_ROUND_COST
     )
 
 
-def _work_id(owner: Owner) -> str:
+def work_id_of(owner: Owner) -> str:
     """The work id of an owner's ``owner/repo#n`` Work."""
     return f"github_issue:{owner[1].lower()}"
+
+
+_work_id = work_id_of
 
 
 def _start_is_secured(outcome: object) -> bool:
@@ -7294,8 +8508,26 @@ def work_busy(state, work_id: str) -> bool:
     Work overview's own ``_leg_working`` (a turn or a helper agent, not a background command
     left running), and a stalled turn counts too: it may wake and push.
     """
-    from .work import WorkRef
     from .work_overview import _leg_working
+
+    return any(
+        _leg_working(session) or session.stalled for session in _work_sessions(state, work_id)
+    )
+
+
+def work_asking(state, work_id: str) -> bool:
+    """Does a chat of this Work have a question box or permission prompt open (#5201)?
+
+    The release's "review waits on you" reminder holds while one does: on robot#208 it told
+    an agent waiting on the owner's pick about a design finding to call ``pre-review-done``,
+    and the review it started was on a head the owner's answer replaced two minutes later.
+    """
+    return any(session.asks_the_person for session in _work_sessions(state, work_id))
+
+
+def _work_sessions(state, work_id: str):
+    """The live session of each of the Work's chats, as ``work_busy`` reads them."""
+    from .work import WorkRef
 
     ref = WorkRef.from_work_id(work_id)
     work = state.work_projection().get(ref) if ref is not None else None
@@ -7303,55 +8535,81 @@ def work_busy(state, work_id: str) -> bool:
         chat = state.chat_by_id(membership.chat_id)
         session = state.current_session_for_chat(chat) if chat is not None else None
         session = session or state.sessions.get(membership.chat_id)
-        if session is not None and (_leg_working(session) or session.stalled):
-            return True
-    return False
+        if session is not None:
+            yield session
 
 
-def design_queue(path: Path, issue: str) -> dict | None:
+def design_queue(path: Path, issue: str, *, strict=False) -> dict | None:
     """The design review of ``issue`` waiting for a reviewer place, read from the router's
     pending file at ``path`` (``GET …/design-review``, #4342): when it was asked (``since``)
     and when it is next tried, or ``None``."""
     import json
 
-    try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    entries = data.get("pending") if isinstance(data, dict) else None
-    mine = entries.get(f"{DESIGN}:{issue.lower()}") if isinstance(entries, dict) else None
-    if not isinstance(mine, dict):
-        return None
-
     def at(seconds) -> str:
         return datetime.fromtimestamp(float(seconds or 0), UTC).isoformat()
 
-    found = {"since": at(mine.get("since")), "next_try": at(mine.get("next_at"))}
+    try:
+        mine = json.loads(path.read_text("utf8"))["pending"].get(f"{DESIGN}:{issue.lower()}", ...)
+        if mine is ...:
+            return None
+        since = float(mine["since"]) if strict else mine.get("since")
+        found = {"since": at(since), "next_try": at(mine.get("next_at"))}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
+        if strict and not isinstance(exc, FileNotFoundError):
+            raise design_review.Refused("review queue unread", 503, design_review.UNREAD) from exc
+        return None
+    if mine.get("astra_comment"):
+        found["astra_comment"] = mine["astra_comment"]
     if mine.get("comment"):
         # ChatGPT was asked for this design comment (#4722), in this chat once it opened.
         found.update(comment=str(mine["comment"]), chat=str(mine.get("chat") or ""))
     return found
 
 
-def design_asked(streams_root: Path | str, ledger: Path, issue: str, now: float) -> bool:
+def design_asked(
+    streams_root: Path | str, ledger: Path, issue: str, now: float, database=None
+) -> bool | None:
     """Whether a review of one of ``issue``'s design comments was asked for and has not
     answered (#4781), read from local files only: the release's hold and the turn-end nudge
     then name the design review, not ``pre-review-done``, which the design gate refuses.
 
+    None when managed history needs attention instead of a reminder.
     True while the router's request waits for a reviewer place, or names a comment (ChatGPT's
     chat) with no verdict recorded, or the deck's own reviewer on a comment with no verdict has
-    a ledger line younger than its age limit. It reads no GitHub, so it does not know which
-    comment is the newest: a reviewer on an older one counts until its line goes."""
-    from . import agent_review
+    a ledger line younger than its age limit. Managed reads select the newest locally
+    known comment without contacting GitHub."""
+    from . import agent_review, managed_design
 
-    verdicts = design_review.Verdicts.beside(Path(ledger)).of(issue)
-    queued = design_queue(pending_path(streams_root), issue)
-    if queued is not None and (not queued.get("comment") or queued["comment"] not in verdicts):
-        return True
-    for line in agent_review.design_lines(Path(ledger), issue):
+    queued = design_queue(pending_path(streams_root), issue, strict=database is not None)
+    lines = list(agent_review.design_lines(Path(ledger), issue))
+    if database is not None:
+        try:
+            dropped = json.loads(Path(ledger).with_name("design-dropped.json").read_text())
+        except FileNotFoundError:
+            dropped = {}
+        newest = dropped.get("newest", {}).get(issue.lower(), "")
+    rows = managed_design.read(database, issue).get(issue.lower(), {})
+    verdicts = design_review.Verdicts.beside(Path(ledger)).of(issue, strict=database is not None)
+    selected = ""
+    if database is not None:
+        selected = managed_design.latest(rows, verdicts, queued, lines, newest)
+        if selected in verdicts:
+            return False
+        if selected in rows:
+            return True if rows[selected].status in managed_design.ACTIVE else None
+    if queued is not None:
+        target = queued.get("comment") or queued.get("astra_comment")
+        if (not selected or target == selected) and target not in verdicts:
+            return True
+    for line in lines:
         comment = str(line.get("head") or "").removeprefix("comment-")
         age = now - float(line.get("started") or 0)
-        if comment and comment not in verdicts and age < agent_review.MAX_AGE_S:
+        if (
+            comment
+            and (not selected or comment == selected)
+            and comment not in verdicts
+            and (line.get("astra") or age < agent_review.MAX_AGE_S)
+        ):
             return True
     return False
 

@@ -118,6 +118,8 @@ ALLOWED = {
         "docs/",
         "tests/",
     },
+    # The reviewed commit's root guide, read from git for a packaged review (#5553).
+    "src/agentdeck/review_package.py": {"AGENTS.md", "CLAUDE.md"},
     # The guide in a starting Work's own worktree, measured at each start (#4724).
     "src/agentdeck/guide_size.py": {"AGENTS.md", "CLAUDE.md"},
     # The guide in a locked chat's own folder, never this repository's.
@@ -158,15 +160,40 @@ def _named_paths(source: str) -> set[str]:
     return found
 
 
-def test_the_deck_reads_no_docs_only_path_at_runtime():
+#: The scan parses every source file that may name a docs-only path, about 2 MB of Python
+#: that grows with the deck, so it runs as this many tests to stay under the per-test cap
+#: (#3053, #5572).
+SHARDS = 4
+
+
+def _shards() -> list[dict[str, str]]:
+    """The source files that may name a docs-only path, dealt into ``SHARDS`` parts.
+
+    Each file goes, largest first, to the part with the least text so far, so the parts
+    take about as long."""
+    parts = [{} for _ in range(SHARDS)]
+    sources = {}
+    for path in [*(ROOT / "src").rglob("*.py"), *(ROOT / "scripts").rglob("*.py")]:
+        name = str(path.relative_to(ROOT))
+        source = path.read_text(encoding="utf-8")
+        if _MAYBE.search(source):
+            sources[name] = source
+    for name in sorted(sources, key=lambda name: (-len(sources[name]), name)):
+        min(parts, key=lambda part: sum(map(len, part.values())))[name] = sources[name]
+    return parts
+
+
+@pytest.mark.parametrize("shard", range(SHARDS))
+def test_the_deck_reads_no_docs_only_path_at_runtime(shard):
     """A docs-only merge is told there is nothing to check live (#4500); that holds only
     while the deck's code reads none of those files."""
-    named = {}
-    for path in sorted([*(ROOT / "src").rglob("*.py"), *(ROOT / "scripts").rglob("*.py")]):
-        source = path.read_text()
-        if _MAYBE.search(source) and (found := _named_paths(source)):
-            named[str(path.relative_to(ROOT))] = found
-    assert named == ALLOWED
+    parts = _shards()
+    # A file the list names that is gone, or no longer names any of these paths, falls
+    # in no shard, so no shard's comparison would see its stale entry.
+    assert set(ALLOWED) <= {name for part in parts for name in part}
+    mine = parts[shard]
+    named = {name: found for name, source in mine.items() if (found := _named_paths(source))}
+    assert named == {name: paths for name, paths in ALLOWED.items() if name in mine}
 
 
 # --- the processes that load a merge ---

@@ -37,7 +37,7 @@
         <span class="account-choice-usage" data-account-key="{{ account.key }}">
           {% for w in (usage.windows if usage else []) %}
           <span class="account-choice-window" data-window-kind="{{ w.kind }}">
-            <b class="{% if w.pct is not none and w.pct >= 90 %}crit{% elif w.pct is not none and w.pct >= 70 %}warn{% endif %}">{% if w.pct is not none %}{{ w.pct | round | int }}%{% else %}—{% endif %}</b>
+            <b class="{{ w.level }}">{% if w.pct is not none %}{{ w.pct | round | int }}%{% else %}—{% endif %}</b>
             <span>{{ w.kind }}</span>
           </span>
           {% else %}<span class="account-choice-window"><b>—</b></span>{% endfor %}

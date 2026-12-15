@@ -10,8 +10,9 @@ least human backstop of any change that ships (#787).
 
 Arguments (any combination, all optional):
 
-- An **effort level** (`low` / `medium` / `high` / `max`) — passed to the review.
-  Default `high`.
+- An **effort level** (`solo` / `low` / `medium` / `high` / `max`) — passed to the review.
+  Default `solo`. Every level runs the review in this one chat with no sub-reviewer
+  (#5510); the level only sets how widely it reads.
 - A **PR number** — review and update that pull request instead of the working
   diff.
 - A **PR title** in quotes — used verbatim if a new PR is opened.
@@ -86,8 +87,8 @@ record after the lanes report, never before.
 Run the **installed sibling `rate-my-pr` skill's procedure** — its `REVIEW.md`,
 at the chosen effort, in PR mode when a PR number was given. From this skill's
 installed folder that file is `../rate-my-pr/REVIEW.md`; in the tracked source it
-is `../../rate-my-pr/REVIEW.md`. Realize `SPAWN_SUBREVIEWER(prompt, tier)`
-exactly as this provider's `rate-my-pr` flavour defines it. Hand it the ask you
+is `../../rate-my-pr/REVIEW.md`. It runs in this one chat at every effort and
+spawns nothing (#5510). Hand it the ask you
 recorded in step 0 — its *Scope & blast radius* dimension measures the diff
 against that ask, and without it the lane measures the diff against itself.
 
@@ -182,10 +183,11 @@ it in step 3 instead.
 A fix can be wrong, so the fixes do get checked. What they do not get is the
 review again.
 
-Skip this entirely when step 2 changed nothing. Otherwise spawn **exactly one**
-lane, whatever the effort level, with the same *Evidence rules*. Which lane
+Skip this entirely when step 2 changed nothing. Otherwise run **exactly one**
+re-check yourself, in this chat, whatever the effort level (#5510): spawn nothing,
+and treat the lane brief below as your own. Use the same *Evidence rules*. Which lane
 depends on what the fixes did — see *When a fix adds a new entry point* below;
-by default it is `SPAWN_SUBREVIEWER(prompt, "cheap")` with this brief. That diff
+by default it is the `cheap` re-check with this brief. That diff
 leaves out a file a fix created, so name every one
 (`git ls-files --others --exclude-standard`, which lists only the fixes' new files
 since step 0 committed the rest) in the brief for the lane to read whole:
@@ -214,8 +216,8 @@ corrected variable, a missing case restored. It does not suit a fix that adds
 lines a broken fix" is the wrong question to ask of it. The right question is
 the one the review asks of any new code, and nothing else in the turn asks it.
 
-So when a step-2 fix **adds a new entry point**, its lane is
-`SPAWN_SUBREVIEWER(prompt, "strong")` instead, briefed as below. A new entry
+So when a step-2 fix **adds a new entry point**, its re-check is the `strong`
+one instead, briefed as below, still run yourself in this chat. A new entry
 point means the fix introduced something the codebase now enters on its own:
 
 - a management command, script, or CLI subcommand,
@@ -351,7 +353,8 @@ fast-check result.
 
 - Do not run the full CI yourself; a targeted check on the changed area is
   enough. Do not merge anything — whoever invoked this decides what ships.
-- One turn spawns the step-1 lanes plus at most one step-2.5 lane. Wanting to be
+- One turn runs the step-1 review plus at most one step-2.5 re-check, all in this
+  chat (#5510). Wanting to be
   sure is not a reason for a second pass: #994 ran four rounds and 14 reviewers
   on a one-line label for $43. Being unsure is a `changes-needed` verdict (#1002).
 - The repository's root guide (`AGENTS.md`, else `CLAUDE.md`) wins over this

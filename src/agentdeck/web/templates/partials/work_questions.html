@@ -1,0 +1,11 @@
+{#- The Work page's open question boxes (#5400, ``routes_works.work_questions``): each drawn
+    as the chat page draws it and answered at that chat's ``/sessions/<key>/interaction``. -#}
+{%- for box in boxes %}
+{#- ``data-fr-box``: the same scoped-box wrapper a front-page row's panel gives its boxes, so
+    the drafts script and the refusal note treat both alike (#5409 review). -#}
+<div class="wd-question-box" data-fr-box data-wd-box="{{ box.session_key }}">
+{%- with session_key = box.session_key, interaction = box.interaction, advice = box.advice, scoped = true %}
+{% include "partials/pending_interaction.html" %}
+{%- endwith %}
+</div>
+{%- endfor %}

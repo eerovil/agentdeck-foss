@@ -838,12 +838,11 @@ class AssistantService:
         """The short commit this row may claim passed review, or "" (#2121).
 
         Whatever says a review passed has to be about the commit the row speaks for
-        *now*: the deck's own record (``poller_review_verdicts``, the same one the
-        chat page's commit chip reads, #1127) is keyed by commit, so a head that has
-        moved drops the claim rather than carrying a stale one forward. It costs no
-        GitHub call: the verdict is cached in this process.
+        *now*: the deck's own record (``poller_review_verdicts``) is keyed by commit,
+        so a head that has moved drops the claim rather than carrying a stale one
+        forward. It costs no GitHub call: the verdict is cached in this process.
 
-        The verdict word is compared case-insensitively: a session-started review is
+        The verdict word is compared case-insensitively: ``/api/review-verdicts`` takes
         a ``Literal["pass", "changes-needed"]``, while the other intake route hands
         its verdict over as free text.
         """

@@ -288,3 +288,36 @@ async def test_a_running_loop_stays_quiet_and_a_cancel_stops_the_thread(caplog):
     for thread in [t for t in threading.enumerate() if t.name == "loop-watchdog"]:
         thread.join(timeout=10)
         assert not thread.is_alive()
+
+
+def test_every_served_deck_process_runs_on_plain_asyncio_not_uvloop():
+    """uvloop's subprocess start runs Python cleanup in the forked child, which froze the Work
+    services process on a SQLite lock another thread held at the fork (#5196). uvicorn picks
+    uvloop by itself unless ``loop`` is named, so every ``uvicorn.Config`` the deck builds
+    names it, no other way in (``uvicorn.run``, ``from uvicorn import``) is used, and the
+    loop factory for the name is asyncio's."""
+    import ast
+    from pathlib import Path
+
+    import uvicorn
+
+    import agentdeck
+
+    src = Path(agentdeck.__file__).parent
+    configs = []
+    for path in sorted(src.rglob("*.py")):
+        text = path.read_text()
+        assert "uvicorn.run(" not in text and "from uvicorn import" not in text, path.name
+        if "uvicorn.Config(" not in text:  # parse only the few files that build one
+            continue
+        for node in ast.walk(ast.parse(text, str(path))):
+            if isinstance(node, ast.Call) and ast.unparse(node.func) == "uvicorn.Config":
+                loop = [ast.unparse(k.value) for k in node.keywords if k.arg == "loop"]
+                configs.append((f"{path.name}:{node.lineno}", loop))
+    assert len(configs) >= 3, configs
+    assert [c for c in configs if c[1] not in (["EVENT_LOOP"], ["loop_watchdog.EVENT_LOOP"])] == []
+    loop = uvicorn.Config(app=None, loop=loop_watchdog.EVENT_LOOP).get_loop_factory()()
+    try:
+        assert type(loop).__module__.startswith("asyncio")
+    finally:
+        loop.close()

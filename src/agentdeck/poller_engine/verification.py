@@ -51,6 +51,7 @@ __all__ = [
     "snapshots_tested",
     "unfinished_for_heads",
     "unfinished_jobs",
+    "verification_at",
 ]
 
 # The one purpose a job may carry that makes it release evidence.
@@ -82,6 +83,11 @@ def _proven_head(job: dict, jobs: Iterable[object]) -> str:
     """The clean, held commit a verification job that belongs proves green, or ""."""
     if not _passed(job) and not forgiven_tests(job, jobs):
         return ""
+    return _held_head(job)
+
+
+def _held_head(job: dict) -> str:
+    """The clean commit held across a run, irrespective of its result."""
     tested = WorkspaceSnapshot.from_record(job.get("tested_workspace"))
     if not tested.clean:
         return ""
@@ -161,6 +167,75 @@ def credited_head_for_work_alone(job: object, *, work_id: str, jobs: Iterable[ob
     return _proven_head(job, jobs)
 
 
+@dataclass(frozen=True)
+class Verification:
+    row: dict
+    status: str
+
+    @property
+    def gap(self) -> str:
+        if self.status == "unresolved":
+            return (
+                f"job {self.row['id']} could not save its result. "
+                "Check storage and retry explicitly without --if-needed"
+            )
+        return ""
+
+
+def verification_at(
+    rows: list[object], work: str, head: str, repository: str = "", *, script: bool = False
+) -> Verification | None:
+    """Newest relevant Work verification. Readiness can accept pending work, release needs proof."""
+    wanted = (work or "").strip().lower()
+    head = (head or "").strip().lower()
+    # Every job of the Work, follow-ups included: a rerun or a merge-base run carries no
+    # verification purpose, yet it is what forgives a failure the release credits (#4327).
+    work_rows = [
+        row
+        for row in rows
+        if isinstance(row, dict) and str(row.get("work_id") or "").strip().lower() == wanted
+    ]
+    mine = [row for row in work_rows if row.get("purpose") == PURPOSE]
+    for row in sorted(mine, key=lambda row: float(row.get("submitted_at") or 0), reverse=True):
+        tested = WorkspaceSnapshot.from_record(row.get("tested_workspace"))
+        active = row.get("state") in _UNFINISHED or row.get("state") == "unresolved"
+        awaiting_snapshot = active and row.get("tested_workspace") is None
+        claim = (
+            WorkspaceSnapshot.from_record(row.get("submitted_workspace"))
+            if awaiting_snapshot
+            else tested
+        )
+        if repository and claim.repository.lower() != repository.lower():
+            continue
+        if claim.head.lower() != head and not (
+            awaiting_snapshot and not repository and not claim.head
+        ):
+            continue
+        if active:
+            if row["state"] != "unresolved" and not awaiting_snapshot and not tested.clean:
+                continue
+            return Verification(row, row["state"])
+        if (
+            credited_head_for_work_alone(
+                row, work_id=work, jobs=() if script else work_rows
+            ).lower()
+            == head
+        ):
+            return Verification(row, "green")
+        if row.get("state") != "failed" or not _held_head(row):
+            continue
+        children = [
+            other for other in work_rows if other.get("follows") == row.get("id") and row.get("id")
+        ]
+        if row.get("preparing") or any(other.get("state") in _UNFINISHED for other in children):
+            return Verification(row, "pending follow-up")
+        if any(other.get("state") == "unresolved" for other in children):
+            return Verification(row, "unresolved")
+        if row.get("result_class") == "failure":
+            return Verification(row, "failed")
+    return None
+
+
 SCRIPT_COMMAND = ("bin/test.sh",)
 
 
@@ -185,6 +260,18 @@ def script_green_head_for_work_alone(
     return credited_head_for_work_alone(job, work_id=work_id)
 
 
+def _unsettled(row: dict, job: object) -> bool:
+    if row.get("state") in {"queued", "running"} or row.get("preparing"):
+        return True
+    # A follow-up whose result was lost cannot settle its parent's failure.
+    return (
+        row.get("state") == "unresolved"
+        and isinstance(job, dict)
+        and bool(row.get("follows"))
+        and row["follows"] == job.get("id")
+    )
+
+
 def script_failed_head_for_work_alone(
     job: object,
     *,
@@ -200,11 +287,7 @@ def script_failed_head_for_work_alone(
     """
     if not _runs_script(job, commands):
         return ""
-    unfinished = [
-        row
-        for row in jobs
-        if isinstance(row, dict) and str(row.get("state") or "") in {"queued", "running"}
-    ]
+    unfinished = [row for row in jobs if isinstance(row, dict) and _unsettled(row, job)]
     return failed_head_for_work_alone(job, work_id=work_id, jobs=unfinished)
 
 
@@ -271,8 +354,7 @@ def failed_head_for_work_alone(job: object, *, work_id: str, jobs: Iterable[obje
         return ""
     rows = [row for row in jobs if isinstance(row, dict)]
     if any(
-        str(row.get("work_id") or "").strip().lower() == wanted
-        and str(row.get("state") or "") in {"queued", "running"}
+        str(row.get("work_id") or "").strip().lower() == wanted and _unsettled(row, job)
         for row in rows
     ):
         return ""

@@ -12,9 +12,11 @@ presentation only: an Archived Work keeps its page and all its history.
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import dataclasses
 import hashlib
+import json
 import logging
 import math
 import re
@@ -45,7 +47,7 @@ from ..work_actions import STAR, UNSTAR, WorkActionPress, finish_question
 from ..work_attention import FINISH, HIDE, ISSUE_CLOSED
 from ..work_claims import assignee_of, own_assignee, run_gh_write, start_issue, take_over
 from ..work_facts import _stamp as stamp_at
-from ..work_hidden import UNHIDE
+from ..work_hidden import LATER, UNHIDE, asked_in_chat_key, asked_now
 from ..work_overview import (
     WorkCandidate,
     archived_works,
@@ -64,6 +66,7 @@ from ..work_search import words as search_words
 from ..work_start import release_closed_work_worktrees, release_work_worktrees, start_action_id
 from ..work_status_log import flaps
 from ..work_story import DONE, waiting_attention
+from ..work_wording import plain_words
 from ..work_workspace import parse_work_id
 from .deps import (
     get_accounts,
@@ -86,10 +89,12 @@ from .work_view import (
     WorkOverview,
     WorkOverviewService,
     _cached_issues,
+    _release_handles,
     _work_candidates,
     design_verdicts,
     envelope_rows,
     forget_unsent,
+    front_row_html,
     gather_pass_off_loop,
     load_work_detail,
     mark_sent,
@@ -100,6 +105,7 @@ from .work_view import (
     population_rows,
     render_changed_sections,
     render_work_sections,
+    row_renders,
     row_stub,
     runtime_queue,
     sessions_scanned,
@@ -375,6 +381,30 @@ def render_works_index(
         events.append((f"works-index-{part}", html))
         events.append((f"works-index-{part}-count", str(len(context[part]))))
     return events
+
+
+@router.get("/inbox", response_class=HTMLResponse)
+async def inbox_page(request: Request) -> HTMLResponse:
+    """The Inbox (#5349): Needs you as cards, each opened in place to answer, put off with
+    Later or pressed (Merge, Finish...), and the rest of the deck as counts. The front page's
+    own overview and rows; its stream (``works-inbox``) keeps it current card by card."""
+    from .routes_pages import FRESH_WAIT_S
+
+    service = getattr(request.app.state, "work_overview", None)
+    # The front page's short wait for a stale overview, so a reload just after a Later or an
+    # answer does not draw that card again until the push lands.
+    overview = await service.current(wait=FRESH_WAIT_S) if service is not None else None
+    overview = overview or WorkOverview()
+    response = get_templates(request).TemplateResponse(
+        request,
+        "inbox.html",
+        {
+            "work_overview": overview,
+            "row_html": front_row_html(overview, renders=row_renders(request.app.state)),
+        },
+    )
+    response.headers["Cache-Control"] = "no-cache"
+    return response
 
 
 @router.get("/works", response_class=HTMLResponse)
@@ -1266,6 +1296,132 @@ async def work_chat(request: Request, work_id: str) -> RedirectResponse:
     return response
 
 
+# How much of the agent's last message an opened row shows (#5341); the chat has the rest.
+INBOX_LAST_TEXT_CHARS = 280
+
+
+def _spec_wait_url(card: Any) -> str:
+    derived = getattr(card, "derived", None)
+    if getattr(derived, "kind", "") != "spec_wait":
+        return ""
+    return str(getattr(derived, "summary_url", "") or "")
+
+
+@router.get("/works/{work_id:path}/questions", response_class=HTMLResponse)
+async def work_questions(request: Request, work_id: str) -> HTMLResponse:
+    """The Work page's open question boxes (#5400), as its front-page row draws them."""
+    from .. import step_questions
+
+    ref, _ = _resolve(work_id)
+    if ref is None:
+        raise HTTPException(status_code=404, detail="not a Work id")
+    detail = await load_work_detail(request.app, ref, workspace=False, wait_for_issue=False)
+    state = get_state(request)
+    db = getattr(request.app.state, "db", None)
+    boxes = []
+    for key, _title, _question, interaction in _open_asks(
+        request, ref, detail.card if detail is not None else None
+    ):
+        if interaction is not None:
+            chat_id = state.chat_identity_key(key)
+            advice = step_questions.advice_for(db, chat_id, interaction) if db else {}
+            boxes.append({"session_key": key, "interaction": interaction, "advice": advice})
+    response = get_templates(request).TemplateResponse(
+        request, "partials/work_questions.html", {"boxes": boxes}
+    )
+    response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
+@router.get("/works/{work_id:path}/inbox", response_class=HTMLResponse)
+async def work_inbox_panel(request: Request, work_id: str) -> HTMLResponse:
+    """A Needs you row opened in place on the front page (#5341): fetched when it opens.
+
+    What the Work is (its summary), the agent's last message cut short, the question in full,
+    and its answer: each open question box as the chat page draws it, sent to the same
+    ``/sessions/<key>/interaction``, and for a question asked in the chat a reply bound to that
+    chat and question, sent to ``/works/<id>/message``. Reads only; nothing here sends.
+    """
+    from .. import step_questions
+
+    ref, _ = _resolve(work_id)
+    if ref is None:
+        raise HTTPException(status_code=404, detail="not a Work id")
+    if other_deck_work(request.app, ref) is not None:
+        # Another deck's Work is read only (#3834): its page says so and offers Take over.
+        raise HTTPException(status_code=409, detail="another deck runs this Work")
+    detail = await load_work_detail(request.app, ref, workspace=False, wait_for_issue=False)
+    if detail is None:
+        raise HTTPException(status_code=404, detail="nothing on this deck names this Work")
+    # Opening the row is reading the Work: it is no longer new, as when this tap opened its
+    # chat (#2512). Not a visit for Recently opened: that would draw the Work again above the
+    # row being read, and the page would move under it.
+    note_work_opened(request.app, ref.work_id)
+    state = get_state(request)
+    db = getattr(request.app.state, "db", None)
+    boxes = []
+    asked = []
+    for key, title, question, interaction in _open_asks(request, ref, detail.card):
+        if interaction is None:
+            asked.append((key, title, question))
+            continue
+        chat_id = state.chat_identity_key(key)
+        advice = step_questions.advice_for(db, chat_id, interaction) if db is not None else {}
+        boxes.append({"session_key": key, "interaction": interaction, "advice": advice})
+    target = detail.message_target
+    reply = _row_question(detail)
+    question = reply.question if reply is not None and reply.question else ""
+    if not question:
+        question = next((q for key, _title, q in asked if reply and key == reply.session_key), "")
+    if not question and asked:
+        question = asked[0][2]
+    # The chat the row speaks of: the one answered, else the first asking, else the one a
+    # message would go to, else the one the row itself opens on a phone.
+    speaking = (
+        reply.session_key
+        if reply
+        else (boxes[0]["session_key"] if boxes else (target.session_key if target else ""))
+    )
+    if not speaking and detail.open_chat is not None:
+        speaking = detail.open_chat[0]
+    chat = next(
+        (c for c in detail.chats if speaking and _same_chat(detail, c.session_key, speaking)),
+        None,
+    )
+    # Plain words, as a one-line row shows a chat's text: no markdown marks (#5341).
+    last_text = plain_words(chat.last_text or "", INBOX_LAST_TEXT_CHARS) if chat else ""
+    resolution = detail.resolution
+    summary = ""
+    if resolution is not None:
+        summary = next((text for _name, _heading, text in resolution.parts() if text.strip()), "")
+    control = getattr(request.app.state, "control_db", None)
+    hide = control.hidden_works().get(ref.work_id) if control is not None else None
+    response = get_templates(request).TemplateResponse(
+        request,
+        "partials/work_inbox_panel.html",
+        {
+            "detail": detail,
+            "attention": detail.attention,
+            "summary": summary,
+            "last_text": last_text,
+            "chat": chat,
+            "question": question,
+            "boxes": boxes,
+            "reply": reply,
+            "unanswerable": bool(asked) and reply is None,
+            # A spec waiting for approval (#5383): its comment one tap away, and a reply box
+            # for "change this", sent as a plain message to the Work's chat.
+            "spec_url": _spec_wait_url(detail.card),
+            "later": {
+                "asked": json.dumps(sorted(asked_now(detail.card))),
+                "seen": hide.hidden_at if hide is not None else "",
+            },
+        },
+    )
+    response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
 @router.get("/works/{work_id:path}", response_class=HTMLResponse)
 async def work_page(request: Request, work_id: str) -> HTMLResponse:
     ref, canonical = _resolve(work_id)
@@ -1683,6 +1839,94 @@ def _message_receipt(
     return response
 
 
+@dataclass(frozen=True)
+class _RowQuestion:
+    """The chat question a front-page row's reply answers (#5341)."""
+
+    session_key: str  # where the reply goes: the Work's message target
+    question_key: str  # which question, as ``expect_question`` carries it
+    question: str
+
+
+def _same_chat(detail: Any, one: str, other: str) -> bool:
+    """Whether two session keys are one chat: the same key, or legs of one of the Work's."""
+    if one == other:
+        return True
+    return any({chat.session_key, *chat.legs} >= {one, other} for chat in detail.chats)
+
+
+def _row_question(detail: Any) -> _RowQuestion | None:
+    """The chat question a row's reply can answer, or None (#5341).
+
+    Either a question Deckhand or the chat's open-question row raised
+    (``WorkAttention.question_key``), or the Work's own status: its chat's last reply ended on
+    a question to the person (``ASKED_IN_CHAT``, #3887), known by that chat and the moment its
+    turn ended, so a new turn is a new question. Only when the message target is that chat:
+    a reply sent elsewhere would not answer it.
+    """
+    from ..work_derived import ASKED_IN_CHAT, asked_question
+
+    target = detail.message_target
+    if target is None or not target.session_key:
+        return None
+    if target.answer and target.question_key:
+        question = next(
+            (
+                item.question
+                for item in detail.card.attention
+                if item.question_key == target.question_key
+            ),
+            "",
+        )
+        return _RowQuestion(target.session_key, target.question_key, question)
+    derived = detail.card.derived
+    owner = detail.card.chat_key
+    if (
+        derived is None
+        or derived.kind != ASKED_IN_CHAT
+        or derived.at is None
+        or not owner
+        or not _same_chat(detail, owner, target.session_key)
+    ):
+        return None
+    asked = asked_question(derived.summary)
+    if not asked:
+        return None
+    return _RowQuestion(target.session_key, asked_in_chat_key(owner, derived.at), asked)
+
+
+#: How many row answers ``_answers_shown_question`` remembers passing, so a Retry of one whose
+#: reply was lost reaches the send's own replay fence instead of being refused (#5341).
+ROW_ANSWERS_KEPT = 500
+
+
+def _passed_row_answers(app: Any) -> collections.OrderedDict[str, str]:
+    """Row answers that passed, by action id, with the chat each was sent to."""
+    passed = getattr(app.state, "row_answers_passed", None)
+    if passed is None:
+        passed = collections.OrderedDict()
+        app.state.row_answers_passed = passed
+    return passed
+
+
+def _answers_shown_question(detail: Any, form: Any) -> bool:
+    """Whether a row's answer still goes to the chat and question its panel showed (#5341).
+
+    ``expect_chat`` is the chat the panel named, compared as a chat rather than a leg, so a
+    chat that moved to a new leg is still the same one; ``expect_question`` is the question's
+    identity (``_row_question``). An unknown identity on either side refuses: a guess could
+    send the answer to another question.
+    """
+    expect_chat = str(form.get("expect_chat") or "").strip()
+    expect_question = str(form.get("expect_question") or "").strip()
+    shown = _row_question(detail)
+    if not expect_chat or not expect_question or shown is None:
+        return False
+    if shown.question_key != expect_question:
+        return False
+    return _same_chat(detail, shown.session_key, expect_chat)
+
+
 @router.post("/works/{work_id:path}/message", response_class=HTMLResponse)
 async def work_message(request: Request, work_id: str) -> HTMLResponse:
     """Message this Work (#2218): the deck, not the operator, picks the chat it goes to.
@@ -1709,6 +1953,31 @@ async def work_message(request: Request, work_id: str) -> HTMLResponse:
             status_code=409,
         )
     form = await request.form()
+    if "expect_chat" in form:
+        # A front-page row's answer (#5341) is for the question it showed: one that changed,
+        # was answered elsewhere or moved to another chat refuses, before anything is sent,
+        # so a "Yes" never reaches a different question. A Retry of an answer the chat already
+        # took goes on: the send's own fence by action id says it was taken, rather than
+        # "changed" saying it was not. Only an answer the chat took counts (recorded below,
+        # after the send), and only to the same chat: that fence is the chat's own.
+        row_action = str(form.get("client_action_id") or "")
+        passed = _passed_row_answers(request.app)
+        first = passed.get(row_action, "") if row_action else ""
+        if not (first and _same_chat(detail, first, target.session_key)):
+            if not _answers_shown_question(detail, form):
+                response = _message_receipt(
+                    request,
+                    text=(
+                        "Not sent: the question changed. Tap the row to shut it, then open "
+                        "it again to see the new one."
+                    ),
+                    target=target,
+                    state="refused",
+                    status_code=409,
+                )
+                # The row's field, and only it, may then shut without its text (#5341).
+                response.headers["X-AgentDeck-Question-Changed"] = "1"
+                return response
     if str(form.get("post_to_issue") or "").strip():
         # A ticked box here posts to this Work's issue, whichever chat takes the message; the
         # chat route checks that chat is still one of the Work's (#2416).
@@ -1734,6 +2003,10 @@ async def work_message(request: Request, work_id: str) -> HTMLResponse:
             state="refused",
             status_code=409,
         )
+    if "expect_chat" in form and row_action:
+        passed[row_action] = target.session_key
+        while len(passed) > ROW_ANSWERS_KEPT:
+            passed.popitem(last=False)
     # A follow-up once the round was checked live starts the Work's next round (#4585).
     await asyncio.to_thread(start_follow_up_round, request.app, detail.card)
     text = "Queued behind the current turn" if action == "queued" else "Sent"
@@ -1916,7 +2189,22 @@ async def _deck_run_request(
 
             command = restated(command, kept)
             design = Verdict(design.issue, kept, design.comment)
-    outcome, receipt = await _post_reviewer_comment(request, ref, command, action_id)
+    options = {}
+    if design is not None and getattr(
+        getattr(getattr(request.app.state, "config", None), "review", None), "pool_account", ""
+    ):
+        from ..review_pool import Pool
+
+        # design_accept authorized either the pre-drain ledger or a managed
+        # attempt. Even a settled managed token must use its bound receipt.
+        pool = Pool(
+            get_control_db(request).path,
+            request.app.state.config.review.pool_account,
+            initialize=False,
+        )
+        if pool.rows("SELECT 1 FROM review_attempt WHERE token=?", (sender,)):
+            options["sender"] = sender
+    outcome, receipt = await _post_reviewer_comment(request, ref, command, action_id, **options)
     if design is not None:
         if outcome != "done":
             # The owner must see a verdict before it counts: none is recorded or told unposted.
@@ -2067,13 +2355,17 @@ async def deck_request_api(request: Request) -> JSONResponse:
     repository, number = target.group("repo"), int(target.group("n"))
     # Before the release, which takes any switched repository: this one is no Work's (#4152).
     router = getattr(request.app.state, "work_router", None)
-    checked = await router.check_request(repository, number, command, action_id) if router else None
+    sender = str(body.get("session_token") or "")
+    checked = (
+        await router.check_request(repository, number, command, action_id, sender)
+        if router
+        else None
+    )
     if checked is not None:
         return JSONResponse(checked)
     released = await _deck_released_verdict(request, repository, number, command, action_id)
     if released is not None:
         return JSONResponse({"outcome": "done", "detail": released})
-    sender = str(body.get("session_token") or "")
     taken = await _deck_run_request(request, repository, number, command, action_id, sender)
     if taken is not None:
         return taken
@@ -2084,7 +2376,7 @@ async def deck_request_api(request: Request) -> JSONResponse:
 
 
 async def _post_reviewer_comment(
-    request: Request, target: WorkRef, text: str, action_id: str
+    request: Request, target: WorkRef, text: str, action_id: str, *, sender: str = ""
 ) -> tuple[str, str]:
     """Post a reviewer's plain comment on its card once; ``(outcome, receipt)`` (#2814).
 
@@ -2106,12 +2398,21 @@ async def _post_reviewer_comment(
             return "failed", f"The reviewer's comment was not posted on {issue}: {pressed.result}"
         return "uncertain", f"The reviewer's comment may be on {issue}; it was not posted again"
 
-    pressed = db.work_action(action_id)
-    if pressed is not None:
-        return recorded(pressed)
     if shutdown.is_shutting_down():
         return "uncertain", "the deck is restarting; nothing was posted, so send it again"
-    reserved = db.reserve_work_action(action_id, target.work_id, REVIEWER_COMMENT_ACTION)
+    if sender:
+        from ..review_pool import Pool, ReviewBusy
+
+        pool = Pool(db.path, request.app.state.config.review.pool_account, initialize=False)
+        try:
+            reserved = pool.reserve_reply(sender, action_id, text, target.work_id)
+        except ReviewBusy as exc:
+            return "failed", str(exc)
+    else:
+        pressed = db.work_action(action_id)
+        if pressed is not None:
+            return recorded(pressed)
+        reserved = db.reserve_work_action(action_id, target.work_id, REVIEWER_COMMENT_ACTION)
     if reserved is None:
         return "failed", "the deck could not record the comment, so it was not posted"
     if reserved is False:
@@ -2140,7 +2441,13 @@ async def _agent_review(request: Request, step: work_actions.Step, label: str) -
     there by head and diff like any other. A chat someone already holds is left to them.
     """
     from .. import chat_board, chat_review
-    from .routes_chat_board import earlier_of, note_review_head, releases_of
+    from .routes_chat_board import (
+        earlier_of,
+        epic_parts_of,
+        note_review_head,
+        releases_of,
+        strictness_of,
+    )
 
     service = getattr(request.app.state, "review_fallback", None)
     if service is None:
@@ -2152,8 +2459,10 @@ async def _agent_review(request: Request, step: work_actions.Step, label: str) -
             start=False,
             pulls=step.pulls,
             releases=releases_of(request.app),
+            strictness=strictness_of(request.app),
             earlier=earlier_of(request.app),
             pressed=True,
+            read_epic=epic_parts_of(request.app),
         )
     except chat_review.ReviewError as exc:
         return "failed", str(exc)
@@ -2194,13 +2503,25 @@ async def _write(
 ) -> tuple[str, str]:
     """Make the step's one write; ``(outcome, receipt)`` with outcome ``done``, ``failed``
     or ``uncertain`` (no proof either way, so the reservation stays unsettled)."""
+    if step.kind in ("chatgpt_review", "agent_review") and getattr(
+        request.app.state.config.review, "pool_account", ""
+    ):
+        from .routes_chat_board import managed_request
+
+        try:
+            result = await managed_request(request.app, step.issue, step.pulls)
+            return "done", result["summary"]
+        except Exception as exc:
+            return "uncertain", str(exc)
     if step.kind == "chatgpt_review":
         from .. import chat_review
         from .routes_chat_board import (
             chat_board_of,
             earlier_of,
+            epic_parts_of,
             note_review_head,
             releases_of,
+            strictness_of,
         )
 
         try:
@@ -2211,8 +2532,10 @@ async def _write(
                 pulls=step.pulls,
                 board=chat_board_of(request.app),
                 releases=releases_of(request.app),
+                strictness=strictness_of(request.app),
                 earlier=earlier_of(request.app),
                 pressed=True,
+                read_epic=epic_parts_of(request.app),
             )
         except chat_review.ReviewError as exc:
             # ``open_review`` finds the open chat before it writes one, so a refusal here is
@@ -2244,6 +2567,12 @@ async def _write(
             logger.exception("work action Merge for %s failed", step.issue)
             return "uncertain", f"{label} did not finish ({exc}); it may have merged"
         return "done", f"{label} asked for {step.issue}: {answer}"
+    if step.kind == "epic_release":
+        from .. import epic_prepare, work_start
+
+        work = WorkRef(step.repository.lower(), step.number)
+        layout = work_start.epic_layout(request.app)
+        return await epic_prepare.release_epic(request.app, work, layout, press=True)
     if step.kind == "deck_ship_now":
         # Ship now, fix later (#4212): the router checks each pull request's head against its
         # review, records the pass and tells the agent to fix the findings in this Work.
@@ -2324,6 +2653,8 @@ async def _write(
     gh = shutil.which("gh")
     if gh is None:
         return "failed", "gh is not available on this host"
+    if step.kind == "approve_spec":
+        return await _approve_spec(request, step, label, gh)
     # Only the close and the labels reach here. None carries anyone's authority, so each goes
     # out as the repository owner's non-human authority, like every other deck write.
     if step.kind == "add_label":
@@ -2361,6 +2692,85 @@ async def _write(
         done = f"Closed {step.issue}"
     outcome, text = await _run_gh(argv, step.repository, label)
     return (outcome, done) if outcome == "done" else (outcome, text)
+
+
+async def _approve_spec(
+    request: Request, step: work_actions.Step, label: str, gh: str
+) -> tuple[str, str]:
+    """Approve spec (#5383): one message row for the Work's own chat, after a live check.
+
+    The row is the approval (``spec_approval``): one per spec and attempt, so any number of
+    presses store one, and the deck writes nothing to GitHub itself. Nothing is stored unless
+    GitHub, read now, shows the same spec still waiting. An error before the store settles the
+    press as failed; one inside it as uncertain, since the row may have been written.
+    """
+    from .. import spec_approval
+
+    try:
+        ready = await _spec_approval_ready(request, step, gh)
+    except Exception:  # noqa: BLE001 -- nothing stored yet: the press settles as failed
+        logger.exception("approve spec of %s could not be checked", step.issue)
+        return "failed", "the deck could not check this spec; try again"
+    if isinstance(ready, str):
+        return "failed", ready
+    messages, owner_chat, message_id, text = ready
+    try:
+        # The live read awaited: another press may have stored this attempt meanwhile. The
+        # insert is ``INSERT OR IGNORE`` under the attempt's id, so only one row is stored.
+        stored = messages.schedule(spec_approval.new_row(owner_chat, message_id, text))
+        if stored is None:
+            if messages.exists(message_id):
+                return "failed", "this spec was already approved; its agent has the approval"
+            return "failed", "the deck could not store the approval"
+    except Exception:  # noqa: BLE001 -- the row may be written: never stored again
+        logger.exception("approve spec of %s: store unsure", step.issue)
+        return "uncertain", "the deck may have stored the approval; look at the chat"
+    return "done", f"Spec approved for {step.issue}: its agent was told to build it"
+
+
+async def _spec_approval_ready(
+    request: Request, step: work_actions.Step, gh: str
+) -> str | tuple[Any, str, str, str]:
+    """``(messages, owner chat, attempt id, text)`` to store, or why not, in words."""
+    from .. import spec_approval
+    from ..work_router import owner_of_issue
+
+    app = request.app
+    ref = WorkRef(step.repository, step.number)
+    rev = step.body
+    messages = getattr(app.state, "scheduled_messages", None)
+    if messages is None:
+        return "the deck cannot send messages right now"
+    try:
+        before = spec_approval.standing(spec_approval.loader(messages), ref.work_id, rev)
+    except Exception:  # noqa: BLE001 -- unread is not "never approved"
+        logger.warning("spec approvals of %s unread", ref.work_id, exc_info=True)
+        return "the deck could not read the approvals of this spec; try again"
+    if before.state == spec_approval.APPROVED:
+        return "this spec was already approved; its agent has the approval"
+    if before.state == spec_approval.UNSURE:
+        return "an approval of this spec may already have reached its agent; look at the chat"
+    owner = owner_of_issue(get_state(request), ref.repository, ref.number)
+    if owner is None:
+        return f"no chat on this deck runs {step.issue}"
+    try:
+        policy = app.state.work_release.ports.policy(ref.repository)
+        spec_label = str(getattr(policy, "spec_only_label", "") or "")
+        paused_label = str(getattr(policy, "paused_label", "") or "paused")
+    except Exception:  # noqa: BLE001 -- no label known: nothing to approve
+        spec_label = paused_label = ""
+    if not spec_label:
+        return "its project names no spec-only label"
+    try:
+        live = await spec_approval.live_check(gh, ref, rev, spec_label, paused_label=paused_label)
+    except spec_approval.NotEligible as refused:
+        return str(refused)
+    message_id = spec_approval.attempt_id(ref.work_id, rev, before.next_attempt)
+    comment_id = int(rev.partition("-")[0])
+    text = spec_approval.message_text(
+        ref, live.url, comment_id, live.updated_at, message_id, spec_label, paused_label
+    )
+    return messages, owner[0], message_id, text
 
 
 async def _run_gh(argv: list[str], repository: str, label: str) -> tuple[str, str]:
@@ -2587,14 +2997,17 @@ async def _press(
     if action == work_actions.TRIED_OK:
         # A person tried it live (#4210): the check the Work waited for, recorded as the
         # agent's would be, so its line and Finish read verified.
+        from .services_hooks import live_recorded
+
         db.set_work_live_check(ref.work_id, "verified", "tried live by a person", "")
+        live_recorded(request.app, ref.work_id)
     if action in {work_actions.CLOSE, work_actions.TRIED_OK}:
         # Closing it here is the person's sign-off too, so it needs no Finish after (#2510).
         if _finish(db, ref.work_id):
             _release_worktrees(request, ref.work_id)
     if action in {
-        work_actions.CLOSE, work_actions.PAUSE, work_actions.RESUME, work_actions.START,
-        work_actions.TRIED_OK,
+        work_actions.APPROVE_SPEC, work_actions.CLOSE, work_actions.PAUSE,
+        work_actions.RESUME, work_actions.START, work_actions.TRIED_OK,
     }:
         if action == work_actions.RESUME:
             # One Resume ends every pause the Work had, the label's and this deck's (#2559).
@@ -2690,6 +3103,10 @@ async def spoken_merge(request: Request, body: SpokenMerge) -> JSONResponse:
         if other is not None and other.work_id != ref.work_id:
             titles.setdefault(other.number, []).append(card.title)
     title = cards[0].title
+    # An epic the deck releases (#5261): its merge is Release, which "release" and "julkaise"
+    # ask for too. Read again from the Work before the last check, so it is the press's own.
+    handles = _release_handles(getattr(request.app.state, "work_release", None), ref.work_id)
+    release = work_actions.release_control(cards[0], handles) is not None
     name = ref.repository.rpartition("/")[2]
     if any(other.rpartition("/")[2].casefold() == name.casefold() for other in others):
         name = ref.repository.replace("/", " ")  # a namesake: the owner's name tells them apart
@@ -2698,6 +3115,8 @@ async def spoken_merge(request: Request, body: SpokenMerge) -> JSONResponse:
         f" whether to merge {name} {ref.number} (like 'Yhdistänkö työn {ref.number}?'). Their"
         f" yes to that is their ask, as it is when they say: merge {name} {ref.number}."
     )
+    if release:
+        say_it += f" This epic's merge is its Release: 'release {name} {ref.number}' asks too."
 
     why_not = ""
 
@@ -2723,6 +3142,7 @@ async def spoken_merge(request: Request, body: SpokenMerge) -> JSONResponse:
             projects=projects,
             title=title,
             titles=titles,
+            release=release,
         )
         return None if why_not else said
 
@@ -2805,8 +3225,19 @@ async def spoken_merge(request: Request, body: SpokenMerge) -> JSONResponse:
     detail = await load_work_detail(request.app, ref, workspace=False)
     if detail is None:
         return refuse("Nothing on this deck names this Work; nothing was sent.", 404)
-    ready = detail.attention is not None and work_actions.MERGE in detail.attention.actions
+    # In testing offers Merge on its row without a Needs you entry (#5225).
+    ready = (
+        detail.attention is not None and work_actions.MERGE in detail.attention.actions
+    ) or work_actions.testing_offered(detail.card)
     action = work_actions.MERGE if ready else work_actions.APPROVE_MERGE
+    if detail.release_control is not None:
+        # An epic released by one press (#5261): its merge is its Release, which opens or
+        # finds every release pull request, registers them, and is their Merge where a
+        # person must press it.
+        action = work_actions.RELEASE
+    # The last check (``still_asked``) reads "release" as a request only while the Work
+    # still offers Release, so the word never presses an ordinary Merge.
+    release = detail.release_control is not None
     found: WorkActionPress | None = None
 
     def still_asked() -> PressAnswer | None:
@@ -2827,7 +3258,7 @@ async def spoken_merge(request: Request, body: SpokenMerge) -> JSONResponse:
         taken_back, found = True, earlier_press()
         return PressAnswer("The owner took it back; nothing was sent.")
 
-    if not ready and detail.approval == MERGE_APPROVED:
+    if action != work_actions.RELEASE and not ready and detail.approval == MERGE_APPROVED:
         # Not a refusal to the owner: the press they ask for already stands.
         answer = PressAnswer(
             "Merge when ready is already pressed: the deck merges this Work once its review"
@@ -3049,6 +3480,7 @@ async def _settle_early_start(
     reserved: bool,
     filed_at: float,
     assignee: str = "",
+    saved: bool = True,
 ) -> None:
     """After GitHub answered: bind the early start to its Work, or stop it (#3590).
 
@@ -3062,6 +3494,10 @@ async def _settle_early_start(
     binding = WorkRef(target.repository, int(number)).work_id if number.isdigit() else ""
     try:
         early = await early_task
+        if not saved:
+            if early is not None:
+                await work_start.stop_before_issue(app, early, "agent choice not saved", filed=True)
+            return
 
         def start_usual() -> None:
             if router_service is not None and number.isdigit():
@@ -3071,7 +3507,7 @@ async def _settle_early_start(
             if reserved:
                 # Nothing started early: free the start it held, for the usual one.
                 start_id = start_action_id(binding)
-                app.state.control_db.settle_work_action(start_id, "failed", "no early start")
+                app.state.control_db.settle_work_action(start_id, "failed", "early start declined")
             start_usual()
         elif number.isdigit():
             await work_start.bind_before_issue(
@@ -3120,7 +3556,7 @@ def _settle_later(
     guard: contextlib.AbstractContextManager,
     choice: Any = None,
     assignee: str = "",
-) -> None:
+) -> bool:
     """Hold the router no longer than the create (D19), then settle an early start off the
     request, so its receipt is not held up.
 
@@ -3130,6 +3566,7 @@ def _settle_later(
     The new Work's start is reserved for this press first, still under the hold: from then
     on the per-Work reservation, not the repository-wide hold, keeps a second agent away.
     """
+    saved = True
     reserved = False
     filed_at = time.monotonic()
     number = outcome.url.rsplit("/", 1)[-1] if outcome.state == "done" else ""
@@ -3138,27 +3575,44 @@ def _settle_later(
             work_id = WorkRef(target.repository, int(number)).work_id
             if not app.state.control_db.record_work_start_choice(work_id, choice):
                 logger.warning("new work: the pick for %s was not saved", work_id)
-        if early_task is not None and number.isdigit():
+                saved = False
+        if (early_task is not None or not saved) and number.isdigit():
             from .. import work_actions as actions
+            from ..poller_engine.state import write_json_atomic
+            from ..work_start import start_block_path
 
             work_id = WorkRef(target.repository, int(number)).work_id
-            _EARLY_BINDING.add(work_id)
-            reserved = bool(
-                app.state.control_db.reserve_work_action(
-                    start_action_id(work_id), work_id, actions.NEW_CHAT
-                )
-            )
+            db = app.state.control_db
+            action_id = start_action_id(work_id)
+            reservation = db.reserve_work_action(action_id, work_id, actions.NEW_CHAT)
+            if reservation is None or (not saved and not reservation):
+                # The DB may be unavailable for both writes. Leave the same start
+                # id beside it for the router to recover, even across a restart.
+                write_json_atomic(start_block_path(db, work_id), work_id)
+                saved = False
+            reserved = reservation is True
+            if early_task is not None:
+                _EARLY_BINDING.add(work_id)
     finally:
         guard.__exit__(None, None, None)
     if early_task is None:
-        return
+        return saved
     settling = asyncio.create_task(
         _settle_early_start(
-            app, target, early_task, outcome, labels, reserved, filed_at, assignee=assignee
+            app,
+            target,
+            early_task,
+            outcome,
+            labels,
+            reserved,
+            filed_at,
+            assignee=assignee,
+            saved=saved,
         )
     )
     _EARLY_STARTS.add(settling)
     settling.add_done_callback(_EARLY_STARTS.discard)
+    return saved
 
 
 @router.post("/works/new/warm", status_code=204)
@@ -3279,9 +3733,10 @@ async def file_new_work(request: Request) -> HTMLResponse:
     choice, unpicked = _new_work_choice(request, target, labels, form)
     if not unpicked and _deck_starts(request, target, labels):
         # The project's own default model (#4723) where the press picked none.
-        from ..work_start import with_project_model
+        from ..work_start import codex_policy, with_project_model
 
-        choice = with_project_model(request.app, target.repository, choice)
+        if codex_policy(request.app, target.repository) is False:
+            choice = with_project_model(request.app, target.repository, choice)
     db = get_control_db(request)
     earlier = db.work_action(action_id)
     if earlier is not None:
@@ -3313,6 +3768,8 @@ async def file_new_work(request: Request) -> HTMLResponse:
             return
         from .. import work_start
 
+        if work_start.codex_policy(request.app, target.repository) is not False:
+            return
         early_task = asyncio.create_task(
             work_start.start_before_issue(
                 request.app, target.repository, request=body, press=action_id, choice=choice
@@ -3338,14 +3795,18 @@ async def file_new_work(request: Request) -> HTMLResponse:
             request.app, target, early_task, cut, labels, guard, choice, assignee=assignee
         )
         raise
-    _settle_later(
+    saved = _settle_later(
         request.app, target, early_task, outcome, labels, guard, choice, assignee=assignee
     )
     issues_url = f"https://github.com/{target.repository}/issues"
+    # Where it was filed from (#5324), so a later look can tell how much each place is used.
+    filed_from = "a chat" if request.query_params.get("from") else "the front page"
     if outcome.state == "uncertain":
         # Left unsettled, as a Work action's uncertain write is: the table holds only
         # `done` and `failed`, and an unsettled press answers every replay as maybe-sent.
-        logger.warning("new work in %s is uncertain: %s", target.repository, outcome.text)
+        logger.warning(
+            "new work in %s from %s is uncertain: %s", target.repository, filed_from, outcome.text
+        )
         return _new_work_receipt(
             request,
             text=(
@@ -3370,10 +3831,22 @@ async def file_new_work(request: Request) -> HTMLResponse:
             status_code=409,
             chat_url=await _early_chat_link(early_task),
         )
-    logger.info("new work filed: %s", outcome.url)
+    logger.info("new work filed from %s: %s", filed_from, outcome.url)
     # Started now rather than when GitHub's delayed webhook arrives (#3371): early, or the
     # usual way once the issue exists when the early start could not be made.
     starting = early_task is not None
+    if not saved:
+        return _new_work_receipt(
+            request,
+            text=f"{outcome.text} — start blocked because the agent choice could not be saved",
+            state="sent",
+            url=outcome.url,
+        )
+    if early and not starting:
+        number = outcome.url.rsplit("/", 1)[-1]
+        if number.isdigit():
+            router_service.note_filed(target.repository, int(number), labels, assignee=assignee)
+            starting = True
     return _new_work_receipt(
         request,
         text=(
@@ -3981,6 +4454,108 @@ async def works_finish_all(request: Request) -> HTMLResponse:
     return _message_receipt(request, text=text, state="sent", finished=finished)
 
 
+#: How far ahead Later may put a Work off (#5341): its furthest choice is 08:00 next Monday,
+#: at most a week and a day away by any phone's clock.
+LATER_MAX = timedelta(days=8)
+
+
+def _later_moment(value: Any) -> datetime | None:
+    """The moment a Later press sent, as an aware time; None when it is not one."""
+    try:
+        moment = datetime.fromisoformat(str(value or "").strip())
+    except ValueError:
+        return None
+    return moment.astimezone(UTC) if moment.tzinfo is not None else None
+
+
+def _shown_questions(value: Any) -> frozenset[str] | None:
+    """The question ids a Later press says its panel showed (``asked``, a JSON list)."""
+    try:
+        items = json.loads(str(value or "[]"))
+    except ValueError:
+        return None
+    if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
+        return None
+    return frozenset(items)
+
+
+async def _put_off(request: Request, ref: WorkRef, form: Any) -> HTMLResponse:
+    """Later (#5341): hide a Needs you Work until a moment the phone worked out.
+
+    A press is bound to what its panel showed: the questions the Work asked (``asked``) and
+    the hide it saw (``seen``, "" for none). It is reserved by its action id first, so a
+    replayed or late duplicate gets the first outcome back and writes nothing; a changed
+    question or hide refuses, so a press from an older view never hides a new question or
+    undoes a newer choice. Nothing is sent to the Work, GitHub or anyone.
+    """
+    from .render import chat_time
+
+    def answer(text: str, state: str = "refused", status_code: int = 409) -> HTMLResponse:
+        return _message_receipt(request, text=text, state=state, status_code=status_code)
+
+    action_id = str(form.get("client_action_id") or "").strip()
+    until = _later_moment(form.get("until"))
+    shown = _shown_questions(form.get("asked"))
+    seen = str(form.get("seen") or "").strip()
+    now = datetime.now(UTC)
+    if not action_id or shown is None:
+        return answer("This press is not one the row sends; open it again.", status_code=422)
+    if until is None or until <= now or until > now + LATER_MAX:
+        return answer("That is not a time Later offers; open the row again.", status_code=422)
+    db = get_control_db(request)
+    reserved = db.reserve_work_action(action_id, ref.work_id, LATER)
+    if reserved is None:
+        return answer("The deck could not record that; nothing changed.")
+    if not reserved:
+        pressed = db.work_action(action_id)
+        if pressed is not None and pressed.state == "sent":
+            return answer(pressed.result or "Already put off.", state="sent", status_code=200)
+        if pressed is not None and pressed.state == "failed":
+            return answer(pressed.result or "Not put off.")
+        return answer("This press may already have put it off; see Hidden.", "uncertain", 202)
+
+    def refuse(text: str, status_code: int = 409) -> HTMLResponse:
+        db.settle_work_action(action_id, "failed", text)
+        return answer(text, status_code=status_code)
+
+    # Decided on a pass built for this press, and only on it (#5341 review): the last pass
+    # may be one behind a question, a runtime restart or a Work that moved on, and a detail
+    # read beside it neither knows whether the runtime could say what it asks nor whether it
+    # still needs you. A pass that is not built (sessions still scanning) or degraded (any
+    # read failed, a runtime that cannot say what it asks) decides nothing.
+    service = getattr(request.app.state, "work_overview", None)
+    before = getattr(service, "overview", None)
+    try:
+        if service is not None:
+            await service.refresh()
+    except Exception:  # noqa: BLE001 -- nothing was written; the press is refused
+        logger.exception("work overview pass for Later of %s failed", ref.work_id)
+    overview = getattr(service, "overview", None)
+    if overview is None or overview is before or not _overview_complete(service, overview):
+        return refuse("Could not check this Work; try again.")
+    row = next(
+        (item for item in overview.front.needs_you if item.card.work_id == ref.work_id), None
+    )
+    if row is None:
+        return refuse("Only a Work that needs you can be put off; nothing changed.")
+    # A question answered meanwhile is not new; only one the row never showed refuses, the
+    # same rule that brings a put-off Work back.
+    if asked_now(row.card) - shown:
+        return refuse("It asks something new; open it again. Nothing changed.")
+    stored = db.put_off_work(ref.work_id, until.isoformat(), sorted(shown), row.card.comments, seen)
+    if stored is None:
+        return refuse("The deck could not record that; nothing changed.")
+    if not stored:
+        return refuse("Changed meanwhile; open it again. Nothing changed.")
+    text = f"Put off until {chat_time(until)}."
+    db.settle_work_action(action_id, "done", text)
+    try:
+        await service.refresh()
+    except Exception:  # noqa: BLE001 -- the change is recorded; the next pass shows it
+        logger.exception("work overview refresh after Later of %s failed", ref.work_id)
+    return answer(text, state="sent", status_code=200)
+
+
 @router.post("/works/{work_id:path}/visibility", response_class=HTMLResponse)
 async def work_visibility(request: Request, work_id: str) -> HTMLResponse:
     """Hide a Work from Needs you, or bring it back (#2238).
@@ -3999,6 +4574,8 @@ async def work_visibility(request: Request, work_id: str) -> HTMLResponse:
         raise HTTPException(status_code=404, detail="not a Work id")
     form = await request.form()
     action = str(form.get("action") or "").strip()
+    if action == LATER:
+        return await _put_off(request, ref, form)
     db = get_control_db(request)
     if action == HIDE:
         detail = await load_work_detail(request.app, ref, workspace=False)
@@ -4032,6 +4609,13 @@ async def work_visibility(request: Request, work_id: str) -> HTMLResponse:
             return _message_receipt(
                 request,
                 text="Only a Work whose issue closed can be finished; nothing changed.",
+                state="refused",
+                status_code=409,
+            )
+        if detail.card.finish_held:
+            return _message_receipt(
+                request,
+                text=f"Not finished: {detail.card.finish_held}; nothing changed.",
                 state="refused",
                 status_code=409,
             )
@@ -4252,6 +4836,25 @@ async def post_work_start(request: Request, work_id: str) -> JSONResponse:
     if ref is None:
         raise HTTPException(status_code=404, detail="not a Work id")
     return JSONResponse(await start_work_issue(request, ref))
+
+
+@router.post("/api/works/{work_id:path}/epic-base")
+async def post_work_epic_base(request: Request, work_id: str) -> JSONResponse:
+    """Settle the Work's epic branch again (#5250): for a part whose start could not read its
+    epic or make its branch, and stopped, once a person tells it to go on.
+
+    The same read and makes as a start (``epic_branch.epic_base``), idempotent and placed by
+    the same owner rule, so it never starts an agent and never makes a branch a start would
+    not. ``text`` is what the agent does next, including bringing a worktree that started on
+    the default branch onto the epic branch; ``problem`` says why it still cannot."""
+    from ..epic_branch import epic_base
+    from ..work_start import epic_layout, epic_resume_text
+
+    ref, _ = _resolve(work_id)
+    if ref is None:
+        raise HTTPException(status_code=404, detail="not a Work id")
+    epic = await epic_base(ref.repository, ref.number, epic_layout(request.app))
+    return JSONResponse({**epic.as_dict(), "text": epic_resume_text(epic, ref)})
 
 
 async def start_work_issue(request: Any, ref: WorkRef) -> dict:
@@ -4592,9 +5195,18 @@ async def post_work_message(
     messages = getattr(request.app.state, "scheduled_messages", None)
     if messages is None:
         raise HTTPException(status_code=503, detail="the deck cannot send messages right now")
+    state = request.app.state.app_state
     try:
         sent = send(
-            request.app.state.app_state, messages, ref, sender_key, body.text, body.id
+            state,
+            messages,
+            ref,
+            sender_key,
+            body.text,
+            body.id,
+            from_deck_chat=meta_chat.is_deck_chat(
+                state, getattr(request.app.state, "db", None), sender_key
+            ),
         )
     except MessageRefused as exc:
         raise HTTPException(status_code=exc.status, detail=exc.detail) from None
@@ -4605,6 +5217,103 @@ async def post_work_message(
             "message_id": sent.message_id,
             "sent": True,
             "already_sent": not sent.new,
+        },
+        status_code=202,
+    )
+
+
+class SpecClaimRequest(BaseModel):
+    #: The approval message's id, as its text names it.
+    id: str = Field(max_length=400)
+    #: The receiving chat's own session key.
+    sender: str = Field(alias="from")
+
+
+@router.post("/api/works/{work_id:path}/approve-spec/claim")
+async def claim_spec_approval(
+    request: Request, work_id: str, body: SpecClaimRequest
+) -> JSONResponse:
+    """Whether the chat that got an Approve spec message may act on it now (#5383).
+
+    The message may have waited behind a running turn: by then another chat may own the Work,
+    or it may be paused. Reads only; ``go`` is false with the reason when it may not."""
+    from .. import spec_approval
+    from .deps import resolve_chat_key
+
+    ref, _ = _resolve(work_id)
+    if ref is None:
+        raise HTTPException(status_code=404, detail="not a Work id")
+    sender_key, _session = resolve_chat_key(request, body.sender.strip())
+    state = get_state(request)
+    chat_id = state.chat_identity_key(sender_key)
+    parsed = spec_approval.parse(body.id.strip())
+
+    def answer(go: bool, why: str = "") -> JSONResponse:
+        return JSONResponse({"work_id": ref.work_id, "go": go, "why": why})
+
+    if parsed is None or parsed[0] != ref.work_id:
+        return answer(False, "that is not an approval of this Work's spec")
+    try:
+        row = spec_approval.loader(getattr(request.app.state, "scheduled_messages", None))(
+            body.id.strip()
+        )
+    except Exception:  # noqa: BLE001 -- unread is not "not sent": ask again later
+        return answer(False, "the deck could not read that approval; ask again in a minute")
+    if row is None or row.chat_id != chat_id:
+        return answer(False, "this chat was not sent that approval")
+    try:
+        holds = spec_approval.owner_holds(request.app, ref, chat_id)
+    except Exception:  # noqa: BLE001 -- unread: do not act
+        return answer(False, "the deck could not check who runs this Work; ask the owner")
+    if not holds:
+        return answer(False, "this chat no longer runs the Work, or it is paused")
+    return answer(True)
+
+
+class WorkNoticeRequest(BaseModel):
+    #: The id of the deck chat's message this notice answers, from that message's footer.
+    reply_to: str = Field(max_length=200)
+    #: ``answered``, or a short fixed name of one later update.
+    update: str = Field(max_length=200)
+    text: str = Field(max_length=20_000)
+    #: The replying chat's own session key.
+    sender: str = Field(alias="from")
+
+
+@router.post("/api/sessions/{session_key}/notes")
+async def post_work_notice(
+    request: Request, session_key: str, body: WorkNoticeRequest
+) -> JSONResponse:
+    """A Work's notice back to the deck chat about a message it sent that Work (#5227).
+
+    Kept as a pending deck note (#4303), with one short wake for the deck chat that the note
+    rides in front of (#5333). One note and one wake per message and update, so a retry
+    stores nothing more; its answer says what became of the first."""
+    from ..work_message import MessageRefused, store_notice
+    from .deps import resolve_chat_key
+
+    state = get_state(request)
+    db = getattr(request.app.state, "db", None)
+    messages = getattr(request.app.state, "scheduled_messages", None)
+    # Who may receive one is the message's own header, which names the deck chat that sent
+    # it: ``store_notice`` refuses any other key, the current deck chat's included.
+    replier_key, _session = resolve_chat_key(request, body.sender.strip())
+    if db is None or messages is None:
+        raise HTTPException(status_code=503, detail="the deck cannot keep notes right now")
+    try:
+        notice = store_notice(
+            state, db, messages, session_key, replier_key, body.reply_to, body.update, body.text
+        )
+    except MessageRefused as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail) from None
+    return JSONResponse(
+        {
+            "stored": True,
+            "note_id": notice.note_id,
+            "work": notice.work,
+            "taken": notice.taken,
+            "wake": notice.wake,
+            "next": notice.next,
         },
         status_code=202,
     )
@@ -4666,6 +5375,19 @@ async def put_map_layout(request: Request, work_id: str) -> JSONResponse:
     return JSONResponse({"work_id": ref.work_id, "boxes": len(moved)})
 
 
+def _overview_complete(service: Any, overview: Any) -> bool:
+    """Whether ``overview`` is one the deck built with every read working (#5280).
+
+    Only then does a Work, or its question, missing from it mean it is not there: before the
+    first build ``current`` answers an empty one, and a pass whose read failed is ``degraded``.
+    """
+    return (
+        overview is not None
+        and overview is getattr(service, "overview", None)
+        and not overview.degraded
+    )
+
+
 @router.get("/api/works/{work_id:path}/question")
 async def get_work_question(request: Request, work_id: str) -> JSONResponse:
     """The Work's open questions, each with how to answer it (#3481).
@@ -4673,7 +5395,8 @@ async def get_work_question(request: Request, work_id: str) -> JSONResponse:
     A question box (``answer_with: question_box``) is answered only by ``POST``ing to
     its ``answer_url``; a chat message reaches the chat but leaves the box open, so the
     Work keeps showing Needs answer. A question asked in a reply has no box, and a
-    message to the chat is its answer (``answer_with: message``).
+    message to the chat is its answer (``answer_with: message``). An empty list means the
+    Work asks nothing only when ``complete`` is true (#5280).
     """
     ref, _ = _resolve(work_id)
     if ref is None:
@@ -4688,6 +5411,7 @@ async def get_work_question(request: Request, work_id: str) -> JSONResponse:
         {
             "work_id": ref.work_id,
             "listed": card is not None,
+            "complete": _overview_complete(service, overview),
             "questions": _work_questions(request, ref, card),
         },
         headers={"Cache-Control": "no-cache"},
@@ -4752,7 +5476,9 @@ async def get_work_status(request: Request, owner: str, repo: str, number: int) 
     The deck chat answered "how is Work X going" by reading the issue's comments, its pull
     requests and transcripts with gh, often the same issue several times in one leg. This
     is the front page's row for it (``population_rows``: its section key, its ``bucket``
-    label, headline, reason and line),
+    label, headline, reason and line, and ``attention``, what it waits on the person for: a
+    sub-issue under its parent has the section ``folded`` even while it asks, #5280; an
+    empty or other value means it does not ask only when ``complete`` is true),
     the Work summary's background, problem and solution, its open questions (each with how
     to answer it, as ``/question`` lists them; read that for a question box's options), its
     pull requests as the deck's cached rows have them, its last few status-log rows and the
@@ -4791,10 +5517,12 @@ async def get_work_status(request: Request, owner: str, repo: str, number: int) 
             # Before every account was scanned once, a Work known only through its chats may
             # still be missing: ``listed: false`` then is not "not on the deck".
             "ready": collector.initial_scans_finished() if collector is not None else True,
+            "complete": _overview_complete(service, overview),
             "title": card.title if card is not None else "",
             "href": card.href if card is not None else "",
             "issue_state": card.work_state if card is not None else "",
             "section": row["section"] if row is not None else "",
+            "attention": row["attention"] if row is not None else "",
             "bucket": row["bucket"] if row is not None else "",
             "headline": row["headline"] if row is not None else "",
             "reason": row["reason"] if row is not None else "",
@@ -4866,35 +5594,40 @@ def _last_reply(request: Request, ref: WorkRef, card) -> dict[str, Any] | None:
 
 def _work_questions(request: Request, ref: WorkRef, card) -> list[dict[str, Any]]:
     """The Work's open questions as ``/question`` lists them (#3481), none without a card."""
-    questions = []
+    return [
+        {
+            "session_key": key,
+            "chat_title": title,
+            "question": question,
+            "answer_with": "question_box" if interaction is not None else "message",
+            "interaction": interaction.answer_json() if interaction is not None else None,
+            # Each question's own name for a keeper's pick (#4980), and the picks held.
+            "question_keys": _question_keys(interaction),
+            "advice": _question_advice(request, key, interaction),
+            "answer_body": _answer_body(interaction) if interaction is not None else None,
+            "answer_url": (
+                f"/api/sessions/{key}/interaction"
+                if interaction is not None
+                else f"/sessions/{key}/inject"
+            ),
+        }
+        for key, title, question, interaction in _open_asks(request, ref, card)
+    ]
+
+
+def _open_asks(request: Request, ref: WorkRef, card) -> list[tuple[str, str, str, Any]]:
+    """``(chat key, chat title, question, box or None)`` for each question the Work asks.
+
+    ``/question`` (#3481) and a front-page row's panel (#5341) both read them here, so a row
+    offers exactly the boxes the API lists. A box is the chat's live pending interaction.
+    """
+    asks: list[tuple[str, str, str, Any]] = []
     boxes: set[str] = set()
-
-    def listed(key, title, question, interaction) -> None:
-        if interaction is not None:
-            boxes.add(key)
-        questions.append(
-            {
-                "session_key": key,
-                "chat_title": title,
-                "question": question,
-                "answer_with": "question_box" if interaction is not None else "message",
-                "interaction": interaction.answer_json() if interaction is not None else None,
-                # Each question's own name for a keeper's pick (#4980), and the picks held.
-                "question_keys": _question_keys(interaction),
-                "advice": _question_advice(request, key, interaction),
-                "answer_body": _answer_body(interaction) if interaction is not None else None,
-                "answer_url": (
-                    f"/api/sessions/{key}/interaction"
-                    if interaction is not None
-                    else f"/sessions/{key}/inject"
-                ),
-            }
-        )
-
     for item in waiting_attention(card) if card is not None else ():
         if not item.asks:
             continue
         interaction = None
+        key = item.session_key
         if item.interaction:
             try:
                 account, session, provider = resolve_current_leg(request, item.session_key)
@@ -4903,8 +5636,9 @@ def _work_questions(request: Request, ref: WorkRef, card) -> list[dict[str, Any]
             interaction = provider.pending_interaction(account, session)
             if interaction is None:
                 continue
-        key = item.session_key if interaction is None else session.key
-        listed(key, item.chat_title, item.question, interaction)
+            key = session.key
+            boxes.add(key)
+        asks.append((key, item.chat_title, item.question, interaction))
     # A deck-run Work reads Needs answer from its owning chat's box itself (``derived_for``),
     # whether or not Deckhand has a card for that chat, so the box is read the same way (#3503).
     owner = _owner_box(request, ref) if card is not None else None
@@ -4912,8 +5646,8 @@ def _work_questions(request: Request, ref: WorkRef, card) -> list[dict[str, Any]
         session, interaction = owner
         asked = next((q.prompt for q in interaction.questions if q.prompt.strip()), "")
         question = (asked or interaction.message or interaction.title or "").strip()
-        listed(session.key, session.display_title or session.key, question, interaction)
-    return questions
+        asks.append((session.key, session.display_title or session.key, question, interaction))
+    return asks
 
 
 def _question_keys(interaction: Any) -> dict[str, str]:

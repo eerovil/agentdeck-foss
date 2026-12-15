@@ -16,7 +16,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..sqlite_open import sync_by_journal_mode
+from ..sqlite_open import note_write_error, sync_by_journal_mode, write_wait
 
 HEADER_SOURCE = "response headers from a real GitHub call"
 ESTIMATE_SOURCE = "untrusted /rate_limit cold-start estimate"
@@ -176,8 +176,10 @@ class RateLimitStore:
         self._prepare()
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path, timeout=2.0)
-        connection.execute("PRAGMA busy_timeout = 2000")
+        # A `gh` shim call spends one short allowance across all its waits (#5198).
+        wait = write_wait(2.0)
+        connection = sqlite3.connect(self.path, timeout=wait)
+        connection.execute(f"PRAGMA busy_timeout = {int(wait * 1000)}")
         # Once the cache file is in WAL, a lost count after a power cut is harmless (#4894).
         sync_by_journal_mode(connection)
         return connection
@@ -210,8 +212,8 @@ class RateLimitStore:
                     )
                     """
                 )
-        except sqlite3.Error:
-            pass
+        except sqlite3.Error as exc:
+            note_write_error(exc)
 
     @staticmethod
     def _fallback(credential: str) -> str:
@@ -272,8 +274,8 @@ class RateLimitStore:
                 connection.execute(
                     "DELETE FROM github_rate_limit_v1 WHERE subject = ?", (fallback,)
                 )
-        except sqlite3.Error:
-            pass
+        except sqlite3.Error as exc:
+            note_write_error(exc)
 
     def _write(self, credential: str, reading: Reading, *, estimate: bool) -> None:
         try:
@@ -316,8 +318,8 @@ class RateLimitStore:
                         READING_MAX_AGE_S,
                     ),
                 )
-        except sqlite3.Error:
-            pass
+        except sqlite3.Error as exc:
+            note_write_error(exc)
 
     def record_headers(self, credential: str, readings: tuple[Reading, ...]) -> None:
         for reading in readings:

@@ -40,7 +40,6 @@ from .models import (
     AttentionReport,
     Capability,
     GeneratedTitle,
-    HeadReviewLaunch,
     IssueRef,
     MuteLease,
     PollerReviewVerdict,
@@ -85,7 +84,7 @@ OPERATOR_PRESENCE_IDLE_AFTER_S = 300.0
 # Every chat page listens on its own chat's topic (#2865); an announcement that
 # names no chat publishes this one, which every chat page also listens on.
 ALL_CHATS_TOPIC = "chats"
-# A commit's review verdict or a review launch moved: the head-review chips (#1127).
+# A commit's review verdict moved.
 REVIEWS_TOPIC = "reviews"
 
 
@@ -438,13 +437,11 @@ class AppState:
         load_rollbacks = getattr(db, "load_transcript_rollbacks", None) if db else None
         HIDDEN.replace_all(load_rollbacks() if load_rollbacks is not None else ())
         # What is known about each reviewed commit, keyed by (lowercased repo, sha).
-        # A cached ``None`` means "asked, nothing recorded": the session chip (#1127)
-        # asks on every stream tick, and a table read per tick per open page would be
+        # A cached ``None`` means "asked, nothing recorded": Deckhand's reviewed pill
+        # asks on every tick, and a table read per tick per open page would be
         # paid for a question whose answer only changes when a verdict is recorded —
         # and every writer goes through ``record_review_verdict``.
         self._review_verdicts: dict[tuple[str, str], PollerReviewVerdict | None] = {}
-        # Reviews this deck started from a session chip, by the same key.
-        self.head_review_launches: dict[tuple[str, str], HeadReviewLaunch] = {}
         self.open_questions: dict[str, OpenQuestion] = (
             db.load_open_questions() if db else {}
         )
@@ -1628,6 +1625,12 @@ class AppState:
         """``pull``'s review history, every head, in arrival order (#3956)."""
         return self.db.review_events(pull) if self.db is not None and pull else []
 
+    def review_events_or_raise(self, pull: str) -> list[review_history.ReviewEvent]:
+        """``review_events``, raising when the read fails or there is no database (#5526)."""
+        if self.db is None:
+            raise LookupError("no database")
+        return self.db.review_events_or_raise(pull) if pull else []
+
     def kept_review_events(self, pull: str) -> list[review_history.ReviewEvent]:
         """What ``pull``'s history kept when it merged or closed (#5049)."""
         return self.db.kept_review_events(pull) if self.db is not None and pull else []
@@ -1651,17 +1654,6 @@ class AppState:
         if self.db is None or not chat_repository:
             return {}
         return self.db.chat_review_heads(chat_repository)
-
-    def head_review_launch(self, repo: str, sha: str) -> HeadReviewLaunch | None:
-        """The review this deck started for this commit, if one is on record."""
-        if not repo or not sha:
-            return None
-        return self.head_review_launches.get((repo.lower(), sha))
-
-    def note_head_review_launch(self, launch: HeadReviewLaunch) -> None:
-        """Remember which chat is reviewing this commit."""
-        self.head_review_launches[launch.key] = launch
-        self.bus.publish(REVIEWS_TOPIC)
 
     def pull_requests_for(
         self, session_key: str, chats: ChatSnapshot | None = None
@@ -2979,9 +2971,14 @@ class AppState:
         for session in sessions:
             before = copy_session(session)
             project(session)
-            if (
-                session.key in self.open_questions
-                or self._derived_question(session, chats)[0]
+            # A leg holding its own parked question still reconciles it, so a reply
+            # on that leg clears it. Only the chat's current leg derives a new one,
+            # the rule the collector's scan keeps: an old leg's last message still
+            # ends in the question it asked, so deriving there brought back a
+            # question the current leg had answered (#5399).
+            if session.key in self.open_questions or (
+                self._derived_question(session, chats)[0]
+                and self.chat_current_session_key(session.key, chats) == session.key
             ):
                 self.reconcile_open_question(session, (), chats)
             if session != before:

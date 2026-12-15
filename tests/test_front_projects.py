@@ -8,6 +8,7 @@ Hiding is the reader's own choice on this browser: nothing is written to the dec
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 
@@ -130,6 +131,17 @@ def test_each_row_names_its_project_and_the_tabs_start_unbuilt(tmp_path):
     assert 'data-work-project="trailhead"' in _row(html, STORE)
     running = re.search(r'data-front-summary="running" data-by-project=\'([^\']*)\'', html)
     assert running and json.loads(running.group(1)) == {"agentdeck": 1, "trailhead": 1, "bazaar": 1}
+    # Each count is a link to what it counts (#5324), its header by id without the script.
+    link = '<a class="fs-item fs-running" href="#front-group-working" data-front-jump="working"'
+    assert link in html
+    assert 'id="front-group-working" data-front-group="working"' in html
+    # A count of several groups jumps to the first of them the page draws: Release blocked
+    # comes before Needs retry, so "stuck" lands where its rows start.
+    from agentdeck.work_attention import FRONT_ORDER, SUMMARY_GROUPS
+
+    assert SUMMARY_GROUPS["stuck"] == ("release_blocked", "needs_retry", "work_error")
+    for key, groups in SUMMARY_GROUPS.items():
+        assert list(groups) == sorted(groups, key=FRONT_ORDER.index), key
     # The tab line is empty until the script builds it, and outside every part a push replaces.
     tabs = html.split('id="front-tabs"', 1)[1].split("</nav>", 1)[0]
     assert tabs.rstrip().endswith("hidden>") and "sse-swap" not in tabs
@@ -228,6 +240,32 @@ async def test_a_hidden_project_stays_hidden_through_a_push_and_a_reload(tmp_pat
         assert await tabs.last.get_attribute("aria-pressed") == "true"
         assert await page.locator("#front-bar").evaluate(
             "el => getComputedStyle(el).position") == "sticky"
+        # A count opens what it counts (#5324): a folded group unfolds for it.
+        await page.locator('[data-front-toggle="working"]').click()
+        await bazaar_row.wait_for(state="hidden")
+        await page.locator('a[data-front-summary="running"]').click()
+        await bazaar_row.wait_for()
+        head = await page.locator("#front-group-working").evaluate(
+            "el => el.getBoundingClientRect().top")
+        assert head >= await page.locator("#front-bar").evaluate(
+            "el => el.getBoundingClientRect().bottom")
+        # So does a link to it from another page (the Inbox's chips, #5349): opened in a tab of
+        # its own, folded or not, it lands with the heading under the pinned bars, not behind.
+        await page.locator('[data-front-toggle="working"]').click()
+        await bazaar_row.wait_for(state="hidden")
+        linked = await browser.new_page(viewport={"width": 390, "height": 300},
+                                        service_workers="block")
+        await linked.goto(base + "/#front-group-working")
+        await linked.locator(f'#works [data-work-id="{BAZAAR.work_id}"]').wait_for()
+        await linked.wait_for_function(
+            "() => document.getElementById('front-group-working').getBoundingClientRect().top"
+            " >= document.getElementById('front-bar').getBoundingClientRect().bottom")
+        if os.environ.get("AGENTDECK_SCREENSHOT_DIR"):
+            await linked.screenshot(path=os.path.join(
+                os.environ["AGENTDECK_SCREENSHOT_DIR"], "issue-5349-chip-landing.png"))
+        await linked.close()
+        await page.locator('[data-front-toggle="working"]').click()
+        await bazaar_row.wait_for()
 
         # A tap shows only that project.
         await page.locator('[data-project-tab="agentdeck"]').click()

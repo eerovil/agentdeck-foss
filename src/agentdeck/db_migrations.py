@@ -324,6 +324,14 @@ MIGRATIONS = (
         "a push subscription's platform, for the Android app's notifications",
         (("push_subscriptions", "platform", "TEXT"),),
     ),
+    Migration(
+        25,
+        "a hidden Work's end time and the questions it was put off for (Later)",
+        (
+            ("work_hidden", "until", "TEXT"),
+            ("work_hidden", "questions", "TEXT"),
+        ),
+    ),
 )
 
 

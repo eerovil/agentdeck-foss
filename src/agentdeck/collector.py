@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import logging
 import time
 from collections.abc import Callable
@@ -35,6 +36,7 @@ from watchfiles import Change, awatch
 
 from . import (
     chat_use,
+    disk_pool,
     github_suspension,
     live_window,
     mac_runner,
@@ -48,7 +50,7 @@ from .deployment import (
     deploy_state_dir,
     refresh_deployment_status,
 )
-from .host_stats import HostStatsSampler
+from .host_stats import DiskUsage, HostStatsSampler
 from .job_view import read_job_queue
 from .models import Account, Session, SessionStatus
 from .poller_engine import github_authority
@@ -65,6 +67,9 @@ JOBS_INTERVAL_S = 2.0
 # How often the deck asks the Mac what is waiting for approval (#2864). Once here for every
 # open tab, instead of every tab asking every ten seconds; the badge rides the event stream.
 MAC_WAITING_INTERVAL_S = 10.0
+# How long a host sample waits for its disk read (#5212) before it goes out with the last
+# disk figures, so a stalled disk cannot freeze the CPU and memory bars.
+DISK_READ_WAIT_S = 2.0
 # Pages show the deploy pill from the collector's last read (#4849); a file event the
 # watch missed is caught up this often, in a thread like every other read.
 _DEPLOYMENT_CATCH_UP_S = 60.0
@@ -72,6 +77,13 @@ _DEPLOYMENT_CATCH_UP_S = 60.0
 # bounded fallback still heals missed events, replaced watch roots, and provider
 # sources that were absent at startup.
 SCAN_RECONCILE_S = 300.0
+
+
+def _project_published(provider, account: Account, sessions: list[Session]) -> None:
+    # Duck-typed: a provider without a runtime overlay has nothing to refresh.
+    project = getattr(provider, "project_published", None)
+    if project is not None:
+        project(account, sessions)
 
 
 class Collector:
@@ -113,6 +125,8 @@ class Collector:
         finally:
             live_window.CURRENT.reset(token)
         await self._reconcile_open_questions(provider, account, sessions)
+        # Controls from the account's state now, not the scan's start (#5362).
+        _project_published(provider, account, sessions)
         self.state.replace_account_sessions(account.key, sessions)
         self.state.sessions_scanned(account.key)
         # Liveness reads what a scan applied: a chat already live at startup needs its
@@ -129,6 +143,15 @@ class Collector:
             self._companion_scans.add(task)
             task.add_done_callback(self._companion_scans.discard)
         return sessions
+
+    async def _merge_changed(
+        self, provider: SessionProvider, account: Account, sessions: list[Session]
+    ) -> None:
+        """Publish an incremental scan's chats beside the account's others."""
+        await self._reconcile_open_questions(provider, account, sessions)
+        # Controls from the account's state now, not the scan's start (#5362).
+        _project_published(provider, account, sessions)
+        self.state.merge_account_sessions(account.key, sessions)
 
     async def load_sessions(self, account_key: str, session_ids: frozenset[str]) -> bool:
         """Read just these chats of one account and admit them (#2841).
@@ -149,6 +172,7 @@ class Collector:
             try:
                 sessions = await provider.scan_sessions(account, only=session_ids)
                 await self._reconcile_open_questions(provider, account, sessions)
+                _project_published(provider, account, sessions)
                 self.state.add_account_sessions(account.key, sessions)
             except Exception as exc:  # noqa: BLE001 — the page answers "not found" instead
                 log.warning("on-demand load failed for %s: %s", account.key, exc)
@@ -237,8 +261,7 @@ class Collector:
                     if sessions is None:
                         sessions = await self._full_scan(provider, account)
                     else:
-                        await self._reconcile_open_questions(provider, account, sessions)
-                        self.state.merge_account_sessions(account.key, sessions)
+                        await self._merge_changed(provider, account, sessions)
                 await self._record_context_observations(provider, account, sessions)
                 scan_ok = True
                 self._initial_scan_successes.add(account.key)
@@ -711,9 +734,31 @@ class Collector:
                 await client.aclose()
 
     async def _host_loop(self) -> None:
+        # Disks are read on the disk pool, apart from CPU and memory (#5212): a stalled
+        # disk would hold the event loop (#4881), and awaiting it would freeze the CPU and
+        # memory figures too. A read still running is not started again, so one stalled
+        # disk holds one pool thread; the bars keep its last figures meanwhile, marked stale.
+        disks: tuple[DiskUsage, ...] = ()
+        disk_read: asyncio.Future | None = None
+        loop = asyncio.get_running_loop()
         while True:
+            if disk_read is None:
+                disk_read = loop.run_in_executor(disk_pool.POOL, self._host_sampler.disks)
+            # A healthy read takes milliseconds, so it lands in this same sample.
+            await asyncio.wait([disk_read], timeout=DISK_READ_WAIT_S)
+            stale = True
+            if disk_read.done():
+                try:
+                    disks = disk_read.result()
+                    stale = False
+                except Exception as exc:  # noqa: BLE001 -- host stats are optional UI data
+                    log.debug("disk usage read failed: %s", exc)
+                disk_read = None
             try:
-                self.state.set_host_stats(self._host_sampler.sample())
+                sample = self._host_sampler.sample()
+                self.state.set_host_stats(
+                    dataclasses.replace(sample, disks=disks, disks_stale=stale)
+                )
             except Exception as exc:  # noqa: BLE001 -- host stats are optional UI data
                 log.debug("host stats sample failed: %s", exc)
             await asyncio.sleep(self.config.polling.host_interval_s)

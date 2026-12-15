@@ -83,8 +83,16 @@ def tell_takeover(state, messages, chat_repository):
     return lambda row, why, reviewer, now: None
 
 
+def tell_model_change(state, db, messages):
+    return lambda change: None
+
+
 def start_failed_on(row, start) -> str:
     return ""
+
+
+def ledger_path(config) -> Path:
+    return Path("/nonexistent/agentdeck-review-ledger")
 
 
 def switch_path(config) -> Path:

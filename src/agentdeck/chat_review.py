@@ -29,6 +29,10 @@ from .review_refs import (  # noqa: F401 -- the same names the real module re-ex
 PUBLIC_STUB = True
 
 
+async def _gh_json(argv: list[str], *, what: str):
+    raise ReviewError(f"{what} unavailable in this edition without review chats")
+
+
 def pinned_heads(body: str, title: str = "") -> dict[tuple[str, int], str]:
     return {}
 

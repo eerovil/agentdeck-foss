@@ -76,7 +76,9 @@ BRIEF = (
     "your 'yhdistänkö työn 12?') when your reply just before it named that one Work, as "
     "'työ 12' or 'agentdeck 12', and no other; one word of its title's lead name as heard "
     "('varastatyö' for Varasto) may end it after the word for merge, and picks it among "
-    "several your reply named when it fits none of their titles: when the "
+    "several your reply named when it fits none of their titles. An epic the deck releases "
+    "has Release for its merge: 'release agentdeck 12' or 'julkaise se' asks for it too, "
+    "and the same call presses it; for any other Work those words ask for nothing. When the "
     "Work is unclear, the answer lists "
     "several, or it says the message is not "
     "a plain request, say the title and ask in one short sentence whether to merge it, naming "
@@ -86,7 +88,9 @@ BRIEF = (
     "'earlier' means this call pressed nothing and tells of a press made before; never "
     "press again unless the owner asks again. In voice mode "
     "write only the 🔊 paragraph, with nothing after it, and never open a question box: "
-    "ask in it instead. Relay a Work's question there too: the question, its options by "
+    "ask in it instead, and ask at most one question in each spoken reply: the one that "
+    "matters most, saying the others wait for later. Relay a Work's question there too: "
+    "the question, its options by "
     "number and which you recommend. For a question about a review finding, recommend "
     "'Accept as is' whenever the case is rare (a few times a year or less), unless it can "
     "lose or corrupt data, weakens security, or costs money; if the Work did not offer it, "
@@ -142,7 +146,7 @@ Reading
 - `GET /api/works/population` -> `{"generated_at", "ready", "revision", "works":
   [{"work_id", "title", "section", "bucket", "attention", "headline", "reason",
   "line", "actions"}]}`. Every Work the front page holds, one row each; `section`
-  is needs_you, active, waiting, live, trying, idle, finished, paused, parked,
+  is needs_you, active, waiting, live, trying, testing, idle, finished, paused, parked,
   hidden, folded (a sub-issue under its parent) or unlisted. For "what is
   running" or "what is X doing".
 - `GET /api/works/search?q=<words>[&limit=10]` -> `{"query", "ready", "bodies":
@@ -170,7 +174,7 @@ Reading
   for Finish; a delivery GitHub dropped is missing, so it is a summary, not a
   ledger.
 - `GET /api/works/<owner>/<repo>/<n>/question` -> `{"work_id", "listed",
-  "questions": [{"session_key", "chat_title", "question", "answer_with",
+  "complete", "questions": [{"session_key", "chat_title", "question", "answer_with",
   "answer_url", "answer_body", "interaction"}]}`. `answer_body` (null for
   `answer_with: message`) is the body for `POST <answer_url>` with `"<the owner's
   answer>"` in each place an answer goes: put in the option `value` (else its
@@ -215,7 +219,10 @@ Acting
 - `POST /api/works/<owner>/<repo>/<n>/message` with `{"text": "...", "from":
   "<your session key: the session_key of GET /api/sessions/by-token/<value of
   $AGENTDECK_SESSION_TOKEN>>"}` -> 202 `{"work_id", "chat", "message_id", "sent",
-  "already_sent"}`. A message to the chat running that Work.
+  "already_sent"}`. A message to the chat running that Work. Its agent sends you a
+  short notice back when it has answered or acted on it, and one per real later
+  update; each arrives as a deck note, starting with the Work (`owner/repo#n: ...`),
+  and wakes you if nothing else carries it first. Pass it on to the owner.
 - `POST <answer_url>` (`/api/sessions/<key>/interaction`) with
   `{"interaction_id": "<interaction.id>", "answers": {"<question id>":
   ["<option value, or its label when value is null or empty>"]}}`. Answers a question

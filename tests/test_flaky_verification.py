@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -49,6 +50,7 @@ def _verif(job_id="v", *, failures=(FLAKE,), head="h", base="base-1", **extra) -
     """A finished verification row as the queue keeps it."""
     row = {
         "id": job_id,
+        "cwd": "/w",
         "purpose": VERIFICATION,
         "run_id": "gen-1",
         "command": ["pytest", "-q"],
@@ -73,6 +75,7 @@ def _follow(
     row = {
         "passed": [test for test in tests if test not in failures] if passed is None else passed,
         "id": job_id,
+        "cwd": "/w",
         "follows": of,
         "follow_kind": kind,
         "follow_tests": list(tests),
@@ -97,6 +100,21 @@ def test_a_failure_a_same_commit_rerun_passed_is_forgiven_as_flaky():
     assert flaky.forgiveness(_verif(), [rerun]) == (
         {"test": FLAKE, "kind": "flaky", "commit": "h", "job_id": "r"},
     )
+
+
+@pytest.mark.parametrize("cwd", ["/w/backend", None])
+def test_identical_node_ids_only_forgive_runs_proven_at_the_root(cwd):
+    nested = _verif(cwd=cwd)
+    assert flaky.follow_up(nested, [nested]) is None
+    assert flaky.unfollowable_tree(nested) == flaky.UNKNOWN_SCOPE
+    for child in (
+        _follow("r", flaky.RERUN, [FLAKE]),
+        _follow("b", flaky.BASE, [FLAKE], head="base-1", failures=[FLAKE]),
+    ):
+        assert flaky.forgiveness(_verif(), [child])
+        assert not flaky.forgiveness(nested, [child])
+        assert not flaky.forgiveness(_verif(), [dict(child, cwd=cwd)])
+        assert not flaky.forgiveness(nested, [dict(child, cwd="/w/frontend")])
 
 
 def test_a_rerun_that_lists_no_pass_forgives_nothing_and_is_rerun_again():
@@ -497,12 +515,12 @@ def test_nothing_more_is_run_once_the_verification_is_forgiven():
     assert flaky.follow_up(rerun, [_verif(), rerun]) is None
 
 
-WORK = "github_issue:eerovil/agentdeck#1"
+REPO_WORK = "github_issue:eerovil/agentdeck#1"
 
 
 def _later(job_id="n", *, head="h2", **extra) -> dict:
     """A verification of the same Work queued after ``_verif``'s, at another head unless said."""
-    row = _verif(job_id, head=head, state="running", failures=(), run_id="", work_id=WORK)
+    row = _verif(job_id, head=head, state="running", failures=(), run_id="", work_id=REPO_WORK)
     return {**row, "submitted_at": 2.0, **extra}
 
 
@@ -532,7 +550,7 @@ def _queued(head: str, **extra) -> dict:
 def test_no_follow_up_once_the_work_verified_a_newer_head(later, followed):
     """#5186: a rerun and a merge-base run of a head the pull request had moved past spent a
     lane and woke the chat that had already queued a verification of its new head."""
-    verification = _verif(work_id=WORK, run_id="", submitted_at=1.0)
+    verification = _verif(work_id=REPO_WORK, run_id="", submitted_at=1.0)
     rerun = _follow("r1", flaky.RERUN, [FLAKE], failures=[FLAKE])
 
     assert (flaky.follow_up(verification, [verification, later]) is not None) is followed
@@ -541,7 +559,7 @@ def test_no_follow_up_once_the_work_verified_a_newer_head(later, followed):
 
 def test_a_poller_runs_verification_is_followed_up_whatever_its_work_queues_next():
     """Its card waits on every follow-up's message (``awaited_run_job``, #5187 review)."""
-    verification = _verif(work_id=WORK, run_id="gen-1", submitted_at=1.0)
+    verification = _verif(work_id=REPO_WORK, run_id="gen-1", submitted_at=1.0)
 
     assert flaky.superseded_by(verification, [verification, _later()]) is None
     assert flaky.follow_up(verification, [verification, _later()]) is not None
@@ -549,7 +567,7 @@ def test_a_poller_runs_verification_is_followed_up_whatever_its_work_queues_next
 
 def test_a_cut_verification_of_an_old_head_is_not_resubmitted_once_the_work_moved_on():
     cut = {"id": "v", "purpose": VERIFICATION, "failures_complete": False, "state": "failed",
-           "exit_code": 143, "work_id": WORK, "submitted_at": 1.0,
+           "exit_code": 143, "work_id": REPO_WORK, "submitted_at": 1.0,
            "submitted_workspace": {"head": "h", "repository": REPO}}
 
     assert flaky.follow_up(cut, [cut, _queued("h2")]) is None
@@ -796,7 +814,6 @@ async def test_the_deck_runs_a_works_last_verification_again_at_a_new_head(
     """#4253: after the deck merged the base in, or a review passed a head nothing tests, it
     runs the Work's last verification again in a clean checkout of the new head, for the same
     chat, instead of waking that chat to do it; not while one still runs."""
-    from dataclasses import replace
 
     from test_jobs import _queue
 
@@ -810,7 +827,7 @@ async def test_the_deck_runs_a_works_last_verification_again_at_a_new_head(
     queue = _queue(tmp_path)  # never started: what is queued is what is checked
     first = queue.submit(
         command=["uv", "run", "pytest", "-q"], cwd=str(repo), purpose=VERIFICATION,
-        run_id="gen-1", work_id=WORK, session_key="claude_code:chat", max_minutes=30,
+        run_id="gen-1", work_id=REPO_WORK, session_key="claude_code:chat", max_minutes=30,
     )
     (repo / "a.txt").write_text("base merged in\n")
     subprocess.run(["git", "-C", str(repo), "commit", "-qam", "merge"], check=True)
@@ -819,42 +836,47 @@ async def test_the_deck_runs_a_works_last_verification_again_at_a_new_head(
     ).stdout.strip()
     (repo / "a.txt").write_text("the chat's own edit\n")
 
-    assert await queue.rerun_verification(WORK, REPO, head) is None, "its result is to come"
-    queue._jobs[first.id] = replace(first, state=jobs.DONE, tested_workspace=_tested("0" * 40))
-    assert await queue.rerun_verification(WORK, "eerovil/other", head) is None
+    assert await queue.rerun_verification(REPO_WORK, REPO, head) is None, "its result is to come"
+    queue._jobs[first.id] = replace(
+        first, state=jobs.DONE, tested_workspace=dict(_tested("0" * 40), root=str(repo))
+    )
+    assert await queue.rerun_verification(REPO_WORK, "eerovil/other", head) is None
     assert await queue.rerun_verification("github_issue:org/store#9", REPO, head) is None
-    again = await queue.rerun_verification(WORK.upper(), REPO, head.upper())
+    again = await queue.rerun_verification(REPO_WORK.upper(), REPO, head.upper())
 
-    checkout = repo / ".worktrees" / f"verify-head-{head[:12]}"
-    assert again.cwd == str(checkout)
+    checkout = Path(again.cwd)
+    assert checkout.parent == repo / ".worktrees"
+    assert checkout.name.startswith(f"verify-head-{head[:12]}-")
     assert real_git("rev-parse", "HEAD", cwd=str(checkout)) == head
     assert again.command == ["uv", "run", "pytest", "-q"]
     assert (again.purpose, again.session_key, again.work_id, again.run_id) == (
-        VERIFICATION, "claude_code:chat", WORK, "gen-1",
+        VERIFICATION, "claude_code:chat", REPO_WORK, "gen-1",
     )
     assert again.max_minutes == 30
     assert (repo / "a.txt").read_text() == "the chat's own edit\n", "its worktree is left alone"
-    assert await queue.rerun_verification(WORK, REPO, head) is None, "one at a time"
+    assert await queue.rerun_verification(REPO_WORK, REPO, head) is None, "one at a time"
 
     # That run ends and its checkout is removed; the next head is made from the repository.
-    queue._jobs[again.id] = replace(again, state=jobs.DONE, tested_workspace=_tested(head))
+    queue._jobs[again.id] = replace(
+        again, state=jobs.DONE, tested_workspace=dict(_tested(head), root=again.cwd)
+    )
     jobs._remove_pinned_checkout(str(checkout))
     assert not checkout.exists()
     (repo / "a.txt").write_text("base merged in again\n")
     subprocess.run(["git", "-C", str(repo), "commit", "-qam", "merge 2"], check=True)
     second = real_git("rev-parse", "HEAD", cwd=str(repo))
-    third = await queue.rerun_verification(WORK, REPO, second)
+    third = await queue.rerun_verification(REPO_WORK, REPO, second)
     assert third is not None
-    assert third.cwd == str(repo / ".worktrees" / f"verify-head-{second[:12]}")
+    assert third.cwd.startswith(str(repo / ".worktrees" / f"verify-head-{second[:12]}-"))
     assert real_git("rev-parse", "HEAD", cwd=third.cwd) == second
 
     # #4399: a light pull request's head runs ``bin/test.sh`` in place of the last command;
     # no other command is taken.
     queue._jobs[third.id] = replace(third, state=jobs.DONE, tested_workspace=_tested(second))
     with pytest.raises(jobs.JobError, match="only bin/test.sh"):
-        await queue.rerun_verification(WORK, REPO, second, command=["rm", "-rf", "/"])
+        await queue.rerun_verification(REPO_WORK, REPO, second, command=["rm", "-rf", "/"])
     jobs._remove_pinned_checkout(third.cwd)
-    script = await queue.rerun_verification(WORK, REPO, second, command=["bin/test.sh"])
+    script = await queue.rerun_verification(REPO_WORK, REPO, second, command=["bin/test.sh"])
     assert script is not None and script.command == ["bin/test.sh"]
 
     # #5068: the repository's own test_command runs as named, only when the caller allows it.
@@ -862,9 +884,9 @@ async def test_the_deck_runs_a_works_last_verification_again_at_a_new_head(
     jobs._remove_pinned_checkout(script.cwd)
     fast = ["bin/test.sh", "--fast"]
     with pytest.raises(jobs.JobError, match="test_command"):
-        await queue.rerun_verification(WORK, REPO, second, command=fast)
+        await queue.rerun_verification(REPO_WORK, REPO, second, command=fast)
     named = await queue.rerun_verification(
-        WORK, REPO, second, command=fast, allowed=[["bin/test.sh"], fast]
+        REPO_WORK, REPO, second, command=fast, allowed=[["bin/test.sh"], fast]
     )
     assert named is not None and named.command == fast and named.purpose == VERIFICATION
     # Not the last command's limit or lane (#5068 helpers), and a bare pytest still goes
@@ -873,7 +895,7 @@ async def test_the_deck_runs_a_works_last_verification_again_at_a_new_head(
     queue._jobs[named.id] = replace(named, state=jobs.DONE, tested_workspace=_tested(second))
     jobs._remove_pinned_checkout(named.cwd)
     bare = await queue.rerun_verification(
-        WORK, REPO, second, command=["pytest", "-q"], allowed=[["pytest", "-q"]]
+        REPO_WORK, REPO, second, command=["pytest", "-q"], allowed=[["pytest", "-q"]]
     )
     assert bare is not None and bare.command == [*jobs._checkout_pytest(), "-q"]
 
@@ -887,6 +909,98 @@ def test_only_what_a_fresh_checkout_can_run_is_run_again_there():
     assert jobs._fresh_checkout_command(["pytest", "-q"]) == [*jobs._checkout_pytest(), "-q"]
     for command in (["make", "test"], ["scripts/kube_pytest.sh"], [".venv/bin/pytest"], []):
         assert jobs._fresh_checkout_command(command) is None
+
+
+# How mac-runner's pyproject.toml lists its test packages (#5312).
+_EXTRA = """
+[project]
+name = "mac-runner"
+dependencies = ["fastapi>=0.110", "uvicorn>=0.52.4"]
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.23", "httpx>=0.27"]
+"""
+
+
+def test_the_decks_own_checkout_installs_the_extra_that_holds_pytest(tmp_path):
+    """#5312: ``uv run`` installs no extra, so another pytest ran and could not import the
+    project. A command an agent submits in its own checkout stays as written."""
+    from agentdeck import jobs
+
+    command = [*jobs._checkout_pytest(), "-rA", "-q", FLAKE]
+
+    def argv(folder: str, pyproject: str | None, command=command) -> list[str]:
+        cwd = tmp_path / folder
+        cwd.mkdir(exist_ok=True)
+        (cwd / "pyproject.toml").unlink(missing_ok=True)
+        if pyproject is not None:
+            (cwd / "pyproject.toml").write_text(pyproject)
+        return jobs._local_argv(str(cwd), command)
+
+    with_extra = ["uv", "run", "--extra", "dev", "pytest", "-rA", "-q", FLAKE]
+    for folder in ("verify-rerun-abc", "verify-base-abc", "verify-head-abc"):
+        assert argv(folder, _EXTRA) == with_extra, folder
+    assert argv("issue-5312", _EXTRA) == command
+    named = ["uv", "run", "--frozen", "--extra", "dev", "pytest"]
+    assert argv("verify-head-abc", _EXTRA, named) == named
+
+    two = _EXTRA + 'test = ["PyTest[x] ; python_version > \'3\'"]\ndocs = ["sphinx"]\n'
+    assert argv("verify-rerun-abc", two)[2:6] == ["--extra", "dev", "--extra", "test"]
+    for pyproject in (
+        None,
+        "not toml [",
+        "project = 3",
+        _EXTRA.replace('"pytest>=8", ', ""),  # only pytest-asyncio
+        _EXTRA.replace('"fastapi>=0.110"', '"pytest"'),
+        _EXTRA + '[dependency-groups]\ndev = [{include-group = "x"}, "pytest"]\n',
+    ):
+        assert argv("verify-rerun-abc", pyproject) == command, pyproject
+
+
+async def test_a_rerun_whose_pytest_cannot_start_is_the_last_one(tmp_path, monkeypatch):
+    """#5312: the same commit stops the same way, so two more runs only woke the chat."""
+    from test_jobs import _queue
+
+    stopped = dict(
+        state="failed", result_class="failure", passed=[], failures_complete=False, exit_code=4
+    )
+    rerun = _follow("r", flaky.RERUN, [FLAKE], **stopped)
+    assert flaky.follow_up(rerun, [_verif(), rerun]) is None
+    ran = _follow("r", flaky.RERUN, [FLAKE], failures=[FLAKE], exit_code=1)
+    assert flaky.follow_up(ran, [_verif(), ran]) == flaky.FollowUp(flaky.RERUN, "v", (FLAKE,))
+    assert not flaky.could_not_start(_verif(**stopped))
+
+    repo = _git_repo(tmp_path / "repo")
+    pytest_bin = _once_flaky_pytest(tmp_path)
+    broken = tmp_path / "broken" / "pytest"
+    broken.parent.mkdir()
+    broken.write_text("#!/bin/sh\necho 'ImportError while loading conftest'\nexit 4\n")
+    broken.chmod(0o755)
+    _rerun_with(monkeypatch, broken)
+    queue = _queue(tmp_path)
+    await queue.start()
+    try:
+        failed = queue.submit(
+            command=[str(pytest_bin), "-q"], cwd=str(repo),
+            purpose=VERIFICATION, run_id="gen-1", work_id="github_issue:org/store#5",
+        )
+        follow = await _until(
+            queue,
+            lambda: next((job for job in queue.list() if job.follows and job.note), None),
+            "the rerun to say it could not start",
+        )
+        await _until(queue, lambda: not Path(follow.cwd).exists(), "the rerun's checkout to go")
+    finally:
+        await queue.stop()
+
+    assert [job.id for job in queue.list() if job.follows == failed.id] == [follow.id]
+    assert "pytest stopped before it ran any test (exit code 4)" in follow.note
+    assert "does not try again" in follow.note
+    # A merge-base run that stops the same way says so, without naming a retry.
+    base = replace(queue.get(follow.id), id="base", follow_kind=flaky.BASE, note="")
+    queue._jobs["base"] = base
+    queue._say_not_followed(base)
+    said = queue.get("base").note
+    assert said.endswith("counts neither way. The verification stays red.")
 
 
 async def test_a_verification_of_an_uncommitted_tree_says_why_it_gets_no_rerun(tmp_path):

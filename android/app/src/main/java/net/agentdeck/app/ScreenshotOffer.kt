@@ -14,7 +14,7 @@ object ScreenshotOffer {
     /** A screenshot taken this long ago or less is handed over. */
     const val RECENT_SECONDS = 10 * 60L
 
-    /** A bigger file is not handed over: the deck refuses an attachment over 10 MB. */
+    /** A bigger file is not handed over: it goes into the page as base64 text in a script. */
     const val MAX_BYTES = 10L * 1024 * 1024
 
     /** The screenshot types the composer shows as an image. */

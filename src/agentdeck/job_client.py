@@ -72,6 +72,15 @@ def _request(socket_path: Path, method: str, path: str, **kwargs: Any) -> httpx.
 
 def _call(socket_path: Path, method: str, path: str, **kwargs: Any) -> Any:
     response = _request(socket_path, method, path, **kwargs)
+    # Older runtimes match only GET /jobs/{job_id} here. A fresh run must be explicit.
+    if method == "POST" and path == "/jobs/if-needed" and response.status_code == 405:
+        raise JobClientError(
+            "The runtime rejected --if-needed (HTTP 405). It may still be running an older "
+            "version. Check agentdeck job list and this Work’s verification for the same "
+            "commit. Only if a fresh run is needed, repeat the same command keeping "
+            "--verification and removing only --if-needed. Otherwise wait for the runtime "
+            "update before using --if-needed again."
+        )
     if response.status_code == 404 and path == "/jobs":
         # The queue is either turned off or older than this CLI — a live runtime
         # keeps running across deploys, so "route not found" is a real state.
@@ -111,13 +120,16 @@ def submit_job(
     workspaces: list[str] | None = None,
     max_minutes: int | None = None,
     progress: bool = False,
+    helper_token: str = "",
+    if_needed: bool = False,
 ) -> dict[str, Any]:
     return _call(
         socket_path,
         "POST",
-        "/jobs",
+        "/jobs/if-needed" if if_needed else "/jobs",
         json={
             "command": command,
+            **({"helper_token": helper_token} if helper_token else {}),
             "cwd": cwd,
             "lane": lane,
             "lane_defaulted": lane_defaulted,

@@ -73,6 +73,9 @@
     {#- Ship now, fix later (#4212): only at review findings; inline, no height. #}
     {%- set ship = detail.ship_now_control %}
     {%- if ship %}<span class="wd-merge-approval" data-work-ship-now>{{ control(card, ship) }}</span>{% endif %}
+    {#- An epic's Release (#5261): only on an epic-branch epic; inline, no height. #}
+    {%- set release = detail.release_beside %}
+    {%- if release %}<span class="wd-merge-approval" data-work-release>{{ control(card, release) }}</span>{% endif %}
     {%- set finish = detail.finish_control %}
     {%- if finish %}<span class="wd-pause" data-work-finish>{{ control(card, finish) }}</span>{% endif %}
     {#- Star (#3116): this Work goes ahead in the merge queue, the job queue, review starts,
@@ -80,6 +83,8 @@
     {%- set star = detail.star_control %}<span class="wd-star" data-work-star="{{ star.action }}">{{ control(card, star) }}</span></div>
   <p class="wd-status-summary">{% if status.summary_href %}<a href="{{ status.summary_href|issue_href }}" data-wd-summary-link target="_blank" rel="noopener">{{ status.summary }}</a>{% else %}{{ status.summary }}{% endif %}</p>
   {%- if status.detail %}<p class="wd-status-detail">{{ status.detail }}</p>{% endif %}
+  {#- Where an epic's release stands (#5269): only on an epic the deck releases. #}
+  {%- if detail.release_line %}<p class="wd-status-detail" data-work-release-line>{{ detail.release_line }}</p>{% endif %}
   {#- Why a Work in a repository that merges on its own still waits for a Merge (#4172). #}
   {%- if detail.approval_reason and detail.approval %}<p class="wd-status-detail" data-work-merge-reason>{{ detail.approval_reason }}</p>{% endif %}
   {%- if detail.approval_cleared %}<p class="wd-status-detail" data-work-merge-cleared>{{ detail.approval_cleared }}</p>{% endif %}
@@ -102,15 +107,31 @@
   {%- elif card.attention %}
   <span hidden data-wd-attention="{{ card.attention[0].session_key }}"></span>
   {%- endif %}
+  {#- The chat this Work opens into (#5282), shown once: as the button below, or, where a
+      desktop hides the button, as the You line's own link (app.css). #}
+  {%- set open_chat = detail.open_chat %}
   <dl class="wd-status-lines">
     {%- if status.next %}<div data-wk-next="{{ status.next }}"><dt>Next</dt><dd>waiting for {{ status.next }}</dd></div>{% endif %}
     {#- Shipped with its review findings left to fix in this Work (#4212 D12): only once the
         press finished (its pass recorded). #}
     {%- for pull in detail.shipped %}<div data-work-shipped="{{ pull }}"><dt>Shipped</dt><dd>{{ pull }} with its review findings, fixed next in this Work</dd></div>{% endfor %}
     <div class="wd-you" data-wd-you><dt>You</dt><dd>{{ status.you }}
-      {%- if status.where %} · {% if status.where_href %}<a href="{{ status.where_href|issue_href }}" data-wd-where{% if status.where_href.startswith("http") %} target="_blank" rel="noopener"{% endif %}>{{ status.where }}</a>{% else %}<span data-wd-where>{{ status.where }}</span>{% endif %}{% endif %}</dd></div>
+      {%- set repeat = open_chat and status.where_href == open_chat[1] %}
+      {%- if status.where %}{% if repeat %}<span class="wd-where-repeat">{% endif %} · {% if status.where_href %}<a href="{{ status.where_href|issue_href }}" data-wd-where{% if status.where_href.startswith("http") %} target="_blank" rel="noopener"{% endif %}>{{ status.where }}</a>{% else %}<span data-wd-where>{{ status.where }}</span>{% endif %}{% if repeat %}</span>{% endif %}{% endif %}</dd></div>
   </dl>
+  {%- if open_chat %}
+  <a class="wd-open-chat" href="{{ open_chat[1] }}" data-session-key="{{ open_chat[0] }}" data-wd-open-chat>Open chat <span aria-hidden="true">→</span></a>
+  {%- endif %}
 </section>
+{%- elif section == "questions" %}
+{#- The Work's open question boxes (#5400), the same ones its front-page row shows (#5341):
+    fetched from ``/works/<id>/questions``, each answered at its chat's own interaction route. -#}
+{%- set boxed = detail.card.attention | selectattr("asks") | selectattr("interaction") | list %}
+{%- if boxed or (detail.card.derived and detail.card.derived.kind == "question") %}
+{#- The boxes' own question ids: a changed box changes this markup, so the live swap sends it
+    and the new placeholder fetches the boxes again (#5409 review). -#}
+<div class="wd-questions" data-wd-questions data-rev="{% for a in boxed %}{{ a.session_key }}={{ a.question_ids | join(',') }};{% endfor %}{{ (detail.card.derived.question_ids if detail.card.derived else ()) | join(',') }}" hx-get="{{ detail.card.href }}/questions" hx-trigger="load" hx-swap="innerHTML"></div>
+{%- endif %}
 {%- elif section == "tree" %}
 {#- The issue's place in a tree of GitHub sub-issues (#3622): the parent it is part of, and its
     own sub-issues, each a line with its Work's front-page state, opening that Work. The front

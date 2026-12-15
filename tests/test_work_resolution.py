@@ -6,7 +6,13 @@ import dataclasses
 from functools import partial
 
 import pytest
+from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
+
+# Imported here, not inside a test, so their one-time cost (~0.9 s, test_web pulls in the
+# whole app) is paid at collection and not by whichever test runs first (#5516).
+from test_web import _app_with_state
+from test_work_ui import WORK, _add, _app
 
 from agentdeck import gh_cli
 from agentdeck.work_overview import work_href, work_title
@@ -196,7 +202,6 @@ def test_a_title_is_one_trimmed_bounded_line(typed, stored):
 
 
 def test_the_custom_title_wins_but_keeps_the_issue_state():
-    from test_work_ui import WORK
 
     record = {"title": "From GitHub", "state": "OPEN", "is_pr": False}
     assert work_title(WORK, record=record) == ("From GitHub", "open")
@@ -218,15 +223,22 @@ class _NoGh:
 
 
 def _deck(tmp_path, monkeypatch):
-    from test_work_ui import WORK, _add, _app
 
     app = _app(tmp_path)
     _add(app, "claude_code:test:worker", WORK, thinking=True)
     app.state.issues.cached_issues = lambda refs: {
         (WORK.repository, WORK.number): {"title": "From GitHub", "state": "open", "is_pr": False}
     }
+    _NoGh.calls = 0  # counted per test, not across the worker's earlier ones
     monkeypatch.setattr(gh_cli, "run_once", _NoGh())
     return app
+
+
+@pytest.fixture
+def deck(tmp_path, monkeypatch):
+    """The deck built as a fixture: building the app is most of a short test's time, and the
+    per-test time cap counts only the body (#5516)."""
+    return _deck(tmp_path, monkeypatch)
 
 
 def _rename(client, **data):
@@ -239,12 +251,8 @@ def _front_titles(overview) -> set[str]:
 
 
 @pytest.mark.asyncio
-async def test_renaming_shows_on_the_work_page_and_the_front_page_and_clearing_restores(
-    tmp_path, monkeypatch
-):
-    from fastapi.testclient import TestClient
-
-    app = _deck(tmp_path, monkeypatch)
+async def test_renaming_shows_on_the_work_page_and_the_front_page_and_clearing_restores(deck):
+    app = deck
     client = TestClient(app)
     page = client.get(work_href(WORK_ID)).text
     assert "From GitHub" in page and "data-work-rename-open" in page and "data-work-rename" in page
@@ -265,10 +273,8 @@ async def test_renaming_shows_on_the_work_page_and_the_front_page_and_clearing_r
     assert _NoGh.calls == 0
 
 
-def test_an_empty_name_clears_it_too(tmp_path, monkeypatch):
-    from fastapi.testclient import TestClient
-
-    app = _deck(tmp_path, monkeypatch)
+def test_an_empty_name_clears_it_too(deck):
+    app = deck
     client = TestClient(app)
     _rename(client, title="Mine")
     assert _rename(client, title="   ").status_code == 200
@@ -280,10 +286,8 @@ def test_an_empty_name_clears_it_too(tmp_path, monkeypatch):
     [{"origin": "https://evil.example"}, {"sec-fetch-site": "cross-site"}],
     ids=["origin", "fetch-site"],
 )
-def test_a_cross_site_rename_is_refused(tmp_path, monkeypatch, headers):
-    from fastapi.testclient import TestClient
-
-    app = _deck(tmp_path, monkeypatch)
+def test_a_cross_site_rename_is_refused(deck, headers):
+    app = deck
     response = TestClient(app).post(
         work_href(WORK_ID) + "/title", data={"title": "x"}, headers=headers
     )
@@ -296,8 +300,6 @@ LONG_ISSUE = "## Why\r\n\r\n" + "A long line about the work. " * 12 + "\r\n\r\nT
 def test_the_work_page_shows_the_issues_text_and_folds_a_long_one(tmp_path, monkeypatch):
     """#4101: above the Summary, a long text's first lines show shut, a short one whole, and
     nothing shows for no text. Each is escaped: the browser's markdown pass reads it as text."""
-    from fastapi.testclient import TestClient
-
     app = _deck(tmp_path, monkeypatch)
     client = TestClient(app)
     held = {"body": LONG_ISSUE}
@@ -329,7 +331,6 @@ def test_a_pull_requests_own_text_starts_open_only_while_it_waits():
     from pathlib import Path
 
     from jinja2 import Environment, FileSystemLoader
-    from test_work_ui import WORK
 
     import agentdeck.web
     from agentdeck.work_facts import OutputFact, Registration, work_facts
@@ -370,7 +371,6 @@ def test_a_pull_requests_own_text_starts_open_only_while_it_waits():
 async def test_an_edited_issue_reaches_the_work_page_behind_the_page(tmp_path, monkeypatch):
     """#4101: a webhook marks the held text out of date, so the page draws it and reads it
     again behind itself; the changed answer moves the page's key, and only its section."""
-    from test_work_ui import WORK
 
     from agentdeck import wayfinder_map
     from agentdeck.web.work_view import load_work_detail, render_changed_sections
@@ -429,8 +429,6 @@ def test_a_short_issue_is_what_the_preview_would_hold(text, short):
 
 
 def test_the_work_page_shows_the_resolution_only_once_one_is_written(tmp_path, monkeypatch):
-    from fastapi.testclient import TestClient
-
     app = _deck(tmp_path, monkeypatch)
     client = TestClient(app)
     assert "data-work-resolution" not in client.get(work_href(WORK_ID)).text
@@ -467,8 +465,6 @@ def test_the_work_diagram_opens_the_live_page_then_the_merged_copy(tmp_path, mon
     the deck's own checkout for agentdeck, else GitHub; and the page shows it in its header."""
     from datetime import UTC, datetime
     from types import SimpleNamespace
-
-    from fastapi.testclient import TestClient
 
     from agentdeck import live_prototype
     from agentdeck.web import work_view
@@ -523,8 +519,6 @@ def test_the_work_diagram_opens_the_live_page_then_the_merged_copy(tmp_path, mon
 
 
 def test_the_work_page_breaks_a_part_into_paragraphs_and_bullets(tmp_path, monkeypatch):
-    from fastapi.testclient import TestClient
-
     app = _deck(tmp_path, monkeypatch)
     app.state.control_db.set_work_resolution(
         _resolution(
@@ -571,7 +565,6 @@ def test_resolution_blocks_reads_only_paragraphs_and_bullets(text, blocks):
 
 def _history_deck(tmp_path):
     """A deck with one real chat, ``KEY``, whose account the API resolves."""
-    from test_web import _app_with_state
 
     return _app_with_state(tmp_path, with_transcript=True)
 

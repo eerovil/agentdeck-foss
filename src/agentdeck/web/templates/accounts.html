@@ -30,7 +30,7 @@
   </div>
   {% if week_chart %}
   <section class="account-section" aria-labelledby="week-chart-title">
-    <h2 id="week-chart-title">Claude accounts by hour{% if week_chart.back %}, {{ week_chart.back }} week{{ 's' if week_chart.back > 1 }} back{% endif %}</h2>
+    <h2 id="week-chart-title">Accounts by hour{% if week_chart.back %}, {{ week_chart.back }} week{{ 's' if week_chart.back > 1 }} back{% endif %}</h2>
     {% include "partials/account_week_chart.html" %}
   </section>
   {% endif %}

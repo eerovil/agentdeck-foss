@@ -52,6 +52,32 @@ DIAGRAM_NOTE = (
 )
 
 
+# Both code review routes use the same issue record, even on a clean pass (#5458).
+ACCEPTANCE_NOTE = """For each Work PR under review (skip background), freeze the latest
+unambiguous walkthrough mapping for that PR and full commit at your first issue read.
+Follow its exact numbered acceptance snapshot link, including on “not applicable”.
+Read needed omitted comments where allowed. Check each case ID against actual assertions
+on every route, including alternate names and event orders. A newer owner decision wins.
+Missing, stale, conflicting, inconsistently edited or unreadable records and unproved
+paths are unknown, never coverage. Identify any mapping that needs refreshing.
+
+Within existing scope and severity rules, label each finding after any required prefix:
+spec violation (cite version and case ID), implementation bug, or missing requirement.
+Cite the violated case or explain the new failure and impact. Flag added scope explicitly.
+New correctness or safety risks can still block. Optional suggestions never require changes.
+If allowed, label them optional outside findings. Cite the snapshot version in every finding.
+On the first qualifying repeat keep the Design finding: prefix, compare earlier fixes
+and consider one shared decision across routes. Keep existing exceptions and owner choice.
+
+Before reporting findings or a verdict, even on a clean pass, send one separate plain
+comment on the Work issue opening “Acceptance checked”. Include round, PR, full commit,
+intended outcome, frozen snapshot version and mapping (both comment links and IDs),
+and unknowns with reasons. Never substitute a later mapping. Use no commands, findings
+header or verdict syntax in it. It proves no verdict. A missing receipt is unknown.
+Follow normal delivery rules, keeping identical text on retries. Report uncertain
+delivery in the review chat. Do not duplicate the comment."""
+
+
 # `owner/repo#123`, or the URL of that issue or its pull request. A person pasting from the
 # address bar and the poller passing a card reference are the same call.
 _TARGET_RE = re.compile(
@@ -306,7 +332,8 @@ async def pull_facts(repository: str, number: int) -> dict | None:
             "--repo",
             repository,
             "--json",
-            "number,state,isDraft,isCrossRepository,headRefOid,baseRefOid,closingIssuesReferences",
+            "number,state,isDraft,isCrossRepository,headRefOid,baseRefOid,baseRefName,"
+            "closingIssuesReferences",
         ],
         f"{repository}#{number}",
     )
@@ -316,10 +343,94 @@ async def pull_facts(repository: str, number: int) -> dict | None:
 _COMPARE_FILES = 300
 
 
+async def _compared_lines(
+    repository: str, base: str, head: str
+) -> tuple[str, dict[str, int]] | None:
+    """GitHub's ``base...head`` compare: the commit the two share, and the changed lines (added
+    plus removed) of each file. None when it is unread or too wide to list whole."""
+    compare = await _read_json(
+        [
+            "gh",
+            "api",
+            f"repos/{repository}/compare/{base}...{head}",
+            "--jq",
+            "{base: .merge_base_commit.sha,"
+            " files: [.files[] | [.filename, .additions + .deletions]]}",
+        ],
+        f"{repository}@{head}",
+    )
+    files = (compare or {}).get("files")
+    if not isinstance(files, list) or len(files) >= _COMPARE_FILES:
+        return None
+    return str(compare.get("base") or ""), {str(name): int(lines) for name, lines in files}
+
+
+async def _code_lines(
+    repository: str, head: str, compared: tuple[str, dict[str, int]]
+) -> dict[str, int] | None:
+    """The compare's files with their code lines, whole-line comments left out (#4812); None
+    when no local checkout holds its commits. A diff from the shared commit is the compare's."""
+    shared, files = compared
+    counted = await code_lines.COUNTER.count(repository, shared, head)
+    if counted is None:
+        return None
+    sizes = counted.sizes()
+    return {name: sizes.get(name, 0) for name in files}
+
+
+async def own_lines(
+    repository: str, base: str, heads: tuple[str, ...]
+) -> dict[str, dict[str, int]] | None:
+    """Changed lines per file of a pull request into ``base`` at each of ``heads``, without what
+    came in only by merging the default branch (#5301).
+
+    An epic's branch (``epic/<n>``) lags the default branch, so once a part merges the default
+    branch in, GitHub's diff against the epic's branch holds those commits too. A file counts
+    only when the head changes it against both branches, with the smaller of the two counts: one
+    the head holds exactly as the default branch or the epic's branch does is not the pull
+    request's. Whole-line comments are left out when a local checkout can count every head.
+
+    Known gaps: a file changed on both branches and not by the pull request counts; one the
+    pull request turns back into the default branch's version (a file the epic added and it
+    deletes) does not, as a merge of the default branch looks the same.
+
+    None when ``base`` is the default branch, whose diff needs no narrowing, or when any read
+    failed or was too wide: the caller then counts the whole diff, for every head alike."""
+    if not base:
+        return None
+    try:
+        facts = await _read_json(
+            ["gh", "api", f"repos/{repository}", "--jq", "{default: .default_branch}"],
+            f"{repository}'s default branch",
+        )
+        default = (facts or {}).get("default")
+        if not isinstance(default, str) or not default or default == base:
+            return None
+        compares = []
+        for head in heads:
+            for branch in (base, default):
+                compared = await _compared_lines(repository, branch, head)
+                if compared is None:
+                    return None
+                compares.append((head, compared))
+        # All counted locally or none, as in ``diff_sizes``: sizes of two kinds do not compare.
+        local = [await _code_lines(repository, *item) for item in compares]
+        sizes = [lines for _head, (_shared, lines) in compares] if None in local else local
+        return {
+            head: {name: min(n, main[name]) for name, n in whole.items() if name in main}
+            for head, whole, main in zip(heads, sizes[::2], sizes[1::2], strict=True)
+        }
+    except (OSError, TimeoutError) as exc:
+        log.warning("chat review: %s's own files unread: %s", repository, exc)
+        return None
+
+
 async def diff_sizes(repository: str, number: int, heads: tuple[str, ...]) -> dict[str, int]:
     """Changed lines (added plus removed) of a pull request's diff at each of ``heads``, against
     its base branch as GitHub shows it (#4220), whole-line comments left out when a local
-    checkout can count it (#4812). A head left out was unread or too wide."""
+    checkout can count it (#4812). A head left out was unread or too wide. Into a branch other
+    than the default one, what only a merge of the default branch brought is left out too
+    (``own_lines``, #5301)."""
     facts = await _read_json(
         ["gh", "pr", "view", str(number), "--repo", repository, "--json", "baseRefName,baseRefOid"],
         f"{repository}#{number}",
@@ -329,6 +440,9 @@ async def diff_sizes(repository: str, number: int, heads: tuple[str, ...]) -> di
         return {}
     base_oid = (facts or {}).get("baseRefOid")
     wanted = tuple(dict.fromkeys(heads))
+    own = await own_lines(repository, base, wanted)
+    if own is not None:
+        return {head: sum(lines.values()) for head, lines in own.items()}
     # Code lines without whole-line comments, counted locally when a checkout here holds
     # every head (#4812); else GitHub's compare for all of them, as sizes of two kinds
     # compared with each other would show growth that is only comments.
@@ -342,20 +456,9 @@ async def diff_sizes(repository: str, number: int, heads: tuple[str, ...]) -> di
         return {head: counted.total for head, counted in zip(wanted, local, strict=True) if counted}
     sizes: dict[str, int] = {}
     for head in wanted:
-        compare = await _read_json(
-            [
-                "gh",
-                "api",
-                f"repos/{repository}/compare/{base}...{head}",
-                "--jq",
-                "{files: (.files | length), lines: ([.files[] | .additions + .deletions] | add)}",
-            ],
-            f"{repository}@{head}",
-        )
-        files, lines = (compare or {}).get("files"), (compare or {}).get("lines")
-        if not isinstance(files, int) or files >= _COMPARE_FILES:
-            continue
-        sizes[head] = lines if isinstance(lines, int) else 0
+        compared = await _compared_lines(repository, base, head)
+        if compared is not None:
+            sizes[head] = sum(compared[1].values())
     return sizes
 
 

@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .sqlite_open import try_wal_once
+from .sqlite_open import is_lock_error, note_write_error, try_wal_once, write_wait
 
 log = logging.getLogger(__name__)
 
@@ -56,6 +56,10 @@ class _WalSwitch:
 _WAL_SWITCHES: dict[Path, _WalSwitch] = {}
 # A row read that failed, as against a row that is absent.
 _UNREAD = object()
+
+#: What a ``resolve`` fetch returns when it chose not to ask GitHub (#5198): the lease is
+#: let go with no failure back-off, and the caller gets the row as it stood.
+NOT_FETCHED: Any = object()
 
 
 @dataclass(frozen=True)
@@ -142,6 +146,8 @@ class GitHubMetadataCache:
     # took 14 s (#4144), and a two-second wait lost the write, which the next read then
     # showed as "not cached" (#4206).
     LOOP_WAIT_S = 2.0
+    # A lease release's own wait, outside a `gh` shim call's allowance (#5198).
+    RELEASE_WAIT_S = 0.5
     THREAD_WAIT_S = 30.0
 
     def __init__(self, path: Path | None = None) -> None:
@@ -158,7 +164,7 @@ class GitHubMetadataCache:
             self._wal = _WAL_SWITCHES.setdefault(self.path.resolve(), _WalSwitch())
         self._prepare()
 
-    def _connect(self, wait_s: float | None = None) -> sqlite3.Connection:
+    def _connect(self, wait_s: float | None = None, *, budgeted: bool = True) -> sqlite3.Connection:
         """This thread's connection to the shared cache file.
 
         Opening SQLite is cheap but not free, and this cache is read on the hot
@@ -173,7 +179,10 @@ class GitHubMetadataCache:
         ``with connection:`` transaction, which commits as before and does not
         close the handle.
         """
-        wait_ms = int((self.LOOP_WAIT_S if wait_s is None else wait_s) * 1000)
+        wanted = self.LOOP_WAIT_S if wait_s is None else wait_s
+        # Reads wait on a file not yet in WAL too, so a `gh` shim call caps them by its
+        # allowance like its writes (#5198); ``budgeted`` is ``_writing``'s.
+        wait_ms = int((write_wait(wanted) if budgeted else wanted) * 1000)
         connection = getattr(self._connections, "handle", None)
         new = connection is None
         if new:
@@ -239,7 +248,7 @@ class GitHubMetadataCache:
                     pass
 
     @contextmanager
-    def _writing(self, wait_s: float | None = None) -> Iterator[None]:
+    def _writing(self, wait_s: float | None = None, *, budgeted: bool = True) -> Iterator[float]:
         """Queue this process's writers to the file before SQLite sees them (#3914).
 
         Since #3739 a resolve's claims and stores run on several worker threads at once,
@@ -247,34 +256,51 @@ class GitHubMetadataCache:
         one commit outlasted the other's two-second busy timeout, and that write was
         lost. Waiting here is bounded by the same timeout; past it the write goes on to
         SQLite, which still decides, so a caller never waits longer than twice that.
+
+        Yields the wait to give SQLite too. In a process with a ``wait_allowance`` (the
+        `gh` shim, #5198) that is what is left of it, none once a write met the lock;
+        ``budgeted=False`` keeps the full wait for the one write that must still be tried,
+        an invalidation after a `gh` write.
         """
-        acquired = self._write_lock.acquire(timeout=self.LOOP_WAIT_S if wait_s is None else wait_s)
+        wanted = self.LOOP_WAIT_S if wait_s is None else wait_s
+        acquired = self._write_lock.acquire(timeout=write_wait(wanted) if budgeted else wanted)
+        # Inside a `gh` shim call what the queue took comes off SQLite's wait, so the two
+        # never add up past the allowance. An unbudgeted write (invalidation, also the
+        # deck's own) keeps its whole wait for SQLite, as before #5198.
+        wait = write_wait(wanted) if budgeted else wanted
         try:
-            yield
+            yield wait
+        except sqlite3.Error as exc:
+            note_write_error(exc)
+            raise
         finally:
             if acquired:
                 self._write_lock.release()
 
     @contextmanager
-    def _thread_writer(self, *, durable: bool = False) -> Iterator[sqlite3.Connection]:
+    def _thread_writer(
+        self, *, durable: bool = False, budgeted: bool = True
+    ) -> Iterator[sqlite3.Connection]:
         """A write made only from a worker thread, with ``THREAD_WAIT_S`` to wait.
 
-        ``durable`` is ``_durable``'s."""
-        with self._writing(self.THREAD_WAIT_S):
-            connection = self._connect(self.THREAD_WAIT_S)
+        ``durable`` is ``_durable``'s, ``budgeted`` is ``_writing``'s."""
+        with self._writing(self.THREAD_WAIT_S, budgeted=budgeted) as wait:
+            connection = self._connect(wait, budgeted=budgeted)
             with self._durable(connection) if durable else connection:
                 yield connection
 
     @contextmanager
-    def _writer(self, strict: bool, *, durable: bool = False) -> Iterator[sqlite3.Connection]:
+    def _writer(
+        self, strict: bool, *, durable: bool = False, budgeted: bool = True
+    ) -> Iterator[sqlite3.Connection]:
         """A write's lock and connection: a worker thread's wait when ``strict``, else the
-        event loop's."""
+        event loop's. ``budgeted`` is ``_writing``'s."""
         if strict:
-            with self._thread_writer(durable=durable) as connection:
+            with self._thread_writer(durable=durable, budgeted=budgeted) as connection:
                 yield connection
         else:
-            with self._writing():
-                connection = self._connect()
+            with self._writing(budgeted=budgeted) as wait:
+                connection = self._connect(wait, budgeted=budgeted)
                 with self._durable(connection) if durable else connection:
                     yield connection
 
@@ -297,7 +323,7 @@ class GitHubMetadataCache:
     def _prepare(self) -> None:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self._writing(), self._connect() as connection:
+            with self._writing() as wait, self._connect(wait) as connection:
                 connection.execute(
                     """
                     CREATE TABLE IF NOT EXISTS github_metadata_v1 (
@@ -557,21 +583,36 @@ class GitHubMetadataCache:
         knows that before any TTL does.  Dropping the rows rather than marking
         them keeps the next read on the ordinary miss path, lease and all. ``strict`` is
         ``expire``'s.
+
+        Never cut short by a ``wait_allowance`` (#5198): skipping it would leave the
+        written item's old row looking fresh, a terminal one for a day.
         """
         try:
-            with self._writer(strict, durable=True) as connection:
-                cursor = connection.execute(
-                    "DELETE FROM github_metadata_v1 WHERE key LIKE ? ESCAPE '\\'",
-                    (prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                     + "%",),
-                )
-            return cursor.rowcount or 0
+            return self._invalidate(prefix, strict)
         except sqlite3.Error as exc:
             self._discard_connection()
             log.debug("GitHub metadata cache invalidate failed: %s", exc)
             if strict:
                 raise
             return 0
+
+    def try_invalidate(self, prefix: str) -> bool:
+        """``invalidate`` with the event loop's wait, saying whether the rows went."""
+        try:
+            self._invalidate(prefix, False)
+        except sqlite3.Error as exc:
+            self._discard_connection()
+            log.debug("GitHub metadata cache invalidate failed: %s", exc)
+            return False
+        return True
+
+    def _invalidate(self, prefix: str, strict: bool) -> int:
+        with self._writer(strict, durable=True, budgeted=False) as connection:
+            cursor = connection.execute(
+                "DELETE FROM github_metadata_v1 WHERE key LIKE ? ESCAPE '\\'",
+                (prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%",),
+            )
+        return cursor.rowcount or 0
 
     def update(
         self, key: str, decide: Callable[[Any | None], Offer | Revise | Drop | None]
@@ -650,15 +691,11 @@ class GitHubMetadataCache:
                     """,
                     (key,),
                 ).fetchone()
+                fresh = self._fresh_lookup(row, force=force, fresh_after=fresh_after, now=now)
+                if fresh is not None:
+                    return (None, fresh)
                 value = self._decode(row[0]) if row and row[2] else None
                 age = max(0.0, now - float(row[2])) if row and row[2] else None
-                if row and row[2]:
-                    ttl = self._ttl(value, bool(row[1]))
-                    forced_stale = force and (
-                        fresh_after is None or float(row[2]) < fresh_after
-                    )
-                    if not forced_stale and now - float(row[2]) < ttl:
-                        return (None, GitHubLookup(value, True, age_s=age))
                 if row and float(row[3]) > now:
                     # `_back_off` clears the token; a live lease always holds one.
                     if row[4]:
@@ -685,14 +722,47 @@ class GitHubMetadataCache:
                 return (token, GitHubLookup(value, False, age_s=age))
         except sqlite3.Error as exc:
             self._discard_connection()
+            log.debug("GitHub metadata cache claim failed: %s", exc)
+            if is_lock_error(exc):
+                # Another process holds the write lock, which never stops a reader: a
+                # row still fresh is the answer the claim would have given, and asking
+                # GitHub for it would be a call no gate admitted (#5198).
+                fresh = self._fresh_read(key, force=force, fresh_after=fresh_after, now=now)
+                if fresh is not None:
+                    return (None, fresh)
             # Cache failure must not disable GitHub-backed behavior.  Fetch
             # directly; storing the result below remains best-effort.
-            log.debug("GitHub metadata cache claim failed: %s", exc)
             return ("", GitHubLookup(None, False))
 
-    def _store(
-        self, key: str, metadata: GitHubMetadata, now: float, token: str
-    ) -> bool:
+    def _fresh_lookup(
+        self, row: Any, *, force: bool, fresh_after: float | None, now: float
+    ) -> GitHubLookup | None:
+        """``row`` (payload, terminal, fetched_at, ...) as a complete answer if fresh."""
+        if not row or not row[2]:
+            return None
+        value = self._decode(row[0])
+        forced_stale = force and (fresh_after is None or float(row[2]) < fresh_after)
+        if forced_stale or now - float(row[2]) >= self._ttl(value, bool(row[1])):
+            return None
+        return GitHubLookup(value, True, age_s=max(0.0, now - float(row[2])))
+
+    def _fresh_read(
+        self, key: str, *, force: bool, fresh_after: float | None, now: float
+    ) -> GitHubLookup | None:
+        """``_claim``'s freshness answer without the write lock, or None."""
+        try:
+            with self._connect() as connection:
+                row = connection.execute(
+                    "SELECT payload, terminal, fetched_at FROM github_metadata_v1 WHERE key = ?",
+                    (key,),
+                ).fetchone()
+        except sqlite3.Error as exc:
+            self._discard_connection()
+            log.debug("GitHub metadata cache read failed: %s", exc)
+            return None
+        return self._fresh_lookup(row, force=force, fresh_after=fresh_after, now=now)
+
+    def _store(self, key: str, metadata: GitHubMetadata, now: float, token: str) -> bool:
         try:
             payload = json.dumps(metadata.value, separators=(",", ":"), sort_keys=True)
             with self._thread_writer() as connection:
@@ -798,6 +868,28 @@ class GitHubMetadataCache:
             self._discard_connection()
             log.debug("GitHub metadata cache backoff failed: %s", exc)
 
+    def _release(self, key: str, token: str) -> None:
+        """Give up a lease whose fetch never asked GitHub, without a back-off.
+
+        Tried with a short wait of its own even once the file is busy: a lease left
+        behind makes other callers wait out ``LEASE_S`` for a fetch nobody makes (#5198).
+        """
+        try:
+            with (
+                self._writing(self.RELEASE_WAIT_S, budgeted=False) as wait,
+                self._connect(wait, budgeted=False) as connection,
+            ):
+                connection.execute(
+                    """
+                    UPDATE github_metadata_v1 SET lease_until = 0, lease_token = NULL
+                    WHERE key = ? AND lease_token = ?
+                    """,
+                    (key, token),
+                )
+        except sqlite3.Error as exc:
+            self._discard_connection()
+            log.debug("GitHub metadata cache release failed: %s", exc)
+
     async def resolve(
         self,
         key: str,
@@ -810,8 +902,9 @@ class GitHubMetadataCache:
     ) -> GitHubLookup:
         """Resolve ``key``, refreshing it once across all sharing processes.
 
-        ``fetch`` returns ``None`` only when GitHub is unavailable.  A
-        successful negative lookup is represented by ``GitHubMetadata(None)``.
+        ``fetch`` returns ``None`` only when GitHub is unavailable, and
+        ``NOT_FETCHED`` when it decided not to ask.  A successful negative lookup is
+        represented by ``GitHubMetadata(None)``.
         ``ignore_backoff`` fetches through a failed fetch's back-off, never through
         another process's live lease (#3344).
         """
@@ -882,6 +975,12 @@ class GitHubMetadataCache:
             # replace only that row, never one a webhook revised or expired meanwhile.
             seen = await asyncio.to_thread(self._row_version, key) if not token else None
             metadata = await fetch()
+            if metadata is NOT_FETCHED:
+                # The caller decided not to ask GitHub after all (a gate refused it):
+                # nothing failed, so the key gets no back-off (#5198).
+                if token:
+                    await asyncio.to_thread(self._release, key, token)
+                return (key, cached)
             if metadata is None:
                 await asyncio.to_thread(self._back_off, key, checked_at, token)
                 return (key, cached)

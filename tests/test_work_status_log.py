@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -566,7 +568,26 @@ def test_the_routes_read_the_log_and_its_flaps(tmp_path, monkeypatch):
     status = client.get(f"/api/works/{WORK.repository}/{WORK.number}").json()
     assert status["work_id"] == work and status["listed"] and status["title"]
     assert status["section"] == "needs_you" and status["bucket"] and status["headline"]
+    # #5280: what it waits on the person for, which a folded sub-issue's section does not say.
+    assert status["attention"] == status["status_log"][0]["category"] != ""
     assert status["ready"] is app.state.collector.initial_scans_finished()
+    # A missing Work or question means it does not ask only on a pass with every read working:
+    # not on one whose read failed, nor on the empty answer before the first build.
+    service = app.state.work_overview
+    built = service.overview
+    for overview, complete in (
+        (replace(built, cards=(), degraded=("runtime_interactions",)), False),
+        (None, False),
+        (replace(built, degraded=()), True),
+    ):
+        service.overview = overview
+        with monkeypatch.context() as patch:
+            patch.setattr(service, "refresh", AsyncMock())
+            patch.setattr(service, "_due", lambda: False)
+            for path in ("", "/question"):
+                read = client.get(f"/api/works/{WORK.repository}/{WORK.number}{path}").json()
+                assert read["complete"] is complete and read["listed"] is complete, path
+    service.overview = built
     assert status["summary"]["background"] == "The thing."
     assert (status["summary"]["problem"], status["summary"]["solution"]) == ("The bug.", "The fix.")
     # The overview's own pass logged the newest row, needs_you; the three written above follow.
@@ -588,4 +609,5 @@ def test_the_routes_read_the_log_and_its_flaps(tmp_path, monkeypatch):
     assert isinstance(status["questions"], list) and status["pull_requests"] == []
     unknown = client.get(f"/api/works/{WORK.repository}/99999").json()
     assert not unknown["listed"] and unknown["last_reply"] is None
+    assert unknown["section"] == unknown["attention"] == ""
     assert unknown["summary"]["problem"] == "" and unknown["status_log"] == []

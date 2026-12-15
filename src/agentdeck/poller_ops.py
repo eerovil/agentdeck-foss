@@ -244,11 +244,15 @@ def read_all(root: str | Path, **kwargs) -> list[InstanceView]:
     return [read_instance(root, name, **kwargs) for name in _instance_names(root)]
 
 
-def _instance_names(root: str | Path) -> list[str]:
+def _instance_names(root: str | Path, *, strict: bool = False) -> list[str]:
     instances = Path(root).expanduser() / "instances"
     try:
         return sorted(child.name for child in instances.iterdir() if child.is_dir())
+    except FileNotFoundError:
+        return []
     except OSError:
+        if strict:
+            raise
         return []
 
 
@@ -473,6 +477,9 @@ class _ManifestFacts:
     # The repositories whose pre-review-done also checks the tests (``[[repos]] check_tests =
     # true``, #4326), as the manifest names them.
     tests_checked_repos: tuple[str, ...] = ()
+    # The repositories whose code reviews may run as one prepared package (``[[repos]]
+    # review_package = true``, #5553), as the manifest names them. Off by default.
+    review_package_repos: tuple[str, ...] = ()
     # The repositories with lighter review outside their guarded code (``[[repos]]
     # light_review = "guarded.json"``, ``light_review_limit``, #4399): ``(id, path, limit)``.
     light_review_repos: tuple[tuple[str, str, int], ...] = ()
@@ -516,6 +523,9 @@ class _ManifestFacts:
     # ``[decks] main`` (#3755): the login of the deck that takes the unassigned issues of a
     # project several decks share, lowercased; empty when one deck alone watches it.
     main_deck: str = ""
+    # ``[policy] review_strictness`` (#5344): how strict the project's reviews are; ``strict``
+    # when unnamed or not one of ``work_release.REVIEW_STRICTNESS``.
+    review_strictness: str = "strict"
     readable: bool = True
 
 
@@ -579,6 +589,7 @@ def _manifest_facts(raw: dict) -> _ManifestFacts:
         merge_method=(
             merge_method if merge_method in {"merge", "squash", "rebase"} else "merge"
         ),
+        review_strictness=_review_strictness(policy),
         authorization=_authorization(authorization),
         **_staging(raw.get("staging")),
         testing_marker=_testing_marker(raw.get("testing")),
@@ -641,6 +652,11 @@ def _manifest_facts(raw: dict) -> _ManifestFacts:
             str(entry.get("id")).strip()
             for entry in (repos if isinstance(repos, list) else [])
             if isinstance(entry, dict) and entry.get("check_tests") is True and entry.get("id")
+        ),
+        review_package_repos=tuple(
+            str(entry.get("id")).strip()
+            for entry in (repos if isinstance(repos, list) else [])
+            if isinstance(entry, dict) and entry.get("review_package") is True and entry.get("id")
         ),
         light_review_repos=tuple(
             (
@@ -904,7 +920,90 @@ def work_code_checkouts(root: str | Path) -> dict[str, tuple[str, ...]]:
     return found
 
 
+def work_epic_layout(root: str | Path, *, strict: bool = False):
+    """Where an epic's branch goes in each project (#5250), as ``epic_branch.Layout``.
+
+    ``code``: for each issue repository the manifest says holds no code, the code repositories
+    its overlay's ``[checkouts]`` names, from the first project naming any (``owner/repo``,
+    the same project and list ``work_code_checkouts`` gives as paths); a part of an epic
+    there gathers on ``epic/<n>`` in each of them.
+    ``trackers``: for each code repository, its project's issue repositories that hold no code,
+    whose epic #n may claim that repository's ``epic/<n>``. Manifest-only but for the
+    checkouts, as ``work_code_checkouts`` is; an unread project is left out, but ``strict``
+    raises ``OSError`` on an unread root or any installed project whose manifest is missing,
+    unread or names no organisation or issue repositories (#5266 review): a merge with no
+    press must not take a missing tracker for none.
+    """
+    from .epic_branch import Layout
+
+    base_root = Path(root).expanduser() / "instances"
+    code: dict[str, tuple[str, ...]] = {}
+    trackers: dict[str, tuple[str, ...]] = {}
+    if strict:
+        names = sorted(child.name for child in base_root.iterdir() if child.is_dir())
+    else:
+        names = _instance_names(root)
+    for instance in names:
+        manifest = base_root / instance / "poller.toml"
+        facts = _manifest(manifest)
+        if strict and not (facts.readable and facts.org and facts.issue_repos):
+            # Every installed project must say who may claim an epic branch (owner's narrow fix,
+            # #5266 review): a missing, unread or incomplete manifest is not "no trackers".
+            raise OSError(f"{manifest} does not name its organisation and repositories")
+        if not (facts.readable and facts.org):
+            continue
+        holds = {_qualified(facts.org, repo).lower() for repo in facts.code_repos}
+        issues_only = tuple(
+            _qualified(facts.org, repo)
+            for repo in facts.issue_repos
+            if _qualified(facts.org, repo).lower() not in holds
+        )
+        for repo in holds:
+            trackers[repo] = tuple(dict.fromkeys((*trackers.get(repo, ()), *issues_only)))
+        if not issues_only:
+            continue
+        named = _overlay_checkouts(base_root / instance)
+        targets = tuple(
+            dict.fromkeys(
+                _qualified(facts.org, repo)
+                for repo in facts.code_repos
+                if repo.lower() in named
+            )
+        )
+        for repo in issues_only:
+            # The first project that names checkouts for it, as ``work_code_checkouts`` picks
+            # the brief's paths, so the branches go where the brief says the code is.
+            if targets and not code.get(repo.lower()):
+                code[repo.lower()] = targets
+            else:
+                code.setdefault(repo.lower(), ())
+    return Layout(code=code, trackers=trackers)
+
+
+def codex_work(root: str | Path, repository: str) -> bool | None:
+    """Explicit project opt-in. An unreadable policy must never select a billing account."""
+    return project_accounts(root, repository)[1]
+
+
+def project_accounts(
+    root: str | Path, repository: str
+) -> tuple[tuple[str, ...] | None, bool | None]:
+    """Read eligibility and opt-in from one inventory. Unknown is never unrestricted."""
+    try:
+        accounts, switches, complete = _worker_inventory(root, strict=True)
+    except OSError:
+        return None, None
+    key = repository.lower()
+    if switches.get(key, False if complete else None) is None:
+        return None, None
+    return accounts.get(key, ()), switches.get(key, False)
+
+
 def work_accounts(root: str | Path) -> dict[str, tuple[str, ...] | None]:
+    return _worker_inventory(root, strict=False)[0]
+
+
+def _worker_inventory(root: str | Path, *, strict: bool):
     """Each project repository's worker accounts, in preference order (#2895).
 
     The machine-local overlay's ``[worker] account`` then ``fallback_accounts``, as the Poller
@@ -915,10 +1014,14 @@ def work_accounts(root: str | Path) -> dict[str, tuple[str, ...] | None]:
     """
     base_root = Path(root).expanduser() / "instances"
     found: dict[str, tuple[str, ...] | None] = {}
-    for instance in _instance_names(root):
+    switches = {}
+    complete = True
+    for instance in _instance_names(root, strict=strict):
         facts = _manifest(base_root / instance / "poller.toml")
         if not (facts.readable and facts.org):
+            complete = False
             continue
+        worker = None
         try:
             worker = _overlay(base_root / instance / "overlay.toml").get("worker")
         except (OSError, tomllib.TOMLDecodeError):
@@ -944,8 +1047,11 @@ def work_accounts(root: str | Path) -> dict[str, tuple[str, ...] | None]:
                     else None
                 )
         for repo in facts.issue_repos:
-            found.setdefault(_qualified(facts.org, repo).lower(), ordered)
-    return found
+            key = _qualified(facts.org, repo).lower()
+            found.setdefault(key, ordered)
+            flag = worker.get("codex_work", False) if isinstance(worker, dict) else False
+            switches.setdefault(key, flag if ordered is not None and type(flag) is bool else None)
+    return found, switches, complete
 
 
 def work_models(root: str | Path, today: date | None = None) -> dict[str, str]:
@@ -1007,6 +1113,15 @@ def work_models(root: str | Path, today: date | None = None) -> dict[str, str]:
     return found
 
 
+def _review_strictness(policy: object) -> str:
+    """``[policy] review_strictness`` (#5344), ``strict`` unless it names a known level."""
+    from .work_release import DEFAULT_REVIEW_STRICTNESS, REVIEW_STRICTNESS
+
+    value = policy.get("review_strictness") if isinstance(policy, dict) else None
+    value = value.strip().lower() if isinstance(value, str) else ""
+    return value if value in REVIEW_STRICTNESS else DEFAULT_REVIEW_STRICTNESS
+
+
 def _testing_marker(raw: object) -> str:
     """The manifest's ``[testing] marker`` (#5109), or ``""`` when absent or unusable: a
     name that could not stand inside ``<!-- …= -->`` hands nothing over."""
@@ -1063,12 +1178,19 @@ def release_policies(root: str | Path) -> dict[str, object]:
     method, and which of the project's repositories are proven by their review alone or by
     their GitHub checks. Manifest-only, as
     ``work_repositories`` is; a repository two projects declare takes the
-    first one's policy.
+    first one's policy. Its test rule is the first one's too, unless the projects declare it
+    differently (#5258 review): then no reader may pick the weaker one, so it reads as proven
+    by a verification job alone, with green checks required where any project proves it by
+    CI or requires them.
     """
+
     from .work_release import Policy
 
     base_root = Path(root).expanduser() / "instances"
     found: dict[str, object] = {}
+    rules: dict[str, set[tuple]] = {}
+    declared: dict[int, set[str]] = {}  # each manifest policy's own repositories
+    levels: dict[str, set[str]] = {}  # each repository's review levels (#5344)
     for instance in _instance_names(root):
         facts = _manifest(base_root / instance / "poller.toml")
         if not (facts.readable and facts.org):
@@ -1105,6 +1227,9 @@ def release_policies(root: str | Path) -> dict[str, object]:
             tests_checked=frozenset(
                 _qualified(facts.org, repo).lower() for repo in facts.tests_checked_repos
             ),
+            review_package=frozenset(
+                _qualified(facts.org, repo).lower() for repo in facts.review_package_repos
+            ),
             published_labels=tuple(
                 (_qualified(facts.org, repo).lower(), label)
                 for repo, label in facts.published_labels
@@ -1122,10 +1247,74 @@ def release_policies(root: str | Path) -> dict[str, object]:
                 (_qualified(facts.org, repo).lower(), command)
                 for repo, command in facts.test_command_repos
             ),
+            review_strictness=facts.review_strictness,
         )
         for repo in facts.repos:
-            found.setdefault(_qualified(facts.org, repo).lower(), policy)
-    return found
+            name = _qualified(facts.org, repo).lower()
+            found.setdefault(name, policy)
+            declared.setdefault(id(policy), set()).add(name)
+            levels.setdefault(name, set()).add(policy.review_strictness)
+            rules.setdefault(name, set()).add(
+                (
+                    name in policy.review_only,
+                    name in policy.github_checks,
+                    name in policy.checks_required,
+                    tuple(entry[1:3] for entry in policy.light_review if entry[0] == name),
+                    policy.test_command(name),
+                )
+            )
+    return _strictest_shared(_uncontested(found, rules, declared), levels)
+
+
+def _strictest_shared(policies: dict, levels: dict[str, set[str]]) -> dict:
+    """A repository two projects review at different levels takes the stricter (#5344), as
+    two ``review:`` labels do; its declaring projects' other repositories keep their own."""
+    from dataclasses import replace
+
+    from .work_release import REVIEW_STRICTNESS
+
+    for name, seen in levels.items():
+        if len(seen) > 1 and name in policies:
+            level = next(level for level in REVIEW_STRICTNESS if level in seen)
+            policies[name] = replace(policies[name], review_strictness=level)
+    return policies
+
+
+def _uncontested(found: dict, rules: dict, declared: dict) -> dict:
+    """``found`` with each contested repository's rules dropped from every policy."""
+    from dataclasses import replace
+
+    contested = frozenset(name for name, seen in rules.items() if len(seen) > 1)
+    if not contested:
+        return found
+    required = frozenset(
+        name for name in contested if any(rule[1] or rule[2] for rule in rules[name])
+    )
+    strict: dict[int, object] = {}
+    return {
+        name: strict.setdefault(
+            id(policy),
+            replace(
+                policy,  # type: ignore[type-var]
+                review_only=policy.review_only - contested,  # type: ignore[attr-defined]
+                github_checks=policy.github_checks - contested,  # type: ignore[attr-defined]
+                # Only its own: a start brief lists these, never another project's (#5258).
+                checks_required=(policy.checks_required - contested)  # type: ignore[attr-defined]
+                | (required & declared[id(policy)]),
+                light_review=tuple(
+                    entry
+                    for entry in policy.light_review  # type: ignore[attr-defined]
+                    if entry[0] not in contested
+                ),
+                test_commands=tuple(
+                    entry
+                    for entry in policy.test_commands  # type: ignore[attr-defined]
+                    if entry[0] not in contested
+                ),
+            ),
+        )
+        for name, policy in found.items()
+    }
 
 
 class _StateUnreadable(Exception):

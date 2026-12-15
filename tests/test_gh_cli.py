@@ -42,6 +42,20 @@ async def test_a_read_runs_once_as_the_owners_authority_and_nothing_else(monkeyp
     assert calls[0]["AGENTDECK_GITHUB_AUTHORITY"] == "agent"
 
 
+def test_a_blocking_read_speaks_as_the_owners_authority(monkeypatch):
+    """A worker-thread read (the review package's issue read) gets the same authority: a
+    service has no `gh` login of its own, and a bare read failed every review (#5553)."""
+    monkeypatch.setenv("GH_TOKEN", "inherited-human-token")
+    calls = _spawner(monkeypatch, [(0, b"[]")])
+
+    argv = ["gh", "api", "repos/eerovil/r/issues/1/comments"]
+    assert gh_cli.run_blocking(argv, timeout=5.0, repo="eerovil/r") == (0, b"[]", b"")
+    assert len(calls) == 1 and calls[0]["GH_TOKEN"] == "test-agent-token"
+    with pytest.raises(gh_cli.GitHubRefusal):
+        gh_cli.run_blocking(["gh", "api", "repos/stranger/r/issues/1"], timeout=5.0)
+    assert len(calls) == 1
+
+
 async def test_a_failed_read_is_never_retried_as_another_identity(monkeypatch):
     """The old retry on the host's own `gh` login spoke as a person (#2289)."""
     monkeypatch.setenv("GH_TOKEN", "inherited-human-token")

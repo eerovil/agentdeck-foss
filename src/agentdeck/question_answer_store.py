@@ -92,6 +92,14 @@ class QuestionAnswerStore:
             )
             written = {}
             for key, (digest, answer) in answers.items():
+                if key.startswith("v2:"):
+                    legacy = self._conn.execute(
+                        "SELECT answer, claimed_at FROM question_answer_claims"
+                        " WHERE chat_id = ? AND question_key = ? AND answer_digest != ?",
+                        (chat_id, key.split(":")[1], digest),
+                    ).fetchone()
+                    if legacy:
+                        return Claim(str(legacy[0]), _when(legacy[1])), {}
                 row = self._conn.execute(
                     "SELECT answer_digest, answer, claimed_at FROM question_answer_claims"
                     " WHERE chat_id = ? AND question_key = ?",

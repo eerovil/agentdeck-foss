@@ -355,8 +355,15 @@ def test_a_work_with_nothing_waiting_on_a_person_gets_no_category():
             ),
             "",
         ),
+        # #5358: a model the account cannot use is the person's pick, not AgentDeck's.
+        (
+            WorkAttention(
+                "codex:codex:m", "Manual", "waiting", "/chats/m", cause="model_refused"
+            ),
+            "",
+        ),
     ],
-    ids=["chat-died", "chat-quiet", "login-expired"],
+    ids=["chat-died", "chat-quiet", "login-expired", "model-refused"],
 )
 def test_a_dead_chat_is_a_bug_only_when_agentdeck_broke(attention, bug):
     work = _work(attention=(attention,))
@@ -519,6 +526,14 @@ def test_a_work_waiting_for_a_try_has_its_own_group_outside_needs_you():
     assert row.card is tried and row in front.rows
     assert row not in front.needs_you and row not in front.active
     assert [b.action for b in row.tried] == ["tried_ok", "tried_bad"]
+    from types import SimpleNamespace
+
+    from agentdeck.web.work_view import population_rows
+
+    # #5225 review: the population lists the row's own buttons as its actions.
+    listed = population_rows(SimpleNamespace(front=front, cards=(tried, answer)))
+    trying = [found["actions"] for found in listed if found["section"] == "trying"]
+    assert trying == [["tried_ok", "tried_bad"]]
     assert dict((key, count) for key, count, _ in front.summary) == {"answer": 1}
     # The row's buttons take no column: an unseen copy keeps their place at the line's end.
     from pathlib import Path
@@ -763,6 +778,13 @@ def test_a_row_says_whether_its_changes_are_merged_with_or_without_a_size(tmp_pa
     done = html([_row("merged")])
     assert f"{reason} · {tag.format('merged')}</span>" in done
     assert "data-work-diffstat" not in done and "data-work-diff=" not in done
+    # An Inbox card (#5349) puts it before the reason, so a long reason's ellipsis never cuts
+    # it, and the open card, which hides the reason, keeps it.
+    work = _work(rows={PR.lower(): _row()}, derived=_derived("pr_held", "Held for a person"))
+    overview = WorkOverview(front=front_sections([front_row(work, current=True)]))
+    card = render_work_front(templates, overview, "inbox")
+    assert f"</span> · {tag.format('unmerged')} {size}+40" in card
+    assert card.index(size) < card.index(f'<span class="ib-reason"> · {reason}</span>')
     # Before the size is known the word still shows, and no separator trails it.
     assert f"{reason} · {tag.format('unmerged')}</span>" in html([_row(sized=False)])
 

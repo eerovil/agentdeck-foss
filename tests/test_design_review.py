@@ -293,6 +293,14 @@ def test_the_brief_hands_out_the_verdict_lines_the_deck_reads():
     assert ": notes 55" not in text
     # #4763: a lock, state or queue the design adds is questioned first; no closing summary.
     assert dr.CHECKLIST[0].startswith("first, each lock, state or queue the design adds")
+    # #5384: the plan-made kinds of #5365, the same four the plan-check guide names.
+    assert "missing, unread or failed" in dr.CHECKLIST[-1]
+    assert "no winner named" in dr.CHECKLIST[-1] and "misses a mix" in dr.CHECKLIST[-1]
+    assert "left out of a change check" in dr.CHECKLIST[-1]
+    # ... and the brief names them as gaps, not as function-level detail (helper find).
+    assert "a missing row read as the safe answer, a field the change check leaves out" in " ".join(
+        text.split()
+    )
     assert "what you found and why" not in text
     # #4802: a case the existing code already handles is no gap, in both rounds and briefs.
     assert dr.COVERED_RULE in text and "the `file:line` you checked" in dr.COVERED_RULE
@@ -326,7 +334,11 @@ def test_the_brief_hands_out_the_verdict_lines_the_deck_reads():
     for verdict in ("pass", "gap"):
         assert dr.chat_verdict_of(f"Design review of {ISSUE}: {verdict} 55").verdict == verdict
         assert f"`Design review of {ISSUE}: {verdict} 55`" in chat
+    local_last = last
     last = dr.chat_brief(issue=ISSUE, design_url=URL.format(56), earlier=URL.format(55))
+    for prompt in (text, local_last, chat, last):
+        assert "acceptance cases even on a pass" in prompt
+        assert "expected observable outcome" in prompt
     assert "This is the last round" in last and f"`Design review of {ISSUE}: notes 56`" in last
     assert "everyday use or money reaches" in last and "unless it loses money" in last
     assert dr.chat_title(ISSUE, "55") == "Design review of o/r#7 (55)"

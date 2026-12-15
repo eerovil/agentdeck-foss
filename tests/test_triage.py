@@ -11,6 +11,7 @@ from agentdeck.triage import (
     CAUSE_BLOCKED_ISSUE,
     CAUSE_DIED_MID_TURN,
     CAUSE_LOGIN_EXPIRED,
+    CAUSE_MODEL_REFUSED,
     CAUSE_PENDING_INTERACTION,
     CAUSE_REPORTED_STATE,
     CAUSE_SESSION_WAITING,
@@ -302,6 +303,8 @@ def test_a_stop_with_nothing_to_say_still_produces_a_card():
             },
             CAUSE_LOGIN_EXPIRED,
         ),
+        # #5358: Codex refused the chat's model for the account, a person's to fix too.
+        ({"turn_failed": True, "turn_refusal": "model not supported"}, CAUSE_MODEL_REFUSED),
     ],
 )
 def test_the_reason_it_stopped_picks_the_words(overrides, expected):

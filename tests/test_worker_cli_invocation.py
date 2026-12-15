@@ -29,7 +29,10 @@ def test_the_root_guide_spells_out_the_job_queue_commands_and_says_why():
     guide = (ROOT / "AGENTS.md").read_text()
     flat = " ".join(guide.split())  # the guide is hard-wrapped; match prose on one line
 
-    assert f"{VENV_CLI} job submit --cwd <dir> -- pytest -q" in flat
+    assert (
+        f"{VENV_CLI} job submit --verification --if-needed --session-token <token> "
+        "--cwd <absolute-dir> -- <whole selected command>"
+    ) in flat
     assert f"{VENV_CLI} job list|status|logs|cancel" in flat
     assert f"{VENV_CLI} job list`" in flat
     # Stating the rule once is what stops the next command added here from regressing.

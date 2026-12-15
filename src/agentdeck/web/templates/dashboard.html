@@ -75,7 +75,7 @@
   </div>
 </section>
 {{ place("cleanup", "cleanup", "Clean-up") }}
-{%- for part, label in (("waiting", "Waiting"), ("live", "Live checking"),
+{%- for part, label in (("testing", "In testing"), ("waiting", "Waiting"), ("live", "Live checking"),
                         ("try", "Waiting for a try"), ("finished", "Recently finished"), ("paused", "Paused"),
                         ("parked", "Parked")) %}
 <section class="front-sec front-{{ part }}" id="front-{{ part }}" aria-label="{{ label }}">

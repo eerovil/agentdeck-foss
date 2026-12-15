@@ -78,8 +78,14 @@
   function prepare(form) {
     if (!form || !form.matches('form[data-agentdeck-action]')) return null;
     if (form._agentdeckAutoRetryRecord) return form._agentdeckAutoRetryRecord;
+    // An unanswered send's Retry needs its record (#5362): an Enter or pointerdown that
+    // submits nothing (an autocomplete pick) must not swap it. A real submit releases it first.
+    if (form._agentdeckUncertain) return form._agentdeckUncertain.record;
     var current = form._agentdeckActionTiming;
-    if (current && current.marks.response === undefined) return current;
+    // While a Retry of an unanswered send is offered (`work_list.js`, #5341), the form keeps
+    // that send's record: an Enter typed in its field or a refused submit must not swap in
+    // a new one, which would leave the Retry with nothing to resend under its first id.
+    if (current && (current.marks.response === undefined || form._workRetryOffered)) return current;
     var path = actionPath(form);
     var record = {
       id: uuid(),

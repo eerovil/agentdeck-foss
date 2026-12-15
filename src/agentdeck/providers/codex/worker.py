@@ -24,6 +24,7 @@ from ...models import (
     SNAPSHOT_ROLE_V1,
     WORKER_SNAPSHOT_CAPABILITIES,
     Account,
+    waits_on_person,
 )
 from ..delivery import DeliverResult, DeliveryCorrelation, DeliveryReceipts, ReceiptSweep
 from ..instructions import (
@@ -922,6 +923,9 @@ class CodexWorkerHost:
             owned = bool(thread_id and self.client.owns(thread_id))
             active = bool(owned and self.client.active_turn(thread_id))
             interaction = self.client.interaction(thread_id) if owned else None
+            if not waits_on_person(interaction, active_turn=active):
+                # Open async questions during a turn: the run is still working (#5400).
+                interaction = None
             workers[key] = {
                 "session_id": thread_id,
                 "cwd": record.cwd,

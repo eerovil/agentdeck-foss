@@ -87,6 +87,9 @@ _LIVE = frozenset({LIVE_CHECKING})
 # Live, and only a person can see whether it works (#4210): its own front-page group, outside
 # Needs you, whose rows carry Works, close.
 AWAITING_TRY = "awaiting_try"
+# Ready for merge and handed to a person to test (#5109): its own front-page group (#5225),
+# outside Needs you, whose rows carry Merge.
+IN_TESTING = "in_testing"
 # An open issue no agent works on (#3558): a person starts one or handles it themselves.
 NOT_STARTED = "not_started"
 # The readings that say only that nothing is going (#2590): a Work Working over one has
@@ -274,6 +277,8 @@ _DERIVED_TONES = {
     "cut_off": ATTENTION,  # its revival window passed: a person starts it again
     "login_expired": ATTENTION,  # its account's sign-in expired: a person signs in (#3354)
     "retry_cancelled": ATTENTION,  # a person cancelled its retry: a person starts it (#4074)
+    "model_refused": ATTENTION,  # the account cannot use its model: a person restarts (#5358)
+    "memory_stopped": ATTENTION,  # its memory cap stopped it, no wake left (#5204)
     "closed": ATTENTION,  # a person finishes it (D14); "finished" is done
     "finished": DONE,
     "review": ACTIVE,
@@ -282,7 +287,7 @@ _DERIVED_TONES = {
     "waiting": ACTIVE,
     "queued": ACTIVE,  # the deck's merge queue moves it on by itself (#3022)
     "ready": ATTENTION,  # a person's Merge (#2960)
-    "testing": ACTIVE,  # a person tests it; Merge waits until they are done (#5109)
+    "testing": ACTIVE,  # a person tests it; its own group, whose row offers Merge (#5225)
     "ended": ACTIVE,  # the deck is asking the agent for its next step (#2960)
     "nudged": ACTIVE,
     "unfinished": PROBLEM,
@@ -300,7 +305,7 @@ _DERIVED_TONES = {
 }
 # A review in progress is not one (#4311): its Work is listed under Working now, not Waiting.
 _DERIVED_WAITS = frozenset(
-    {"waiting", "queued", "scheduled", "parked", "reviving", "live_done", "testing"}
+    {"waiting", "queued", "scheduled", "parked", "reviving", "live_done"}
 )
 _DERIVED_HEADLINES = {
     "question": "Needs you",
@@ -311,6 +316,8 @@ _DERIVED_HEADLINES = {
     "cut_off": "Needs you",
     "login_expired": "Needs you",
     "retry_cancelled": "Needs you",
+    "model_refused": "Needs you",
+    "memory_stopped": "Needs you",
     "closed": "Issue closed",
     "finished": "Finished",
     "review": "In review",
@@ -408,6 +415,11 @@ def derived_story(card: WorkCard) -> WorkStatus:
             "Sign the account in again from the usage panel, then send the chat a message"
         ),
         "retry_cancelled": "Send the chat a message to start it again, or continue in a new chat",
+        "model_refused": "Start it again in a new chat on a model the account supports",
+        "memory_stopped": (
+            "Send the chat a message to start it again, and ask it to run its heavy work"
+            " one at a time"
+        ),
         "closed": "Finish the Work, or send a follow-up",
         "review_stuck": (
             "Open the review chat and read why the reviewer stopped"
@@ -417,7 +429,11 @@ def derived_story(card: WorkCard) -> WorkStatus:
             # No review chat at all (#3903): nothing started one for the ready head.
             else "Start its review from the Work page"
         ),
-        "ready": "Merge it, or send a follow-up",
+        "ready": (
+            "Press Release, or send a follow-up"
+            if card.epic_release
+            else "Merge it, or send a follow-up"
+        ),
         "unfinished": "Read its last message and tell it what to do next",
         "pr_held": "Lift the hold, merge it by hand, or finish the Work",
         "pr_stuck": "Open the pull request and see why nothing moved it",
@@ -427,7 +443,12 @@ def derived_story(card: WorkCard) -> WorkStatus:
             f" or {end}"
         ),
         "review_escalated": "Read the reviewer's question and answer it in the chat",
-        "spec_wait": "Read the spec, then approve it or say what to change",
+        "spec_wait": (
+            "Read the spec, then approve it or say what to change"
+            if derived.spec_rev
+            # Approved or maybe approved by Approve spec (#5383): nothing left to press.
+            else "Look at the chat: its agent should be building the spec"
+        ),
         "asked_in_chat": "Answer the question in the chat",
         "try_wait": "Try it in the app, then press Works, close or Doesn't work",
     }.get(derived.kind, NOTHING_NEEDED)
@@ -444,6 +465,8 @@ def derived_story(card: WorkCard) -> WorkStatus:
             if live
             else AWAITING_TRY
             if derived.kind == "try_wait"
+            else IN_TESTING
+            if derived.kind == "testing"
             else PARKED_WAIT
             if derived.kind == PARKED
             else WAITING_JOB
@@ -765,6 +788,9 @@ class FrontRow:
     # Whole days since the Work last moved once it is past ``IDLE_AFTER`` (#4633,
     # ``idle_days``), which draws the row as one line; 0 for a row drawn whole.
     idle_days: int = 0
+    # Hidden list only (#5341): when a Work put off with Later comes back by itself. Part of
+    # the row's revision, so a new time redraws a row that is otherwise unchanged.
+    back_at: datetime | None = None
 
     @property
     def starred(self) -> bool:
@@ -777,6 +803,8 @@ class FrontRow:
         base = f"{self.card.revision}:{stopped}:{int(self.unseen)}"
         if self.idle_days:
             base = f"{base}:idle{self.idle_days}"
+        if self.back_at is not None:
+            base = f"{base}:back{self.back_at.isoformat()}"
         if not self.children and not self.progress:
             return base
         # A parent row redraws when any child it shows, or its sub-issue count, changes (#3622).
@@ -849,7 +877,7 @@ class FrontRow:
         if getattr(self.attention, "category", "") != ISSUE_CLOSED:
             return ""
         actor = self.actor
-        if not actor.awaiting_finish or self.finish.confirm:
+        if not actor.awaiting_finish or actor.finish_held or self.finish.confirm:
             return ""
         return actor.work_id
 
@@ -940,8 +968,14 @@ class FrontRow:
         return self.section == IN_PROGRESS and self.status.kind == AWAITING_TRY
 
     @property
+    def testing(self) -> bool:
+        """Listed under In testing (#5225): ready, and a person tests it before the Merge."""
+        return self.section == IN_PROGRESS and self.status.kind == IN_TESTING
+
+    @property
     def tried(self) -> tuple:
-        """A Waiting for a try row's two controls (#4210): Works, close and Doesn't work."""
+        """A Waiting for a try row's two controls (#4210), Works, close and Doesn't work, or
+        an In testing row's Merge (#5225)."""
         from .work_actions import tried_buttons
 
         return tried_buttons(self.actor)
@@ -1003,6 +1037,8 @@ def _needs_you(card: WorkCard, story: WorkStatus) -> tuple[str, str, int]:
 # ranks the rest. A question first, then a stopped or stuck chat, then a Work to finish.
 _DERIVED_RANKS = {
     "question": 0, "died": 0, "cut_off": 0, "login_expired": 0, "retry_cancelled": 0,
+    "model_refused": 0,
+    "memory_stopped": 0,
     "stalled": 0, "unfinished": 1, "review_stuck": 1,
     "ready": 1, "closed": 3, "pr_stuck": 1, "pr_held": 2, "live_failed": 2,
     "not_live": 2, "review_escalated": 0, "spec_wait": 0,
@@ -1152,6 +1188,8 @@ class FrontSections:
     parked: tuple[FrontRow, ...] = ()
     # Current Works only a person can check live (#4210), kept out of Needs you and Working.
     trying: tuple[FrontRow, ...] = ()
+    # Current Works In testing (#5225): ready, with a person testing them; out of Needs you.
+    testing: tuple[FrontRow, ...] = ()
     # The ``finished`` rows listed only for their star (#4121): finished too long ago, or with
     # no known finish time, for Recently finished. Starred lists them and no other group.
     kept: frozenset[str] = frozenset()
@@ -1161,7 +1199,7 @@ class FrontSections:
         """Every row the sections hold, each once; Recently stopped only repeats Needs you."""
         return (
             *self.needs_you, *self.hidden, *self.active, *self.waiting, *self.live, *self.trying,
-            *self.idle, *self.finished, *self.paused, *self.parked,
+            *self.testing, *self.idle, *self.finished, *self.paused, *self.parked,
         )
 
     @property
@@ -1174,8 +1212,8 @@ class FrontSections:
         return tuple(
             row
             for section in (
-                self.needs_you, self.active, self.waiting, self.live, self.trying, self.idle,
-                self.finished, self.paused, self.parked,
+                self.needs_you, self.active, self.waiting, self.live, self.trying, self.testing,
+                self.idle, self.finished, self.paused, self.parked,
             )
             for row in section
             if row.starred
@@ -1190,8 +1228,8 @@ class FrontSections:
         finished over a week ago) is left out rather than built here."""
         by: dict[str, FrontRow] = {}
         for row in (
-            *self.needs_you, *self.active, *self.waiting, *self.live, *self.trying, *self.idle,
-            *self.recent, *self.paused, *self.parked,
+            *self.needs_you, *self.active, *self.waiting, *self.live, *self.trying, *self.testing,
+            *self.idle, *self.recent, *self.paused, *self.parked,
         ):
             for item in (row, *row.children):
                 by.setdefault(item.card.work_id.casefold(), item)
@@ -1295,28 +1333,19 @@ class FrontSections:
     @property
     def summary(self) -> tuple[tuple[str, int, str], ...]:
         """``(key, count, words)`` for the counts line at the top, zero counts left out."""
-        from .work_attention import (
-            ISSUE_CLOSED,
-            NEEDS_ANSWER,
-            NEEDS_RETRY,
-            NEEDS_REVIEW,
-            READY_FOR_MERGE,
-            RELEASE_BLOCKED,
-            WORK_ERROR,
-        )
+        from .work_attention import SUMMARY_GROUPS
 
         counts = {group.category: len(group.rows) for group in self.groups}
+        # The groups each count adds up are the ones its link jumps to (#5324).
+        of = {key: sum(counts.get(c, 0) for c in groups) for key, groups in SUMMARY_GROUPS.items()}
         items = (
             ("new", self.new, "new"),
             ("running", len(self.active), "running"),
-            ("merge", counts.get(READY_FOR_MERGE, 0), "to merge"),
-            ("stuck", sum(counts.get(c, 0) for c in (NEEDS_RETRY, RELEASE_BLOCKED, WORK_ERROR)),
-             "stuck"),
-            ("cleanup", counts.get(ISSUE_CLOSED, 0), "cleanup"),
-            ("answer", counts.get(NEEDS_ANSWER, 0),
-             summary_words("answer", counts.get(NEEDS_ANSWER, 0))),
-            ("review", counts.get(NEEDS_REVIEW, 0),
-             summary_words("review", counts.get(NEEDS_REVIEW, 0))),
+            ("merge", of["merge"], "to merge"),
+            ("stuck", of["stuck"], "stuck"),
+            ("cleanup", of["cleanup"], "cleanup"),
+            ("answer", of["answer"], summary_words("answer", of["answer"])),
+            ("review", of["review"], summary_words("review", of["review"])),
         )
         return tuple(item for item in items if item[1])
 
@@ -1412,6 +1441,8 @@ def front_sections(
     active = [row for row in active if not row.live]
     trying = [row for row in active if row.trying]
     active = [row for row in active if not row.trying]
+    testing = [row for row in active if row.testing]
+    active = [row for row in active if not row.testing]
     parked = [row for row in active if row.parked]
     active = [row for row in active if not row.parked]
     waiting = [row for row in active if row.waits]
@@ -1446,8 +1477,8 @@ def front_sections(
     )[:MAX_STOPPED]
     paused = sorted(by[PAUSED], key=lambda row: (-stamp(row), row.card.work_id))
     shown = (
-        *needs, *put_away, *active[:active_limit], *waiting, *live, *trying, *idle,
-        *finished[:finished_limit], *paused, *parked,
+        *needs, *put_away, *active[:active_limit], *waiting, *live, *trying, *testing,
+        *idle, *finished[:finished_limit], *paused, *parked,
     )
     repositories = {row.card.source_label.rpartition("#")[0].casefold() for row in shown}
     return FrontSections(
@@ -1462,6 +1493,7 @@ def front_sections(
         waiting=tuple(waiting),
         live=tuple(live),
         trying=tuple(trying),
+        testing=tuple(testing),
         idle=tuple(idle),
         stopped=tuple(stopped),
         paused=tuple(paused),
@@ -1552,6 +1584,9 @@ class MessageTarget:
     href: str
     answer: bool = False
     why: str = ""
+    # The question a message to it answers (``WorkAttention.question_key``, #5341); "" when
+    # it answers none or the question has no known identity.
+    question_key: str = ""
 
 
 def message_target(
@@ -1606,6 +1641,7 @@ def message_target(
             item.href,
             answer=item.answered_by_message,
             why=why(item),
+            question_key=item.question_key if item.answered_by_message else "",
         )
         if found is not None:
             return found

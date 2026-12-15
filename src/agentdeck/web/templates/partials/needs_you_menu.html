@@ -7,6 +7,15 @@
    that reply leaves the marked Works out (``seen_now``) before the rebuild has. A row opens
    the Work's chat, which marks it seen too, and its page only when it has no chat (#3263). #}
 {% set menu = needs_you_menu(seen_now | default(())) %}
+{#- The Inbox (#5349): its own page, with the count of everything that needs you, the sum of
+    the front page's Needs you groups. A list icon, so it is not taken for the tray of new ones. -#}
+{% set inbox_label = 'Inbox: ' ~ menu.inbox ~ (' needs you' if menu.inbox == 1 else ' need you') %}
+<a class="inbox-nav-link" href="/inbox" data-needs="{{ menu.inbox }}" aria-label="{{ inbox_label }}" title="{{ inbox_label }}">
+  <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+    <path fill="currentColor" d="M1.5 3.2a1.2 1.2 0 1 1 2.4 0 1.2 1.2 0 0 1-2.4 0Zm4 -.7h9v1.4h-9V2.5ZM1.5 8a1.2 1.2 0 1 1 2.4 0 1.2 1.2 0 0 1-2.4 0Zm4-.7h9v1.4h-9V7.3Zm-4 5.5a1.2 1.2 0 1 1 2.4 0 1.2 1.2 0 0 1-2.4 0Zm4-.7h9v1.4h-9v-1.4Z"/>
+  </svg>
+  {%- if menu.inbox %}<span class="needs-you-count">{{ menu.inbox }}</span>{% endif %}
+</a>
 {% if menu.new == 1 %}{% set label = '1 new Work needs you' %}
 {% elif menu.new %}{% set label = menu.new ~ ' new Works need you' %}
 {% else %}{% set label = 'Needs you' %}{% endif %}
@@ -51,6 +60,6 @@
     {% else %}
     <p class="needs-you-empty">Nothing new needs you.</p>
     {% endif %}
-    <a class="needs-you-all" href="/">All Needs you ({{ menu.total }}) &rarr;</a>
+    <a class="needs-you-all" href="/inbox">Inbox ({{ menu.inbox }}) &rarr;</a>
   </div>
 </details>

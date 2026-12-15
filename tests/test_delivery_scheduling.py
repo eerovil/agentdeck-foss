@@ -188,14 +188,29 @@ def test_a_missing_reading_leaves_the_operators_order(tmp_path):
     assert _place(tmp_path, weekly=UNEVEN[1:]).account == MAIN
 
 
-def test_another_providers_empty_meter_never_jumps_the_queue(tmp_path):
-    """Codex reads 0% whatever it has spent; it keeps its fallback slot."""
+def test_claude_and_codex_are_ranked_together_by_budget_left_per_hour(tmp_path):
+    """#5411: an opted-in project lists Codex, and Codex's meter reads what it spends, so Codex
+    gets a new Work whenever it has more budget left per hour, wherever the overlay lists it."""
     codex = "codex:codex"
-    weekly = [*UNEVEN, (codex, 0.0, timedelta(hours=160))]
-
-    placement = _place(tmp_path, weekly=weekly, accounts=(MAIN, codex, ALT))
-
-    assert placement.account == ALT
+    # The 2026-12-13 reading: alt 0.66 points/hour, Codex 0.56, main 0.38.
+    today = [
+        (MAIN, 70.0, timedelta(hours=67)),
+        (ALT, 74.0, timedelta(hours=32)),
+        (codex, 5.0, timedelta(hours=161)),
+    ]
+    assert _place(tmp_path / "today", weekly=today, accounts=(codex, MAIN, ALT)).account == ALT
+    # Main busier than Codex and alt out: Codex leads though it is listed after main.
+    busier = [*today[:1], (ALT, 100.0, timedelta(hours=32)), today[2]]
+    placement = _place(tmp_path / "busier", weekly=busier, accounts=(MAIN, ALT, codex))
+    assert placement.account == codex
+    assert any("codex:codex has 0.6 points/hour" in note for note in placement.notes)
+    # A Codex account with no reading keeps its place, and Claude's ranking goes on.
+    unread = _place(tmp_path / "unread", weekly=UNEVEN, accounts=(MAIN, codex, ALT))
+    assert unread.account == ALT
+    assert _place(tmp_path / "first", weekly=UNEVEN, accounts=(codex, MAIN, ALT)).account == codex
+    # A nearly full Codex week moves behind a Claude account with room.
+    full = [(MAIN, 70.0, timedelta(hours=67)), (codex, 92.0, timedelta(hours=1))]
+    assert _place(tmp_path / "full", weekly=full, accounts=(codex, MAIN)).account == MAIN
 
 
 def test_a_full_account_is_still_passed_over_after_ranking(tmp_path):

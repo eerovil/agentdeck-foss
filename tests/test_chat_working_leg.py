@@ -40,6 +40,7 @@ from agentdeck.models import (
     TranscriptDetail,
     TranscriptEvent,
 )
+from agentdeck.quota_retry import QuotaRetryService
 
 pytestmark = pytest.mark.anyio
 
@@ -102,6 +103,27 @@ def test_a_failed_unstarted_successor_does_not_hide_an_earlier_working_leg():
     assert working_leg(standings).key == WORKING_KEY
 
 
+def test_a_successor_that_worked_and_then_failed_keeps_the_chat():
+    # #5364: the chat was handed to a new leg, which worked and then hit its usage
+    # limit. The leg it left is still live and its own last turn did not fail, but
+    # the conversation is on the new leg, waiting for its retry.
+    standings = (
+        LegStanding(WORKING_KEY, live=True, activity=BUSY),
+        LegStanding(QUIET_KEY, live=False, activity=MOVED, failed=True),
+    )
+    assert working_leg(standings).key == QUIET_KEY
+
+
+def test_an_earlier_leg_that_spoke_after_a_failed_successor_has_the_chat_back():
+    # #1501's hand-back still wins on activity: the earlier leg resumed after the
+    # successor failed.
+    standings = (
+        LegStanding(WORKING_KEY, live=True, activity=MOVED),
+        LegStanding(QUIET_KEY, live=False, activity=BUSY, failed=True),
+    )
+    assert working_leg(standings).key == WORKING_KEY
+
+
 def test_a_live_leg_that_has_never_been_seen_working_still_beats_a_dead_one():
     # A leg just started has no activity stamp yet. It is where the chat is.
     standings = (
@@ -137,7 +159,9 @@ def test_a_leg_nothing_has_happened_on_yet_is_taken_as_the_successor():
 # --- the deck ------------------------------------------------------------
 
 
-def _chat_app(tmp_path, *, quiet_status=SessionStatus.IDLE, quiet_activity=STALE):
+def _chat_app(
+    tmp_path, *, quiet_status=SessionStatus.IDLE, quiet_activity=STALE, quiet_retry=None
+):
     """A two-leg chat whose recorded order and activity order disagree."""
     config = AppConfig(
         history=HistoryConfig(db_path=str(tmp_path / "budgets.db")),
@@ -166,6 +190,8 @@ def _chat_app(tmp_path, *, quiet_status=SessionStatus.IDLE, quiet_activity=STALE
                 title="Chained chat",
                 cwd=tmp_path,
                 last_activity=activity,
+                turn_failed=key == QUIET_KEY and quiet_retry is not None,
+                automatic_retry_at=quiet_retry if key == QUIET_KEY else None,
                 capabilities=frozenset(
                     {Capability.TRANSCRIPT, Capability.INJECT, Capability.INTERACT}
                 ),
@@ -255,6 +281,28 @@ async def test_the_next_message_after_an_account_change_reaches_the_new_leg(tmp_
 
     assert accepted.status_code == 202
     assert delivered == [("claude_code:alt", QUIET_KEY, "look at the last issue")]
+
+
+async def test_a_handed_off_chat_whose_new_leg_hit_its_limit_stays_there(tmp_path):
+    """#5364, end to end: the new leg worked, then stopped on its usage limit.
+
+    The leg it left is a deck-owned worker still up. The chat stays on the new
+    leg, so the Work reads its ending there and its retry is scheduled.
+    """
+    reset = NOW + timedelta(hours=2)
+    app, chat = _chat_app(tmp_path, quiet_activity=MOVED, quiet_retry=reset)
+    state = app.state.app_state
+    assert state.chat_current_session_key(WORKING_KEY) == QUIET_KEY
+    assert state.current_session_for_chat(chat).key == QUIET_KEY
+
+    scheduled = []
+    retries = QuotaRetryService(
+        lambda: tuple(state.sessions.values()),
+        state.chat_current_session_key,
+        lambda message: scheduled.append(message) or message,
+    )
+    assert retries.reconcile(now=NOW) == 1
+    assert [(m.due_at, m.quota_retry[0]) for m in scheduled] == [(reset, QUIET_KEY)]
 
 
 async def test_one_chat_never_reports_two_live_legs(tmp_path):

@@ -270,7 +270,9 @@ async def test_reads_github_and_an_unread_check_finds_nothing(monkeypatch):
     replies["pr"] |= {"additions": 900, "deletions": 100}
     big = await review_paperwork.check("o/r", 9, "o/r#7")
     assert len(big) == 2 and "changes 1,000 lines" in big[1]
-    assert seen[0][-1] == "author,body,files,baseRefOid,headRefOid,additions,deletions"
+    assert seen[0][-1] == (
+        "author,body,files,baseRefName,baseRefOid,headRefOid,additions,deletions"
+    )
     replies["pr"]["author"] = {"is_bot": True, "login": "app/Bot"}
     paper = await review_paperwork.read("o/r", 9, "o/r", 7)
     assert (paper.author, paper.authors) == ("bot", ("bot", "", ""))
@@ -409,6 +411,62 @@ async def test_an_added_diagram_asks_unread_and_a_posted_comment_reads_nothing(m
     assert calls == ["pr", "issue"]
 
 
+@pytest.mark.parametrize(
+    ("default", "second"),
+    [("master", "read"), ("master", "unread"), ("master", "wide"), ("epic/1", "read"), ("", "")],
+)
+async def test_files_only_a_master_merge_brought_are_not_the_parts_own(
+    monkeypatch, default, second
+):
+    """#5301: a part of ``epic/1`` that merged ``master`` in is checked by its own files. Into
+    the default branch, or with its name or the compare with it unread or cut short, the whole
+    diff is."""
+    own, theirs = "docs/diagrams/own.md", "docs/diagrams/master.md"
+    paths = {own: 10, theirs: 90, "bot/run.py": 20, "tests/test_master.py": 5000}
+    pull = {
+        "body": "Refs #7",
+        "files": [{"path": path, "changeType": "ADDED"} for path in paths],
+        "baseRefName": "epic/1",
+        "baseRefOid": "b",
+        "headRefOid": "h",
+        "additions": 5120,
+        "deletions": 0,
+    }
+    compares = {
+        "epic/1...h": paths,
+        "master...h": {own: 10, "bot/run.py": 25, "earlier.py": 3},
+    }
+    compared: list[str] = []
+
+    async def run(argv, *, timeout, **kw):
+        if argv[1] == "pr":
+            return 0, json.dumps(pull).encode()
+        if argv[1] == "issue":
+            return 0, json.dumps({"comments": [{"body": WALK}]}).encode()
+        if argv[2] == "repos/o/r":
+            return (0, json.dumps({"default": default}).encode()) if default else (1, b"")
+        name = argv[2].removeprefix("repos/o/r/compare/")
+        compared.append(name)
+        files = compares[name]
+        if name == "master...h" and second == "unread":
+            return 1, b""
+        if name == "master...h" and second == "wide":
+            files = files | {f"{n}.py": 1 for n in range(300)}
+        return 0, json.dumps({"files": [*files.items()]}).encode()
+
+    monkeypatch.setattr(review_paperwork.gh_cli, "run", run)
+    missing = await review_paperwork.check("o/r", 9, "o/r#7", tests=True)
+    assert compared == (["epic/1...h", "master...h"] if default == "master" else [])
+    if second == "read" and default == "master":
+        diagram, untested = missing
+        assert own in diagram and theirs not in diagram
+        assert "`bot/run.py`" in untested, "master's test is not the part's"
+    else:
+        diagram, big = missing
+        assert own in diagram and theirs in diagram
+        assert "changes 5,120 lines" in big
+
+
 ROBOT = "Acme/bot"
 
 
@@ -464,12 +522,13 @@ def _job(id_, state, head, *, work=W, result="success", at=1.0, purpose="verific
     }
     return {
         "id": id_,
+        "cwd": "/w",
         "work_id": work,
         "purpose": purpose,
         "state": state,
         "result_class": result if state != "queued" else "",
         "submitted_at": at,
-        "tested_workspace": snap,
+        "tested_workspace": snap if head or state not in ("queued", "running") else None,
         "verified_workspace": snap,
         "tested_workspaces": {"r": snap},
         "verified_workspaces": {"r": snap},
@@ -487,12 +546,21 @@ def test_the_head_needs_a_verification_job_queued_running_or_green():
     assert gap([_job("j1", "running", "")], W.upper(), HEAD.upper()) == ""
     assert gap([_job("j1", "running", HEAD)], W, HEAD.upper()) == ""
     assert "no verification job" in gap([_job("j1", "running", OTHER)], W, HEAD)
+    dirty = _job("j1", "running", HEAD)
+    dirty["tested_workspace"]["untracked_count"] = 1
+    assert gap([dirty], W, HEAD)
     # Another Work's job, or a plain job, is not this Work's run.
     assert gap([_job("j1", "running", HEAD, work="github_issue:o/robot#8")], W, HEAD)
     assert gap([_job("j1", "running", HEAD, purpose="")], W, HEAD)
     # Green only at another head proves nothing here.
     assert "no verification job" in gap([_job("j1", "done", OTHER)], W, HEAD)
     red = _job("j2", "failed", HEAD, result="failure", at=2.0)
+    green = _job("j1", "done", HEAD)
+    dirty_red = _job("dirty", "failed", HEAD, result="failure", at=2.0)
+    dirty_red["tested_workspace"]["untracked_count"] = 1
+    moved = dict(red, verified_workspace=dict(red["verified_workspace"], head=OTHER))
+    assert gap([green, dirty_red, moved], W, HEAD) == ""
+    assert gap([dict(moved, preparing=True)], W, HEAD)
     found = gap([_job("j1", "done", OTHER), red], W, HEAD)
     assert found.startswith("verification job j2 failed at aaaaaaaaaaaa")
     # A newer green run at the head clears the red one.
@@ -581,7 +649,8 @@ async def test_the_work_jobs_read_raises_when_unread_and_merges_the_queue():
         if reply is None:
             return httpx.Response(503)
         assert request.url.params["work_id"] == W
-        return httpx.Response(200, json=reply)
+        assert request.url.params["strict"] == "true"
+        return httpx.Response(200, json={"strict_proof": True, **reply})
 
     class App:
         class state:  # noqa: N801

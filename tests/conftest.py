@@ -738,6 +738,13 @@ def _no_live_issue_text(monkeypatch):
         return 1, b"", b"tests never read GitHub"
 
     monkeypatch.setattr(work_issue_text, "_gh", unread)
+    # Nor ask whether its issue is a part of an epic with its own branch (#5237): no parent.
+    from agentdeck import epic_branch
+
+    async def no_parent(_argv, _repository):
+        return 1, b"", b"gh: Not Found (HTTP 404)"
+
+    monkeypatch.setattr(epic_branch, "_gh", no_parent)
 
 
 @pytest.fixture(autouse=True)

@@ -1020,6 +1020,12 @@ class ClaudeCodeProvider(SessionProvider):
             "" if session.status is SessionStatus.LIVE
             else workers.exit_reason(session.session_id)
         )
+        exit_at = getattr(workers, "exit_at", None)
+        session.worker_exit_at = (
+            exit_at(session.session_id)
+            if session.worker_exit_reason and exit_at is not None
+            else None
+        )
         session.last_progress = progress
         session.show_when_idle = True
         # Keep the read-only capabilities derived from the transcript; strip the
@@ -1177,6 +1183,9 @@ class ClaudeCodeProvider(SessionProvider):
             images,
             allow_over_budget=allow_over_budget,
         )
+
+    def delivery_client(self, account: Account):
+        return self._workers.get(account.key)
 
     async def delivery_spent(
         self, account: Account, session: Session, delivery_id: str

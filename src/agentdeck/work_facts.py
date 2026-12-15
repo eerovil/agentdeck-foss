@@ -99,6 +99,7 @@ class OutputFact:
     state: str = ""
     head: str = ""
     base: str = ""  # the branch it merges into, "" unknown
+    head_branch: str = ""  # the branch it comes from, "" unknown
     # Its source files' size, from the cached row's ``files``; None when the row does not
     # carry a complete per-file list (#2236, #2331).
     additions: int | None = None
@@ -349,6 +350,15 @@ class WorkFacts:
     finished_at: datetime | None = None
     # The issue closed and no person has finished the Work since (#2510, ``awaiting_finish``).
     awaiting_finish: bool = False
+    # A part merged into its epic's branch waits for the epic's release (``epic_waits``, #5269):
+    # that branch, "" for none, and why Finish is not offered yet, "" when it may be.
+    release_wait: str = ""
+    finish_held: str = ""
+    # An ``epic-branch`` epic the deck releases: its one merge button is Release (#5261, #5269).
+    epic_release: bool = False
+    # Why such an epic's pull requests merge by Merge now, "" while Release is its button
+    # (#5317): its release is over, or what it has open is not its release.
+    epic_merges: str = ""
     # A pull request its chats registered that is not known to have settled, and is not placed
     # in another Work (#4631): ``outputs`` leaves out one the deck has not read yet.
     unsettled_registered: bool = False
@@ -356,6 +366,10 @@ class WorkFacts:
     deck_paused: bool = False
     # A person starred the Work (#3116): it goes ahead of unstarred Works in every line.
     starred: bool = False
+    # Its open issue's live check asks a person to try it (``needs_person``, #5325), recorded
+    # in this round: the front page builds it however long ago its chats moved, as Waiting
+    # for a try has no time limit (#4210).
+    try_wait: bool = False
     # What its agent left for a person (#5039), as "2 steps, 1 question"; "" for none.
     for_person: str = ""
     for_person_count: int = 0
@@ -572,6 +586,7 @@ def work_facts(
                 state,
                 head,
                 base=str(row.get("baseRefName") or ""),
+                head_branch=str(row.get("headRefName") or ""),
                 additions=additions,
                 deletions=deletions,
                 files=files,

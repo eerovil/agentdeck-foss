@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
+import pytest
 
 from agentdeck.action_context import client_action_context
 from agentdeck.models import (
@@ -200,7 +201,14 @@ async def test_worker_client_reads_the_provider_quota_reset_boundary(tmp_path):
                         "last_result_limit_reset_at": reset.timestamp(),
                         "live": True,
                         "role": "work",
-                    }
+                    },
+                    # Its memory cap killed this one, and the runtime says when (#5204).
+                    "key-2": {
+                        "session_id": "sid-2",
+                        "live": False,
+                        "exit_reason": "memory_cap",
+                        "exit_at": reset.timestamp(),
+                    },
                 }
             },
         )
@@ -222,8 +230,16 @@ async def test_worker_client_reads_the_provider_quota_reset_boundary(tmp_path):
         session_id="sid-1",
         status=SessionStatus.IDLE,
     )
-    provider.sweep_liveness(_account(tmp_path), [session], AppState())
+    killed = Session(
+        key="claude_code:main:sid-2",
+        account_key="claude_code:main",
+        session_id="sid-2",
+        status=SessionStatus.LIVE,  # it was running until the cap killed it
+    )
+    provider.sweep_liveness(_account(tmp_path), [session, killed], AppState())
     assert session.owned_role == "work"
+    assert session.worker_exit_at is None
+    assert (killed.worker_exit_reason, killed.worker_exit_at) == ("memory_cap", reset)
 
 
 async def test_worker_client_omits_client_action_id_without_a_context(tmp_path):
@@ -497,3 +513,34 @@ async def test_live_questions_only_from_a_runtime_that_can_turn_one_down(tmp_pat
     capabilities.append(SNAPSHOT_VOICE_DENY_V1)
     await client.refresh()
     assert client.live_questions() == {"sid-1": "req-1"}
+
+
+async def test_mac_replay_requires_an_explicit_miss_for_the_expected_session(tmp_path):
+    replies = iter(
+        [
+            {"receipt": None, "worker": {"session_id": "other"}},
+            {"receipt": {}, "worker": {"session_id": "sid"}},
+            {"worker": {"session_id": "sid"}},
+            {"receipt": None, "worker": {"session_id": "sid"}},
+        ]
+    )
+
+    async def handler(request):
+        if request.url.path.endswith("/workers"):
+            return httpx.Response(200, json={"workers": {"owner": {"session_id": "sid"}}})
+        if request.method == "POST":
+            payload = json.loads(request.content)
+            assert payload["expected_session_id"] == "sid"
+            assert payload["delivery_id"] == "mac-runner:run"
+            return httpx.Response(200, json={"accepted": True})
+        return httpx.Response(200, json=next(replies))
+
+    client = ClaudeWorkerClient(_account(tmp_path), transport=httpx.MockTransport(handler))
+    await client.refresh()
+    args = ("sid", "owner", "mac-runner:run")
+    assert not await client.delivery_absent(*args)
+    assert not await client.delivery_absent(*args)
+    with pytest.raises(ValueError):
+        await client.delivery_absent(*args)
+    assert await client.delivery_absent(*args)
+    assert (await client.send("sid", "hello", delivery_id=args[2])).accepted

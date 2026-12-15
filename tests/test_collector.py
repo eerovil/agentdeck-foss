@@ -636,6 +636,83 @@ async def test_an_earlier_leg_question_reads_the_current_leg_from_its_start(tmp_
     db.close()
 
 
+async def test_a_sweep_never_brings_back_an_old_legs_answered_question(tmp_path):
+    """#5399: a chat asked on its Claude leg, moved to Codex and was answered there. The scan
+    cleared the question, then every liveness sweep derived it again from the old leg's last
+    message, so an epic's panel kept showing it."""
+    config = AppConfig(
+        accounts=[AccountConfig(provider="codex", label="main", config_dir=str(tmp_path))]
+    )
+    db = Db(tmp_path / "state.db")
+    state = AppState(db=db)
+    collector = Collector(config, state)
+    account = collector.accounts[0]
+    now = datetime.now(UTC)
+    question = "Should I file that as an issue?"
+    old = Session(
+        key="claude_code:alt:old",
+        account_key="claude_code:alt",
+        session_id="old",
+        status=SessionStatus.IDLE,
+        last_role="agent",
+        last_text=f"Done.\n\n{question}",
+        last_activity=now,
+        last_event_seq=0,
+    )
+    current = Session(
+        key=f"{account.key}:current",
+        account_key=account.key,
+        session_id="current",
+        status=SessionStatus.IDLE,
+        last_role="agent",
+        last_text="Filed #2051.",
+        last_activity=now,
+        last_event_seq=4,
+    )
+    lone = Session(
+        key=f"{account.key}:lone",
+        account_key=account.key,
+        session_id="lone",
+        status=SessionStatus.IDLE,
+        last_role="agent",
+        last_text=f"Done.\n\n{question}",
+        last_activity=now,
+        last_event_seq=2,
+    )
+    state.budget_db.ensure_session_chats((old.key, lone.key))
+    state.budget_db.append_chat_leg(old.key, current.key)
+    for session in (old, current, lone):
+        state.update_session(session)
+    state.open_questions[old.key] = OpenQuestion(old.key, question, now, "trailing", 0, 0)
+    transcript = [
+        TranscriptEvent(seq=1, role="user", text="Carry on."),
+        TranscriptEvent(seq=2, role="assistant", text="Carrying on."),
+        TranscriptEvent(seq=3, role="user", text="2"),
+        TranscriptEvent(seq=4, role="assistant", text="Filed #2051."),
+    ]
+
+    class Provider:
+        async def read_transcript(self, account, session, after_seq=0):
+            return [event for event in transcript if event.seq > after_seq]
+
+    await collector._reconcile_open_questions(Provider(), account, [current])
+    assert state.open_question_for(current.key) is None
+
+    state.apply_session_changes([old, lone], lambda session: None)
+
+    assert state.open_question_for(current.key) is None
+    # A chat with one leg is its own current leg: its question is still derived.
+    assert state.open_question_for(lone.key).question == question
+
+    # An old leg holding its own question still clears it once that leg carries on.
+    state.open_questions[old.key] = OpenQuestion(old.key, question, now, "trailing", 1, 1)
+    old.last_event_seq = 3
+    old.last_text = "Carrying on."
+    state.apply_session_changes([old], lambda session: None)
+    assert state.open_question_for(current.key) is None
+    db.close()
+
+
 async def test_a_question_derived_for_an_idle_chat_is_not_rewritten_every_scan(tmp_path):
     """#3010: a scan can report an idle chat with no ``last_event_seq``. A question derived
     for it was stamped at 0, so every later pass re-read the whole transcript, cleared the

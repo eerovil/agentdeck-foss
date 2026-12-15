@@ -2514,18 +2514,22 @@ async def test_a_spare_cli_is_asked_for_and_stopped_through_the_web_client():
     host.drop_spare.assert_awaited_once_with("new_chat")
 
 
-async def test_the_web_asks_the_runtime_to_wake_and_a_dropped_ask_still_launches():
+async def test_the_web_asks_the_runtime_to_wake_and_a_dropped_ask_still_launches(
+    artifact_runtime_app,
+):
     from agentdeck.models import Account
     from agentdeck.providers.claude_code.worker_client import ClaudeWorkerClient
 
-    app = _runtime_app()
+    # Built in the fixture, under tmp_path: off the timed body and off the live stores.
+    app = artifact_runtime_app
     host = MagicMock()
-    gate, entered, finished = asyncio.Event(), asyncio.Event(), []
+    gate, entered, launched, finished = asyncio.Event(), asyncio.Event(), asyncio.Event(), []
 
     async def wake(key):
         entered.set()
         await gate.wait()
         finished.append(key)
+        launched.set()
         return "spawned"
 
     host.wake = wake
@@ -2538,10 +2542,13 @@ async def test_the_web_asks_the_runtime_to_wake_and_a_dropped_ask_still_launches
 
     assert await web.wake_worker("unknown") == ""
     asked = asyncio.create_task(web.wake_worker("s1"))
-    await asyncio.wait_for(entered.wait(), 1)
+    # Generous deadlines, not tight ones: they bound a hang and cost nothing when the
+    # loop is free. A 1 s wait for the first request to reach the fake host timed out
+    # in verification job 82b653e59c3b on a busy host; the fixed five loop turns for the
+    # launch to finish were as tight (#5367).
+    await asyncio.wait_for(entered.wait(), 10)
     asked.cancel()
     gate.set()
-    for _ in range(5):
-        await asyncio.sleep(0)
+    await asyncio.wait_for(launched.wait(), 10)
     assert finished == ["chat-1"]
     assert await web.wake_worker("s1") == "spawned"

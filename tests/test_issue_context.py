@@ -829,6 +829,20 @@ async def test_reading_a_parents_sub_issues_relinks_a_child_that_lost_its_parent
     cache.expire(key)
     assert resolver.held_sub_issues("eerovil/agentdeck", 9) == (tuple(listed), False)
     assert resolver.held_blocked_by("eerovil/agentdeck", 9) == (None, False)
+    # #5354: an epic's part event reads it again even while fresh, and says whether it did.
+    listed[0] = {**listed[0], "state": "closed"}
+    assert await resolver.sub_issues_now("eerovil/agentdeck", 9) == (tuple(listed), True)
+    assert await resolver.sub_issues_now("eerovil/agentdeck", 9) == (tuple(listed), True)
+
+    async def down(*args, owner=None):
+        return 1, ""
+
+    resolver._run = down
+    # An unlink the webhook cache applied is not undone by a failed read's held list.
+    cache.revise("issue:v1:eerovil/agentdeck#5", {**wiped, "parent": None})
+    assert await resolver.sub_issues_now("eerovil/agentdeck", 9) == (tuple(listed), False)
+    assert cache.peek("issue:v1:eerovil/agentdeck#5").value["parent"] is None
+    resolver._run = run
 
     # #4101: an empty body is held too, not read again; only no row at all is nothing held.
     assert resolver.held_issue_body("eerovil/agentdeck", 9) == (None, False)

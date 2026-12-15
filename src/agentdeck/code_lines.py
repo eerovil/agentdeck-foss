@@ -28,7 +28,7 @@ import time
 import unicodedata
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 
 from .poller_engine.workspace import github_repository
@@ -123,14 +123,22 @@ def _closes_on_itself(text: str, start: str, end: str) -> bool:
     )
 
 
+#: How a diff changes a file as a whole, so its line count does not say how much changed
+#: (#5296): it creates it, deletes it, or changes it with no text line to count (a binary
+#: file, a mode, or a submodule, whose one line stands for another repository's code).
+CREATED, DELETED, UNCOUNTED = "created", "deleted", "uncounted"
+
+
 @dataclass(frozen=True)
 class Counted:
     """A diff's code lines: ``files`` maps each changed file (its new name; a deleted file's
     old one) to its added and removed lines that are not comments, ``renamed`` holds both
-    names of every rename."""
+    names of every rename, and ``whole`` maps a file changed as a whole to how (``CREATED``,
+    ``DELETED`` or ``UNCOUNTED``). A file with only comment lines changed is not in it."""
 
     files: Mapping[str, tuple[int, int]]
     renamed: frozenset[str] = frozenset()
+    whole: Mapping[str, str] = field(default_factory=dict)
 
     @property
     def total(self) -> int:
@@ -167,8 +175,9 @@ def count_patch(patch: str) -> Counted | None:
     """``Counted`` from ``git diff -U0`` output; None when any file in it cannot be named."""
     files: dict[str, tuple[int, int]] = {}
     renamed: set[str] = set()
+    whole: dict[str, str] = {}
     name: str | None = None
-    old = new = ""
+    old = new = how = ""
     in_hunk = False
     added = removed = 0
 
@@ -180,6 +189,8 @@ def count_patch(patch: str) -> Counted | None:
             return False
         held = files.get(path, (0, 0))
         files[path] = (held[0] + added, held[1] + removed)
+        if how or not in_hunk:
+            whole[path] = how or UNCOUNTED
         return True
 
     for line in patch.split("\n"):
@@ -187,6 +198,7 @@ def count_patch(patch: str) -> Counted | None:
             if not close():
                 return None
             name, old, new, in_hunk, added, removed = _git_header(line), "", "", False, 0, 0
+            how = ""
             continue
         if name is None:
             continue
@@ -201,6 +213,12 @@ def count_patch(patch: str) -> Counted | None:
             continue
         if line.startswith("@@"):
             in_hunk = True
+        elif line.startswith("new file mode "):
+            how = CREATED
+        elif line.startswith("deleted file mode "):
+            how = DELETED
+        elif line.startswith("index ") and line.endswith(" 160000"):
+            how = UNCOUNTED  # a submodule moved to another commit
         elif line.startswith("rename from "):
             old = line[len("rename from ") :]
             renamed.add(old)
@@ -218,7 +236,7 @@ def count_patch(patch: str) -> Counted | None:
         return None
     if any(item.startswith('"') or not item for item in renamed):
         return None
-    return Counted(files, frozenset(renamed))
+    return Counted(files, frozenset(renamed), whole)
 
 
 class LocalCounter:

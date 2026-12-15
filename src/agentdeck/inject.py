@@ -259,6 +259,8 @@ class QueuedMessage:
     attempts: int = 0
     # Where `confirm_from_transcript` stopped, as (byte offset, seq).
     confirm_cursor: tuple[int, int] = (0, 0)
+    # A callback carries its own durable dispatch across web reloads (#5482).
+    dispatch: Any = field(default=None, repr=False, compare=False)
     # The text as queued, before any pending notes went in front of it (#4303), and the id
     # those notes are kept under: the action id when there is one, so a durable retry takes
     # the same notes back. ``None`` until the first send attempt.
@@ -536,6 +538,7 @@ class InjectionService:
         self._delegations: dict[str, DelegationStatus] = {}
         self._cleanup_tasks: set[asyncio.Task] = set()
         self._next_id = 1
+        self._dispatch_cursors: dict[str, tuple[int, int, int]] = {}
 
     def status(self, session_key: str) -> InjectionStatus | None:
         return self._status.get(session_key)
@@ -568,24 +571,137 @@ class InjectionService:
         """
         offset, seq = item.confirm_cursor
         chunk = CONFIRM_CHUNK_BYTES
+        if item.dispatch:
+            item.dispatch.incomplete = True
+            offset, seq, chunk = self._dispatch_cursors.get(
+                item.dispatch.payload, (offset, seq, chunk)
+            )
         spent = 0
         while spent < CONFIRM_BYTES_PER_CALL and item.state in ("running", "accepted"):
+            if item.dispatch and spent + chunk > CONFIRM_BYTES_PER_CALL:
+                break
             events, next_offset, next_seq = await provider.tail_transcript(
                 account, session, offset, seq, limit=chunk
             )
             spent += chunk
             # Only a timed line can drop the cursor: its time still proves it came
             # after the send. An untimed queue line has the cursor and nothing else.
-            kept, item.after_seq = item.after_seq, None
-            self.observe_transcript(session.key, [e for e in events if e.ts is not None])
-            item.after_seq = kept
-            self.observe_transcript(session.key, [e for e in events if e.ts is None])
+            if item.dispatch:
+                # A detached search must also see events already linked for display.
+                # Never remove the live cursor across an await.
+                probe = replace(item, after_seq=None)
+                for event in events:
+                    if event.role != "user" or event.ts is None:
+                        continue
+                    ts = event.ts if event.ts.tzinfo else event.ts.replace(tzinfo=UTC)
+                    if self._durable_matches([probe], event, ts):
+                        # A recovery probe has no queue id. Look up the row again
+                        # after the read, before settling the dispatch for good.
+                        action = item.client_action_id
+                        live = self.find_item(session.key, action) if action else None
+                        if (
+                            live
+                            and live.dispatch
+                            and live.dispatch.payload == item.dispatch.payload
+                            and not self._action_was_dismissed(action)
+                            and item.dispatch.current()
+                        ):
+                            live.after_seq = None
+                            self.observe_transcript(session.key, [event])
+                            if live.state == "observed":
+                                item.state = "observed"
+                                return
+                            # A grouped line may already be linked to another send.
+                            live.state = "observed"
+                            live.observed_seq, live.observed_at = event.seq, ts
+                            self._announce_handover(session.key, live)
+                        elif item.id:
+                            # A live row lost ownership or was dismissed during the read.
+                            item.dispatch.confirm()
+                            return
+                        item.state = "observed"
+                        item.observed_seq, item.observed_at = event.seq, ts
+                        item.dispatch.confirm()
+                        self._snapshot(session.key)
+                        return
+            else:
+                kept, item.after_seq = item.after_seq, None
+                self.observe_transcript(session.key, [e for e in events if e.ts is not None])
+                item.after_seq = kept
+                self.observe_transcript(session.key, [e for e in events if e.ts is None])
             if next_offset == offset:
+                if item.dispatch and await asyncio.to_thread(
+                    provider.transcript_at_end, account, session, offset
+                ):
+                    item.dispatch.incomplete = False
+                    self._dispatch_cursors.pop(item.dispatch.payload, None)
+                    return
                 chunk = min(chunk * 2, CONFIRM_BYTES_PER_CALL)
-                continue
-            offset, seq = next_offset, next_seq
-            item.confirm_cursor = (offset, seq)
-            chunk = CONFIRM_CHUNK_BYTES
+            else:
+                offset, seq = next_offset, next_seq
+                item.confirm_cursor = (offset, seq)
+                chunk = CONFIRM_CHUNK_BYTES
+            if item.dispatch:
+                if len(self._dispatch_cursors) >= 128:
+                    self._dispatch_cursors.pop(next(iter(self._dispatch_cursors)))
+                self._dispatch_cursors[item.dispatch.payload] = (offset, seq, chunk)
+
+    @staticmethod
+    def within_retry_horizon(created: datetime) -> bool:
+        from .providers.delivery import DELIVERY_RETRY_HORIZON_S
+
+        return 0 <= (datetime.now(UTC) - created).total_seconds() < DELIVERY_RETRY_HORIZON_S
+
+    @staticmethod
+    def dispatch_probe(dispatch, action: str, text: str, created: datetime) -> QueuedMessage:
+        """Check the original send before giving it a visible queue identity."""
+        return QueuedMessage(
+            0,
+            text,
+            client_action_id=action,
+            notes_key=action,
+            state="accepted",
+            created_at=created,
+            accepted_at=created,
+            attempts=1,
+            counts_as_work=False,
+            allow_over_budget=True,
+            dispatch=dispatch,
+        )
+
+    def restore_dispatch(self, target, item: QueuedMessage, *, replay: bool) -> None:
+        """Publish a recovered row only if it still owns the action after all reads."""
+        key = target.session.key
+        action = item.client_action_id
+        assert action and item.dispatch
+        current = self.find_item(key, action)
+        if (
+            self._action_was_dismissed(action)
+            or not item.dispatch.current()
+            or (current is not None and current is not item and current.state != "failed")
+        ):
+            return
+        if item.state != "accepted":
+            return
+        if current is not item:
+            if current is not None:
+                self._items[key].remove(current)
+            item.id = self._next_id
+            self._next_id += 1
+            self._items.setdefault(key, []).append(item)
+        if (
+            replay
+            and self.config.enabled
+            and not self.held(key)
+            and Capability.INJECT in target.session.capabilities
+        ):
+            item.state = "queued"
+            self._drain(target.account, target.session, target.provider)
+        elif replay:
+            item.state = "failed"
+            item.accepted_at = None
+            item.reason = self.held(key) or "The original session cannot receive this result yet"
+        self._snapshot(key)
 
     def find_item(self, session_key: str, action_id: str) -> QueuedMessage | None:
         """The newest queue item of one action, however far back it sits.
@@ -733,7 +849,10 @@ class InjectionService:
 
         def eligible(item: QueuedMessage) -> bool:
             return (
-                item.state in ("running", "accepted")
+                (
+                    item.state in ("running", "accepted")
+                    or (item.state == "failed" and item.dispatch and item.dispatch.payload)
+                )
                 and (item.after_seq is None or event.seq > item.after_seq)
                 and (
                     event_ts is not None
@@ -741,7 +860,12 @@ class InjectionService:
                     >= item.created_at.replace(
                         microsecond=(item.created_at.microsecond // 1000) * 1000
                     )
-                    or (event_ts is None and event.queued and item.after_seq is not None)
+                    or (
+                        item.dispatch is None
+                        and event_ts is None
+                        and event.queued
+                        and item.after_seq is not None
+                    )
                 )
             )
 
@@ -827,6 +951,8 @@ class InjectionService:
                 match.state = "observed"
                 match.observed_seq = event.seq
                 match.observed_at = event_ts
+                if match.dispatch:
+                    match.dispatch.confirm()
                 # The transcript carries the message, which is the strongest
                 # evidence there is that the provider took the send — stronger
                 # than the call returning. It can land while `provider.inject` is
@@ -930,6 +1056,8 @@ class InjectionService:
         if item.notes_key is None:
             item.notes_key = item.client_action_id or f"inject:{uuid.uuid4().hex}"
         notes = self.claim_notes(session_key, item.notes_key, item.base_text, item.files)
+        if item.dispatch:
+            item.dispatch.notes = notes
         item.text = with_notes(notes, item.base_text)
         return item.text
 
@@ -1023,7 +1151,7 @@ class InjectionService:
             self._snapshot(session_key)
             return
         if result.accepted:
-            if not result.transcript_expected:
+            if not result.transcript_expected and not item.dispatch:
                 item.state = "complete"
             elif item.state != "observed":
                 item.state = "accepted"
@@ -1033,7 +1161,7 @@ class InjectionService:
         item.reason = result.reason
         if item.state == "failed":
             self._note_send_failed(session_key)
-        else:
+        elif not (item.dispatch and result.write_uncertain):
             # The provider took it, so the fence behind this id is armed from here
             # on. Announced from the delivery rather than read back by the caller,
             # because this is a moment the caller may no longer be present for.
@@ -1100,24 +1228,13 @@ class InjectionService:
         self._finish_delivery(session.key, item, result)
         if notes and refused_before_write(result):
             self.release_notes(notes_key)
-        if not result.accepted:
+        if refused_before_write(result):
             cleanup_uploaded_files(uploads)
-        else:
-            if images:
-                self._defer_cleanup(
-                    account,
-                    provider,
-                    session.session_id,
-                    images,
-                )
-            if files:
-                self._defer_cleanup(
-                    account,
-                    provider,
-                    session.session_id,
-                    files,
-                    preserve_on_cancel=True,
-                )
+        elif not result.accepted:
+            cleanup_uploaded_files(images)
+        elif images:
+            # The files stay: see ``_defer_cleanup``.
+            self._defer_cleanup(account, provider, session.session_id, images)
         return InjectionReceipt(result=result, item=item)
 
     async def start(
@@ -1133,6 +1250,7 @@ class InjectionService:
         client_action_id: str | None = None,
         allow_over_budget: bool = False,
         counts_as_work: bool = True,
+        dispatch=None,
     ) -> InjectResult:
         revival = self._revivals.get(session.key)
         if revival is not None:
@@ -1149,6 +1267,20 @@ class InjectionService:
             return InjectResult(False, "message is empty")
         if self.config.too_long(_submitted_message(message, files)):
             return InjectResult(False, "message is too long")
+        if dispatch:
+            if not dispatch.current():
+                return InjectResult(True)
+            # A refusal in the previous process can release a restored row
+            # even if this callback now targets another leg.
+            for key, rows in list(self._items.items()):
+                for old in list(rows):
+                    if (
+                        old.client_action_id == client_action_id
+                        and old.dispatch
+                        and old.dispatch.payload != dispatch.payload
+                    ):
+                        rows.remove(old)
+                        self._snapshot(key)
         if client_action_id is not None:
             waiting = next(
                 (
@@ -1194,6 +1326,7 @@ class InjectionService:
             effort=effort,
             allow_over_budget=allow_over_budget,
             counts_as_work=counts_as_work,
+            dispatch=dispatch,
         )
         self._next_id += 1
         self._items.setdefault(session.key, []).append(item)
@@ -1259,6 +1392,8 @@ class InjectionService:
         item = next((queued for queued in source if queued.id == item_id), None)
         if item is None or item.state != "failed":
             return InjectResult(False, "this message is no longer waiting to be sent again")
+        if item.dispatch and item.dispatch.payload:
+            return InjectResult(False, "the original Mac delivery is still being checked")
         if not is_resendable(item):
             return InjectResult(
                 False, "its attachments were not kept; send the message again with them"
@@ -1285,7 +1420,8 @@ class InjectionService:
         session: Session,
         provider: SessionProvider,
     ) -> None:
-        uncertain_files: set[Path] = set()
+        # Files the provider took, or may have taken: see ``_defer_cleanup``.
+        kept_files: set[Path] = set()
         try:
             while True:
                 items = self._items.get(session.key, [])
@@ -1304,6 +1440,20 @@ class InjectionService:
                 cursor = getattr(provider, "transcript_cursor", None)
                 if cursor is not None:
                     transcript_offset, transcript_seq = await cursor(account, session)
+                if item.dispatch:
+                    try:
+                        prepared = item.dispatch.prepare(self, account, session, provider, item)
+                    except Exception:
+                        # Keep the action's frozen notes for its retry.
+                        log.exception("cannot prepare Mac result for %s", session.key)
+                        item.state = "failed"
+                        item.reason = "Could not save the Mac result for delivery"
+                        self._snapshot(session.key)
+                        continue
+                    if not prepared:
+                        items.remove(item)
+                        self._snapshot(session.key)
+                        continue
                 item.after_seq = transcript_seq
                 item.state = "running"
                 item.attempts += 1
@@ -1312,7 +1462,6 @@ class InjectionService:
                 ):
                     self._on_sent(session.key)
                 self._snapshot(session.key)
-                cleanup_files_now = True
                 try:
                     kwargs = {"images": list(item.images)} if item.images else {}
                     if item.effort:
@@ -1324,9 +1473,9 @@ class InjectionService:
                         if item.client_action_id
                         else nullcontext()
                     )
-                    text = self._with_notes(session.key, item)
+                    text = item.text if item.dispatch else self._with_notes(session.key, item)
                     with action_context:
-                        uncertain_files.update(item.files)
+                        kept_files.update(item.files)
                         result = await provider.inject(
                             account,
                             session,
@@ -1334,14 +1483,26 @@ class InjectionService:
                             timeout_s=self.config.timeout_s,
                             **kwargs,
                         )
-                    if not result.accepted:
-                        uncertain_files.difference_update(item.files)
-                    # Known to have written nothing: the notes wait for the next message,
-                    # and the row shows the message as written (#4303).
-                    if refused_before_write(result) and item.text != item.base_text:
-                        if item.base_text is not None:
-                            self.release_notes(item.notes_key)
-                            item.text = item.base_text
+                    if refused_before_write(result):
+                        kept_files.difference_update(item.files)
+                        # Release notes only for the owner of the refusal.
+                        release = (
+                            item.dispatch is None
+                            and item.base_text is not None
+                            and item.text != item.base_text
+                        )
+                        if item.dispatch and item.state != "observed":
+                            try:
+                                release = await item.dispatch.refused(
+                                    result, account, session, provider
+                                )
+                            except Exception:
+                                log.exception("cannot release Mac result for %s", session.key)
+                        if release:
+                            if item.dispatch is None:
+                                self.release_notes(item.notes_key)
+                            if item.base_text is not None:
+                                item.text = item.base_text
                     if result.accepted and item.images:
                         await self._wait_for_durable_images(
                             account,
@@ -1351,25 +1512,11 @@ class InjectionService:
                             transcript_offset,
                             transcript_seq,
                         )
-                    if result.accepted and item.files:
-                        self._defer_cleanup(
-                            account,
-                            provider,
-                            session.session_id,
-                            list(item.files),
-                            preserve_on_cancel=True,
-                        )
-                        uncertain_files.difference_update(item.files)
-                        cleanup_files_now = False
                 finally:
                     cleanup_uploaded_files(
                         [
                             *item.images,
-                            *(
-                                path
-                                for path in item.files
-                                if cleanup_files_now and path not in uncertain_files
-                            ),
+                            *(path for path in item.files if path not in kept_files),
                         ]
                     )
                 self._finish_delivery(session.key, item, result)
@@ -1400,7 +1547,7 @@ class InjectionService:
                     cleanup_uploaded_files(
                         [
                             *item.images,
-                            *(path for path in item.files if path not in uncertain_files),
+                            *(path for path in item.files if path not in kept_files),
                         ]
                     )
             self._note_send_failed(session.key)
@@ -1415,7 +1562,7 @@ class InjectionService:
                     cleanup_uploaded_files(
                         [
                             *item.images,
-                            *(path for path in item.files if path not in uncertain_files),
+                            *(path for path in item.files if path not in kept_files),
                         ]
                     )
             self._note_send_failed(session.key)
@@ -1523,7 +1670,7 @@ class InjectionService:
                     return
         finally:
             self._queue_nudges.pop(session.key, None)
-        if wrote_something or self._session_busy(session.key):
+        if item.dispatch or wrote_something or self._session_busy(session.key):
             return
         log.warning(
             "resending an unacknowledged message to %s: the transcript has not "
@@ -1599,8 +1746,10 @@ class InjectionService:
             )
         # A continued leg is the same chat, so it carries the chat's pending notes (#4303),
         # kept under the start's own identity: a retry of this start takes the same ones.
+        # The deck chat's next leg after an idle hour is the same chat too (#5227); its very
+        # first start names no source and takes none.
         notes_key = None
-        if origin == "continue" and source_session_key:
+        if origin in ("continue", "deck_chat") and source_session_key:
             notes_key = client_action_id or session_token or f"start:{uuid.uuid4().hex}"
             notes = self.claim_notes(source_session_key, notes_key, message, files or [])
             message = with_notes(notes, message)
@@ -1728,7 +1877,7 @@ class InjectionService:
                 session_token=session_token,
                 **kwargs,
             )
-            cleanup_files_now = True
+            cleanup_files_now = refused_before_write(result)
             if result.accepted and result.session_id:
                 self._on_session_token(
                     session_token, f"{account.key}:{result.session_id}"
@@ -1745,15 +1894,6 @@ class InjectionService:
                     images,
                 )
                 cleanup_images_now = False
-            if files and result.accepted and result.session_id:
-                self._defer_cleanup(
-                    account,
-                    provider,
-                    result.session_id,
-                    files,
-                    preserve_on_cancel=True,
-                )
-                cleanup_files_now = False
             self._settle_new(
                 account.key,
                 session_token,
@@ -1795,17 +1935,21 @@ class InjectionService:
         provider: SessionProvider,
         session_id: str,
         uploads: list[Path],
-        *,
-        preserve_on_cancel: bool = False,
     ) -> None:
-        """Remove temporary uploads after the active turn finishes."""
+        """Remove inline pictures after the active turn finishes.
+
+        Never for path-named files. The agent opens those itself, and a message
+        sent mid-turn is often read only by the *next* turn, so the end of the
+        active one deleted the file just before it was needed (#5308). A file the
+        provider took, or may have taken, stays until ``sweep_abandoned_uploads``
+        removes it a day later.
+        """
         task = asyncio.create_task(
             self._wait_and_cleanup(
                 account,
                 provider,
                 session_id,
                 uploads,
-                preserve_on_cancel=preserve_on_cancel,
             ),
             name=f"upload-cleanup:{session_id}",
         )
@@ -1818,27 +1962,17 @@ class InjectionService:
         provider: SessionProvider,
         session_id: str,
         uploads: list[Path],
-        *,
-        preserve_on_cancel: bool,
     ) -> None:
-        cleanup = True
         try:
-            result = await provider.wait_for_session(
+            await provider.wait_for_session(
                 account,
                 session_id,
                 timeout_s=self.config.timeout_s,
             )
-            if preserve_on_cancel and not result.accepted:
-                cleanup = False
-        except asyncio.CancelledError:
-            cleanup = not preserve_on_cancel
-            raise
         except Exception as exc:  # noqa: BLE001 -- cleanup must outlive turn failures
             log.debug("upload cleanup wait failed for %s: %s", session_id, exc)
-            cleanup = not preserve_on_cancel
         finally:
-            if cleanup:
-                cleanup_uploaded_files(uploads)
+            cleanup_uploaded_files(uploads)
 
     async def start_delegation(
         self,

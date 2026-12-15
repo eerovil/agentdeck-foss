@@ -16,7 +16,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
-from public_copy import private_feature
+from public_copy import private_feature, shipped
 
 from agentdeck import chat_review as _chat_review
 from agentdeck import review_history
@@ -29,6 +29,7 @@ from agentdeck.work_release import (
     DESIGN_FINDING_MARK,
     MINOR_LINES,
     OWNER_CALL_ASK,
+    REVIEW_ROUND_COST,
     SIBLING_SWEEP_ASK,
 )
 from agentdeck.work_router import (
@@ -40,6 +41,7 @@ from agentdeck.work_router import (
     AgainRefused,
     SwitchedRepositories,
     WorkRouterService,
+    _cap_refusal,
     _grown,
     classify,
     issue_owner_of_pull,
@@ -196,7 +198,7 @@ class Harness:
             reread_issue=self._reread,
             acknowledge=self._acknowledge,
             spec_only_label=lambda repository: "Spec-Only",
-            on_verdict=lambda chat, pulls: self.verdicts.append((chat, pulls)),
+            on_verdict=lambda chat, pulls, work_id: self.verdicts.append((chat, pulls)),
             review_event=self.note,
             reviews=self.reviews_of,
             diff_sizes=diff_sizes,
@@ -361,6 +363,11 @@ def test_a_reviewers_escalation_reaches_the_chat_with_what_to_do(root):
     for asked in (ESCALATED_ASK, OWNER_CALL_ASK):
         assert '"Accept as is"' in asked and "may hold only four options" in asked
     assert '"head": "<full commit id>"' in OWNER_CALL_ASK and "ships them all" in OWNER_CALL_ASK
+    # #5539: every question about a finding prices its options with the review round they start.
+    for asked in (ESCALATED_ASK, OWNER_CALL_ASK):
+        assert REVIEW_ROUND_COST in asked
+    assert _cap_refusal("o/r", 1, SHA, False).endswith(REVIEW_ROUND_COST)
+    assert "no new review round" in REVIEW_ROUND_COST and "estimate" in REVIEW_ROUND_COST
 
 
 def test_the_reviewers_verdict_is_sent_but_its_chatter_is_not(root):
@@ -1463,6 +1470,50 @@ def test_a_pull_request_belongs_to_the_one_work_its_registering_chat_joined():
     assert issue_owner_of_pull(state, "eerovil/other", 9) is None
 
 
+@pytest.mark.parametrize(
+    ("repository", "work", "handed", "runs"),
+    [
+        ("eerovil/agentdeck", None, False, True),  # declared: no owner is asked
+        ("eerovil/lib", "eerovil/agentdeck", False, True),
+        ("Eerovil/Lib", "Eerovil/AgentDeck", False, True),
+        ("eerovil/lib", "eerovil/trailhead", False, False),
+        ("eerovil/lib", None, False, False),
+        ("eerovil/lib", "eerovil/agentdeck", True, False),  # another deck's Work (#3731)
+    ],
+)
+def test_the_web_and_the_router_agree_on_what_the_deck_runs(
+    tmp_path, root, repository, work, handed, runs
+):
+    """#5315: one rule, read in two processes over their own copies of the registrations."""
+    from agentdeck.config import AppConfig, GitHubWebhookConfig, PollerConfig
+    from agentdeck.services_link import RouterLink
+
+    joined = {"chat-a": (SimpleNamespace(repository=work, number=7),)} if work else {}
+    state = FakeState(
+        pulls={"chat-a": (PullRequestRef(repository, 9),)}, joined=joined, activity={"chat-a": 0}
+    )
+
+    def switched(name):
+        return name.lower() == "eerovil/agentdeck"
+
+    harness = Harness(root)
+    harness.service._switched = switched
+    harness.service._chat_of_pull = lambda repo, number: owner_of_pull(state, repo, number)
+    link = RouterLink(
+        AppConfig(
+            poller=PollerConfig(root=str(tmp_path / "poller")),
+            github_webhook=GitHubWebhookConfig(state_dir=str(root)),
+        ),
+        None,
+        state,
+    )
+    link.switched = switched
+    if handed:
+        harness.service.handed_over.add("handed-over:github_issue:eerovil/agentdeck#7")
+    assert harness.service.runs_pull(repository, 9) is runs
+    assert link.runs_pull(repository, 9) is runs
+
+
 def test_a_pull_request_whose_chat_joined_two_works_is_not_placed():
     ref = PullRequestRef("eerovil/agentdeck", 9)
     works = (
@@ -1593,6 +1644,57 @@ async def test_a_busy_reviewer_leaves_the_head_for_the_next_event(root, harness)
     pull_event(root, "d2", action="synchronize")
     await harness.drain()
     assert len(harness.reviews) == 2, "asked again on the next event"
+
+
+@pytest.mark.parametrize(
+    ("busy", "why"),
+    [
+        (True, "chat #12 is still open"),
+        (False, "no checkout of eerovil/agentdeck on this host to review from"),
+        (True, "eerovil/agentdeck#9 is waiting for an eligible gpt-6.2-sol account"),
+        (True, "3 agent reviews already run (the cap)"),
+    ],
+    ids=["busy", "no-checkout", "no-account", "cap"],
+)
+async def test_a_kept_back_review_start_tells_the_next_ask_why(root, harness, busy, why):
+    """#5532: a held start keeps its reason and next try, and the next ask names both rather
+    than only "already asked"; a start that goes through leaves no reason behind."""
+    from agentdeck.chat_review import ReviewBusy, ReviewError
+    from agentdeck.work_router import AgainBusy
+
+    pull = "eerovil/agentdeck#9"
+    harness.asked(pull, OLD)
+    harness.heads[("eerovil/agentdeck", 9)] = OLD
+    calls = []
+
+    async def held_once(pull, work, **asks):
+        calls.append(asks)
+        if len(calls) == 1:
+            raise (ReviewBusy if busy else ReviewError)(why)
+
+    harness.service._start_review = held_once
+    assert harness.service.review_hold(pull) is None
+    asked = await harness.service.ask_again("eerovil/agentdeck", 9, "owner keeps it")
+    assert asked["outcome"] == "pending"
+    [entry] = harness.service.pending.entries.values()
+    hold = harness.service.review_hold(pull)
+    assert hold == {"held": why, "retry_at": entry["next_at"]}
+    assert harness.service.review_hold(pull, OLD) == hold
+    assert harness.service.review_hold("eerovil/agentdeck#99") is None
+    with pytest.raises(AgainBusy) as refused:
+        await harness.service.ask_again("eerovil/agentdeck", 9, "again", no_verdict=True)
+    assert "is already asked for" in str(refused.value)
+    assert f"It has not started yet: {why.rstrip('.')}." in str(refused.value)
+    assert "The deck tries again by itself at " in str(refused.value)
+    # Another head's blocker is not this head's.
+    assert harness.service.review_hold(pull, "f" * 40) is None
+    # Due, it is being tried: its last blocker no longer says why it waits.
+    harness.now = entry["next_at"]
+    assert harness.service.review_hold(pull) is None
+    harness.now += 3600
+    await harness.service.retry_pending()
+    assert len(calls) == 2 and not harness.service.pending.entries
+    assert harness.service.review_hold(pull) is None
 
 
 async def test_an_ask_again_that_cannot_start_now_keeps_its_place_and_note(root, harness):
@@ -1942,6 +2044,7 @@ async def test_an_agents_gh_pr_ready_prints_its_checklist_once(root, harness):
     # The press first, then the ready event it raced: printed, and the event sends nothing.
     harness.heads[key] = OLD
     text = await press("EEROVIL/agentdeck", 9)
+    assert "--if-needed" in text and "review-only" in text
     assert text.startswith(f"AgentDeck: before {pull} at {OLD[:12]}") and ROUTINE_LINE not in text
     assert harness.scheduled == [] and harness.reviews == []
     assert [e.data for e in checklists(OLD)] == [{"printed": True}]
@@ -2036,10 +2139,11 @@ async def test_an_agents_gh_pr_ready_prints_its_checklist_once(root, harness):
     assert not [m for m in harness.scheduled[sent:] if m.id.startswith("work-event:pre-review:")]
 
 
-async def test_pre_review_done_refuses_while_paperwork_is_missing(root, harness):
+async def test_pre_review_done_refuses_while_paperwork_is_missing(root, harness, monkeypatch):
     """#4261: the deck's own paperwork check refuses pre-review-done with each gap, writes
     nothing, so the checklist still waits; once complete, or when the check fails, the review
-    starts as before."""
+    starts as before. #5544: a checklist-done row the database did not take refuses the same
+    way, never a bare "not reviewed"."""
     harness.service.pre_review_on = True
     found: list = [["the pull request body does not say `Refs #7`", "no walkthrough"]]
     calls: list = []
@@ -2078,6 +2182,113 @@ async def test_pre_review_done_refuses_while_paperwork_is_missing(root, harness)
     # A fix round (a review was asked at an earlier head) is never asked for the helper
     # checks' comment: a Work already past its first review when #4437 shipped included.
     assert calls[-1][3] is False
+
+    # #5544: a checklist-done write the database refuses is tried once more, then refused:
+    # nothing starts, no wait, and the head stays held for the next call.
+    from agentdeck import work_router as router_module
+
+    monkeypatch.setattr(router_module, "CHECKLIST_RETRY_S", 0)
+    note, lost, lying = harness.service._note, [2], [False]
+
+    def flaky(pull, head, kind, key, *args, **kwargs):
+        if key.startswith("checklist-done:") and (lost[0] or lying[0]):
+            lost[0] = max(lost[0] - 1, 0)
+            return lying[0]  # True: said stored, left no row
+        return note(pull, head, kind, key, *args, **kwargs)
+
+    harness.service._note = flaky
+    waits: list = []
+    harness.service._wait_review = lambda *args: waits.append(args)
+    late = "e" * 40
+    harness.heads[("eerovil/agentdeck", 9)] = late
+    pull_event(root, "d3", sha=late)
+    await harness.drain()
+    with pytest.raises(AgainRefused, match="could not record that you went through"):
+        await harness.service.pre_review_done("eerovil/agentdeck", 9)
+    assert lost == [0] and len(harness.reviews) == 2 and waits == []
+    assert harness.service.pre_review_held("eerovil/agentdeck#9")
+    assert not [k for k in harness.service.pending.entries if late in k and "review:" in k]
+    # A write said stored that left no row: the head is still held at the end, refused too.
+    lying[0] = True
+    with pytest.raises(AgainRefused, match="could not find its record that you went through"):
+        await harness.service.pre_review_done("eerovil/agentdeck", 9)
+    assert len(harness.reviews) == 2 and waits == []
+    # Two calls on one head: the second comes while the first waits at the hold and finds
+    # its start in flight. Each answers from its own start, so the first is still refused.
+    hold, seconds = harness.service._held_for_checklist, []
+
+    async def overlap(owner, pull, event, *, again):
+        if not seconds:
+            seconds.append(await harness.service.pre_review_done("eerovil/agentdeck", 9))
+        return await hold(owner, pull, event, again=again)
+
+    harness.service._held_for_checklist = overlap
+    with pytest.raises(AgainRefused, match="could not find its record that you went through"):
+        await harness.service.pre_review_done("eerovil/agentdeck", 9)
+    assert seconds[0]["outcome"] == "pending" and len(harness.reviews) == 2
+    assert [w[1] for w in waits] == ["eerovil/agentdeck#9"]  # the second waits; the first retries
+    waits.clear()
+    harness.service._held_for_checklist = hold
+    # A history unreadable all along: the start stayed held, so the call is refused.
+    lying[0], reviews = False, harness.service._reviews
+    harness.service._reviews = lambda pull: []
+    with pytest.raises(AgainRefused, match="could not find its record that you went through"):
+        await harness.service.pre_review_done("eerovil/agentdeck", 9)
+    assert len(harness.reviews) == 2
+    # A start that was not held and started nothing (no reviewer, say), then a history
+    # unreadable at the end: "not reviewed", told to call again (A6); readable: no start.
+    start = harness.service._review
+
+    async def no_start(owner, event):
+        return False
+
+    harness.service._review = no_start
+    answer = await harness.service.pre_review_done("eerovil/agentdeck", 9)
+    assert answer["outcome"] == "not reviewed" and "could not read" in answer["reason"]
+    assert "call this again" in answer["reason"] and len(harness.reviews) == 2
+    harness.service._reviews = reviews
+    answer = await harness.service.pre_review_done("eerovil/agentdeck", 9)
+    assert answer["outcome"] == "not reviewed" and "none is queued" in answer["reason"]
+    harness.service._review = start
+    harness.service._reviews = lambda pull: []
+    # A service built without the database keeps no history: no refusal it cannot outgrow.
+    harness.service._note = review_history.no_note
+    answer = await harness.service.pre_review_done("eerovil/agentdeck", 9)
+    assert answer["outcome"] == "not reviewed" and "none is queued" in answer["reason"]
+    assert "told this chat" not in answer["reason"] and len(harness.reviews) == 2 and waits == []
+    harness.service._note, harness.service._reviews = flaky, reviews
+    # Lost once and stored on the retry: the review starts.
+    lying[0], lost[0] = False, 1
+    assert (await harness.service.pre_review_done("eerovil/agentdeck", 9))["outcome"] == "asked"
+    assert lost == [0] and len(harness.reviews) == 3
+    # The row is stored, but the start's own read misses it (a read failing for a moment)
+    # while a later read would find it: the answer follows the start, which stayed held.
+    settled = harness.service._checklist_settled
+
+    def blind(pull, event, *, again):
+        kept, harness.service._reviews = harness.service._reviews, lambda pull: []
+        try:
+            return settled(pull, event, again=again)
+        finally:
+            harness.service._reviews = kept
+
+    harness.service._checklist_settled = blind
+    racing = "a1" * 20
+    harness.heads[("eerovil/agentdeck", 9)] = racing
+    with pytest.raises(AgainRefused, match="could not find its record that you went through"):
+        await harness.service.pre_review_done("eerovil/agentdeck", 9)
+    assert len(harness.reviews) == 3
+    assert any(
+        e.kind == review_history.CHECKLIST_DONE and e.head == racing
+        for e in harness.service._history("eerovil/agentdeck#9")
+    )
+    harness.service._checklist_settled = settled
+    # With the checklist hold off nothing reads the row: lost twice, the review still starts.
+    harness.service.pre_review_on, lost[0] = False, 2
+    fresh = "f" * 40
+    harness.heads[("eerovil/agentdeck", 9)] = fresh  # its ready event not acted on yet
+    answer = await harness.service.pre_review_done("eerovil/agentdeck", 9)
+    assert answer["outcome"] == "asked" and lost == [0] and len(harness.reviews) == 4
 
     # An unreadable history is not a first round: no extra requirement on a failed read.
     def unreadable(pull):
@@ -2177,6 +2388,32 @@ async def test_pre_review_done_refuses_a_checked_repository_head_with_no_test_ru
         await harness.service.pre_review_done("eerovil/agentdeck", 9)
     assert "1. no verification job of this Work" in str(refused.value)
     assert asked == ["github_issue:eerovil/agentdeck#7"] and len(harness.reviews) == 1
+    claim = {"head": OLD, "repository": "eerovil/agentdeck"}
+    rows[0] = [
+        dict(
+            id="v",
+            purpose="verification",
+            state="queued",
+            work_id=asked[0],
+            submitted_workspace=claim,
+        )
+    ]
+    with pytest.raises(AgainRefused, match="no verification job"):
+        await harness.service.pre_review_done("eerovil/agentdeck", 9)
+    claim["head"] = NEW
+    assert await harness.service._verification_gaps("eerovil/agentdeck", asked[0], NEW) == []
+    from test_review_paperwork import _job
+
+    green = _job("a", "done", NEW, work=asked[0])
+    red = _job("b", "failed", NEW, work=asked[0], result="failure", at=2)
+    for job in (green, red):
+        job["tested_workspace"].update(claim)
+        job["command"] = ["pytest", job["id"]]
+    rows[0].extend([green, red])
+    with pytest.raises(AgainRefused, match="verification job b failed"):
+        await harness.service.pre_review_done("eerovil/agentdeck", 9)
+    rows[0][0].update(submitted_at=3, command=green["command"])
+    assert await harness.service._verification_gaps("eerovil/agentdeck", asked[0], NEW) == []
     rows[0] = RuntimeError("runtime is down")
     assert (await harness.service.pre_review_done("eerovil/agentdeck", 9))["outcome"] == "asked"
     assert len(harness.reviews) == 2
@@ -2351,6 +2588,69 @@ async def test_a_ready_head_waits_on_the_agents_pre_review(root, harness):
     assert len(harness.reviews) == reviewed
 
 
+async def test_repeat_is_the_only_authoritative_ask_after_a_carry(root, harness):
+    from unittest.mock import AsyncMock
+
+    from agentdeck import review_authority
+
+    pull = "eerovil/agentdeck#9"
+    harness.answered(pull, OLD, review_history.PASS)
+    harness.note(pull, NEW, review_history.PASS, "carried:copy", data={"carried_from": OLD})
+    harness.asked(pull, NEW, again="76464798c161")
+    for run in (harness, Harness(root, harness.history)):
+        service = run.service
+        service._reviews = lambda pull, run=run: review_authority.resolve(run.reviews_of(pull))
+        service._ready_pulls = lambda: [("eerovil/agentdeck", 9, NEW)]
+        service._ready_head = AsyncMock(return_value=NEW)
+        assert service._head_moving(pull, OLD)
+        assert not service._spent(pull, NEW)
+        assert not service._spent(pull, NEW, "different")
+        assert not service._has_verdict(pull, NEW)
+        await service.sweep_ready()
+        run.now += 300
+        await service.sweep_ready()
+        service._ready_head.assert_not_awaited()
+        assert not run.reviews and not run.scheduled
+        assert not any(e.kind == review_history.UNSTARTED for e in run.history)
+
+
+@pytest.mark.parametrize("when", ["queued", "starting", "during read", "during start"])
+async def test_a_repeat_can_arrive_during_ready_recovery(harness, when):
+    from agentdeck.work_router import AgainBusy
+
+    service = harness.service
+    pull = "eerovil/agentdeck#9"
+    key = f"{pull}@{NEW}+76464798c161"
+    calls = []
+
+    async def read(*args):
+        calls.append("read")
+        if when == "during read":
+            service.pending.put(f"review:{key}", {"head": NEW}, harness.now)
+        return NEW
+
+    async def start(*args, **kwargs):
+        calls.append("start")
+        if when == "during start":
+            service._in_flight.add(key)
+
+    service._ready_pulls = lambda: [("eerovil/agentdeck", 9, NEW)]
+    service._ready_head = read
+    service._review = start
+    if when == "queued":
+        service.pending.put(f"review:{key}", {"head": NEW}, harness.now)
+    if when == "starting":
+        service._in_flight.add(key)
+    await service.sweep_ready()
+    harness.now += 300
+    await service.sweep_ready()
+    expected = {"during read": ["read"], "during start": ["read", "start"]}
+    assert calls == expected.get(when, [])
+    assert not harness.history
+    with pytest.raises(AgainBusy):
+        service._again_refusal("eerovil/agentdeck", 9, NEW)
+
+
 async def test_a_ready_head_nobody_started_is_caught_by_the_backstop(root, harness):
     """#3903: a ready head with no checklist, review or verdict past the grace gets its
     checklist with no event; one read per such pull request, none for drafts or moving heads;
@@ -2391,6 +2691,8 @@ async def test_a_ready_head_nobody_started_is_caught_by_the_backstop(root, harne
     pull = "eerovil/agentdeck#9"
     # Marked ready at OLD and its ready event dropped: only the cached row says so. #10 is a
     # draft (no cached ready row) and #11 is no Work's.
+    harness.asked("eerovil/agentdeck#10", OLD, again="other-pull")
+    harness.asked(pull, SHA, again="other-head")
     harness.heads[("eerovil/agentdeck", 9)] = OLD
     cached[("EEROVIL/agentdeck", 9)] = OLD.upper()
     cached[("eerovil/agentdeck", 11)] = NEW
@@ -2468,7 +2770,18 @@ async def test_a_ready_head_nobody_started_is_caught_by_the_backstop(root, harne
     async def broken(*args, **kwargs):
         raise RuntimeError("an unseen cause")
 
+    def unreadable(pull):
+        raise OSError("history unavailable")
+
     service._review = broken
+    service._ready_head = broken
+    service._reviews = unreadable
+    await service.sweep_ready()
+    harness.now += 300
+    assert await service.sweep_ready() == harness.now + 300
+    assert not stuck(NEW)
+    service._ready_head = ready_head
+    service._reviews = harness.reviews_of
     await service.sweep_ready()
     harness.now += 300
     await service.sweep_ready()
@@ -2562,14 +2875,17 @@ async def test_a_head_that_only_merged_its_base_is_not_reviewed_again(root, harn
     harness.service._digest = digest
     harness.service._base_only = base_only
     pull_event(root, "d1", sha=OLD)
-    # Its review has not come back (running, failed): no verdict stands, so it is reviewed.
+    # Its review has not come back: the new head waits on it rather than cancelling it (#5190).
     pull_event(root, "d1b", action="synchronize", sha=synced)
     await harness.drain()
-    assert harness.asks == [{}, {}] and compared == [] and not harness.scheduled
-    harness.answered(pull, synced)  # the release took a verdict
+    assert harness.asks == [{}] and compared == [(OLD, synced)] and not harness.scheduled
+    assert harness.kinds(pull, synced) == ["waits"]
+    assert review_history.waiting_on(harness.reviews_of(pull), synced) == OLD
+    harness.answered(pull, synced)  # the release took the running review's verdict
+    harness.asks.append({})  # as when the head had been reviewed itself
     pull_event(root, "d2", action="synchronize", sha=NEW)
     await harness.drain()
-    assert len(harness.asks) == 2 and compared == [(synced, NEW)]
+    assert len(harness.asks) == 2 and compared[1:] == [(synced, NEW)]
     [told] = harness.scheduled
     assert told.id == f"work-unchanged:{pull}@{NEW}" and "verdict on that diff stands" in told.text
     assert harness.verdicts == [("chat-a", [pull])]
@@ -2610,7 +2926,8 @@ async def test_a_head_that_only_merged_its_base_is_not_reviewed_again(root, harn
     assert harness.scheduled[-1].id == f"work-unchanged:{pull}@{'2' * 40}"
 
     # A pass, then a review asked for again, then a base merge before its verdict (#3972
-    # review): that pass does not stand, so nothing is carried and the new head is reviewed.
+    # review): that pass does not stand, so nothing is carried; the new head waits on the
+    # review asked again, which reads the same diff (#5190), and starts none of its own.
     started = []
 
     async def start(pull, work, **asks):
@@ -2624,7 +2941,8 @@ async def test_a_head_that_only_merged_its_base_is_not_reviewed_again(root, harn
     harness.asked(pull, passed, again="x", digest="")
     pull_event(root, "d7", action="synchronize", sha=merged)
     await harness.drain()
-    assert started == [{}] and harness.kinds(pull, merged) == ["asked"]
+    assert started == [] and harness.kinds(pull, merged) == ["waits"]
+    assert review_history.waiting_on(harness.reviews_of(pull), merged) == passed
 
     # A standing pass a base merge carries over wakes nobody (#4253): the chat's verdict wait
     # still ends, quietly, and the new head keeps the pass.
@@ -2640,13 +2958,198 @@ async def test_a_head_that_only_merged_its_base_is_not_reviewed_again(root, harn
     )
     pull_event(root, "d8", action="synchronize", sha=synced_again)
     await harness.drain()
-    assert len(harness.scheduled) == told and started == [{}]
+    assert len(harness.scheduled) == told and started == []
     assert len(harness.verdicts) == ended + 1
     assert harness.kinds(pull, synced_again) == ["pass"]
     # #4306: its chat hears it as a pending note, once per head.
     note_id = f"work-unchanged:{pull}@{synced_again}"
     assert list(notes) == [note_id] and "the pass carries over" in notes[note_id][1]
     assert notes[note_id][1].count(synced_again[:12]) == 1
+
+
+async def test_a_push_with_the_same_diff_waits_on_the_running_review(root, harness):
+    """#5190: a base merge pushed while a review ran cancelled that review and started a new
+    one, though the diff was the same. Such a head now waits on the running review: a second
+    such push waits on the same review (A→B→C), and that review's answer, recorded at the
+    live head, stands there. A review asked at the new head ends the wait; so does an
+    unproven push, a review that stopped no more (its chat ended with no verdict) and
+    ``WAIT_MAX_S``. A stop keeps the head held for a person's Re-run, and a verdict written at
+    the older head is carried to it."""
+    from agentdeck.work_router import WAIT_RETRY_S
+
+    pull, b, c = "eerovil/agentdeck#9", "1" * 40, "2" * 40
+    digests = {OLD: "d" * 64, b: "d" * 64, c: "d" * 64}
+    proofs: list[tuple[str, str]] = []
+
+    async def digest(ref, head):
+        return digests.get(head, "")
+
+    async def base_only(repository, number, old, new):
+        proofs.append((old, new))
+        return new in digests
+
+    harness.service._digest = digest
+    harness.service._base_only = base_only
+    pull_event(root, "d1", sha=OLD)
+    await harness.drain()
+    harness.note(pull, OLD, review_history.CHAT, "chat:1", data={"chat": "review-1"})
+    assert harness.asks == [{}]
+    pull_event(root, "d2", action="synchronize", sha=b)
+    await harness.drain()
+    harness.heads[("eerovil/agentdeck", 9)] = c
+    pull_event(root, "d3", action="synchronize", sha=c)
+    await harness.drain()
+    events = harness.reviews_of(pull)
+    # C waits on A's review, not on B, which only waited.
+    assert harness.asks == [{}] and proofs == [(OLD, b), (b, c)]
+    assert review_history.waiting_on(events, b) == review_history.waiting_on(events, c) == OLD
+    assert review_history.same_change(events, c, OLD)
+    assert review_history.head_review(review_history.at_head(events, c)).review_chat == (
+        "review-1"
+    )
+    # Still running: the retry holds both, B's start moving on to C, the live head.
+    harness.now += WAIT_RETRY_S + 1
+    await harness.service.retry_pending()
+    assert harness.asks == [{}]
+    assert list(harness.service.pending.entries) == [f"review:{pull}@{c}"]
+    # The reviewer's findings name the head it read: they answer the live head that waits.
+    reviewer = {"login": "review-bot[bot]", "type": "Bot"}
+    body = f"Review findings for PR #9 at {OLD[:9]}\n/claude\n\n1. `a.py:7` is off by one"
+    comment(root, "r1", sender=reviewer, body=body, comment_id=21)
+    await harness.drain()
+    assert harness.kinds(pull, c)[-1] == review_history.FINDINGS
+    assert review_history.FINDINGS not in harness.kinds(pull, OLD)
+    # Named as the head they are about, so a minor verdict about OLD reads their design
+    # findings (#5193 review).
+    row = [e for e in harness.reviews_of(pull) if e.kind == review_history.FINDINGS][-1]
+    assert row.data["carried_from"] == OLD
+    # The release records the review's answer at the live head: it stands there.
+    harness.answered(pull, c)
+    harness.now += WAIT_RETRY_S + 1
+    await harness.service.retry_pending()
+    assert harness.asks == [{}] and not harness.service.pending.entries
+    # A review asked at C ends its wait: C's own review stands, no longer A's.
+    harness.asked(pull, c, again="x")
+    assert review_history.waiting_on(harness.reviews_of(pull), c) == ""
+
+
+async def test_a_head_waiting_on_a_review_is_reviewed_once_that_wait_ends(root, harness):
+    """#5190: the ways a wait ends. An unproven push, or the agent's own request landing while
+    the proof ran, is reviewed as before. A chat that ended with no verdict, or a review
+    running past ``WAIT_MAX_S``, has the head reviewed on its retry; a stopped review keeps it
+    held, and a verdict the older head got after all is carried to it."""
+    from agentdeck.chat_board import ChatRow
+    from agentdeck.work_router import WAIT_MAX_S, WAIT_RETRY_S
+
+    pull = "eerovil/agentdeck#9"
+    heads = {name: str(name) * 40 for name in range(1, 10)}
+    digests = {head: "d" * 64 for head in heads.values()} | {OLD: "d" * 64}
+    unproven = heads[1]
+    asked_meanwhile = heads[2]
+
+    async def digest(ref, head):
+        return digests.get(head, "")
+
+    async def base_only(repository, number, old, new):
+        if new == asked_meanwhile:
+            harness.asked(pull, new)  # the agent's own review-request, its digest unread
+        return new != unproven
+
+    harness.service._digest = digest
+    harness.service._base_only = base_only
+
+    def run(older: str) -> None:
+        harness.history.clear()
+        harness.asked(pull, older, digest="d" * 64)
+        harness.note(pull, older, review_history.CHAT, f"chat:{older}", data={"chat": "rev"})
+
+    async def push(head: str, delivery: str) -> None:
+        harness.heads[("eerovil/agentdeck", 9)] = head
+        pull_event(root, delivery, action="synchronize", sha=head)
+        await harness.drain()
+
+    run(OLD)
+    await push(unproven, "u1")
+    assert len(harness.asks) == 1 and harness.kinds(pull, unproven) == ["asked"]
+    run(OLD)
+    await push(asked_meanwhile, "u2")
+    # Its own ask stands: no wait is written over it, and its review is not swallowed.
+    assert review_history.WAITS not in harness.kinds(pull, asked_meanwhile)
+
+    # The review's chat ended with no verdict: the waiting head is reviewed on its retry.
+    run(OLD)
+    ended = heads[3]
+    await push(ended, "u3")
+    assert harness.kinds(pull, ended) == ["waits"]
+    asks = len(harness.asks)
+    closed = datetime.fromtimestamp(harness.now - 3600, UTC).isoformat()
+    row = ChatRow(51, "Review eerovil/agentdeck#7", state="closed", closed_at=closed)
+    harness.service._review_chat = lambda ref, head: ("rev", row)
+    harness.now += WAIT_RETRY_S + 1
+    await harness.service.retry_pending()
+    assert len(harness.asks) == asks + 1 and harness.kinds(pull, ended)[-1] == "asked"
+    harness.service._review_chat = None
+
+    # A stopped review keeps the head held, past WAIT_MAX_S too: a person's Re-run decides.
+    run(OLD)
+    held = heads[4]
+    await push(held, "u4")
+    harness.note(pull, OLD, review_history.STOPPED, "stopped:1", data={"label": "blocked"})
+    asks = len(harness.asks)
+    harness.now += WAIT_MAX_S + 1
+    await harness.service.retry_pending()
+    assert len(harness.asks) == asks and f"review:{pull}@{held}" in harness.service.pending
+    harness.service.pending.discard(f"review:{pull}@{held}")
+
+    # A review running past WAIT_MAX_S unstopped no longer holds the head.
+    run(OLD)
+    late = heads[5]
+    await push(late, "u5")
+    asks = len(harness.asks)
+    harness.now += WAIT_MAX_S + 1
+    await harness.service.retry_pending()
+    assert len(harness.asks) == asks + 1
+
+    # A verdict written at the older head (as an escalation names it) is carried over.
+    run(OLD)
+    carried = heads[6]
+    await push(carried, "u6")
+    harness.note(pull, OLD, review_history.ESCALATED, "escalated:1")
+    asks = len(harness.asks)
+    harness.now += WAIT_RETRY_S + 1
+    await harness.service.retry_pending()
+    assert len(harness.asks) == asks and not harness.service.pending.entries
+    rows = review_history.at_head(harness.reviews_of(pull), carried)
+    assert review_history.standing_verdict(rows).data["carried_from"] == OLD
+    # ... and to a head pushed after one that waited, before that one's retry carried it
+    # (#5193 helper checks): carried through the waiting head, not reviewed again.
+    run(OLD)
+    waited, after = heads[7], heads[8]
+    await push(waited, "u7")
+    harness.note(pull, OLD, review_history.ESCALATED, "escalated:2")
+    asks = len(harness.asks)
+    await push(after, "u8")
+    assert len(harness.asks) == asks
+    rows = review_history.at_head(harness.reviews_of(pull), after)
+    assert review_history.standing_verdict(rows).data["carried_from"] == waited
+    assert review_history.same_change(harness.reviews_of(pull), after, OLD)
+    harness.service.pending.entries.clear()
+
+    # A start that raised, with no chat seen, may have no review out: the push is reviewed.
+    harness.history.clear()
+    harness.asked(pull, OLD, digest="d" * 64, uncertain=True)
+    asks = len(harness.asks)
+    await push(heads[9], "u9")
+    assert len(harness.asks) == asks + 1 and review_history.WAITS not in harness.kinds(
+        pull, heads[9]
+    )
+    # Nor is a review asked over WAIT_MAX_S ago waited on: its own check has given up.
+    run(OLD)
+    harness.now += WAIT_MAX_S
+    asks = len(harness.asks)
+    digests["8" * 39 + "f"] = "d" * 64
+    await push("8" * 39 + "f", "u10")
+    assert len(harness.asks) == asks + 1
 
 
 async def test_a_ship_now_pass_carries_across_a_base_merge_that_touched_its_files(root, harness):
@@ -2667,7 +3170,7 @@ async def test_a_ship_now_pass_carries_across_a_base_merge_that_touched_its_file
 
     async def ship_merge(repository, number, old, new):
         proofs.append((old, new))
-        return new == merged
+        return new in (merged, "8" * 40)
 
     harness.service._digest = digest
     harness.service._base_only = lambda *args: asyncio.sleep(0, result=False)
@@ -2703,6 +3206,17 @@ async def test_a_ship_now_pass_carries_across_a_base_merge_that_touched_its_file
     event = Event(REVIEW, "eerovil/agentdeck", 10, True, head="2" * 40)
     await harness.service._review(owner, event)
     assert len(proofs) == calls and len(harness.asks) == 2
+    # #5509: a plain pass whose digest stayed the same takes the proof; carried when it holds.
+    same, moved = "8" * 40, "9" * 40
+    digests[same] = digests[moved] = "2" * 64
+    harness.answered(plain_pull, "2" * 40, review_history.PASS)
+    await harness.service._review(owner, Event(REVIEW, "eerovil/agentdeck", 10, True, head=same))
+    assert proofs[-1] == ("2" * 40, same) and len(harness.asks) == 2
+    assert harness.kinds(plain_pull, same) == ["pass"]
+    # ... and is reviewed when it does not (a commit of its own between).
+    await harness.service._review(owner, Event(REVIEW, "eerovil/agentdeck", 10, True, head=moved))
+    assert proofs[-1] == (same, moved) and len(harness.asks) == 3
+    asks = 3
 
     # The router stopped after writing a carried row: the start, still pending, finishes the
     # hand-off on retry, with the same ids, and starts no review.
@@ -2716,7 +3230,7 @@ async def test_a_ship_now_pass_carries_across_a_base_merge_that_touched_its_file
     harness.now += 3600
     verdicts = len(harness.verdicts)
     await harness.service.retry_pending()
-    assert len(harness.asks) == 2 and key not in harness.service.pending
+    assert len(harness.asks) == asks and key not in harness.service.pending
     assert len(harness.verdicts) == verdicts + 1 and f"work-unchanged:{pull}@{crashed}" in notes
     # ... but not once a newer head has a wait of its own: ending the chat's waits on the
     # pull request (not kept per head) would end that one too (#4576 design review).
@@ -2740,7 +3254,7 @@ async def test_ship_merge_between_proves_only_a_base_merge_with_the_same_code(mo
 
     shipped, merged = "a" * 40, "b" * 40
     parents = {merged: [shipped, "c" * 40]}
-    files = 2
+    files, ancestry = 2, "ahead"
     code = "diff --git a/src/x.py b/src/x.py\nindex 1..2 100644\n--- a/src/x.py\n+++ b/src/x.py\n"
     doc = "diff --git a/docs/x.md b/docs/x.md\n--- a/docs/x.md\n+++ b/docs/x.md\n"
     diffs = {
@@ -2755,6 +3269,9 @@ async def test_ship_merge_between_proves_only_a_base_merge_with_the_same_code(mo
             return (0, "\n".join(found).encode(), b"") if found else (1, b"", b"")
         if "/pulls/" in path:
             return 0, b"master\n", b""
+        if argv[-1] == ".status":
+            assert path.endswith(f"/compare/{'c' * 40}...master"), path
+            return (0, f"{ancestry}\n".encode(), b"") if ancestry else (1, b"", b"")
         diff = diffs.get(path.rpartition("...")[2])
         if argv[-1] == ".files | length":
             return (0, f"{files}\n".encode(), b"") if diff is not None else (1, b"", b"")
@@ -2777,7 +3294,20 @@ async def test_ship_merge_between_proves_only_a_base_merge_with_the_same_code(mo
     diffs.update(kept)
     diffs[merged] = diffs[merged].replace("+new", "+newer")  # its code changed: reviewed
     assert not await between("o/r", 9, shipped, merged)
+    # #5509 review: a merge of another feature branch, not the base, brings that branch's
+    # lines into the pull request's diff against its base, so it is reviewed too.
+    feature = "diff --git a/src/y.py b/src/y.py\n--- a/src/y.py\n+++ b/src/y.py\n@@ -1 +1 @@\n+f\n"
+    diffs[merged], files = diffs[shipped] + feature, 3
+    assert not await between("o/r", 9, shipped, merged)
+    files = 2
     diffs[merged] = diffs[shipped]
+    # #5509 review: a side branch whose own commits cancel out in the tree leaves the same
+    # lines, but its history is not the base's: reviewed. Unread ancestry is reviewed too.
+    for status in ("diverged", "behind", None):
+        ancestry = status
+        assert not await between("o/r", 9, shipped, merged), status
+    ancestry = "ahead"
+    assert await between("o/r", 9, shipped, merged)
     parents[merged] = [shipped]  # a commit of its own, not a merge
     assert not await between("o/r", 9, shipped, merged)
     parents[merged] = ["d" * 40, "c" * 40]  # does not lead back to the shipped head
@@ -2870,6 +3400,15 @@ async def test_doc_only_base_merge_proves_a_base_update_that_changes_only_docs(m
     for path in good:  # unread
         answers = {key: value for key, value in good.items() if key != path}
         assert await work_router.doc_only_base_merge("o/r", 9, old, new) is None, path
+    # The same parent read tells the release a head is the deck's base update (#5526).
+    answers = dict(good)
+    assert await work_router.base_merge_of("o/r", old, new) is True
+    for answer in (old, f"{base}\n{old}", f"{old}\n{base}\n{new}"):
+        answers = {**good, f"git/commits/{new}": answer}
+        assert await work_router.base_merge_of("o/r", old, new) is False, answer
+    assert await work_router.base_merge_of("o/r", old, old) is False
+    answers = {}
+    assert await work_router.base_merge_of("o/r", old, new) is None
 
 
 async def test_behind_base_reads_how_far_the_head_lags_its_base(monkeypatch):
@@ -2990,7 +3529,7 @@ async def test_fixing_a_no_code_review_starts_no_new_review(root, harness, monke
     from agentdeck import work_router
 
     pull, third = "eerovil/agentdeck#9", "b" * 40
-    fixed = []
+    fixed, sources = [], []
 
     class Release:
         held = (OLD, frozenset({"src/a.py"}))
@@ -3001,8 +3540,9 @@ async def test_fixing_a_no_code_review_starts_no_new_review(root, harness, monke
         def no_code_head(self, work, ref):
             return self.held if ref == pull else None
 
-        async def no_code_fixed(self, work, ref, head):
+        async def no_code_fixed(self, work, ref, head, source=""):
             fixed.append((work, ref, head))
+            sources.append(source)
             self.held = None
             harness.answered(ref, head, review_history.PASS)
             return f"review pass recorded for {ref} at {head[:12]}"
@@ -3025,8 +3565,11 @@ async def test_fixing_a_no_code_review_starts_no_new_review(root, harness, monke
     # Nothing is left to do, so the chat is not woken to read so (#4253).
     assert harness.scheduled == []
     harness.service._release.held = (OLD, frozenset({"src/a.py"}))
+    # #5509 review: the release is told which verdict the proof was made for.
+    newest = review_history.newest_verdict(harness.reviews_of(pull))
     pull_event(root, "d3", action="synchronize", sha=NEW)
     await harness.drain()
+    assert newest is not None and sources[-1] == newest.key
     assert harness.asks == [] and fixed[-1][2] == NEW
     assert harness.service._spent(pull, NEW)
     pull_event(root, "d4", action="synchronize", sha=third)
@@ -3062,13 +3605,49 @@ async def test_fixing_a_no_code_review_starts_no_new_review(root, harness, monke
         why = []
         assert await between("eerovil/agentdeck", 9, OLD, NEW, before, why=why) is proven, changed
         assert bool(why) is not proven, (changed, why)
+    # #5509: after a standing pass, test files any size too, by the minor rule's names; a code
+    # file, a test-named module outside a test folder, or a deleted test file is reviewed.
+    deleted: dict[str, str] | None = {}
+
+    async def deletions(repository, old, new):
+        return None if deleted is None else ({}, frozenset(), deleted)
+
+    monkeypatch.setattr(work_router, "compared_changes", deletions)
+    for changed, proven in (
+        ({"tests/test_a.py", "README.md", "web/a.test.ts"}, True),
+        ({"shop/testing/test_b.py"}, True),
+        ({"tests/test_a.py", "src/a.py"}, False),
+        ({"src/test_timings.py"}, False),
+        (None, False),
+    ):
+        touched = changed
+        why = []
+        assert (
+            await between("eerovil/agentdeck", 9, OLD, NEW, None, tests=True, why=why) is proven
+        ), changed
+        assert bool(why) is not proven, (changed, why)
+    touched = {"tests/test_a.py"}
+    assert not await between("eerovil/agentdeck", 9, OLD, NEW, None), "tests only with the flag"
+    for gone, reason in (({"tests/test_a.py": "deleted"}, "deletes"), (None, "compare")):
+        deleted = gone
+        why = []
+        assert not await between("eerovil/agentdeck", 9, OLD, NEW, None, tests=True, why=why)
+        assert reason in why[0], why
+    # #5509 review: an old doc deleted beside a test edit is still a doc change, not reviewed.
+    touched, deleted = {"tests/test_a.py", "docs/old.md"}, {"docs/old.md": "deleted"}
+    assert await between("eerovil/agentdeck", 9, OLD, NEW, None, tests=True)
 
     # #4474: after a minor verdict, test files any size and up to MINOR_LINES lines of the
     # files the diff had; never a code file the fix adds, and nothing unread.
     renamed: frozenset[str] = frozenset()
+    # #5296: files the fix changes as a whole, and how.
+    names = ("admin/latest.ts", "a.test.ts/code.ts", "a.test.ts.py", ".test.ts")
+    whole = dict.fromkeys(
+        ("src/new.py", "src/openapi.spec.ts", *(f"frontend/{name}" for name in names)), "created"
+    )
 
     async def changes(repository, old, new):
-        return None if sizes is None else (sizes, renamed)
+        return None if sizes is None else (sizes, renamed, whole)
 
     # #4743: over the limit, the count is taken again from the pull request's own diff.
     own: int | None = None
@@ -3101,6 +3680,10 @@ async def test_fixing_a_no_code_review_starts_no_new_review(root, harness, monke
         # A module named test_* outside a test directory is code.
         ({"src/test_timings.py": MINOR_LINES + 1}, False),
         ({"src/a.py": 2, "src/new.py": 1}, False),
+        # #5296: a file that existed counts its lines, though the diff did not have it before.
+        ({"src/a.py": 2, "src/old.py": 1}, True),
+        ({"src/a.py": 60, "src/old.py": MINOR_LINES - 60}, True),
+        ({"src/a.py": 60, "src/old.py": MINOR_LINES - 59}, False),
         ({"src/a.py": 2, "src/base_moved.py": 300}, True),
         ({"README.md": 3}, True),
         (None, False),
@@ -3117,8 +3700,8 @@ async def test_fixing_a_no_code_review_starts_no_new_review(root, harness, monke
     why = []
     await between("eerovil/agentdeck", 9, OLD, NEW, before, minor=True, why=why)
     assert why == [
-        f"it changes {MINOR_LINES + 1} lines of code (added plus removed) in files the pull"
-        f" request already had, over the limit of {MINOR_LINES}"
+        f"it changes {MINOR_LINES + 1} lines of code (added plus removed) in files that"
+        f" already existed, over the limit of {MINOR_LINES}"
     ]
     # #4743: a base merge brought 182 lines into files the diff already had, and the fix is
     # 10 of the 192. Only the fix counts; a fix still too large says what was left out; an
@@ -3132,20 +3715,20 @@ async def test_fixing_a_no_code_review_starts_no_new_review(root, harness, monke
             MINOR_LINES + 1,
             False,
             f"it changes {MINOR_LINES + 1} lines of code (added plus"
-            " removed) in files the pull request already had, not counting lines merged in from"
+            " removed) in files that already existed, not counting lines merged in from"
             f" the base branch, over the limit of {MINOR_LINES}",
         ),
         (
             None,
             False,
-            "it changes 192 lines of code (added plus removed) in files the pull"
-            f" request already had, over the limit of {MINOR_LINES}",
+            "it changes 192 lines of code (added plus removed) in files that"
+            f" already existed, over the limit of {MINOR_LINES}",
         ),
         (
             500,
             False,
-            "it changes 192 lines of code (added plus removed) in files the pull"
-            f" request already had, over the limit of {MINOR_LINES}",
+            "it changes 192 lines of code (added plus removed) in files that"
+            f" already existed, over the limit of {MINOR_LINES}",
         ),
     ):
         own, why = recount, []
@@ -3163,7 +3746,12 @@ async def test_fixing_a_no_code_review_starts_no_new_review(root, harness, monke
     sizes = {"src/a.py": 2, "src/new.py": 1}
     why = []
     await between("eerovil/agentdeck", 9, OLD, NEW, before, minor=True, why=why)
-    assert why[0].startswith("it adds the code file `src/new.py` to the pull request")
+    assert why[0].startswith("it creates the code file `src/new.py`")
+    # #5296: a base merge's lines in a file the diff did not have are left out the same way.
+    own, sizes = 3, {"src/a.py": 2, "src/old.py": 300}
+    assert await between("eerovil/agentdeck", 9, OLD, NEW, before, minor=True) is True
+    assert recounted[-1] == ["src/a.py", "src/old.py"]
+    own = None
     # A code file renamed, even with no line changed, is reviewed; a test file renamed is not.
     sizes, renamed = {"docs/a.md": 0}, frozenset({"src/a.py"})
     assert await between("eerovil/agentdeck", 9, OLD, NEW, before, minor=True) is False
@@ -3210,7 +3798,7 @@ class LateRelease:
     def no_code_head(self, work, ref):
         return self.held
 
-    async def no_code_fixed(self, work, ref, head):
+    async def no_code_fixed(self, work, ref, head, **_):
         from agentdeck.work_release import PASS_RECORDED
 
         self.fixed.append(head)
@@ -3272,7 +3860,7 @@ async def test_a_late_minor_verdicts_fix_passes_and_closes_its_review_chat(harne
     harness.note(pull, NEW, review_history.CHECKLIST, f"work-event:pre-review:{pull}@{NEW}")
     await harness.service.late_fixed(work, pull)
     [said] = [m for m in harness.scheduled if m.id == f"work-event:not-small:{pull}@{NEW}"]
-    assert "it changes 300 lines of code" in said.text and "already sent" in said.text
+    assert "it changes 300 lines of code" in said.text and "already gave you" in said.text
     assert not harness.service._not_small
 
 
@@ -3384,7 +3972,8 @@ async def test_a_carried_pass_stops_a_running_automatic_start(harness, monkeypat
     harness.heads[("eerovil/agentdeck", 9)] = NEW
     waits = []
     service._wait_review = lambda *args: waits.append(args)
-    assert (await service.pre_review_done("eerovil/agentdeck", 9))["outcome"] == "not reviewed"
+    answer = await service.pre_review_done("eerovil/agentdeck", 9)
+    assert answer["outcome"] == "not reviewed" and "no review is coming" in answer["reason"]
     assert waits == []
     # An older head's late stop ends no newer head's wait.
     harness.now += 1
@@ -3516,7 +4105,25 @@ async def test_a_compare_reports_a_pure_rename_apart(monkeypatch):
                 "additions": 0,
                 "deletions": 0,
             },
-            {"filename": "src/b.py", "status": "modified", "additions": 2, "deletions": 1},
+            {
+                "filename": "src/b.py",
+                "status": "modified",
+                "additions": 2,
+                "deletions": 1,
+                "patch": "@@ -1 +1,2 @@\n-a\n+b\n+c",
+            },
+            # #5296: what is changed as a whole is said apart from its lines.
+            {"filename": "new.py", "status": "added", "additions": 4, "deletions": 0},
+            {"filename": "gone.py", "status": "removed", "additions": 0, "deletions": 5},
+            {"filename": "a b.webp", "status": "modified", "additions": 0, "deletions": 0},
+            {
+                "filename": "sub",
+                "status": "modified",
+                "additions": 1,
+                "deletions": 1,
+                "patch": "@@ -1 +1 @@\n-Subproject commit aaa\n+Subproject commit bbb",
+            },
+            {"filename": "sub2", "status": "modified", "additions": 1, "deletions": 1},
         ],
     }
     seen = []
@@ -3525,11 +4132,22 @@ async def test_a_compare_reports_a_pure_rename_apart(monkeypatch):
         seen.append(command)
         if shutil.which("jq") is None:  # the lines jq prints for the payload
             return [
-                "ahead 2",
+                "ahead 7",
                 "0 docs/a.md",
                 "renamed src/a.py",
                 "renamed docs/a.md",
+                "uncounted docs/a.md",
                 "3 src/b.py",
+                "4 new.py",
+                "created new.py",
+                "5 gone.py",
+                "deleted gone.py",
+                "0 a b.webp",
+                "uncounted a b.webp",
+                "2 sub",
+                "uncounted sub",
+                "2 sub2",
+                "uncounted sub2",
             ]
         out = subprocess.run(
             ["jq", "-r", command[-1]], input=json.dumps(payload), capture_output=True, text=True
@@ -3538,8 +4156,17 @@ async def test_a_compare_reports_a_pure_rename_apart(monkeypatch):
 
     monkeypatch.setattr(work_router, "_gh_lines", lines)
     assert await work_router.compared_changes("eerovil/agentdeck", OLD, NEW) == (
-        {"docs/a.md": 0, "src/b.py": 3},
+        {"docs/a.md": 0, "src/b.py": 3, "new.py": 4, "gone.py": 5, "a b.webp": 0, "sub": 2}
+        | {"sub2": 2},
         frozenset({"src/a.py", "docs/a.md"}),
+        {
+            "docs/a.md": "uncounted",
+            "new.py": "created",
+            "gone.py": "deleted",
+            "a b.webp": "uncounted",
+            "sub": "uncounted",
+            "sub2": "uncounted",
+        },
     )
     assert seen[0][2] == f"repos/eerovil/agentdeck/compare/{OLD}...{NEW}"
 
@@ -3735,7 +4362,7 @@ async def test_a_minor_verdict_hands_its_flag_to_the_size_check(root, harness):
         def no_code_head(self, work, ref):
             return self.held if ref == pull else None
 
-        async def no_code_fixed(self, work, ref, head):
+        async def no_code_fixed(self, work, ref, head, **_):
             self.held = None
             harness.answered(ref, head, review_history.PASS)
             return f"review pass recorded for {ref} at {head[:12]}"
@@ -3781,7 +4408,7 @@ async def test_a_minor_verdict_hands_its_flag_to_the_size_check(root, harness):
     await harness.drain()
     said_apart = harness.scheduled[-1]
     assert said_apart.id == f"work-event:not-small:{pull}@{covered}" and harness.asks == []
-    assert "the pre-review checklist the deck already sent" in said_apart.text
+    assert "the pre-review checklist the deck already gave you" in said_apart.text
     assert not harness.service._not_small
     # A code push after a standing pass (no third item, no no-code row) is the next round,
     # and says nothing of a small fix: the review is asked as usual.
@@ -3799,7 +4426,8 @@ async def test_a_minor_verdict_hands_its_flag_to_the_size_check(root, harness):
     harness.answered(pull, newest, review_history.PASS)
     pull_event(root, "m3", action="synchronize", sha=later)
     await harness.drain()
-    assert calls[-1] == {} and said == []
+    # #5509: after a standing pass, test files may change too; a no-code verdict keeps docs only.
+    assert calls[-1] == {"tests": True} and said == []
     # A plain no-code verdict refused for size is said, as a minor one is.
     last = "f" * 40
     harness.service._release.held = (later, None)
@@ -3807,7 +4435,14 @@ async def test_a_minor_verdict_hands_its_flag_to_the_size_check(root, harness):
     harness.heads[("eerovil/agentdeck", 9)] = last
     pull_event(root, "m4", action="synchronize", sha=last)
     await harness.drain()
-    assert said == [f"{pull}@{last}"]
+    assert said == [f"{pull}@{last}"] and calls[-1] == {}
+    # #5509 helper review: a no-code verdict asked again at its head still holds docs only.
+    harness.asked(pull, later)
+    count = len(calls)
+    harness.heads[("eerovil/agentdeck", 9)] = "0" * 40
+    pull_event(root, "m5", action="synchronize", sha="0" * 40)
+    await harness.drain()
+    assert len(calls) == count + 1 and calls[-1] == {}
 
 
 async def test_a_push_to_any_branch_reaches_the_release_by_its_branch(root, harness):
@@ -5021,6 +5656,303 @@ async def test_an_unswitched_project_is_not_reread(root, harness):
     assert harness.rereads == []
 
 
+def borrowed_pull(harness, work="eerovil/agentdeck#7"):
+    """A pull request in a repository no manifest declares, registered for ``work`` (#5315)."""
+    key = (OTHER.slug.lower(), 9)
+    harness.pulls[key] = ("chat-a", work)
+    harness.heads[key] = NEW
+    return key, f"{key[0]}#9"
+
+
+@pytest.mark.parametrize("way", ["event", "press", "registered", "sweep"])
+async def test_a_minor_fix_passes_in_an_undeclared_repository_of_a_declared_work(
+    root, harness, way
+):
+    """#5315: every way to a ready head gives the carried pass, with no new review."""
+    (repository, number), pull = borrowed_pull(harness)
+    release, _closes = late_router(harness)
+    service = harness.service
+    harness.note(pull, OLD, review_history.NO_CODE, "v", data={"minor": True})
+    if way == "event":
+        pull_event(root, "d1", sha=NEW, repository=OTHER)
+        await harness.drain()
+    elif way == "press":
+        await service.ready_press(repository.title(), number, caller="chat-a")
+    elif way == "registered":
+        service.note_registered(repository, number)
+    else:
+        service._ready_pulls = lambda: [(repository, number, NEW)]
+        await service.sweep_ready()
+        harness.now += 301
+        await service.sweep_ready()
+    await asyncio.gather(*service._checks)
+    assert release.fixed == [NEW] and harness.reviews == []
+    assert review_history.PASS in harness.kinds(pull, NEW)
+
+
+async def test_an_undeclared_repositorys_first_ready_head_gets_its_checklist(root, harness):
+    harness.service.pre_review_on = True
+    _key, pull = borrowed_pull(harness)
+    pull_event(root, "d1", sha=NEW, repository=OTHER)
+    await harness.drain()
+    assert harness.kinds(pull, NEW) == [review_history.CHECKLIST]
+
+
+@pytest.mark.parametrize("work", [None, "eerovil/trailhead#3"])
+async def test_an_undeclared_pull_request_of_no_declared_work_is_left_alone(
+    root, harness, caplog, work
+):
+    """#5315: nothing runs; one a chat registered says so in the log, a stranger's does not."""
+    from agentdeck.work_router import AgainRefused
+
+    caplog.set_level("INFO", logger="agentdeck.work_router")
+    (repository, number), _pull = borrowed_pull(harness, work or "")
+    if work is None:
+        del harness.pulls[(repository, number)]
+    comment(root, "d1", on_pull=True, number=9, repository=OTHER)
+    await harness.drain()
+    assert (f"{OTHER.slug.lower()}#9 left alone" in caplog.text) is (work is not None)
+    caplog.clear()
+    pull_event(root, "d2", sha=NEW, repository=OTHER)
+    await harness.drain()
+    assert ("left alone" in caplog.text) is (work is not None)
+    assert (await harness.service.ready_press(repository, number))["checklist"] == ""
+    for ask in (harness.service.ask_again, harness.service.accept):
+        with pytest.raises(AgainRefused):
+            await ask(repository, number, "note")
+    for ask in (harness.service.ship_now, harness.service.pre_review_done):
+        with pytest.raises(AgainRefused):
+            await ask(repository, number)
+    assert harness.reviews == [] and harness.scheduled == [] and harness.history == []
+
+
+MOVES = {  # the await during which the registration moves, by the way in
+    "registered": [
+        "queued", "_ready_head", "_no_code", "_digest", "_base_only", "_proven", "_growth",
+        "_design_gap",
+    ],  # fmt: skip
+    "press": ["queued", "_ready_head", "_growth"],
+    "sweep": ["_ready_head", "_no_code", "_growth"],
+    "event": ["_closing_comment", "_live_ready_head", "_no_code", "_growth"],
+    "comment": ["_closing_comment", "_may_instruct"],
+    "late": ["_no_code"],
+}
+
+
+@pytest.mark.parametrize(("way", "during"), [(w, d) for w, all_ in MOVES.items() for d in all_])
+async def test_a_pull_request_that_moved_to_an_undeclared_work_meanwhile_is_left_alone(
+    root, harness, monkeypatch, caplog, way, during
+):
+    """#5316 review: the Work is asked about again after each wait, before anything goes out."""
+    caplog.set_level("INFO", logger="agentdeck.work_router")
+    service, (key, pull) = harness.service, borrowed_pull(harness)
+    service.pre_review_on = during != "_design_gap"
+    service._authorized = lambda *_args, **_rules: asyncio.sleep(0, result=True)
+    compared = []
+    if during in {"_no_code", "queued"}:
+        release, _closes = late_router(harness)
+        harness.note(pull, OLD, review_history.NO_CODE, "v", data={"minor": True})
+        if during == "queued":  # already moved when it runs: nothing is even compared
+            service._no_code = lambda *args, **_: asyncio.sleep(0, result=compared.append(args))
+    elif during in {"_digest", "_base_only", "_proven"}:
+        # A base merge, which would carry the findings here or wait for the running review.
+        service._digest = lambda _pull, _head: asyncio.sleep(0, result="a" * 64)
+        service._base_only = lambda *_args: asyncio.sleep(0, result=True)
+        harness.asked(pull, OLD, digest="a" * 64)
+        if during != "_proven":
+            harness.answered(pull, OLD)
+    elif during == "_live_ready_head":  # marked ready again at a head already asked about
+        harness.asked(pull, NEW)
+    resumed = []
+    service._paused = lambda _work: during == "_closing_comment"
+    service._resume = lambda work: asyncio.sleep(0, result=resumed.append(work) or True)
+    before = list(harness.history)
+    moved = []
+
+    def move():
+        moved.append(during)
+        harness.pulls[key] = ("chat-a", "eerovil/trailhead#3")
+
+    if during != "queued":
+        real = getattr(service, during)
+
+        async def moving(*args, **kwargs):
+            answer = await real(*args, **kwargs)
+            move()
+            return answer
+
+        monkeypatch.setattr(service, during, moving)
+    checklist = ""
+    if way == "event":
+        pull_event(root, "d1", sha=NEW, repository=OTHER)
+        await harness.drain()
+    elif way == "comment":
+        comment(root, "d1", on_pull=True, number=9, repository=OTHER)
+        await harness.drain()
+    elif way == "late":
+        await service.late_fixed("github_issue:eerovil/agentdeck#7", pull)
+    elif way == "sweep":
+        service._ready_pulls = lambda: [(*key, NEW)]
+        await service.sweep_ready()
+        harness.now += 301
+        await service.sweep_ready()
+    elif way == "registered":
+        service.note_registered(*key)
+    else:
+        press = asyncio.create_task(service.ready_press(*key, caller="chat-a"))
+        await asyncio.sleep(0)  # the press has queued its look, which has not run yet
+        if during != "queued":
+            checklist = (await press)["checklist"]
+    if during == "queued":
+        move()
+    if way == "press":
+        checklist = (await press)["checklist"]
+    await asyncio.gather(*service._checks)
+    assert moved and "left alone" in caplog.text
+    assert checklist == "" and harness.reviews == [] and harness.scheduled == []
+    assert harness.history == before and not service.pending.entries and not resumed
+    assert compared == [] and (during != "_no_code" or release.fixed == [])
+
+
+async def test_a_review_already_asked_for_goes_on_after_its_pull_request_moved(harness):
+    """Its retry keeps its own rules: the start was the deck's when it was asked for."""
+    (repository, number), pull = borrowed_pull(harness, "eerovil/trailhead#3")
+    key = f"review:{pull}@{NEW}"
+    entry = {"kind": "review", "repository": repository, "number": number, "head": NEW}
+    harness.service.pending.put(key, entry, harness.now)
+    await harness.service._retry_review(key, entry)
+    assert harness.reviews == [(pull, "eerovil/trailhead#3")]
+
+
+async def test_an_undeclared_repositorys_review_can_be_asked_again(harness):
+    (repository, number), pull = borrowed_pull(harness)
+    harness.asked(pull, NEW)
+    harness.answered(pull, NEW)
+    assert (await harness.service.ask_again(repository, number, "kept"))["outcome"]
+    assert harness.reviews == [(pull, "eerovil/agentdeck#7")]
+    # Its registration moves during the last read: refused, not answered as under way.
+    from agentdeck.work_router import AgainRefused
+
+    async def moving(*_args):
+        harness.pulls[(repository, number)] = ("chat-a", "eerovil/trailhead#3")
+        return ""
+
+    harness.service._design_gap = moving
+    harness.answered(pull, NEW)
+    with pytest.raises(AgainRefused, match="moved to a Work"):
+        await harness.service.ask_again(repository, number, "kept")
+    assert len(harness.reviews) == 1
+
+
+async def test_an_undeclared_pull_request_is_accepted_shipped_and_sent_to_review(harness):
+    """#5315: the other ways to its review and merge get past the repository check too."""
+    from agentdeck.work_router import AgainRefused, ShipPorts
+
+    (repository, number), pull = borrowed_pull(harness)
+    accepted = []
+
+    async def owner_accepted(work, ref, head, note):
+        accepted.append((work, ref, head, note))
+        return f"review pass recorded for {ref}"
+
+    async def look_after_ship(work):
+        return ""
+
+    harness.service._release = SimpleNamespace(
+        owner_accepted=owner_accepted, look_after_ship=look_after_ship, no_code_head=lambda *_: None
+    )
+
+    async def open_head(repository, number):
+        return NEW, False
+
+    harness.service._ship = ShipPorts(
+        open_head=open_head,
+        mark_ready=None,
+        claim=None,
+        note_shipped=None,
+        shipped=lambda ref, head: None,
+    )
+    with pytest.raises(AgainRefused, match="nothing to ship past"):
+        await harness.service.ship_now(repository, number)
+    harness.service.pre_review_on = True
+    assert (await harness.service.pre_review_done(repository, number))["outcome"] == "asked"
+    harness.asked(pull, NEW)
+    harness.answered(pull, NEW)
+    assert (await harness.service.accept(repository, number, "fine"))["outcome"]
+    assert accepted == [("github_issue:eerovil/agentdeck#7", pull, NEW, "fine")]
+
+
+async def test_an_undeclared_repositorys_comment_goes_by_the_works_project(root, harness):
+    """#5315: the Work's project says who may instruct; the repository's issues stay out."""
+    asked: list[tuple] = []
+
+    async def authorized(repository, login, association, **rules):
+        asked.append((repository, login, rules))
+        return login not in harness.strangers
+
+    harness.service._authorized = authorized
+    harness.strangers.add("stranger")
+    (repository, _number), _pull = borrowed_pull(harness)
+    harness.issues[(repository, 7)] = ("chat-b", f"{repository}#7")
+    comment(root, "d1", on_pull=True, number=9, repository=OTHER)
+    comment(
+        root, "d2", on_pull=True, number=9, repository=OTHER,
+        sender={"login": "stranger", "type": "User"},
+    )  # fmt: skip
+    comment(root, "d3", number=7, repository=OTHER)
+    comment(root, "d4")  # a declared repository keeps its own rules
+    await harness.drain()
+    assert sorted(message.id for message in harness.scheduled) == ["work-event:d1", "work-event:d4"]
+    rules = {"rules_of": "eerovil/agentdeck"}
+    assert sorted(asked, key=str) == sorted(
+        [
+            (repository, "eerovil", rules),
+            (repository, "stranger", rules),
+            ("eerovil/agentdeck", "eerovil", {}),
+        ],
+        key=str,
+    )
+
+
+@pytest.mark.parametrize("ready", [True, False, None])
+async def test_an_undeclared_repositorys_commit_news_reaches_the_release(root, harness, ready):
+    """#5315: a running check holds a merge there too, so its end must be heard. A status or
+    a push names no pull request: it counts while an open ready one there is the deck's, or
+    while that cannot be read."""
+    (repository, number), _pull = borrowed_pull(harness)
+    heard: list[str] = []
+
+    async def on_status(repo, sha):
+        heard.append(f"status {repo}")
+
+    async def on_checks_done(work):
+        heard.append(f"checks {work}")
+
+    harness.service._release = SimpleNamespace(
+        on_status=on_status,
+        on_checks_done=on_checks_done,
+        on_base_moved=lambda repo, branch: heard.append(f"push {repo}"),
+    )
+
+    def ready_pulls():
+        if ready is None:
+            raise OSError("cache unreadable")
+        return [(repository, number, NEW)] if ready else []
+
+    harness.service._ready_pulls = ready_pulls
+    deliver(root, event="status", delivery="d1", repository=OTHER, state="success", sha=NEW)
+    deliver(root, event="push", delivery="d2", repository=OTHER, ref="refs/heads/master")
+    run = {"pull_requests": [{"number": 9}]}
+    deliver(
+        root, event="check_suite", delivery="d3", repository=OTHER, action="completed",
+        check_suite=run,
+    )  # fmt: skip
+    await harness.drain()
+    named = ["checks github_issue:eerovil/agentdeck#7"]
+    unnamed = [f"status {repository}", f"push {repository}"]
+    assert heard == ([] if ready is False else unnamed) + named
+
+
 async def test_a_failed_reread_does_not_stop_routing(root, harness):
     import asyncio
 
@@ -5270,19 +6202,75 @@ async def test_diff_sizes_read_each_head_against_the_base_branch(monkeypatch):
         if argv[1:3] == ["pr", "view"]:
             return 0, b'{"baseRefName": "master"}'
         path = argv[2]
+        if path == "repos/o/r":
+            return 0, b'{"default": "master"}'
         if path.endswith("...aaa"):
-            return 0, b'{"files": 3, "lines": 1200}'
+            return 0, b'{"files": [["a.py", 1000], ["b.py", 200]]}'
         if path.endswith("...bbb"):
-            return 0, b'{"files": 300, "lines": 9000}'
+            return 0, json.dumps({"files": [[f"{n}.py", 30] for n in range(300)]}).encode()
         if path.endswith("...ccc"):
-            return 0, b'{"files": 0, "lines": null}'
+            return 0, b'{"files": []}'
         return 1, b""
 
     monkeypatch.setattr(review_refs.gh_cli, "run", run)
     sizes = await review_refs.diff_sizes("o/r", 9, ("aaa", "bbb", "ccc", "ddd", "aaa"))
     assert sizes == {"aaa": 1200, "ccc": 0}
-    assert reads[1][:3] == ["gh", "api", "repos/o/r/compare/master...aaa"]
-    assert len(reads) == 5, "each head is read once"
+    assert reads[2][:3] == ["gh", "api", "repos/o/r/compare/master...aaa"]
+    assert len(reads) == 6, "each head is read once"
+
+
+async def test_a_merge_of_the_default_branch_is_no_growth_of_an_epics_part(monkeypatch):
+    """#5301: ``epic/1`` lags ``master``, so GitHub's diff of a part that merged ``master`` in
+    holds its commits. Only files changed against both branches count, the smaller count each."""
+    from agentdeck import review_refs
+    from agentdeck.code_lines import Counted
+
+    part = {"a.py": 500, "both.py": 81}
+    epic = {"earlier.py": 400}
+    compares = {
+        "epic/1...old": part,
+        "master...old": part | epic,
+        # Merged: master's own files and its lines of both.py show against the epic only.
+        "epic/1...merged": {"a.py": 500, "both.py": 900, "master.py": 5000},
+        "master...merged": part | epic,
+        "epic/1...grown": {"a.py": 800, "both.py": 900, "master.py": 5000},
+        "master...grown": {"a.py": 800, "both.py": 81} | epic,
+        "epic/1...wide": part,
+        "master...wide": {f"{n}.py": 1 for n in range(300)},
+        "epic/1...unread": {"a.py": 7000},
+    }
+
+    async def run(argv, timeout=None, **kw):
+        if argv[1:3] == ["pr", "view"]:
+            return 0, b'{"baseRefName": "epic/1", "baseRefOid": "e"}'
+        if argv[2] == "repos/o/r":
+            return 0, b'{"default": "master"}'
+        name = argv[2].removeprefix("repos/o/r/compare/")
+        files = compares.get(name)
+        row = {"base": f"shared of {name}", "files": [*(files or {}).items()]}
+        return (1, b"") if files is None else (0, json.dumps(row).encode())
+
+    monkeypatch.setattr(review_refs.gh_cli, "run", run)
+
+    async def sizes(*heads):
+        return await review_refs.diff_sizes("o/r", 9, heads)
+
+    assert await sizes("old", "merged", "grown") == {"old": 581, "merged": 581, "grown": 881}
+    # One head's second compare cut short or unread: both are counted whole, as like with like.
+    assert await sizes("merged", "wide") == {"merged": 6400, "wide": 581}
+    assert await sizes("merged", "unread") == {"merged": 6400, "unread": 7000}
+
+    # Counted by a local checkout, from the commit each compare starts at: without comments.
+    class Local:
+        async def count(self, repository, base, head):
+            files = compares.get(base.removeprefix("shared of "))
+            if files is None or head == "grown":
+                return None
+            return Counted({name: (lines - 1, 0) for name, lines in files.items()})
+
+    monkeypatch.setattr(review_refs.code_lines, "COUNTER", Local())
+    assert await sizes("old", "merged") == {"old": 579, "merged": 579}
+    assert await sizes("old", "grown") == {"old": 581, "grown": 881}, "one is GitHub's: both are"
 
 
 class _DesignDeck:
@@ -6099,7 +7087,7 @@ def test_a_part_closing_tells_its_epics_chat_once(harness, root, tmp_path):
         parent = "github_issue:eerovil/agentdeck#7"
 
         parts = (
-            {"repository": "eerovil/agentdeck", "number": 21, "state": "open"},
+            {"repository": "eerovil/agentdeck", "number": 21, "state": "closed"},
             {"repository": "eerovil/agentdeck", "number": 22, "state": "open"},
         )
         # Sub-issue #21 of the open #7: GitHub leaves the parent out of the delivery, so it
@@ -6115,6 +7103,11 @@ def test_a_part_closing_tells_its_epics_chat_once(harness, root, tmp_path):
             cached_issues=lambda refs: {ref: records[ref] for ref in refs if ref in records},
             held_sub_issues=lambda repository, number: (parts, True),
         )
+
+        async def now(repository, number):
+            return parts, True
+
+        issues.sub_issues_now = now
         harness.service._keeper = lambda delivery: work_keeper.epic_events(
             db,
             delivery,
@@ -6123,7 +7116,7 @@ def test_a_part_closing_tells_its_epics_chat_once(harness, root, tmp_path):
                 issues, repository, number, named
             ),
             lambda work_id: "chat-a" if work_id == parent else None,
-            lambda ref: work_keeper.held_sub_issues(issues, ref),
+            lambda ref: work_keeper.current_sub_issues(issues, ref),
         )
         closed = {"number": 21, "state": "closed", "state_reason": "completed"}
         deliver(root, event="issues", delivery="k1", action="closed", sender=PERSON, issue=closed)
@@ -6155,3 +7148,724 @@ def test_a_part_closing_tells_its_epics_chat_once(harness, root, tmp_path):
         assert len([m for m in harness.scheduled if m.id.startswith("epic-event:")]) == 1
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("change", ["new", "switch", "quota", "closed", "verdict", "refused"])
+async def test_queued_astra_rechecks_the_target_and_route(root, harness, tmp_path, change):
+    from dataclasses import replace
+
+    from agentdeck import design_review, work_router
+
+    chats = _DesignChats(harness, tmp_path)
+    service, deck = harness.service, chats.deck
+    choice = {"account": "codex:a"}
+    service._design_chat = replace(service._design_chat, astra=lambda repo: choice)
+    local = deck.round._start
+    starts = []
+
+    async def start(issue, url, *, astra=None, **options):
+        if astra and deck.places and change == "refused":
+            raise design_review.AstraUnavailable()
+        result = await local(issue, url, **options)
+        starts.append((astra, url.split("-")[-1]))
+        return result
+
+    deck.round._start = start
+    assert (await service.design_review(ISSUE7))["queued"]
+    entry = dict(service.pending.entries[KEY7])
+    assert entry["astra_comment"] == "70" and "comment" not in entry
+    queued = work_router.design_queue(work_router.pending_path(root), ISSUE7)
+    assert deck.round.waits_for(ISSUE7, "70", queued)
+    assert not deck.round.waits_for(ISSUE7, "71", queued)
+    if change == "new":
+        service._design_chat = replace(service._design_chat, complete=lambda: False)
+        await service._retry_design(KEY7, entry)
+        assert service.pending.entries[KEY7]["astra_comment"] == "70"
+        service._design_chat = replace(service._design_chat, complete=lambda: True)
+        entry = dict(service.pending.entries[KEY7])
+    deck.comments[ISSUE7] = None
+    harness.now = entry["next_at"]
+    await service.retry_pending()
+    assert service.pending.entries[KEY7]["astra_comment"] == "70"
+    deck.design(ISSUE7, 71 if change == "new" else 70)
+    deck.places = 1
+    if change == "switch":
+        chats.wanted = False
+    if change == "quota":
+        choice = None
+    if change == "verdict":
+        deck.verdicts.record(ISSUE7, "70", "pass")
+    deck.closed = change == "closed"
+    harness.now = service.pending.entries[KEY7]["next_at"]
+    await service.retry_pending()
+    await service._retry_design(KEY7, entry)
+    if change in ("quota", "refused"):
+        assert not starts and len(chats.opened) == 1
+        assert "astra_comment" not in service.pending.entries[KEY7]
+    else:
+        assert KEY7 not in service.pending.entries and not chats.opened
+        assert starts == {"new": [(choice, "71")], "switch": [(None, "70")]}.get(change, [])
+
+
+async def test_astra_first_only_and_one_start_across_concurrent_asks(root, harness, tmp_path):
+    from dataclasses import replace
+
+    chats = _DesignChats(harness, tmp_path)
+    service, deck = harness.service, chats.deck
+    selected = {"account": "codex:a"}
+    service._design_chat = replace(service._design_chat, astra=lambda repo: selected)
+    local = deck.round._start
+    gate = asyncio.Event()
+    entered = asyncio.Event()
+    deck.places = 1
+
+    async def start(issue, url, *, astra, **options):
+        assert astra == {"account": "codex:a"}
+        entered.set()
+        await gate.wait()
+        return await local(issue, url, **options)
+
+    deck.round._start = start
+    deck.round.reviewing = lambda issue, number: any(
+        url.endswith(f"-{number}") for url in deck.started
+    )
+    first = asyncio.create_task(service.design_review(ISSUE7))
+    await asyncio.wait_for(entered.wait(), 1)
+    selected = None
+    second = asyncio.create_task(service.design_review(ISSUE7))
+    await asyncio.sleep(0)
+    assert not second.done()
+    gate.set()
+    await first
+    assert "already" in (await second)["started"]
+    assert len(deck.started) == 1 and not chats.opened
+    selected = {"account": "codex:a"}
+    deck.verdicts.record(ISSUE7, "70", "gap")
+    deck.design(ISSUE7, 71)
+    assert "ChatGPT" in (await service.design_review(ISSUE7))["started"]
+    assert len(chats.opened) == 1
+
+
+async def test_unreadable_review_history_cannot_be_a_first_round(root, harness, tmp_path):
+    from agentdeck import work_router
+
+    chats = _DesignChats(harness, tmp_path)
+    pending = work_router.pending_path(root)
+    pending.parent.mkdir(parents=True, exist_ok=True)
+    pending.write_text("[")
+    assert (await harness.service.design_review(ISSUE7))["status"] == 503
+    with pytest.raises(OSError):
+        harness.service.pending.put(KEY7, {}, harness.now)
+    assert pending.read_text() == "["
+    pending.unlink()
+    chats.deck.verdicts._path.write_text("{")
+    assert (await harness.service.design_review(ISSUE7))["status"] == 503
+    assert not chats.opened and not chats.deck.started
+
+    from agentdeck import design_review
+
+    with pytest.raises(design_review.Refused):
+        chats.deck.verdicts.record(ISSUE7, "70", "pass")
+    with pytest.raises(design_review.Refused):
+        chats.deck.round.take(ISSUE7, design_review.Verdict(ISSUE7, "pass", "70"))
+    assert chats.deck.verdicts._path.read_text() == "{"
+
+
+@pytest.mark.parametrize("fields", [{}, {"comment": "70"}])
+@pytest.mark.parametrize("managed", [False, True])
+async def test_partial_owner_copy_keeps_every_design_route(harness, tmp_path, fields, managed):
+    from dataclasses import replace
+
+    _DesignChats(harness, tmp_path)
+    service = harness.service
+    service.managed_reviews = managed
+    service.pending.put(KEY7, {"issue": ISSUE7, **fields}, harness.now)
+    harness.issues.pop(("eerovil/agentdeck", 7))
+    service._design_chat = replace(service._design_chat, complete=lambda: False)
+    await service._retry_design(KEY7, service.pending.entries[KEY7])
+    assert KEY7 in service.pending
+    service._design_chat = replace(service._design_chat, complete=lambda: True)
+    await service._retry_design(KEY7, service.pending.entries[KEY7])
+    assert KEY7 not in service.pending
+
+
+@pytest.mark.parametrize("held", [False, True])
+async def test_explicit_managed_review_of_light_head_reports_actual_result(root, harness, held):
+    harness.fail_review = held
+    router = harness.service
+    router.managed_reviews = True
+    router._light = _Light(light=True)
+    harness.heads[("eerovil/agentdeck", 9)] = OLD
+    answer = await router.managed_request("eerovil/agentdeck", 9)
+    assert answer["outcome"] == ("pending" if held else "asked")
+    assert len(harness.reviews) == 1
+    repeat = await router.managed_request("eerovil/agentdeck", 9)
+    assert repeat["outcome"] == ("pending" if held else "already asked")
+    assert repeat["head"] == OLD
+    assert len(harness.reviews) == 1
+
+
+@pytest.mark.parametrize("transfer", [True, False, "rerun"])
+async def test_managed_first_ask_preserves_digest_across_base_merge(
+    root, harness, tmp_path, monkeypatch, transfer
+):
+    from agentdeck import review_pool as rp
+    from agentdeck import review_recovery, review_refs
+
+    service = harness.service
+    service.managed_reviews = True
+    service._digest = lambda _, head: asyncio.sleep(0, result="" if head == OLD else "d" * 64)
+    service._base_only = lambda *_: asyncio.sleep(0, result=True)
+    pull = "eerovil/agentdeck#9"
+    db = Db(tmp_path / "managed")
+    pool = rp.Pool(db.path, "codex:test")
+    pool.activate()
+    service._reviews = db.review_events
+    service._note = lambda *a, **kw: db.append_review_event(*a, at=harness.now, **kw)
+    calls = []
+
+    async def start(ref, work, *, generation, expected_head, review_digest):
+        calls.append(expected_head)
+        if transfer is True and expected_head == OLD:
+            db.append_review_event(
+                pull,
+                OLD,
+                review_history.ASKED,
+                "legacy",
+                harness.now,
+                {"digest": "d" * 64, "chat": "org/board#2"},
+            )
+            return
+        row = pool.request(ref, expected_head, generation, dict(digest=review_digest))
+        token = row["token"]
+        choice = dict(model=rp.SOL)
+        pool.checkout(token, "/work", "/root")
+        pool.bind(token, choice, "prompt", "d" * 64)
+        assert pool.reserve(token, choice, "/work", "prompt") == "prepared"
+        assert pool.dispatch(token, choice)
+        pool.settle(token, True)
+
+    service._start_review = start
+    try:
+        if transfer == "rerun":
+            db.append_review_event(
+                pull, OLD, review_history.ASKED, "first", 1, {"digest": "a" * 64}
+            )
+            await start(pull, "", generation="rerun", expected_head=OLD, review_digest="")
+        else:
+            pull_event(root, "first", sha=OLD)
+            await harness.drain()
+        assert review_history.last_digest(db.review_events(pull)) == (OLD, "d" * 64)
+        pull_event(root, "advance", action="synchronize", sha=NEW)
+        await harness.drain()
+        assert calls == [OLD]
+        assert review_history.waiting_on(db.review_events(pull), NEW) == OLD
+        harness.heads[("eerovil/agentdeck", 9)] = NEW
+        recovery = review_recovery.Recovery(SimpleNamespace(pool=pool), service, None, db, None)
+        if transfer is True:
+            await recovery.transfer_code(pull, OLD, "2")
+        else:
+            token = pool.rows("SELECT token FROM review_attempt")[0][0]
+            pool.stopped(token)
+            service._recover_verdict = lambda *a, **kw: asyncio.sleep(0)
+            monkeypatch.setattr(
+                review_refs,
+                "pull_facts",
+                lambda *_: asyncio.sleep(0, result=dict(state="OPEN", headRefOid=NEW)),
+            )
+            await recovery.finish(pool.get(token), "")
+        await service.retry_pending()
+        assert calls == [OLD, NEW]
+    finally:
+        db.close()
+
+
+async def test_managed_adopts_pending_legacy_retry_once(root, harness, tmp_path):
+    from agentdeck import review_pool as rp
+
+    service = harness.service
+    service.managed_reviews = True
+    service._recover_verdict = lambda *a, **kw: asyncio.sleep(0)
+    pull = "eerovil/agentdeck#9"
+    harness.heads[("eerovil/agentdeck", 9)] = OLD
+    db = Db(tmp_path / "managed")
+    service.review_pool = pool = rp.Pool(db.path, "codex:test")
+    service._reviews = db.review_events
+    try:
+        db.append_review_event(pull, OLD, review_history.ASKED, "legacy", harness.now)
+        entry = dict(repository="eerovil/agentdeck", number=9, head=OLD, again="nv0123456789ab")
+        for _ in range(2):
+            key = f"review:{pull}@{OLD}+{entry['again']}"
+            service.pending.put(key, entry, harness.now)
+            await service._retry_review(key, service.pending.entries[key])
+            assert key not in service.pending
+        (claim,) = pool.rows("SELECT * FROM review_retry")
+        assert claim["generation"] == f"nvlegacy-{db.review_events(pull)[0].seq}"
+        harness.heads.clear()
+        entry["again"] = claim["generation"]
+        key = f"review:{pull}@{OLD}+{entry['again']}"
+        service.pending.put(key, entry, harness.now)
+        await service._retry_review(key, service.pending.entries[key])
+        assert pool.rows("SELECT * FROM review_retry") and key in service.pending
+        assert not harness.reviews
+        harness.heads[("eerovil/agentdeck", 9)] = OLD
+        await service._retry_review(key, service.pending.entries[key])
+        assert len(harness.reviews) == 1
+    finally:
+        db.close()
+
+
+@shipped("src/agentdeck/review_check.py")
+@pytest.mark.parametrize("case", ["ready", "bot", "fork", "draft", "closed"])
+async def test_explicit_managed_standalone_without_seen(harness, monkeypatch, case):
+    from agentdeck import review_check, work_router
+
+    service = harness.service
+    service.managed_reviews = True
+    service._check = SimpleNamespace(
+        eligible=review_check.eligible, from_fork=review_check.from_fork, wake=lambda *args: None
+    )
+    repo = "eerovil/agentdeck"
+    harness.pulls.clear()
+    harness.heads[(repo, 9)] = OLD
+    facts = dict(
+        number=9,
+        state="closed" if case == "closed" else "open",
+        draft=case == "draft",
+        user=dict(login="person", type="Bot" if case == "bot" else "User"),
+        head=dict(sha=OLD, repo=dict(full_name="another/repo" if case == "fork" else repo)),
+        base=dict(repo=dict(full_name=repo)),
+    )
+
+    async def read(repository, argv):
+        assert argv == ["gh", "api", f"repos/{repo}/pulls/9"]
+        return [json.dumps(facts)]
+
+    monkeypatch.setattr(work_router, "_gh_lines", read)
+    answer = await service.managed_request(repo, 9)
+    if case == "ready":
+        assert answer["outcome"] == "asked"
+        assert harness.kinds(f"{repo}#9", OLD) == ["seen", "asked"]
+    else:
+        assert "refused" in answer and not harness.reviews and not harness.history
+
+
+@pytest.mark.parametrize("source", ["missing", "timeout", "partial", "unavailable"])
+async def test_retry_needs_complete_comment_evidence(harness, source):
+    from unittest.mock import AsyncMock
+
+    from agentdeck.review_refs import ReviewBusy
+
+    router = harness.service
+    router._read_comments = (
+        None
+        if source == "missing"
+        else AsyncMock(
+            side_effect=TimeoutError if source == "timeout" else None,
+            return_value=[{}] if source == "partial" else None,
+        )
+    )
+    with pytest.raises((ReviewBusy, TimeoutError)):
+        await router._recover_verdict(None, [("owner/repo#1", OLD)], strict=True)
+
+
+async def test_strict_recovery_holds_an_undelivered_answer(harness, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from agentdeck import work_router
+
+    router = harness.service
+    monkeypatch.setattr(work_router, "reviewer_logins", lambda: {"reviewer"})
+    router._read_comments = AsyncMock(
+        return_value=[
+            dict(
+                id=123,
+                user={"login": "reviewer"},
+                body=f"/reviewed pass {OLD} {'d' * 64} owner/repo#1",
+            )
+        ]
+    )
+    router.apply = AsyncMock()
+    with pytest.raises(work_router.ReviewBusy, match="reconciliation"):
+        await router._recover_verdict(None, [("owner/repo#1", OLD)], strict=True)
+
+
+@pytest.mark.parametrize("generation", ["", "explicit", "transfer-123"])
+async def test_managed_waiting_survives_missing_file_and_missed_ready(
+    harness, tmp_path, generation
+):
+    from agentdeck import review_pool as rp
+    from agentdeck import review_recovery, work_router
+
+    router = harness.service
+    router.managed_reviews = True
+    router._recover_verdict = lambda *a, **kw: asyncio.sleep(0)
+    router._digest = lambda *_: asyncio.sleep(0, result="a" * 64)
+    pull = "eerovil/agentdeck#9"
+    owner = router._review_owner("eerovil/agentdeck", 9)
+    work = work_router.work_id_of(owner)
+    db = Db(tmp_path / "managed")
+    try:
+        router.review_pool = pool = rp.Pool(db.path, "codex:test")
+        router._reviews = db.review_events
+        if generation == "explicit":
+            db.append_review_event(pull, OLD, review_history.ASKED, "prior", 1)
+        ctx = dict(work=work, asked=bool(generation), since=2, seq=1, note="original")
+        row = pool.request(pull, OLD, generation, ctx)
+        key = f"review:{pull}@{OLD}" + ("+" + generation if generation else "")
+        service = review_recovery.Recovery(SimpleNamespace(pool=pool), router, None, db, None)
+        for _ in range(2):
+            service.deliver_retries()
+            await router._retry_review(key, router.pending.entries[key])
+            assert key in router.pending and not harness.reviews
+            router.pending.discard(key)
+            assert pool.suspend(pull)
+        assert pool.join(pull, OLD, work, "latest", dict(since=3, seq=1))
+        if not generation:
+            db.append_review_event(pull, OLD, review_history.PASS, "carried:old", 4)
+        harness.heads[("eerovil/agentdeck", 9)] = OLD
+        before = pool.get(row["token"])["context"]
+        assert (await router.managed_request("eerovil/agentdeck", 9))["outcome"] == "pending"
+        assert pool.get(row["token"])["context"] == before
+        service.deliver_retries()
+        service.deliver_retries()
+        entry = router.pending.entries[key]
+        assert entry["note"] == "latest" and entry["asked"]
+        await router._retry_review(key, entry)
+        assert harness.reviews == [(pull, work)]
+        assert harness.asks[0]["intent"] == row["token"]
+        pool.merged(pull)
+        await router._retry_review(key, entry)
+        service.deliver_retries()
+        assert key not in router.pending and len(harness.reviews) == 1
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("suffix", ["", "+diff-1"])
+@pytest.mark.parametrize("state", ["pending", "in flight", "both"])
+async def test_busy_review_only_reports_the_matching_request(harness, suffix, state):
+    from agentdeck.work_router import AgainBusy
+
+    router = harness.service
+    pull = "eerovil/agentdeck#9"
+    key = f"{pull}@{NEW}{suffix}"
+    if state != "pending":
+        router._in_flight.add(key)
+    if state != "in flight":
+        router.pending.put(f"review:{key}", {}, harness.now)
+    assert not router._again_refusal("eerovil/agentdeck", 9, OLD)
+    harness.heads[("eerovil/agentdeck", 9)] = NEW
+    with pytest.raises(AgainBusy) as busy:
+        await router.ask_again("eerovil/agentdeck", 9, "no verdict", no_verdict=True)
+    assert f"{pull} at {NEW[:12]}" in str(busy.value)
+    assert "pending or being processed" in str(busy.value)
+    assert "chat" not in str(busy.value)
+    assert not harness.asks and not harness.agains(pull, NEW)
+
+
+@pytest.mark.parametrize("join", [False, True])
+async def test_first_managed_delivery_is_full_but_only_agent_join_moves_boundary(
+    harness, tmp_path, join
+):
+    from agentdeck import review_pool as rp
+
+    router = harness.service
+    router.managed_reviews = True
+    router._light = _Light(light=True)
+    router._digest = lambda *_: asyncio.sleep(0, result="a" * 64)
+    harness.heads[("eerovil/agentdeck", 9)] = OLD
+    harness.fail_review = True
+    pull = "eerovil/agentdeck#9"
+    db = Db(tmp_path / "managed")
+    try:
+        router.review_pool = pool = rp.Pool(db.path, "codex:test")
+        router._reviews = db.review_events
+        assert (await router.managed_request("eerovil/agentdeck", 9))["outcome"] == "pending"
+        token = harness.asks[0]["intent"]
+        key = "real" if join else "carried:prior"
+        db.append_review_event(pull, OLD, review_history.PASS, key, harness.now)
+        if join:
+            await router.ask_again("eerovil/agentdeck", 9, "check the fix")
+            await router.managed_request("eerovil/agentdeck", 9)
+            entry = pool.projection(pool.get(token))
+            assert entry["asked"] and entry["note"] == "check the fix"
+            assert entry["seq"] == db.review_events(pull)[-1].seq
+        assert pool.reconcile(token, "a" * 64) is join
+        assert len(harness.asks) == 1
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("promote", [True, False])
+async def test_managed_base_advance_reconsiders_dispatch_after_queue_loss(
+    harness, tmp_path, promote
+):
+    from agentdeck import review_pool as rp
+    from agentdeck import review_recovery
+
+    router = harness.service
+    router.managed_reviews = True
+    router._digest = lambda *_: asyncio.sleep(0, result="d" * 64)
+    router._base_only = lambda *_: asyncio.sleep(0, result=True)
+    repo, pull = "eerovil/agentdeck", "eerovil/agentdeck#9"
+    harness.heads[(repo, 9)] = NEW
+    db = Db(tmp_path / "managed")
+    try:
+        router.review_pool = pool = rp.Pool(db.path, "codex:test")
+        router._reviews = db.review_events
+        for offset, kind in enumerate((review_history.ASKED, review_history.PASS, "dispatch")):
+            db.append_review_event(
+                pull, OLD, kind, kind, harness.now - 3 + offset, {"digest": "d" * 64}
+            )
+        await router.managed_request(repo, 9)
+        key = f"review:{pull}@{NEW}"
+        assert key in router.pending and not harness.reviews
+        router.pending.discard(key)
+        with pool.write() as c:
+            if promote:
+                c.execute("UPDATE review_events SET kind='asked' WHERE kind='dispatch'")
+            else:
+                c.execute("DELETE FROM review_events WHERE kind='dispatch'")
+        router.review_pool = pool = rp.Pool(db.path, "codex:test")
+        recovery = review_recovery.Recovery(SimpleNamespace(pool=pool), router, None, db, None)
+        for _ in range(2):
+            recovery.deliver_retries()
+            if key in router.pending:
+                await router._retry_review(key, router.pending.entries[key])
+        assert not harness.reviews
+        events = router._history(pull)
+        if promote:
+            assert review_history.waiting_on(events, NEW) == OLD
+            db.append_review_event(
+                pull, OLD, review_history.PASS, "later", harness.now + 1, {"digest": "d" * 64}
+            )
+            recovery.deliver_retries()
+            await router._retry_review(key, router.pending.entries[key])
+        third = "e" * 40
+        harness.heads[(repo, 9)] = third
+        await router.managed_request(repo, 9)
+        for head in (NEW, third):
+            result = review_history.standing_verdict(
+                review_history.at_head(router._history(pull), head)
+            )
+            assert review_history.passed(result)
+            assert result.data["carried_from"] == OLD
+        assert not harness.reviews
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("join", [False, True])
+async def test_managed_reuse_projects_only_current_request_after_restart(
+    harness, tmp_path, join, monkeypatch
+):
+    from agentdeck import review_pool, review_recovery
+
+    router = harness.service
+    router.managed_reviews = True
+    repo, pull = "eerovil/agentdeck", "eerovil/agentdeck#9"
+    harness.heads[(repo, 9)] = NEW
+    db = Db(tmp_path / "managed")
+    waits, ends, notes = [], [], []
+    router._wait_review = lambda *args: waits.append(args)
+    router._on_verdict = lambda *args: ends.append(args)
+    router._pending_note = lambda *args: notes.append(args) or True
+    router._digest = lambda *_: asyncio.sleep(0, result="d" * 64)
+
+    async def prove(*_):
+        if join:
+            await router.ask_again(repo, 9, "check again")
+        return True
+
+    router._base_only = prove
+    try:
+        router.review_pool = pool = review_pool.Pool(db.path, "codex:test")
+        router._reviews = db.review_events
+        for offset, kind in enumerate((review_history.ASKED, review_history.PASS)):
+            db.append_review_event(
+                pull, OLD, kind, kind, harness.now - 2 + offset, {"digest": "d" * 64}
+            )
+        with monkeypatch.context() as patch:
+            patch.setattr(router, "_project_reuse", lambda *_: None)
+            result = await router.managed_request(repo, 9)
+        assert result["outcome"] == ("pending" if join else "reviewed")
+        key = f"review:{pull}@{NEW}"
+        router.pending.discard(key)
+        router.review_pool = pool = review_pool.Pool(db.path, "codex:test")
+        recovery = review_recovery.Recovery(SimpleNamespace(pool=pool), router, None, db, None)
+        recovery.deliver_retries()
+        recovery.deliver_retries()
+        assert not harness.reviews
+        if join:
+            assert router.pending.entries[key]["note"] == "check again"
+            assert (await router.managed_request(repo, 9))["outcome"] == "pending"
+            assert len(waits) == 1 and not ends and not notes
+            assert not router._has_verdict(pull, NEW)
+        else:
+            assert (await router.managed_request(repo, 9))["outcome"] == "reviewed"
+            assert not waits and len(ends) == len(notes) == 1
+            assert key not in router.pending
+    finally:
+        db.close()
+
+
+async def test_observed_automatic_hold_replays_after_two_base_changes(harness, tmp_path):
+    from agentdeck import review_pool as rp
+    from agentdeck import review_recovery
+
+    router = harness.service
+    router.managed_reviews = True
+    router._digest = lambda *_: asyncio.sleep(0, result=digest)
+    harness.heads[("eerovil/agentdeck", 9)] = OLD
+    harness.fail_review = True
+    pull = "eerovil/agentdeck#9"
+    db = Db(tmp_path / "managed")
+    try:
+        router.review_pool = pool = rp.Pool(db.path, "codex:test")
+        router._reviews = db.review_events
+        digest = "a" * 64
+        assert (await router.managed_request("eerovil/agentdeck", 9))["outcome"] == "pending"
+        row = pool.get(harness.asks.pop()["intent"])
+        assert "observed" in pool.projection(row)
+        harness.fail_review = False
+        for letter in ("b", "c", "c"):
+            digest = letter * 64
+            router.review_pool = pool = rp.Pool(db.path, "codex:test")
+            service = review_recovery.Recovery(SimpleNamespace(pool=pool), router, None, db, None)
+            service.deliver_retries()
+            key = next(
+                k for k, v in router.pending.entries.items() if v.get("intent") == row["token"]
+            )
+            await router._retry_review(key, router.pending.entries[key])
+            router.pending.discard(key)
+            (row,) = pool.rows("SELECT * FROM review_attempt WHERE status='waiting'")
+            assert row["generation"].endswith(digest)
+            if not harness.asks:
+                db.append_review_event(pull, OLD, "refresh", letter, harness.now)
+        assert [ask["intent"] for ask in harness.asks] == [row["token"]]
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("wake", ["woken", "raises", "none"])
+async def test_a_managed_carry_wakes_the_release_best_effort(harness, tmp_path, wake):
+    """#5526: the router's wake is the fast path for a first pull request that keeps its place
+    while its pass is carried; a wake that raises, or a release without one, keeps the row."""
+    from agentdeck import review_pool as rp
+    from agentdeck import work_router
+
+    router = harness.service
+    pull = "eerovil/agentdeck#9"
+    owner = router._review_owner("eerovil/agentdeck", 9)
+    db = Db(tmp_path / "managed")
+    woken: list[str] = []
+
+    def on_carried(work_id):
+        woken.append(work_id)
+        if wake == "raises":
+            raise OSError("release down")
+        return True
+
+    try:
+        router.review_pool = rp.Pool(db.path, "codex:test")
+        router._reviews = db.review_events
+        router._release = SimpleNamespace(on_carried=on_carried) if wake != "none" else object()
+        db.append_review_event(pull, OLD, review_history.PASS, "pass:old", 1, {"digest": "d"})
+        verdict = db.review_events(pull)[-1]
+        router._carry(owner, pull, NEW, OLD, verdict, "d")
+        from agentdeck.work_release import effective_history
+
+        carried = review_history.at_head(effective_history(db.review_events(pull), True), NEW)
+        assert review_history.passed(review_history.standing_verdict(carried))
+        assert woken == ([] if wake == "none" else [work_router.work_id_of(owner)])
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("terminal", ["done", "exhausted"])
+async def test_managed_design_recovery(root, harness, tmp_path, monkeypatch, terminal):
+    """#5485. Replay a stopped design with the pending marker left by an old POST."""
+    from agentdeck import design_review as dr
+    from agentdeck import review_pool, review_refs, work_router
+
+    deck = _DesignDeck(tmp_path)
+    deck.design(ISSUE7, 70)
+    ledger = tmp_path / "ledger.json"
+    router = harness.service
+    router._design = deck.round
+    router.managed_reviews = True
+    Db(tmp_path / "pool.db").close()
+    router.review_pool = pool = review_pool.Pool(tmp_path / "pool.db", "codex:test")
+    deck.round.closed = dr.managed_closed
+    closed = False
+
+    async def read_closed(*args):
+        if closed is None:
+            raise TimeoutError
+        return closed
+
+    monkeypatch.setattr(review_refs, "target_closed", read_closed)
+    pending = work_router.pending_path(root)
+    pending.write_text("{")
+    assert (await router.design_review(ISSUE7))["status"] == 503
+    assert pending.read_text() == "{" and not deck.started
+    pending.unlink()
+    closed = None
+    assert (await router.design_review(ISSUE7))["status"] == 503
+    assert KEY7 not in router.pending.entries
+    closed = False
+    assert (await router.design_review(ISSUE7))["queued"]
+    entry = dict(router.pending.entries[KEY7])
+    assert entry["astra_comment"] == "70"
+    token = pool.request(KEY7, "comment-70", "", {})["token"]
+    with pool.write() as c:
+        c.execute("UPDATE review_attempt SET status='stopped', stopped=100 WHERE token=?", (token,))
+    deck.places = 1
+
+    def waiting():
+        return work_router.design_asked(root, ledger, ISSUE7, harness.now, pool.path)
+
+    async def tick():
+        await router._retry_design(KEY7, dict(router.pending.entries[KEY7]))
+
+    assert waiting()
+    assert await router._design_gap(("chat", ISSUE7)) == dr.WAITING_GAP
+    assert (await router.design_review(ISSUE7))["state"] == "recovering"
+    assert router.pending.entries[KEY7] == entry
+    router.pending.discard(KEY7)
+    assert (await router.design_review(ISSUE7))["state"] == "recovering"
+    assert KEY7 not in router.pending.entries
+    router.pending.put(KEY7, entry, harness.now)
+    await tick()
+    assert not deck.started
+    with pool.write() as c:
+        c.execute("UPDATE review_attempt SET status=? WHERE token=?", (terminal, token))
+    assert waiting() is None
+    gap = await router._design_gap(("chat", ISSUE7))
+    assert gap and "POST" not in gap and gap != dr.WAITING_GAP
+    await tick()
+    assert not deck.started
+    if terminal == "done":
+        assert (await router.design_review(ISSUE7))["status"] == 503
+        deck.verdicts.record("o/r#4", "1", "pass")
+        assert (await router.design_review(ISSUE7))["status"] == 503
+        deck.verdicts.record(ISSUE7, "70", "pass")
+        await tick()
+    else:
+        assert KEY7 not in router.pending.entries
+        assert (await router.design_review(ISSUE7))["status"] == 409
+        await router._retry_design(KEY7, entry)
+    assert KEY7 not in router.pending.entries and not deck.started
+    deck.design(ISSUE7, 71)
+    deck.places = 0
+    assert (await router.design_review(ISSUE7))["queued"]
+    await router._retry_design(KEY7, entry)
+    closed = None
+    deck.places = 1
+    await tick()
+    assert router.pending.entries[KEY7]["astra_comment"] == "71" and not deck.started
+    closed = terminal == "done"
+    await tick()
+    assert KEY7 not in router.pending.entries
+    assert len(deck.started) == int(not closed)

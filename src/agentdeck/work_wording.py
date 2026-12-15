@@ -89,7 +89,52 @@ def plain_reason(reason: str) -> str:
 
 
 # Markdown a chat's text carries that a one-line row must not show.
-_MARKUP = re.compile(r"`+|\*\*|__|^#+\s*|^\s*[-*]\s+|^\s*\d+\.\s+|\[([^\]]*)\]\([^)]*\)", re.M)
+# A heading's marks need the space after them, so "#5341" keeps its hash; "__" is left
+# alone, as agents write bold with stars and "__init__" is a name (#5341).
+_MARKUP = re.compile(r"`+|\*\*|^#+\s+|^\s*[-*]\s+|^\s*\d+\.\s+|!?\[([^\]]*)\]\([^)]*\)", re.M)
+
+# Inline code, kept as typed: its marks are code, not markdown (#5341).
+_CODE = re.compile(r"(`+)(.+?)\1")
+
+# A line that stands on its own even in lower case: a list item or a table's row.
+_ITEM = re.compile(r"^\s*(?:(?:[-*]|\d+\.)\s+|\|)")
+
+
+def plain_words(text: str, limit: int) -> str:
+    """A chat's message as one run of plain words, cut to ``limit`` characters (#5341): no
+    markdown marks, and a line that ends without a full stop (a heading, a list item) kept
+    apart from the next by " · " rather than run into it; a line that goes on in lower case
+    continues the sentence before it."""
+    words = ""
+    fenced = False
+    for raw in (text or "").splitlines():
+        if raw.lstrip().startswith(("```", "~~~")):
+            fenced = not fenced  # a code block's fence; its lines read as they are
+            continue
+        if fenced:
+            line = " ".join(raw.split())
+        else:
+            # Inline code is set aside while the marks go, then put back as typed.
+            spans = [match.group(2) for match in _CODE.finditer(raw)]
+            unmarked = _MARKUP.sub(lambda match: match.group(1) or "", _CODE.sub("\0", raw))
+            for span in spans:
+                unmarked = unmarked.replace("\0", span, 1)
+            line = " ".join(unmarked.split()).strip("| ")
+        if not line or set(line) <= set("-:|*_ "):
+            continue  # an empty line, a table's rule or a horizontal rule
+        if not words:
+            words = line
+        elif words.endswith((".", "!", "?", ":", ";")) or (
+            line[0].islower() and not _ITEM.match(raw)
+        ):
+            words = f"{words} {line}"
+        else:
+            words = f"{words} · {line}"
+    if len(words) > limit:
+        words = words[: limit - 1].rstrip(" ·") + "…"
+    return words
+
+
 _SENTENCE = re.compile(r"[^.!?\n]*[?](?=\s|$)|[^.!?\n]+[.!]?")
 QUESTION_LIMIT = 200
 

@@ -702,6 +702,7 @@ project_number = 0
 [policy]
 merge_method = "fast-forward"
 worker_cap = 0
+review_strictness = "lax"
 
 [[repos]]
 id = "store"
@@ -718,9 +719,10 @@ holds_issues = true
     assert "manifest.board.project_number" in locations
     assert "manifest.policy.merge_method" in locations
     assert "manifest.policy.worker_cap" in locations
+    assert "manifest.policy.review_strictness" in locations
     assert "manifest.repos[0]" in locations
     assert "manifest.repos[1].id" in locations
-    assert len(draft.report) >= 7
+    assert len(draft.report) >= 8
 
 
 def test_every_problem_carries_a_location_and_a_fix(tmp_path):
@@ -927,7 +929,7 @@ def test_checks_required_only_beside_a_verification_job(tmp_path, verification, 
     ("repo", "value", "ok"),
     [("fork", "true", True), ("fork", '"yes"', False), ("issues", "true", False)],
 )
-@pytest.mark.parametrize("key", ["auto_release", "check_tests"])
+@pytest.mark.parametrize("key", ["auto_release", "check_tests", "review_package"])
 def test_a_repository_may_merge_on_its_own_only_with_code(tmp_path, repo, value, ok, key):
     """#4172: the deck's release reads ``auto_release`` per repository; the engine keeps no
     field for it and refuses only what the deck could misread or a repo with no pull requests.

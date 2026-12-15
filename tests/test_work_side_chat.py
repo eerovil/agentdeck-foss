@@ -1153,8 +1153,7 @@ async def test_start_keeper_turns_the_works_hourly_wake_on_and_the_old_step_rout
 async def test_an_epics_chat_picks_for_its_parts_question_and_its_page_points_there(
     tmp_path, monkeypatch
 ):
-    """#4980: a part's question is answered only in the part's own box; the epic's own chat
-    saves its pick there, and its page lists the question with a link, no box of its own.
+    """#4980, #5435: the same child box is actionable from the epic with advice.
     Any epic's chat, whether its hourly wake is on or not (#5092)."""
     from httpx import ASGITransport, AsyncClient
 
@@ -1206,7 +1205,11 @@ async def test_an_epics_chat_picks_for_its_parts_question_and_its_page_points_th
         stray = {**advice, "step": "#21", "from": token}
         assert (await client.put(api + "/advice", json=stray)).status_code == 409
         shown[step_leg] = replace(box, questions=(replace(box.questions[0], secret=True),))
-        secret = {**advice, "from": token}
+        secret = {
+            **advice,
+            "from": token,
+            "question_key": step_questions.question_key(box, shown[step_leg].questions[0]),
+        }
         assert (await client.put(api + "/advice", json=secret)).status_code == 422
         shown[step_leg] = box
         wrong = {**advice, "option": "Green", "from": token}
@@ -1263,10 +1266,19 @@ async def test_an_epics_chat_picks_for_its_parts_question_and_its_page_points_th
         parts = step_questions.view_parts(app, state.sessions[step_leg], box)
         assert dict(parts["advice"])["q-colour"].option == "Blue"
         assert parts["step_questions"] == ()
+
+        def link():
+            _parts(app, 20)
+            read = app.state.issues.cached_issues
+            app.state.issues.cached_issues = lambda refs: {
+                **read(refs),
+                **{r: {"state": "OPEN", "parent": epic_url} for r in refs if r == step_ref},
+            }
+
+        link()
         [listed] = step_questions.for_keeper(app, state.sessions[keeper_leg])
-        assert (listed.step, listed.prompt) == ("#20", "Which colour?")
-        assert listed.options == ("Red", "Blue")
-        assert (listed.pick, listed.why) == ("Blue", "Matches A.")
+        assert listed.step == "#20" and listed.box == box
+        assert dict(listed.picks)["q-colour"].option == "Blue"
         assert listed.href == state.chat_path_for_session(step_leg)
         # A closed or unread epic has no parts to pick for: no list, no saved pick.
         for epic in ("CLOSED", None):
@@ -1274,19 +1286,64 @@ async def test_an_epics_chat_picks_for_its_parts_question_and_its_page_points_th
             assert step_questions.for_keeper(app, state.sessions[keeper_leg]) == ()
             closed = await client.put(api + "/advice", json={**advice, "from": token})
             assert closed.status_code == 409, closed.text
-        _parts(app, 20)
+        link()
         page = await client.get(state.chat_path_for_session(keeper_leg))
         assert page.status_code == 200
         panel = page.text.split('id="step-questions-slot"')[1].split("</section>")[0]
         assert "Which colour?" in panel and f'href="{listed.href}"' in panel
-        assert "Blue" in panel and "<form" not in panel
+        assert "Blue" in panel and f'hx-post="/sessions/{step_leg}/interaction"' in panel
+        assert key in panel and "1 question left" in panel
+        url = f"/sessions/{step_leg}/interaction"
+        data = {
+            "epic_target": list(listed.target),
+            "box_scope": "epic",
+            "interaction_id": box.id,
+            "key__q-colour": key,
+            "answer__q-colour": "Blue",
+        }
+        provider = PROVIDERS["claude_code"]
+        monkeypatch.setattr(provider, "runtime_unreachable", lambda *_: True)
+        with monkeypatch.context() as patch:
+            patch.setattr(provider, "interactions_unknown", lambda _: True)
+            assert step_questions.for_keeper(app, state.sessions[keeper_leg])[0].box == box
+            shown.pop(step_leg)
+            [unknown] = step_questions.for_keeper(app, state.sessions[keeper_leg])
+            assert unknown.href == listed.href and unknown.prompt == "Couldn’t check questions"
+            assert unknown.box is None
+            patch.setattr(provider, "interactions_unknown", lambda _: False)
+            assert not step_questions.for_keeper(app, state.sessions[keeper_leg])
+            patch.setattr(app.state.assistant, "accounts", [])
+            assert step_questions.for_keeper(app, state.sessions[keeper_leg]) == (unknown,)
+        changed = replace(box.questions[0], options=(InteractionOption("Green"),))
+        shown[step_leg] = replace(box, questions=(changed,))
+        assert not step_questions.advice_for(app.state.db, step_leg, shown[step_leg])
+        assert (await client.post(url, data=data)).status_code == 409
+        # Same IDs after waiting for the lock, but a different set of choices.
+        changed_box = shown[step_leg]
+        shown[step_leg] = box
+        original = step_questions.admit
 
+        async def change_while_waiting(*args):
+            gate = await original(*args)
+            shown[step_leg] = changed_box
+            return gate
+
+        monkeypatch.setattr(step_questions, "admit", change_while_waiting)
+        assert (await client.post(url, data=data)).status_code == 409
+        monkeypatch.setattr(step_questions, "admit", original)
+        shown[step_leg] = box
+        assert (
+            await client.post(url, data={**data, "epic_target": [*listed.target[:-1], keeper_leg]})
+        ).status_code == 409
+        _parts(app, 20)
+        assert (await client.post(url, data=data)).status_code == 409
+        link()
         # A secret, an approval or a form still gets its link, with nothing of its own shown.
         hidden = replace(box.questions[0], prompt="Paste the API key", secret=True)
         shown[step_leg] = replace(box, questions=(hidden,))
         [masked] = step_questions.for_keeper(app, state.sessions[keeper_leg])
         assert masked.prompt == step_questions.SECRET_PROMPT and masked.href == listed.href
-        assert (masked.options, masked.pick) == ((), "")
+        assert masked.box is None and not masked.picks
         shown[step_leg] = replace(box, kind="command_approval", title="Run make deploy")
         [approval] = step_questions.for_keeper(app, state.sessions[keeper_leg])
         assert approval.prompt == "your approval is needed: Run make deploy"
@@ -1297,4 +1354,168 @@ async def test_an_epics_chat_picks_for_its_parts_question_and_its_page_points_th
         # A new asking of the same text is a new question: the old pick does not follow it.
         shown[step_leg] = replace(box, questions=(replace(box.questions[0], id="q-colour-2"),))
         [fresh] = step_questions.for_keeper(app, state.sessions[keeper_leg])
-        assert fresh.pick == ""
+        assert not fresh.picks
+        shown[step_leg] = box
+        monkeypatch.setattr(provider, "forget_held_interaction", lambda *_: shown.pop(step_leg))
+        held_response = await client.post(url, data=data)
+        assert held_response.status_code == 200, held_response.text
+        assert "Queued" in held_response.text and "held-messages" not in held_response.text
+        [queued] = step_questions.for_keeper(app, state.sessions[keeper_leg])
+        assert queued.prompt.startswith("Queued") and "Blue" not in repr(queued)
+        assert app.state.scheduled_messages.cancel(queued.status_id, listed.target[3])
+        [cancelled] = step_questions.for_keeper(app, state.sessions[keeper_leg])
+        assert cancelled.prompt.startswith("Cancelled")
+        shown[step_leg] = box
+        assert (await client.post(url, data=data)).status_code == 200
+        [retry] = step_questions.for_keeper(app, state.sessions[keeper_leg])
+        assert app.state.db.fail_waiting_scheduled_message(retry.status_id, "private reason")
+        [failed] = step_questions.for_keeper(app, state.sessions[keeper_leg])
+        assert failed.prompt.startswith("Delivery failed") and "private reason" not in repr(failed)
+        shown[step_leg] = box
+        sent = []
+
+        async def accept(account, session, interaction_id, *, answers, decision):
+            sent.append((session.key, answers))
+            return InjectResult(True, "")
+
+        monkeypatch.setattr(provider, "runtime_unreachable", lambda *_: False)
+        monkeypatch.setattr(provider, "answer_interaction", accept)
+        current = state.sessions[step_leg]
+        state.update_session(
+            replace(current, capabilities=current.capabilities | {Capability.INTERACT})
+        )
+
+        async def uncertain(*args, **kwargs):
+            return InjectResult(False, write_uncertain=True)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(provider, "answer_interaction", uncertain)
+            assert (await client.post(url, data=data)).status_code == 504
+            assert failed in step_questions.for_keeper(app, state.sessions[keeper_leg])
+        other = replace(box.questions[0], id="q2")
+        shown[step_leg] = replace(box, id="questions-next", questions=(*box.questions, other))
+        answered = await client.post(url, data={**data, "interaction_id": "questions-previous"})
+        assert answered.status_code == 200, answered.text
+        assert "key__q2" in answered.text and "key__q-colour" not in answered.text
+        assert sent == [(step_leg, {"q-colour": ["Blue"]})]
+        assert not list(step_questions.notices(app.state.db, listed.target))
+        fixed = replace(box, id="call_9:0", dismissible=False)
+        shown[step_leg] = fixed
+        post = {
+            **data,
+            "interaction_id": fixed.id,
+            "box_content": fixed.fingerprint(),
+            "key__q-colour": step_questions.question_keys(fixed)["q-colour"],
+        }
+        assert (await client.post(url, data={**post, "box_content": "stale"})).status_code == 409
+        with monkeypatch.context() as patch:
+            patch.setattr(provider, "runtime_unreachable", lambda *_: True)
+            assert (await client.post(url, data=post)).status_code == 200
+        [queued] = step_questions.for_keeper(app, state.sessions[keeper_leg])
+        assert app.state.scheduled_messages.cancel(queued.status_id, listed.target[3])
+        shown[step_leg] = fixed
+        child_post = {"interaction_id": fixed.id, "answer__q-colour": "Blue"}
+        assert (await client.post(url, data=child_post)).status_code == 200
+        assert not list(step_questions.notices(app.state.db, listed.target))
+        assert len(sent) == 2
+
+
+@pytest.mark.browser
+@pytest.mark.asyncio
+async def test_epic_reconnect_and_delayed_child_answer(tmp_path, monkeypatch):
+    from conftest import async_playwright
+    from test_web import _live_server
+
+    from agentdeck.models import InteractionQuestion, PendingInteraction
+    from agentdeck.providers import PROVIDERS
+
+    app = _app(tmp_path, monkeypatch, cwd=tmp_path)
+    state = app.state.app_state
+    _parts(app, 20, 21)
+    read = app.state.issues.cached_issues
+    parent = f"https://api.github.com/repos/{WORK.repository}/issues/{WORK.number}"
+    app.state.issues.cached_issues = lambda refs: {
+        **read(refs),
+        **{r: {"state": "OPEN", "parent": parent} for r in refs if r[1] in (20, 21)},
+    }
+    legs = []
+    boxes = {}
+    for number in (20, 21):
+        leg = _scanned(app, str(number), cwd=tmp_path)
+        legs.append(leg)
+        state.update_session(
+            replace(state.sessions[leg], capabilities=frozenset({Capability.INTERACT}))
+        )
+        state.set_issues(leg, (IssueRef(WORK.repository, number),))
+        question = InteractionQuestion("q1", "Timing", f"When should step {number} start?", ())
+        boxes[leg] = PendingInteraction(
+            "ask", "question", "step", None, "Schedule", questions=(question,)
+        )
+    child, sibling = legs
+    provider = PROVIDERS["claude_code"]
+    monkeypatch.setattr(provider, "pending_interaction", lambda a, s: boxes.get(s.key))
+    monkeypatch.setattr(provider, "runtime_unreachable", lambda *_: False)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return InjectResult(False, "lost reply", write_uncertain=True)
+
+    monkeypatch.setattr(provider, "answer_interaction", delayed)
+    async with _live_server(app) as base, async_playwright() as pw:
+        browser = await pw.chromium.launch()
+        page = await browser.new_page(
+            viewport={"width": 390, "height": 844}, service_workers="block"
+        )
+        page.set_default_timeout(5000)
+        await page.goto(base + state.chat_path_for_session(WORKER), wait_until="domcontentloaded")
+        await page.locator(".step-questions-toggle").click()
+        first = page.locator(f'[data-step-box="{child}"]')
+        field = first.locator("input[type=text]")
+        await field.fill("tomorrow")
+        await field.evaluate("el => el.setSelectionRange(2, 6)")
+        # No change notification. Only the reconnect can discover this update.
+        boxes[sibling] = replace(boxes[sibling], title="Changed offline")
+        await page.evaluate("htmx.reconnectSSE(document.body, true)")
+        await page.get_by_text("Changed offline").wait_for(state="attached")
+        assert await field.input_value() == "tomorrow"
+        assert await field.evaluate(
+            "el => el === document.activeElement && el.selectionStart == 2 && el.selectionEnd == 6"
+        )
+        send = first.get_by_text("Submit answer")
+        await send.click()
+        await asyncio.wait_for(started.wait(), 5)
+        try:
+            boxes[sibling] = replace(boxes[sibling], title="Changed during send")
+            state.sessions_changed((sibling,))
+            await page.get_by_text("Changed during send").wait_for(state="attached")
+            assert await send.is_disabled()
+        finally:
+            release.set()
+        warning = first.get_by_text("Delivery unknown", exact=False)
+        await warning.wait_for()
+        del boxes[sibling]
+        state.sessions_changed((sibling,))
+        await page.get_by_text("Changed during send").wait_for(state="detached")
+        assert await warning.is_visible() and await send.is_disabled()
+
+        # A new asking under the same ID must not inherit the warning or draft.
+        def change(prompt):
+            q = replace(boxes[child].questions[0], prompt=prompt)
+            boxes[child] = replace(boxes[child], questions=(q,))
+
+        change("Which day?")
+        state.sessions_changed((child,))
+        await first.get_by_text("Which day?").wait_for()
+        assert await send.is_enabled() and not await warning.count()
+        assert await field.input_value() == ""
+        await field.fill("Monday")
+        change("Which month?")
+        await send.click()  # stale POST, no SSE notification
+        await first.get_by_text("Which month?").wait_for()
+        assert await field.input_value() == ""
+        del boxes[child]
+        await page.evaluate("htmx.reconnectSSE(document.body, true)")
+        await first.wait_for(state="detached")
+        await browser.close()

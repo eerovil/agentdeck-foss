@@ -15,6 +15,7 @@ import pytest
 from agentdeck import work_keeper, work_router
 from agentdeck.db import Db
 from agentdeck.models import BACKGROUND_TASK_ACTIVITY
+from agentdeck.providers.instructions import EPIC_RESEARCH
 from agentdeck.scheduled_messages import ScheduledMessage, ScheduledMessageService
 from agentdeck.work import WorkRef
 from agentdeck.work_keeper_store import RUNNING, STOPPED
@@ -290,6 +291,9 @@ def test_the_sweep_wakes_a_quiet_epic_once_and_only_while_on(db, monkeypatch):
     message = db.load_scheduled_message(wake)
     assert "/api/works/owner/repo/10/keeper/steps" in message.text
     assert "`parts_read` or `parts_fresh` is false, read them live first" in message.text
+    assert EPIC_RESEARCH in message.text
+    assert "GET $AGENTDECK_URL/api/guide/epics" in message.text
+    assert "Close the epic only once its goal is met live" in message.text
     # A sweep an hour on while it waits stores nothing new.
     service.sweep(datetime.now(UTC) + timedelta(hours=1))
     assert len(_rows(db)) == 1
@@ -507,12 +511,18 @@ def _delivery(event, payload, delivery_id="d1", stream="Owner/Repo"):
 _LINK = "https://api.github.com/repos/owner/repo/issues/10"
 
 
+_HELD = object()
+
+
 class _Issues:
     """The issue cache: records by ``(repository, number)`` and the epic's held parts. It has
     no GitHub read at all, so an event that needed one could not find its parent."""
 
-    def __init__(self, records, parts=None, fresh=True):
+    def __init__(self, records, parts=None, fresh=True, github=_HELD):
         self.records, self.parts, self.fresh = records, parts, fresh
+        # The list GitHub gives a re-read (#5354), held fresh: by default the held parts,
+        # and None for a read that fails.
+        self.github, self.reads = (parts if github is _HELD else github), 0
 
     def cached_issues(self, refs):
         return {ref: self.records[ref] for ref in refs if ref in self.records}
@@ -520,17 +530,26 @@ class _Issues:
     def held_sub_issues(self, repository, number):
         return (tuple(self.parts), self.fresh) if self.parts is not None else (None, False)
 
+    async def sub_issues_now(self, repository, number):
+        self.reads += 1
+        if self.github is None:
+            return self.held_sub_issues(repository, number)[0], False
+        self.parts, self.fresh = list(self.github), True
+        return tuple(self.parts), True
 
-def _events(db, issues, delivery, pulls=None):
-    return work_keeper.epic_events(
-        db,
-        delivery,
-        lambda repository, number: (pulls or {}).get(number),
-        lambda repository, number, named: work_keeper.open_parent(
-            issues, repository, number, named
-        ),
-        lambda work_id: CHAT if work_id == PARENT.work_id else None,
-        lambda ref: work_keeper.held_sub_issues(issues, ref),
+
+def _events(db, issues, delivery, pulls=None, owner_of=None):
+    return asyncio.run(
+        work_keeper.epic_events(
+            db,
+            delivery,
+            lambda repository, number: (pulls or {}).get(number),
+            lambda repository, number, named: work_keeper.open_parent(
+                issues, repository, number, named
+            ),
+            owner_of or (lambda work_id: CHAT if work_id == PARENT.work_id else None),
+            lambda ref: work_keeper.current_sub_issues(issues, ref),
+        )
     )
 
 
@@ -550,18 +569,24 @@ def test_a_part_closing_reopening_or_merging_tells_its_epics_chat(db):
     issue = {"number": 11, "state": "closed", "state_reason": "completed"}
     closed = _delivery("issues", {"action": "closed", "issue": issue})
     # The last part closing under a still-open epic: its chat measures the goal.
+    issues.github = [{**parts[0], "state": "closed"}, parts[1]]
     [told] = _events(db, issues, closed)
     assert (told.id, told.chat_id) == ("epic-event:d1:owner/repo#11", CHAT)
     assert "owner/repo#11 of this epic: closed (completed). No part is open." in told.text
+    assert EPIC_RESEARCH in told.text
     assert "close the epic only once it is met live" in told.text
     # The payload's own parent link; a reopen counts the part open again.
     linked = {"number": 12, "state": "open", "parent_issue_url": _LINK}
+    issues.github = [parts[0], {**parts[1], "state": "open"}]
     [told] = _events(db, issues, _delivery("issues", {"action": "reopened", "issue": linked}, "d2"))
+    assert EPIC_RESEARCH in told.text
     assert "owner/repo#12 of this epic: reopened. 2 parts still open." in told.text
     # A merged pull request of a part's Work.
     pull = {"action": "closed", "number": 5, "pull_request": {"merged": True}}
     merged = _delivery("pull_request", pull, "d3")
+    issues.github = parts
     [told] = _events(db, issues, merged, {5: "owner/repo#11"})
+    assert EPIC_RESEARCH in told.text
     assert "its pull request owner/repo#5 merged. 1 part still open." in told.text
     # Not merged, or no parent: nothing.
     assert _events(db, issues, _delivery("pull_request", {**pull, "pull_request": {}}, "d4")) == []
@@ -605,22 +630,109 @@ def test_an_unread_or_stale_parts_list_is_never_read_as_no_part_open(db):
     for issues, merge_counts in (
         (_Issues(records), False),  # never read
         # Stale: it still shows the merged part open, a real count; its close gives none.
-        (_Issues(records, only, fresh=False), True),
-        (_Issues(records, [], fresh=False), False),
+        (_Issues(records, only, fresh=False, github=None), True),
+        (_Issues(records, [], fresh=False, github=None), False),
         (SimpleNamespace(cached_issues=_Issues(records).cached_issues), False),  # no list
     ):
         for delivery in (merged, closed):
             [told] = _events(db, issues, delivery, {5: "owner/repo#11"})
+            assert EPIC_RESEARCH in told.text
             assert "No part is open" not in told.text, told.text
             if delivery is merged and merge_counts:
-                assert "1 part still open." in told.text
+                assert "1 part still open by the deck's last list, which may be old" in told.text
                 continue
             assert "cannot say how many are open" in told.text
             assert "close the epic only once its goal is met live" in told.text
-    # A stale list that still shows another part open keeps its count.
+    # A stale list that still shows another part open keeps its count, said as old.
     two = [*only, {"repository": "owner/repo", "number": 12, "state": "open"}]
-    [told] = _events(db, _Issues(records, two, fresh=False), closed)
-    assert "1 part still open." in told.text
+    [told] = _events(db, _Issues(records, two, fresh=False, github=None), closed)
+    assert EPIC_RESEARCH in told.text
+    assert "1 part still open by the deck's last list, which may be old;" in told.text
+
+
+def test_a_stale_parts_list_is_read_again_before_it_is_counted(db):
+    """Epic #5322 (#5354): the held list still had #41 open, which had closed since, and
+    lacked #49; "#49 closed. 2 parts still open" while GitHub had 1, and its reopen said 3
+    while GitHub had 2. The list is read again first, even one the cache still calls fresh:
+    the status cache may not have marked it out of date yet (#5356 helper checks)."""
+
+    def part(number, state):
+        return {"repository": "owner/repo", "number": number, "state": state}
+
+    held = [part(25, "open"), part(41, "open")]
+    github = [part(25, "open"), part(41, "closed"), part(49, "open")]
+    after_close = [*github[:2], part(49, "closed")]
+    records = {
+        ("owner/repo", 10): {"state": "open"},
+        ("owner/repo", 41): {"state": "CLOSED", "parent": _LINK},
+        ("owner/repo", 49): {"state": "open", "parent": _LINK},
+    }
+    closed = _delivery("issues", {"action": "closed", "issue": {"number": 49, "state": "closed"}})
+    reopen = {"action": "reopened", "issue": {"number": 49, "state": "open"}}
+    reopened = _delivery("issues", reopen, "d2")
+    for delivery, now, count in ((closed, after_close, "1 part"), (reopened, github, "2 parts")):
+        for fresh in (False, True):
+            issues = _Issues(records, held, fresh=fresh, github=now)
+            [told] = _events(db, issues, delivery)
+            assert f"{count} still open. Measure" in told.text, told.text
+            assert issues.reads == 1
+    # A backlog (#5356 review): a delivery read after a later one has changed the part again
+    # counts what GitHub says now, never its own action over a current read.
+    for delivery, now, count in ((closed, github, "2 parts"), (reopened, after_close, "1 part")):
+        [told] = _events(db, _Issues(records, held, github=now), delivery)
+        assert f"{count} still open. Measure" in told.text, told.text
+    # The epic closes, or its chat changes, while the list is read: nobody is told.
+    owners = {PARENT.work_id: CHAT}
+    for change in (
+        lambda: records.__setitem__(("owner/repo", 10), {"state": "closed"}),
+        lambda: owners.__setitem__(PARENT.work_id, "claude_code:main:other"),
+    ):
+        issues = _Issues(records, held, github=github)
+        read = issues.sub_issues_now
+
+        async def racing(repository, number, read=read, change=change):
+            change()
+            return await read(repository, number)
+
+        issues.sub_issues_now = racing
+        assert _events(db, issues, closed, owner_of=owners.get) == []
+        records[("owner/repo", 10)], owners[PARENT.work_id] = {"state": "open"}, CHAT
+    # #49 is unlinked from the epic while the list is read (#5356 review): a current list
+    # without it, or a failed read after the cache dropped its link, tells the epic nothing.
+    # The good read runs before the cache hears of the unlink, so only the list says so.
+    for now, cached in (
+        (github[:2], {"state": "closed", "parent": _LINK}),
+        (None, {"state": "closed"}),
+    ):
+        issues = _Issues(records, held, fresh=False, github=now)
+        read = issues.sub_issues_now
+
+        async def unlinked(repository, number, read=read, cached=cached):
+            records[("owner/repo", 49)] = cached
+            return await read(repository, number)
+
+        issues.sub_issues_now = unlinked
+        assert _events(db, issues, closed) == []
+        records[("owner/repo", 49)] = {"state": "open", "parent": _LINK}
+    # The read fails: #41's own record says it closed, and the count is said as old.
+    issues = _Issues(records, held, fresh=False, github=None)
+    [told] = _events(db, issues, closed)
+    assert issues.reads == 1
+    assert EPIC_RESEARCH in told.text
+    assert "1 part still open by the deck's last list, which may be old;" in told.text
+    # Its own record unread too: the list's state stands, still said as old.
+    del records[("owner/repo", 41)]
+    [told] = _events(db, _Issues(records, held, fresh=False, github=None), closed)
+    assert "2 parts still open by the deck's last list, which may be old;" in told.text
+    # A read that raises is the same as a failed one.
+    issues = _Issues(records, held, fresh=False, github=None)
+
+    async def broken(repository, number):
+        raise RuntimeError("gh is down")
+
+    issues.sub_issues_now = broken
+    [told] = _events(db, issues, closed)
+    assert "2 parts still open by the deck's last list" in told.text
 
 
 def test_the_keeper_section_shows_each_parts_own_state(db):
@@ -761,11 +873,18 @@ def test_an_epics_own_chat_hears_each_sub_issue_that_needs_the_person(db, monkey
     assert "owner/repo#11" in told.text and 'question box: "Which colour?"' in told.text
     # #5050: it may answer for the person only at their word, by the route that marks it.
     assert "unless they told you in this chat to" in told.text
-    assert "/api/works/owner/repo/11/question" in told.text
+    # #5280: an empty list from a pass whose read failed is no reason to stay silent.
+    assert (
+        "/api/works/owner/repo/11/question: if its `complete` is true and it lists no question"
+        in told.text
+    )
     assert f'"for_owner_by": "{CHAT}"' in told.text
     # Its pick goes in the part's box through the advice route, as the epic's own chat.
     assert "PUT $AGENTDECK_URL/api/works/owner/repo/10/keeper/advice" in told.text
-    assert '"step": "owner/repo#11"' in told.text and "$AGENTDECK_SESSION_TOKEN" in told.text
+    assert '"step": "owner/repo#11"' in told.text
+    assert '"from": "<your session token>"' in told.text
+    assert "this chat's instructions" in told.text and "never the session key" in told.text
+    assert "report the missing token and skip the PUT" in told.text
     assert "the person still picks" in told.text and "you are how they hear of it" in told.text
     assert tell(stop(11)) == []
     # The hourly wake on or off changes nothing: a new stop (and a sub-issue added later)
@@ -802,10 +921,15 @@ def test_an_epics_own_chat_hears_each_sub_issue_that_needs_the_person(db, monkey
     # answering through a box.
     [chat] = tell(stop(13, at=now - 91, asks="chat"))
     assert "asks the person in its own chat" in chat.text and "Which colour?" in chat.text
-    # Its check reads the Work, not /question, which lists no box for it.
+    # Its check reads the Work's attention, not /question, nor its section, which says folded
+    # for a sub-issue that still asks (#5280).
     assert "for_owner_by" not in chat.text and "/question" not in chat.text
     assert "keeper/advice" not in chat.text, "no box to pick in"
-    assert "/api/works/owner/repo/13: if its section is no longer needs_you" in chat.text
+    assert (
+        "/api/works/owner/repo/13: if its `complete` is true and its `attention` is not"
+        " needs_answer, it no longer asks" in chat.text
+    )
+    assert "needs_you" not in chat.text
     # #5110: the person answers it through the epic, whose chat passes the answer on.
     assert "POST $AGENTDECK_URL/api/works/owner/repo/13/message" in chat.text
     assert "pass their answer on" in chat.text

@@ -134,18 +134,53 @@ def owner_in_argv(argv: Sequence[str] | None) -> str:
             return owner_of(value)
         if part.startswith("-"):
             # A flag's value is not a positional: `-f query=…`, `--jq .x`, `--json a,b`.
-            skip = not sep and part not in _BOOLEAN_FLAGS
+            skip = not sep and not takes_no_value(part, positionals)
             continue
         positionals.append(part)
     return _authority.owner_in_positionals(positionals)
 
 
-# `gh` flags that take no value, so the word after them is a positional.
-_BOOLEAN_FLAGS = frozenset(
-    {"--paginate", "--slurp", "--include", "-i", "--silent", "--verbose", "--web", "-w",
-     "--draft", "-d", "--fill", "--admin", "--auto", "--squash", "--merge", "--rebase",
-     "--delete-branch", "--disable-auto", "--comments", "-c"}
+# `gh` flags that take no value in every subcommand, so the word after them is a
+# positional. The shim's classifier reads the same rule (#5262).
+BOOLEAN_FLAGS = frozenset(
+    {"--paginate", "--slurp", "--include", "--silent", "--verbose", "--web",
+     "--draft", "--fill", "--fill-first", "--fill-verbose", "--no-maintainer-edit",
+     "--dry-run", "--admin", "--auto", "--squash", "--merge", "--rebase",
+     "--delete-branch", "--disable-auto", "--approve", "--request-changes",
+     "--undo", "--log", "--log-failed", "--exit-status", "--failed", "--required",
+     "--fail-fast", "--watch"}
 )
+
+# Flags that take no value only in some subcommands, keyed by ``(group, verb)``, or
+# ``(group, "")`` for a whole group. Elsewhere they take one: `label create -c FF0000`,
+# `repo create -d <text>`, `search issues --comments 5`, `run list -w ci.yml`, `pr checks
+# -i 10`. A flag not listed for a command keeps its value: swallowing a word falls back
+# to the checkout's owner, while reading a description as a repository would not (#5263).
+_COMMAND_BOOLEAN_FLAGS: dict[tuple[str, str], frozenset[str]] = {
+    ("api", ""): frozenset({"-i"}),
+    ("issue", "view"): frozenset({"-c", "--comments", "-w"}),
+    ("pr", "view"): frozenset({"-c", "--comments", "-w"}),
+    ("pr", "checks"): frozenset({"-w"}),
+    ("issue", "list"): frozenset({"-w"}),
+    ("pr", "list"): frozenset({"-w"}),
+    ("repo", "view"): frozenset({"-w"}),
+    ("run", "view"): frozenset({"-w"}),
+    ("release", "view"): frozenset({"-w"}),
+    ("pr", "create"): frozenset({"-d", "-f", "-w"}),
+    ("pr", "review"): frozenset({"-a", "-c", "-r", "--comment"}),
+    ("pr", "merge"): frozenset({"-d", "-s", "-m", "-r"}),
+}
+
+
+def takes_no_value(flag: str, positionals: Sequence[str]) -> bool:
+    """Does ``flag`` take no value, given the positionals read before it?"""
+    if flag in BOOLEAN_FLAGS:
+        return True
+    group = positionals[0] if positionals else ""
+    verb = positionals[1] if len(positionals) > 1 else ""
+    return flag in _COMMAND_BOOLEAN_FLAGS.get((group, verb), ()) or (
+        flag in _COMMAND_BOOLEAN_FLAGS.get((group, ""), ())
+    )
 
 
 def credential_helper_command() -> str:

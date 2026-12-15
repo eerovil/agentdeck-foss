@@ -169,6 +169,115 @@
   // name the Work lists have always used.
   var KEYED_STYLES = {'keyed-rows': true, 'keyed-works': true};
 
+  // The order a `data-keep-place` list keeps (#5349): every row already shown where it was,
+  // as its newer row when the push has one, or itself, gone. A new row goes where the push puts
+  // it but held, hidden, until the reader asks for it (`inbox_rows.js`), so it pushes nothing
+  // down; one arriving while no card shows comes at once. The empty-list line is never kept,
+  // never held, and goes last when it has no row before it.
+  function keepPlace(target, before, desired, shown) {
+    var byKey = new Map();
+    desired.forEach(function (node) { if (keyOf(node)) byKey.set(keyOf(node), node); });
+    // Tidy up puts the rows back in this order, by key: the nodes may be swapped meanwhile.
+    target._frPushOrder = desired.map(keyOf);
+    var order = [];
+    before.forEach(function (el) {
+      var node = byKey.get(keyOf(el));
+      if (node && node !== el) {
+        if (el.hasAttribute('data-fr-held')) hold(node);
+        // What was done is kept only while the row stays done: one that comes back is fresh.
+        var did = !el.hasAttribute('data-fr-gone') && el.getAttribute('data-fr-did');
+        if (did && !node.hasAttribute('data-fr-did')) markDid(node, did);
+      }
+      if (!node && el.hasAttribute('data-fr-gone')) node = el;
+      if (node && order.indexOf(node) === -1) order.push(node);
+    });
+    var prev = null;
+    desired.forEach(function (node) {
+      if (order.indexOf(node) === -1) {
+        var empty = node.getAttribute('data-key') === 'empty';
+        if (shown && !empty) hold(node);
+        order.splice(prev ? order.indexOf(prev) + 1 : (empty ? order.length : 0), 0, node);
+      }
+      prev = node;
+    });
+    return order;
+  }
+
+  // What was done here, on the card and on the line that shows it (CSS reads it there).
+  function markDid(node, did) {
+    node.setAttribute('data-fr-did', did);
+    var age = node.querySelector('.ib-age');
+    if (age) age.setAttribute('data-fr-did', did);
+  }
+  window.agentdeckMarkDid = markDid;
+
+  // A row's owed node: the newer row a push sent while the row could not take it. One kept back
+  // for its height (`tidyOnly`, the Inbox, #5349) goes in only by Tidy up; any other once the
+  // row is no longer in use. Every path that puts one in asks `mayApply` and uses `applyOwed`.
+  function owe(row, node, tidyOnly) {
+    row._agentdeckOwed = node;
+    row._frOwedTidy = !!tidyOnly;
+  }
+  function clearOwed(row) {
+    row._agentdeckOwed = null;
+    row._frOwedTidy = false;
+    row.removeAttribute('data-fr-stale');
+  }
+  function mayApply(row, byTidy) {
+    return !!row._agentdeckOwed && row.isConnected && !inUse(row) && (byTidy || !row._frOwedTidy);
+  }
+  // Puts the owed node in as a push puts a new row: processed, disclosures restored, and the
+  // list's local action state (a Work being Finished) applied to it again.
+  function applyOwed(row) {
+    var owed = row._agentdeckOwed;
+    var list = row.parentElement;
+    var did = !row.hasAttribute('data-fr-gone') && row.getAttribute('data-fr-did');
+    // A Work being Finished stays so: the header count already left it out, so it is not
+    // counted down again (`keepFinishing` is for a fresh push's headers).
+    if (row.hasAttribute('data-work-finishing')) {
+      owed.setAttribute('data-work-finishing', '');
+      owed.hidden = row.hidden;
+    }
+    clearOwed(row);
+    row.before(owed);
+    cleanup(row);
+    if (did && !owed.hasAttribute('data-fr-did')) markDid(owed, did);
+    htmx.process(owed);
+    restore(owed);
+    if (list) {
+      list.dispatchEvent(new CustomEvent('agentdeck:works-reconciled', {
+        bubbles: true, detail: {retained: 0, added: 1}
+      }));
+    }
+  }
+
+  // The height a newer row would take in place of `current`, read without swapping: put in
+  // beside it out of the flow and unseen, at its width, then taken out again unprocessed.
+  function heightOf(node, current) {
+    var style = node.getAttribute('style');
+    node.style.position = 'absolute';
+    node.style.visibility = 'hidden';
+    node.style.width = current.offsetWidth + 'px';
+    current.after(node);
+    var height = node.offsetHeight;
+    node.remove();
+    if (style === null) node.removeAttribute('style');
+    else node.setAttribute('style', style);
+    return height;
+  }
+
+  function hold(node) {
+    node.hidden = true;
+    node.setAttribute('data-fr-held', '');
+  }
+
+  // A row in sight when the push drops it: only those, and the ones the reader acted on, stay.
+  function inSight(el) {
+    if (el.hidden) return false;
+    var box = el.getBoundingClientRect();
+    return box.bottom > 0 && box.top < window.innerHeight;
+  }
+
   function defineExtension() {
     htmx.sseConnectUrl = connectUrl;
     var keyed = {
@@ -181,6 +290,7 @@
           var id = keyOf(el);
           if (id) mounted.set(id, el);
         });
+        var steadyList = target.hasAttribute('data-keep-place');
         var desired = [];
         var added = [];
         var retained = 0;
@@ -193,14 +303,15 @@
           // held for a person is swapped for the one it is owed once they are done with it.
           if (isSame(el)) {
             var owed = current && current._agentdeckOwed;
-            if (owed && revOf(owed) === rev && !inUse(current)) {
-              current._agentdeckOwed = null;
+            if (owed && revOf(owed) === rev && mayApply(current, false)) {
+              clearOwed(current);
               desired.push(owed);
               added.push(owed);
               mounted.delete(id);
               return;
             }
             if (current && (revOf(current) === rev || owed)) {
+              if (revOf(current) === rev) clearOwed(current);
               retained++;
               desired.push(current);
               mounted.delete(id);
@@ -210,14 +321,24 @@
             return;
           }
           if (current && revOf(current) === rev) {
-            current._agentdeckOwed = null;
+            clearOwed(current);
             retained++;
             desired.push(current);
             mounted.delete(id);
             return;
           }
           if (current && inUse(current)) {
-            current._agentdeckOwed = el;
+            owe(current, el, false);
+            retained++;
+            desired.push(current);
+            mounted.delete(id);
+            return;
+          }
+          // On the Inbox (#5349) a shut card in sight is not redrawn at another height under
+          // the reader: it keeps its place and owes the newer card to Tidy up.
+          if (current && steadyList && !current.classList.contains('fr-open') && inSight(current) &&
+              heightOf(el, current) !== current.offsetHeight) {
+            owe(current, el, true);
             retained++;
             desired.push(current);
             mounted.delete(id);
@@ -226,9 +347,62 @@
           desired.push(el);
           added.push(el);
         });
-        Array.prototype.slice.call(target.children).forEach(function (el) {
-          if (desired.indexOf(el) === -1) cleanup(el);
+        // A row kept as gone (#5341) that the push lists again needs you again. On the Inbox one
+        // that comes back owing its newer card is marked stale until that card is put in (on
+        // shut, or by Tidy up when its height differs): its own buttons are out of date, and
+        // shut it hides them (#5374 review r-6ece7f00a6bd).
+        desired.forEach(function (node) {
+          if (node.hasAttribute && node.hasAttribute('data-fr-gone') && window.AgentDeckInboxRows) {
+            window.AgentDeckInboxRows.unmarkGone(node);
+            if (steadyList && node._agentdeckOwed) node.setAttribute('data-fr-stale', '');
+          }
         });
+        // A list marked `data-keep-place` (the Inbox, #5349) never moves what the reader sees:
+        // a row the push drops stays where it is, marked gone, while it is in sight or the
+        // reader acted on it, and a new row is held (`keepPlace`).
+        var steady = target.hasAttribute('data-keep-place');
+        var before = Array.prototype.slice.call(target.children);
+        // Read before any row is taken out: a detached row has no place on screen.
+        var shown = steady && before.some(function (el) { return el.matches('article, .ib-group') && inSight(el); });
+        Array.prototype.slice.call(target.children).forEach(function (el, index) {
+          if (desired.indexOf(el) !== -1) return;
+          if (steady && el.getAttribute('data-key') !== 'empty' &&
+              !el.querySelector(':scope > [data-fr-panel]')) {
+            if (keyOf(el) && desired.some(function (node) { return keyOf(node) === keyOf(el); })) {
+              cleanup(el);  // swapped for its newer row, which takes its place below
+              return;
+            }
+            // Out of sight it can go: a row above is held in view by the browser's scroll
+            // anchoring, and one below moves nothing the reader sees.
+            if (!el.hasAttribute('data-fr-did') && !inSight(el)) { cleanup(el); return; }
+            clearOwed(el);
+            el.setAttribute('data-fr-gone', '');
+            return;
+          }
+          // An opened row (#5341) stays where it was when the Work stops needing you, marked
+          // gone, until it is shut: a push never touches an open row.
+          var panel = el.querySelector(':scope > [data-fr-panel]');
+          if (panel) {
+            // A newer row it was owed is older than this push, which drops it: shutting it
+            // must not bring that row back.
+            clearOwed(el);
+            if (!el.hasAttribute('data-fr-gone')) {
+              el.setAttribute('data-fr-gone', '');
+              // On the Inbox the card's source line says so (app.css): a note in the panel
+              // would push down the field the reader may be typing in (#5349).
+              if (!steady) {
+                var note = document.createElement('p');
+                note.className = 'fr-panel-note fr-panel-gone';
+                note.textContent = 'No longer needs you. It leaves the list when you shut it.';
+                panel.insertBefore(note, panel.firstChild);
+              }
+            }
+            if (!steady) desired.splice(Math.min(index, desired.length), 0, el);
+            return;
+          }
+          cleanup(el);
+        });
+        if (steady) desired = keepPlace(target, before, desired, shown);
         var cursor = target.firstElementChild;
         desired.forEach(function (node) {
           if (node === cursor) cursor = cursor.nextElementSibling;
@@ -301,14 +475,18 @@
 
   // A row let go of after a swipe (#4625): it is swapped at once for the one it is owed.
   window.AgentDeckRows = {
-    settle: function (row) {
-      var owed = row._agentdeckOwed;
-      if (!owed || !row.isConnected || inUse(row)) return;
-      row._agentdeckOwed = null;
-      row.before(owed);
-      cleanup(row);
-      htmx.process(owed);
-    }
+    settle: function (row, byTidy) {
+      if (!mayApply(row, byTidy)) return false;
+      var list = row.parentElement;
+      if (!byTidy && list && list.hasAttribute('data-keep-place') && inSight(row) &&
+          heightOf(row._agentdeckOwed, row) !== row.offsetHeight) {
+        row._frOwedTidy = true;  // owed while it was open: Tidy up offers it now (#5349)
+        return false;
+      }
+      applyOwed(row);
+      return true;
+    },
+    mayApply: mayApply
   };
 
   if (window.htmx) defineExtension();
@@ -335,6 +513,15 @@
     });
   });
 
+  // The words a send delivers: the server trims a message's ends (`_typed_text`), so a field
+  // that differs from the words sent only there, or in line endings, is the same message.
+  // Python's `str.strip()` set, not `trim()`'s: they differ at U+001C-U+001F, U+0085, U+FEFF.
+  var SPACE = '[\\t\\n\\x0b\\x0c\\r\\x1c-\\x1f \\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]';
+  var ENDS = new RegExp('^' + SPACE + '+|' + SPACE + '+$', 'g');
+  function delivered(text) { return String(text || '').replace(/\r\n/g, '\n').replace(ENDS, ''); }
+  function sameMessage(a, b) { return delivered(a) === delivered(b); }
+  window.AgentDeckWorkMessage = {same: sameMessage};
+
   function copyForm(data) {
     var copy = new FormData();
     if (data && data.forEach) data.forEach(function (value, key) { copy.append(key, value); });
@@ -345,10 +532,27 @@
     var form = e.detail && e.detail.elt;
     if (!form || !form.matches || !form.matches('form[data-work-message]')) return;
     if (form._workRetrying) return;
+    // While Retry is offered, a message that may be with the chat goes again only as that
+    // Retry, under its first action id; no other way sends a new one (#5341, owner's pick).
+    if (form._workRetryOffered) { e.preventDefault(); return; }
+    form._workKeepDraft = false;
     // What this attempt sent, kept for a Retry of the same action — unless the shared rule
     // says it must not be kept, and then nothing is, not even an earlier send's copy.
     form._workSent = bufferable(form) ? copyForm(e.detail.formData) : null;
   });
+
+  function holdSend(form, on) {
+    form._workRetryOffered = on;
+    Array.prototype.forEach.call(form.querySelectorAll('.wd-message-send, .fr-reply-send'), function (send) {
+      if (on && !send.disabled) {
+        send.disabled = true;
+        send.setAttribute('data-wd-held', '');
+      } else if (!on && send.hasAttribute('data-wd-held')) {
+        send.disabled = false;
+        send.removeAttribute('data-wd-held');
+      }
+    });
+  }
 
   function bufferable(form) {
     var rule = window.AgentDeckSendRetry;
@@ -361,8 +565,19 @@
     return !xhr || xhr.status === 0 || xhr.status >= 500;
   }
 
+  function keptNote(form) {
+    var result = form.querySelector('[data-work-message-result]') || form.querySelector('#work-message-result');
+    if (!result) return;
+    var note = document.createElement('p');
+    note.className = 'wd-receipt';
+    note.setAttribute('data-wd-kept', '');
+    note.textContent = 'The first words were sent. What is in the field now was not.';
+    result.appendChild(note);
+  }
+
   function offerRetry(form) {
-    var result = form.querySelector('#work-message-result');
+    // An opened front-page row's reply (#5341) has its own slot; the Work page's has the id.
+    var result = form.querySelector('[data-work-message-result]') || form.querySelector('#work-message-result');
     var record = form._agentdeckActionTiming;
     var timing = window.AgentDeckActionTiming;
     if (!result || !record || !timing) return;
@@ -377,12 +592,19 @@
       result.appendChild(note);
       return;
     }
+    holdSend(form, true);
     var retry = document.createElement('button');
     retry.type = 'button';
     retry.className = 'wd-message-retry';
     retry.textContent = 'Retry';
     retry.addEventListener('click', function () {
       retry.disabled = true;
+      // A Retry sends the words kept from the first try. If the field was changed since, its
+      // success leaves the field as it is (#5341): only a yes or no, never a copy of the text.
+      var box = form.querySelector('textarea[name="message"]');
+      // An emptied field holds nothing to keep.
+      form._workKeepDraft = Boolean(box && delivered(box.value) !== '' &&
+        !sameMessage(box.value, form._workSent.get('message')));
       form._workRetrying = true;
       try {
         if (!timing.retryForm(form, record, form._workSent)) retry.disabled = false;
@@ -446,7 +668,9 @@
   function listOf(row) { return row.parentElement; }
 
   function hideFinishing(row) {
-    row.hidden = true;
+    // A list that keeps its place (the Inbox, #5349) greys the row instead of taking it out.
+    var list = listOf(row);
+    if (!(list && list.hasAttribute('data-keep-place'))) row.hidden = true;
     row.setAttribute('data-work-finishing', '');
     groupCount(row, -1);
   }
@@ -564,7 +788,12 @@
     var form = e.detail && e.detail.elt;
     if (!form || !form.matches || !form.matches('form[data-work-action]')) return;
     var row = finishingRow(form);
-    if (!row || e.detail.successful) return;
+    // By the status and the receipt, not `successful`: a refusal in words is drawn as a swap
+    // (`refusal_swap.js`), which htmx then counts as successful (#5349).
+    var xhr = e.detail.xhr;
+    var taken = xhr && xhr.status >= 200 && xhr.status < 300 &&
+      !/data-wd-receipt="refused"/.test(xhr.responseText || '');
+    if (!row || taken) return;
     var id = row.getAttribute('data-work-id');
     if (finishing[id]) release(id);
   });
@@ -699,13 +928,32 @@
     // A 202 without a start is the deck saying the start may have begun: keep the ID.
   });
 
+  // While a message goes its text cannot change, so a success clears only what was sent
+  // (#5341), and no copy of it is kept to compare: a secret is never held past its request.
+  // On beforeSend, not beforeRequest: a request another handler cancels never locks.
+  function lockMessage(form, on) {
+    Array.prototype.forEach.call(form.querySelectorAll('textarea'), function (box) { box.readOnly = on; });
+  }
+  document.addEventListener('htmx:beforeSend', function (e) {
+    var form = e.detail && e.detail.elt;
+    if (form && form.matches && form.matches('form[data-work-message]')) lockMessage(form, true);
+  });
+
   document.addEventListener('htmx:afterRequest', function (e) {
     var form = e.detail && e.detail.elt;
     if (!form || !form.matches || !form.matches('form[data-work-message]')) return;
-    if (e.detail.successful) {
+    lockMessage(form, false);
+    // By the status, not `successful`: a refusal in words is drawn as a swap
+    // (`refusal_swap.js`), which htmx then counts as successful, and it keeps what was typed.
+    var status = e.detail.xhr ? e.detail.xhr.status : 0;
+    // A definite answer ends the Retry offer; another send with no answer offers it again.
+    if (!uncertain(e.detail.xhr)) holdSend(form, false);
+    if (status >= 200 && status < 300) {
       var box = form.querySelector('textarea[name="message"]');
-      if (box) box.value = '';
+      if (box && !form._workKeepDraft) box.value = '';
       form._workSent = null;
+      // A kept field is not a second answer that went: say so under the receipt.
+      if (box && form._workKeepDraft) window.setTimeout(function () { keptNote(form); }, 0);
     } else if (uncertain(e.detail.xhr)) {
       offerRetry(form);
     }

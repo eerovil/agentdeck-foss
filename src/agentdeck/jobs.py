@@ -82,7 +82,7 @@ from .host_slots import mac_slot_paths as default_mac_slot_paths
 from .job_scratch import JOB_SCRATCH_ENV, job_scratch_choice
 from .poller_engine import baseline, flaky
 from .poller_engine.baseline import extract_failures, extract_listed, extract_passed
-from .poller_engine.verification import proven_commit, proves_commit
+from .poller_engine.verification import proven_commit, proves_commit, verification_at
 from .poller_engine.workspace import (
     WorkspaceSnapshot,
     collect_workspace_snapshot,
@@ -378,6 +378,12 @@ _UNREACHABLE_LOG = re.compile(
     r"|Unable to connect to the server",
     re.IGNORECASE,
 )
+# A line where the cluster's API server answered and could not reach one node's kubelet
+# (port 10250) says nothing about the cluster: the next pod may land elsewhere, and did
+# (#5503). Such a line does not mark the lane unreachable: one naming the kubelet's port, in
+# whichever form (`Post "https://<node>:10250/exec/…": dial timeout`, `dial tcp
+# <node>:10250: i/o timeout`), or the API server's own `error dialing backend`.
+_KUBELET_LOG = re.compile(r":10250\b|error dialing backend", re.IGNORECASE)
 
 # Lanes the owner has marked down, one per line, each optionally followed
 # by the last day it is down (`desktop 2026-10-15`); `#` starts a comment (#2826).
@@ -475,6 +481,15 @@ NOTHING_LEFT_LINES = (
     "To check a quarantined test itself, submit it as a plain job, without `--verification`: "
     "only a verification leaves quarantined tests out. Prove the commit with the full "
     "verification selection.",
+)
+# What a Work's verification of a repository its own CI proves is refused with (#5256): the
+# deck merges there on the pull request's checks alone and never reads a job, and in 30 days
+# chats still queued about 34 slot-hours of them, each waiting on a suite CI was already running.
+CI_PROVES_REFUSAL = (
+    "`{repository}` is tested by its own GitHub CI: the deck merges on the checks of the pull "
+    "request's head and never reads a verification job there, so this one was not queued. "
+    "Push, register a wake-on for that commit's checks, and fix what they fail. To run "
+    "something that CI does not run, submit it as a plain job, without `--verification`."
 )
 # A missing worker can be transient during recovery, but retrying a permanently
 # removed account every dispatch tick would spend a day producing log noise.
@@ -612,6 +627,7 @@ class Job:
     pid_start: int | None = None
     exit_path: str = ""
     slot_inode: int | None = None
+    helper_binding: dict[str, str] | None = None
 
     @property
     def is_final(self) -> bool:
@@ -628,8 +644,8 @@ class Job:
     def from_dict(cls, raw: dict[str, Any]) -> Job | None:
         """Rebuild one row, or None if it is not a job this version understands.
 
-        A durable file outlives the code that wrote it; a row that lost a field
-        is dropped rather than allowed to crash the runtime's boot.
+        A durable file outlives the code that wrote it. Signal an unreadable row
+        so recovery preserves the file without crashing the runtime.
         """
         try:
             command = [str(part) for part in raw["command"]]
@@ -647,6 +663,7 @@ class Job:
                 moved_from_lane=canonical_lane(str(raw.get("moved_from_lane", ""))),
                 spilled=bool(raw.get("spilled", False)),
                 session_key=raw.get("session_key") or None,
+                helper_binding=raw.get("helper_binding"),
                 label=str(raw.get("label", "")),
                 started_at=_optional_float(raw.get("started_at")),
                 finished_at=_optional_float(raw.get("finished_at")),
@@ -787,6 +804,7 @@ class JobQueue:
         *,
         state_dir: Path,
         notify: Notifier | None = None,
+        prepare_failure: Callable[[Job, str], str] | None = None,
         slot_paths: list[Path] | None = None,
         kube_slot_paths: list[Path] | None = None,
         mac_slot_paths: list[Path] | None = None,
@@ -838,6 +856,9 @@ class JobQueue:
         self._path = self._dir / "jobs.json"
         self._log_dir = self._dir / "logs"
         self._notify = notify
+        self._prepare_failure = prepare_failure
+        # Private to jobs.json, never include the log tail in the public job record.
+        self._pending_messages: dict[str, str] = {}
         self._slot_paths = slot_paths
         self._kube_slot_paths = kube_slot_paths
         self._mac_slot_paths = mac_slot_paths
@@ -861,7 +882,13 @@ class JobQueue:
         self._jobs: dict[str, Job] = {}
         self._boot_interrupted: list[str] = []
         self._running: dict[str, _Running] = {}
+        self._finalizing: dict[str, asyncio.Task] = {}
+        self._preparing: set[str] = set()
+        self.unread = False
         self._announcing: set[str] = set()
+        # Finished jobs whose follow-up is still being decided: their announcement waits, so
+        # it carries what the follow-up says, refusal included (#5503).
+        self._following: set[str] = set()
         self._notify_after: dict[str, float] = {}
         self._spill_paused_until: dict[str, float] = {}
         # Remote lane -> when the queue may send work there again (#3584).
@@ -928,13 +955,25 @@ class JobQueue:
         stable, so replaying one of these rows cannot write the message twice.
         """
         self._jobs = {}
+        self._pending_messages.clear()
         self._boot_interrupted = []
         self._resumable = []
+        self.unread = False
         raw = self._read()
         for item in raw:
             job = Job.from_dict(item) if isinstance(item, dict) else None
             if job is not None:
                 self._jobs[job.id] = job
+                message = item.get("pending_message")
+                if not job.notified and isinstance(message, str) and message:
+                    self._pending_messages[job.id] = message
+            else:
+                self.unread = True
+        if self.unread:
+            self._jobs.clear()
+            self._pending_messages.clear()
+            log.error("jobs: unreadable queue, preserving %s until recovery", self._path)
+            return []
         now = self._clock()
         for job_id, job in list(self._jobs.items()):
             if job.state == RUNNING and self._survive_restart and _still_running(job):
@@ -976,19 +1015,28 @@ class JobQueue:
             text = self._path.read_text(encoding="utf-8")
         except FileNotFoundError:
             return []
-        except OSError:
-            log.exception("jobs: could not read %s", self._path)
+        except (OSError, UnicodeError):
+            self.unread = True
             return []
         try:
             payload = json.loads(text)
+            if isinstance(payload, list):
+                return payload
         except json.JSONDecodeError:
-            log.warning("jobs: %s is not valid JSON; starting empty", self._path)
-            return []
-        return payload if isinstance(payload, list) else []
+            pass
+        self.unread = True
+        return []
 
     def _save(self) -> bool:
+        if self.unread:
+            return False
         self._dir.mkdir(parents=True, exist_ok=True)
         payload = [job.to_dict() for job in self._ordered()]
+        for row in payload:
+            if row["notified"]:
+                self._pending_messages.pop(row["id"], None)
+            elif row["id"] in self._pending_messages:
+                row["pending_message"] = self._pending_messages[row["id"]]
         temporary = self._path.with_suffix(".json.tmp")
         try:
             temporary.write_text(json.dumps(payload, indent=1), encoding="utf-8")
@@ -1027,6 +1075,7 @@ class JobQueue:
 
     def _forget(self, job_id: str) -> None:
         job = self._jobs.pop(job_id, None)
+        self._pending_messages.pop(job_id, None)
         self._notify_after.pop(job_id, None)
         if job is None:
             return
@@ -1067,6 +1116,8 @@ class JobQueue:
 
     async def start(self) -> None:
         interrupted = await asyncio.to_thread(self.load)
+        if self.unread:
+            return
         for job_id in list(self._boot_interrupted):
             # A verification the restart cut off is resubmitted once (#2382).
             await self._follow_up(job_id)
@@ -1076,7 +1127,7 @@ class JobQueue:
             job = self._jobs[job_id]
             log.info("jobs: took back %s (pid %s) from the previous runtime", job_id, job.pid)
             self._running[job_id] = _Running(
-                task=asyncio.create_task(self._resume(job), name=f"job-{job_id}"),
+                task=self._executor(job),
                 slot_inode=job.slot_inode,
             )
         self._resumable = []
@@ -1119,8 +1170,11 @@ class JobQueue:
         follow_tests: Iterable[str] = (),
         max_minutes: int | None = None,
         progress: bool = False,
+        helper_binding: dict[str, str] | None = None,
         submitted_workspace: Mapping[str, Any] | None = None,
     ) -> Job:
+        if self.unread:
+            raise JobError("job queue unreadable, restore jobs.json and reload before submitting")
         argv = [str(part) for part in command]
         if not argv:
             raise JobError("a command is required")
@@ -1165,6 +1219,14 @@ class JobQueue:
                     f"the {lane} cluster was unreachable a moment ago and the queue skips it "
                     f"until {until}; this job named {lane}, so it waits for it there"
                 )
+        elif lane_defaulted and lane in REMOTE_LANES and lane in lanes_down():
+            # The owner marked it down after the submitter chose it (#5503): a lane the
+            # queue chose goes elsewhere, as an unreachable one does.
+            moved = default_lane(str(directory), argv, self._skipped_lanes())
+            note = f"the {lane} lane is marked down, so this went to {moved}"
+            lane = moved
+        if lane == LOCAL and lane_defaulted and not workspaces:
+            lane, note = self._unrunnable_here(str(directory), argv, note)
         extra = _extra_workspaces(workspaces, directory, purpose=purpose, lane=lane)
         if lane in REMOTE_LANES:
             # Refuse at submission rather than at dispatch: the submitter is
@@ -1195,6 +1257,7 @@ class JobQueue:
             # it that), but the poller holds a card while its worker waits on it (#2622).
             work_id=work_id if purpose or follows or run_id else "",
             owner_work_id=work_id,
+            helper_binding=helper_binding,
             run_id=run_id,
             workspaces=extra,
             follows=follows,
@@ -1212,6 +1275,77 @@ class JobQueue:
         self._wake.set()
         return job
 
+    def live_row(self, job: Job) -> dict:
+        """Execution ownership is transient. Never persist it across a restart."""
+        row = job.to_dict()
+        if job.state == RUNNING and (_is_verification(job) or job.follows):
+            entry = self._running.get(job.id)
+            task = entry.task if entry else self._finalizing.get(job.id)
+            if job.id not in self._resumable and (task is None or task.done()):
+                row["state"] = "unresolved"
+                row["note"] = (
+                    "Result not saved. Check storage and retry explicitly without --if-needed."
+                )
+        if job.id in self._preparing:
+            row["preparing"] = True
+        return row
+
+    def existing_verification(
+        self, work: str, workspace: dict, cwd: str, command: list[str], *, script: bool = False
+    ) -> dict | None:
+        """Final check on the queue owner. No await between here and submit."""
+        repo, head = workspace.get("repository"), workspace.get("head")
+        directory = _relative_directory(cwd, workspace)
+        if self.unread or not work or not repo or not head or directory is None:
+            raise JobError("cannot identify the queue, Work or checkout for verification")
+        try:
+            rows = {r["id"]: r for r in self._evidence.checked_rows(work)}
+            rows.update(
+                {
+                    j.id: self.live_row(j)
+                    for j in self._jobs.values()
+                    if j.work_id.lower() == work.lower()
+                }
+            )
+            # A different suite's newer red result can block review of this head.
+            # Only look for an equivalent run if the head itself is eligible.
+            latest = verification_at(list(rows.values()), work, head, repo)
+            if latest and latest.gap:
+                raise JobError(latest.gap)
+            if not latest or latest.status == "failed":
+                return None
+            relevant = []
+            for row in rows.values():
+                if (
+                    row.get("run_id")
+                    or row.get("workspaces")
+                    or len(row.get("tested_workspaces") or {}) > 1
+                ):
+                    continue
+                if row.get("purpose") == VERIFICATION:
+                    other = row.get("command") or []
+                    snapshot = row.get("tested_workspace") or row.get("submitted_workspace") or {}
+                    if _relative_directory(row.get("cwd"), snapshot) != directory:
+                        continue
+                    if other != command and (
+                        (_fresh_checkout_command(other) or other)
+                        != (_fresh_checkout_command(command) or command)
+                    ):
+                        continue
+                relevant.append(row)
+            found = verification_at(relevant, work, head, repo, script=script)
+        except JobError:
+            raise
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            raise JobError(
+                "verification evidence unreadable, cannot check for an existing run"
+            ) from exc
+        if found and found.gap:
+            raise JobError(found.gap)
+        if not found or found.status == "failed":
+            return None
+        return dict(found.row, reused=found.status)
+
     async def rerun_verification(
         self,
         work_id: str,
@@ -1220,7 +1354,7 @@ class JobQueue:
         *,
         command: list[str] | None = None,
         allowed: Iterable[Iterable[str]] = (),
-    ) -> Job | None:
+    ) -> Job | dict | None:
         """Run this Work's last verification of ``repository`` again at ``head`` (#4253).
 
         The deck asks for it where it would otherwise wake the Work's chat only to do this:
@@ -1258,18 +1392,23 @@ class JobQueue:
             and job.work_id.strip().casefold() == wanted_work
             and str((job.tested_workspace or {}).get("repository") or "").casefold() == wanted_repo
         ]
-        if any(
-            not job.is_final
-            for job in self._jobs.values()
-            if _is_verification(job) and job.work_id.strip().casefold() == wanted_work
-        ):
-            return None  # its result is still to come, and tells the chat itself
+
+        def busy() -> bool:
+            return any(
+                self.live_row(job)["state"] in {RUNNING, QUEUED} or job.id in self._preparing
+                for job in self._jobs.values()
+                if _is_verification(job) and job.work_id.strip().casefold() == wanted_work
+            )
+
+        if self.unread or busy():
+            return None
         if not mine:
             return None
         last = max(mine, key=lambda job: job.submitted_at)
         # A named command is the repository's own (#5068), not the last one: a bare pytest
         # still goes through ``uv run`` as a fresh checkout needs, and it runs where and as
         # long as a new submission of it would, not under the last command's lane or limit.
+        configured = command is not None
         named = command is not None and [str(p) for p in command] != list(last.command)
         if command is not None:
             command = _fresh_checkout_command(list(command)) or list(command)
@@ -1281,36 +1420,66 @@ class JobQueue:
             return None
         # The last one is often the deck's own earlier run, whose pinned checkout is removed
         # once it ends: the repository it was made in is the one that lasts (#4253 review).
-        source = _lasting_cwd(last.cwd)
+        relative = (
+            "."
+            if configured
+            else _relative_directory(last.cwd, last.tested_workspace or {})
+        )
+        if relative is None:
+            return None
+        source = _lasting_cwd(_head_checkout(last.cwd) or last.cwd)
         try:
             await asyncio.to_thread(_git, "fetch", "-q", "origin", head, cwd=source)
-            cwd = await asyncio.to_thread(_pinned_checkout, source, head, HEAD_CHECKOUT_PREFIX)
+            root = await asyncio.to_thread(
+                _pinned_checkout, source, head, HEAD_CHECKOUT_PREFIX, unique=True
+            )
         except Exception:  # noqa: BLE001 - nothing ran; the chat is told to run it instead
             log.warning("jobs: no checkout of %s at %s to verify", repository, head, exc_info=True)
             return None
-        lane = (
-            {"lane": default_lane(cwd, command, self._skipped_lanes()), "lane_defaulted": True}
-            if named
-            else _follow_up_lane(last, cwd, command, self._skipped_lanes())
-        )
-        return self.submit(
-            command=command,
-            cwd=cwd,
-            **lane,
-            session_key=last.session_key,
-            label=f"the deck's run of verification {last.id} again at {head[:12]}",
-            purpose=VERIFICATION,
-            work_id=last.work_id,
-            run_id=last.run_id,
-            max_minutes=None if named else last.max_minutes,
-            submitted_workspace={"head": head, "repository": wanted_repo},
-        )
+        admitted = False
+        try:
+            cwd = str(Path(root) / relative)
+            if not Path(cwd).is_dir() or Path(cwd).resolve() != Path(cwd):
+                return None
+            workspace = {"head": head, "repository": wanted_repo, "root": root}
+            if not last.run_id:
+                existing = self.existing_verification(
+                    last.work_id, workspace, cwd, command, script=configured
+                )
+                if existing:
+                    return existing
+            if busy():
+                return None
+            lane = (
+                {"lane": default_lane(cwd, command, self._skipped_lanes()), "lane_defaulted": True}
+                if named
+                else _follow_up_lane(last, cwd, command, self._skipped_lanes())
+            )
+            job = self.submit(
+                command=command,
+                cwd=cwd,
+                **lane,
+                session_key=last.session_key,
+                label=f"the deck's run of verification {last.id} again at {head[:12]}",
+                purpose=VERIFICATION,
+                work_id=last.work_id,
+                run_id=last.run_id,
+                max_minutes=None if named else last.max_minutes,
+                submitted_workspace=workspace,
+            )
+            admitted = True
+            return job
+        finally:
+            if not admitted:
+                await asyncio.to_thread(_remove_pinned_checkout, root)
 
     def get(self, job_id: str) -> Job | None:
         return self._jobs.get(job_id)
 
-    def evidence(self, *, work_id: str = "") -> list[dict]:
+    def evidence(self, *, work_id: str = "", strict: bool = False) -> list[dict]:
         """Every finished verification job's evidence, kept past the queue's retention."""
+        if strict and work_id:
+            return self._evidence.checked_rows(work_id)
         return self._evidence.rows(work_id=work_id)
 
     def list(self) -> list[Job]:
@@ -1409,7 +1578,7 @@ class JobQueue:
                 log.exception("jobs: could not start helper checks %s", job.id)
                 continue
             self._running[job.id] = _Running(
-                task=asyncio.create_task(self._run(job, fd), name=f"job-{job.id}"),
+                task=self._executor(job, fd),
                 slot_inode=None,
             )
         waiting = [job for job in waiting if not is_helpers_command(job.command)]
@@ -1460,7 +1629,7 @@ class JobQueue:
             except OSError:  # pragma: no cover - the fd was just opened
                 slot_inode = None
             self._running[job.id] = _Running(
-                task=asyncio.create_task(self._run(job, fd), name=f"job-{job.id}"),
+                task=self._executor(job, fd),
                 slot_inode=slot_inode,
                 scratch=self._scratch_folder,
             )
@@ -1503,7 +1672,10 @@ class JobQueue:
         """
         if code != SETUP_LOST_EXIT or job.lane not in REMOTE_LANES:
             return None
-        if not _UNREACHABLE_LOG.search(_log_tail(job.log_path, UNREACHABLE_TAIL_BYTES)):
+        if not any(
+            _UNREACHABLE_LOG.search(line) and not _KUBELET_LOG.search(line)
+            for line in _log_tail(job.log_path, UNREACHABLE_TAIL_BYTES).splitlines()
+        ):
             return None
         until = self._clock() + UNREACHABLE_SKIP_S
         self._unreachable_until[job.lane] = until
@@ -1518,8 +1690,68 @@ class JobQueue:
             log.exception("jobs: could not write %s", self._unreachable_path)
         return until
 
+    def _unrunnable_here(self, cwd: str, argv: list[str], note: str) -> tuple[str, str]:
+        """Where a job the queue placed on this host goes when this host cannot run it (#5503).
+
+        It reached this host only because a remote lane that could run it was skipped. One
+        skipped because it was unreachable a moment ago keeps the job, with a note: the
+        submitter's only way on would be naming that lane. One the owner marked down is
+        never used, and the refusal says which, rather than only what this host lacks.
+        """
+        try:
+            _local_argv(cwd, argv)
+        except JobError as refusal:
+            unreachable = self._unreachable_lanes()
+            owner_down = lanes_down()
+            usable = []
+            for lane in (DESKTOP, KUBE):
+                if lane not in configured_lanes():
+                    continue
+                try:
+                    _kube_argv(cwd, argv, lane)
+                except JobError:
+                    continue
+                usable.append(lane)
+            if any(lane not in unreachable and lane not in owner_down for lane in usable):
+                # A healthy lane could run it, so nothing skipped put it here: this host was
+                # chosen first (``local_first``), and its own refusal is the one to act on.
+                raise
+            for lane in usable:
+                if lane in unreachable and lane not in owner_down:
+                    until = _clock_time(self._unreachable_until[lane])
+                    return lane, (
+                        f"the {lane} cluster was unreachable a moment ago, so the queue "
+                        f"sends nothing else there until {until}; no other lane can run "
+                        f"this, so it runs on {lane} anyway"
+                    )
+            marked = [lane for lane in usable if lane in owner_down]
+            if marked:
+                raise JobError(
+                    f"the {marked[0]} lane is marked down in "
+                    f"{os.environ.get(LANES_DOWN_ENV) or DEFAULT_LANES_DOWN_FILE} and this "
+                    f"host cannot run it: {refusal} Pass --where {marked[0]} to run it "
+                    "there anyway."
+                ) from refusal
+            raise
+        return LOCAL, note
+
     def _spill_paused(self, lane: str) -> bool:
         return self._clock() < self._spill_paused_until.get(lane, 0.0)
+
+    def _executor(self, job: Job, slot_fd: int | None = None) -> asyncio.Task:
+        """Publish a lost result once the worker and any finalizer have stopped."""
+        work = self._resume(job) if slot_fd is None else self._run(job, slot_fd)
+        task = asyncio.create_task(work, name=f"job-{job.id}")
+
+        def ended(done: asyncio.Task) -> None:
+            current = self.get(job.id)
+            if done.cancelled() or not current or current.state != RUNNING:
+                return
+            if self.live_row(current)["state"] == "unresolved":
+                self.on_change()  # a failed save could not publish this transition
+
+        task.add_done_callback(ended)
+        return task
 
     async def _run(self, job: Job, slot_fd: int) -> None:
         entry = self._running[job.id]
@@ -1665,6 +1897,15 @@ class JobQueue:
         finally:
             release()
             self._running.pop(job.id, None)
+        self._finalizing[job.id] = entry.task
+        try:
+            await self._complete(job, entry, code, ran_for)
+        finally:
+            self._finalizing.pop(job.id, None)
+
+    async def _complete(
+        self, job: Job, entry: _Running, code: int | None, ran_for: float | None
+    ) -> None:
         if code == KUBE_NO_ROOM_EXIT and job.lane in _SPILL_TARGETS:
             self._spill_paused_until[job.lane] = self._clock() + SPILL_PAUSE_S
         unreachable_until = self._mark_if_unreachable(job, code)
@@ -2025,39 +2266,73 @@ class JobQueue:
         A verification that failed on a few tests gets them rerun on the same commit, then
         whatever still fails run once on its merge base; one that ended with no test result
         is resubmitted once. ``poller_engine.flaky.follow_up`` decides and bounds it; this only
-        carries it out, and a follow-up that cannot be submitted is logged and dropped rather
-        than allowed to fail the job it follows. Each follow-up tells the same chat when it
+        carries it out, and a follow-up that cannot be submitted is dropped rather than allowed
+        to fail the job it follows; a refusal is said on that job, whose announcement waits
+        for this (#5503). Each follow-up tells the same chat when it
         finishes, and the job it follows says it was scheduled.
         """
         finished = self._jobs.get(job_id)
         if finished is None:
             return
-        pinned = (
-            finished.cwd
-            if finished.follow_kind in {flaky.RERUN, flaky.BASE}
-            or Path(finished.cwd).name.startswith(HEAD_CHECKOUT_PREFIX)
-            else ""
-        )
+        self._following.add(job_id)
+        try:
+            await self._follow_up_now(finished)
+        finally:
+            self._following.discard(job_id)
+
+    async def _follow_up_now(self, finished: Job) -> None:
+        job_id = finished.id
+        pinned = ""
+        if finished.follow_kind in {flaky.RERUN, flaky.BASE}:
+            pinned = finished.cwd
+        elif _is_verification(finished) and finished.label.startswith(
+            "the deck's run of verification "
+        ):
+            pinned = _head_checkout(finished.cwd)
         try:
             plan = flaky.follow_up(
                 finished.to_dict(), [job.to_dict() for job in self._jobs.values()]
             )
             if plan is not None:
-                await self._submit_follow_up(finished, plan)
+                self._preparing.add(plan.verification_id)
+                try:
+                    await self._submit_follow_up(finished, plan)
+                except JobError as refusal:
+                    # Its chat must read why nothing follows, not only this host's log (#5503).
+                    self._add_note(finished.id, f"The queue could not start a follow-up: {refusal}")
+                finally:
+                    self._preparing.discard(plan.verification_id)
+                    self.on_change()  # checkout preparation can end without a new job
             else:
                 self._say_not_followed(finished)
         except Exception:
             log.exception("jobs: could not follow up job %s", job_id)
         if pinned and not any(
-            job.cwd == pinned and not job.is_final for job in self._jobs.values()
+            (job.cwd == pinned or _head_checkout(job.cwd) == pinned) and not job.is_final
+            for job in self._jobs.values()
         ):
             await asyncio.to_thread(_remove_pinned_checkout, pinned)
 
     def _say_not_followed(self, finished: Job) -> None:
         """Say why a verification's failures got no same-commit rerun, when the tree or the
-        command is why."""
+        command is why, or why a rerun whose pytest could not start is the last one (#5312)."""
         if flaky.superseded_by(finished.to_dict(), [job.to_dict() for job in self._jobs.values()]):
             return  # its chat already moved to a newer head (#5186)
+        if flaky.could_not_start(finished.to_dict()):
+            said = (
+                f"pytest stopped before it ran any test (exit code {finished.exit_code}), so "
+                "this run counts neither way. "
+            )
+            if finished.follow_kind == flaky.RERUN:
+                said += (
+                    "The queue does not try again, because the same commit would stop the same "
+                    "way. The verification stays red: see the error below, and run the failing "
+                    "tests yourself."
+                )
+            else:
+                said += "The verification stays red."
+            self._add_note(finished.id, said)
+            return
         if flaky.not_pytest(finished.to_dict()):
             said = (
                 "Its command is not a plain pytest call, so the queue does not rerun its "
@@ -2065,23 +2340,24 @@ class JobQueue:
                 "Fix them, recheck them through the same command narrowed to their ids, and "
                 "then rerun the whole command."
             )
-            current = self._jobs[finished.id]
-            self._jobs[finished.id] = replace(
-                current, note="\n\n".join(part for part in (current.note, said) if part)
-            )
-            self._save()
+            self._add_note(finished.id, said)
             return
         reason = flaky.unfollowable_tree(finished.to_dict())
         if reason is None:
             return
         said = {
+            flaky.UNKNOWN_SCOPE: "Automatic retries of failed tests need a run at the Git root. "
+            "Recheck the failures in the original directory and rerun the selected suite there.",
             flaky.DIRTY: "The verified tree had uncommitted changes, so its failures cannot be "
             "rerun on the same commit.",
             flaky.MOVED: "The tree changed while the verification ran, so its failures cannot "
             "be rerun on the same commit.",
         }[reason]
-        current = self._jobs[finished.id]
-        self._jobs[finished.id] = replace(
+        self._add_note(finished.id, said)
+
+    def _add_note(self, job_id: str, said: str) -> None:
+        current = self._jobs[job_id]
+        self._jobs[job_id] = replace(
             current, note="\n\n".join(part for part in (current.note, said) if part)
         )
         self._save()
@@ -2089,15 +2365,21 @@ class JobQueue:
     async def _submit_follow_up(self, finished: Job, plan: flaky.FollowUp) -> None:
         verification = self._jobs[plan.verification_id]
         if plan.kind == flaky.RESUBMIT:
+            skipped = self._skipped_lanes()
+            placed = _follow_up_lane(verification, verification.cwd, verification.command, skipped)
+            if (
+                placed["lane_defaulted"]
+                and finished.exit_code == SETUP_LOST_EXIT
+                and finished.lane in REMOTE_LANES
+                and finished.lane not in skipped
+            ):
+                # The cluster answered and only the stream dropped (#5503): the lane it was
+                # placed on had room a moment ago, so the one retry goes back there.
+                placed = {"lane": finished.lane, "lane_defaulted": True}
             follow = self.submit(
                 command=verification.command,
                 cwd=verification.cwd,
-                **_follow_up_lane(
-                    verification,
-                    verification.cwd,
-                    verification.command,
-                    self._skipped_lanes(),
-                ),
+                **placed,
                 session_key=verification.session_key,
                 label=verification.label,
                 purpose=verification.purpose,
@@ -2125,8 +2407,12 @@ class JobQueue:
                     "Do not resubmit."
                     if follow.lane != lost
                     else f"The retry, job {follow.id}, stays on {lost} because the "
-                    f"submission named that lane, though {lost} was just unreachable. "
-                    "Do not resubmit."
+                    + (
+                        "submission named that lane"
+                        if not follow.lane_defaulted
+                        else "no other lane can run it"
+                    )
+                    + f", though {lost} was just unreachable. Do not resubmit."
                 )
         else:
             tested = verification.tested_workspace or {}
@@ -2241,6 +2527,7 @@ class JobQueue:
             or current is None
             or current.notified
             or job.id in self._announcing
+            or job.id in self._following
         ):
             return
         if _result_speaks_for_itself(current) and not self._waits_on_it(current):
@@ -2274,10 +2561,30 @@ class JobQueue:
             return
         self._announcing.add(job.id)
         try:
-            followed_up = any(other.follows == current.id for other in self._jobs.values())
-            outcome = _notify_outcome(
-                await self._notify(current, job_message(current, followed_up=followed_up))
-            )
+            message = self._pending_messages.get(job.id)
+            if message is None:
+                followed_up = any(other.follows == current.id for other in self._jobs.values())
+                message = job_message(current, followed_up=followed_up)
+                if (
+                    self._prepare_failure is not None
+                    and current.state == FAILED
+                    and _is_verification(current)
+                    and current.failures
+                ):
+                    # The delivery receipt fingerprints the entire text. Freeze even a
+                    # notice without findings: one may arrive before a crash replay.
+                    message = self._prepare_failure(current, message)
+                    self._pending_messages[job.id] = message
+                    saved = False
+                    try:
+                        saved = self._save()
+                    finally:
+                        if not saved:
+                            self._pending_messages.pop(job.id, None)
+                    if not saved:
+                        self._notify_after[job.id] = self._clock() + self._notify_retry_s
+                        return
+            outcome = _notify_outcome(await self._notify(current, message))
             if not outcome.delivered:
                 self._defer_or_give_up(
                     job.id,
@@ -2542,6 +2849,17 @@ def _is_verification(job: Job) -> bool:
     return job.purpose == VERIFICATION
 
 
+def _relative_directory(cwd: str | None, snapshot: dict) -> str | None:
+    root = snapshot.get("root")
+    if cwd and root and not Path(cwd).is_relative_to(root):
+        cwd = os.path.realpath(cwd)
+    if cwd and root and Path(cwd).is_absolute() and Path(cwd).is_relative_to(root):
+        relative = Path(cwd).relative_to(root)
+        if ".." not in relative.parts:
+            return str(relative)
+    return None
+
+
 def checkout_at(cwd: str) -> dict[str, str]:
     """The head and GitHub repository of the checkout at ``cwd``, or empty on any error.
 
@@ -2560,18 +2878,25 @@ def checkout_at(cwd: str) -> dict[str, str]:
             return ""
         return done.stdout.strip() if done.returncode == 0 else ""
 
-    head = git("rev-parse", "HEAD")
+    revision = git("rev-parse", "HEAD", "--show-toplevel").splitlines()
+    if len(revision) != 2:
+        return {}
+    head, root = revision
     if not head:
         return {}
     remote = git("remote", "get-url", "origin")
-    return {"head": head, "repository": (github_repository(remote) or "").lower()}
+    return {"head": head, "repository": (github_repository(remote) or "").lower(), "root": root}
 
 
 def _claimed_workspace(verification: Job) -> dict[str, str] | None:
     """The head and repository a resubmission of ``verification`` will test."""
     tested = verification.tested_workspace or verification.submitted_workspace or {}
     head = str(tested.get("head") or "")
-    return {"head": head, "repository": str(tested.get("repository") or "")} if head else None
+    return (
+        {key: str(tested.get(key) or "") for key in ("head", "repository", "root") if key in tested}
+        if head
+        else None
+    )
 
 
 def _result_speaks_for_itself(job: Job) -> bool:
@@ -2597,7 +2922,7 @@ def deck_head_run(job: Job) -> bool:
     chat's readiness check (#4556) reads the rows it last held even when they are older: the
     webhooks rewrite a row's draft flag whenever it changes (#5068 live check).
     """
-    return Path(job.cwd).name.startswith(HEAD_CHECKOUT_PREFIX)
+    return bool(_head_checkout(job.cwd)) or Path(job.cwd).name.startswith(HEAD_CHECKOUT_PREFIX)
 
 
 def awaits_ready(
@@ -2742,7 +3067,8 @@ def _asks_for_workers(command: list[str]) -> bool:
 def _checkout_pytest() -> list[str]:
     """How a pinned checkout runs pytest: the card's own interpreter would test the card's
     worktree, so `uv run` here. A pod drops the `uv run` and uses the checkout's own runner,
-    so the one command serves whichever lane the follow-up ends up on (#3043)."""
+    so the one command serves whichever lane the follow-up ends up on (#3043). The extra a
+    project keeps pytest in is added only when the job starts here (``_local_argv``)."""
     return ["uv", "run", "pytest"]
 
 
@@ -2914,14 +3240,27 @@ def _failures_present_on_base(job: Job) -> tuple[str, ...] | None:
     return tuple(present)
 
 
-def _pinned_checkout(cwd: str, sha: str, prefix: str) -> str:
+def _head_checkout(cwd: str) -> str:
+    path = Path(cwd)
+    return next(
+        (
+            str(p)
+            for p in (path, *path.parents)
+            if p.name.startswith(HEAD_CHECKOUT_PREFIX) and p.parent.name == ".worktrees"
+        ),
+        "",
+    )
+
+
+def _pinned_checkout(cwd: str, sha: str, prefix: str, *, unique: bool = False) -> str:
     """A clean detached checkout of ``sha`` in the repository ``cwd`` belongs to."""
     if not sha:
         raise JobError("no commit to check out")
     if prefix not in PINNED_CHECKOUT_PREFIXES:
         raise JobError(f"not a pinned checkout prefix: {prefix}")
     common = Path(_git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=cwd))
-    path = common.parent / ".worktrees" / f"{prefix}{sha[:12]}"
+    suffix = "-" + uuid.uuid4().hex[:12] if unique else ""
+    path = common.parent / ".worktrees" / f"{prefix}{sha[:12]}{suffix}"
     if path.is_dir():
         with contextlib.suppress(Exception):
             if _git("rev-parse", "HEAD", cwd=str(path)) == sha and not _git(
@@ -2976,6 +3315,42 @@ def workspace_python(cwd: str) -> Path | None:
     return None
 
 
+def _pytest_extras(cwd: str) -> list[str]:
+    """The ``--extra`` options ``uv run pytest`` needs in a fresh checkout of ``cwd`` (#5312).
+
+    ``uv run`` installs the project's dependencies and its ``dev`` group, never an extra
+    (``[project.optional-dependencies]``). With pytest only in one, it runs whatever pytest
+    ``PATH`` has, which cannot import the project.
+    """
+    try:
+        project_file = tomllib.loads((Path(cwd) / "pyproject.toml").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return []
+
+    def table(parent: object, key: str) -> dict[str, Any]:
+        value = parent.get(key) if isinstance(parent, dict) else None
+        return value if isinstance(value, dict) else {}
+
+    def lists_pytest(requirements: object) -> bool:
+        return isinstance(requirements, list) and any(
+            isinstance(item, str) and re.match(r"\s*pytest(?![\w.-])", item, re.IGNORECASE)
+            for item in requirements
+        )
+
+    project = table(project_file, "project")
+    if lists_pytest(project.get("dependencies")) or lists_pytest(
+        table(project_file, "dependency-groups").get("dev")
+    ):
+        return []
+    extras = table(project, "optional-dependencies")
+    return [
+        word
+        for name, listed in extras.items()
+        if lists_pytest(listed)
+        for word in ("--extra", name)
+    ]
+
+
 def _local_argv(cwd: str, command: list[str]) -> list[str]:
     """``command`` as this host should exec it, with the workspace's own Python.
 
@@ -2989,10 +3364,15 @@ def _local_argv(cwd: str, command: list[str]) -> list[str]:
     So a bare ``pytest`` becomes the workspace's ``python -m pytest``, and a
     workspace with no interpreter is refused rather than run. Everything else is
     left exactly as submitted: ``uv run`` resolves the project's environment
-    itself, an explicit path is a submitter who already chose one, and a command
+    itself (but for an extra that holds pytest, which the deck's own fresh checkouts
+    need named, #5312), an explicit path is a submitter who already chose one, and a command
     that is not pytest at all is none of this function's business.
     """
     parts = list(command)
+    if parts[:3] == ["uv", "run", "pytest"] and (
+        Path(cwd).name.startswith(PINNED_CHECKOUT_PREFIXES) or _head_checkout(cwd)
+    ):
+        return ["uv", "run", *_pytest_extras(cwd), *parts[2:]]
     if parts[:2] == ["uv", "run"]:
         return parts
     head = parts[0] if parts else ""
@@ -3347,6 +3727,9 @@ def _child_env(job: Job, scratch: str = "") -> dict[str, str]:
     env[HEAVY_SLOT_HELD_ENV] = "1"
     env[QUEUED_JOB_ENV] = "1"
     env["AGENTDECK_JOB_ID"] = job.id
+    env.pop("AGENTDECK_BOUND_HELPER", None)
+    if getattr(job, "helper_binding", None):
+        env["AGENTDECK_BOUND_HELPER"] = "1"
     # Where a pytest run records when each test started and stopped, read back
     # by `agentdeck job tests` (#2297). Anything that is not this suite ignores it.
     env[TIMINGS_ENV] = str(timings_path_for_log(job.log_path))

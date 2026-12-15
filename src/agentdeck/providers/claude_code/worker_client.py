@@ -180,6 +180,7 @@ class ClaudeWorkerClient(RuntimeSocketClient):
                         # name it (#1546). Older runtimes omit it; absent means
                         # "nothing to say", never a wrong reason.
                         "exit_reason": str(worker.get("exit_reason") or ""),
+                        "exit_at": _stamp(worker.get("exit_at")),
                         "last_result_at": worker.get("last_result_at", 0.0),
                         # The durable "owes an answer" marker revival reads, and the
                         # stamps that can cancel it (#3008). Older runtimes omit them,
@@ -349,6 +350,12 @@ class ClaudeWorkerClient(RuntimeSocketClient):
         entry = self._owned.get(session_id)
         return entry.get("exit_reason", "") if entry else ""
 
+    def exit_at(self, session_id: str) -> datetime | None:
+        """When that death happened, or None: an older runtime does not say (#5204)."""
+        entry = self._owned.get(session_id)
+        stamp = entry.get("exit_at", 0.0) if entry else 0.0
+        return datetime.fromtimestamp(stamp, UTC) if stamp else None
+
     def automatic_retry_at(self, session_id: str) -> datetime | None:
         entry = self._owned.get(session_id)
         value = entry.get("last_result_limit_reset_at", 0.0) if entry else 0.0
@@ -374,6 +381,7 @@ class ClaudeWorkerClient(RuntimeSocketClient):
         allow_over_budget: bool = False,
         require_idle: bool = False,
         expected_last_result_at: float | None = None,
+        expected_session_id: str | None = None,
         delegated: bool = False,
         role: SessionRole | None = None,
         session_token: str | None = None,
@@ -398,6 +406,8 @@ class ClaudeWorkerClient(RuntimeSocketClient):
                 "role": role,
                 "session_token": session_token,
             }
+        if expected_session_id is not None:
+            payload["expected_session_id"] = expected_session_id
         if expected_last_result_at is not None:
             payload["expected_last_result_at"] = expected_last_result_at
         if fork_from is not None:
@@ -424,6 +434,9 @@ class ClaudeWorkerClient(RuntimeSocketClient):
             images=images,
             delivery_id=delivery_id,
             allow_over_budget=allow_over_budget,
+            expected_session_id=session_id
+            if (delivery_id or "").startswith("mac-runner:")
+            else None,
         )
 
     async def keep_warm(

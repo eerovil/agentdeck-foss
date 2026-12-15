@@ -22,7 +22,6 @@ from ..chat_transcript import chat_event_id
 from ..chat_use import size_level
 from ..deployment import is_deploy_checkout
 from ..git_context import GitContext, PullRequestContext
-from ..head_review import reviewable_commit
 from ..inject import InjectionService, is_resendable, unsent_messages
 from ..meta_chat import hide_brief
 from ..models import (
@@ -48,9 +47,15 @@ from ..triage import (
     issue_is_merged,
     presented_attention_kind,
 )
-from ..usage_pace import WINDOW_LABELS, WINDOW_TITLES, elapsed_share, overspend_pace
+from ..usage_pace import (
+    WINDOW_LABELS,
+    WINDOW_TITLES,
+    elapsed_share,
+    overspend_pace,
+    sufficiency_level,
+)
 from ..voice_mode import SHORT_ANSWER_LINE, UNHEARD_LINE, VOICE_LINE, VOICE_LINE_FI, hide_voice_line
-from ..work_attention import PLACE_GROUPS
+from ..work_attention import PLACE_GROUPS, SUMMARY_GROUPS
 from ..worker_limits import EXIT_MEMORY_CAP
 
 if TYPE_CHECKING:
@@ -164,6 +169,23 @@ def chat_time(value: datetime | None) -> str:
     return local.strftime("%b %d, %Y %H:%M")
 
 
+def back_time(value: datetime | None) -> str:
+    """When a put-off Work comes back (#5341), in local time: ``08:00``, ``tomorrow 08:00``,
+    ``Mon 08:00`` within the week, else ``Dec 14, 08:00``."""
+    if value is None:
+        return ""
+    local = _aware(value).astimezone()
+    days = (local.date() - _now().astimezone().date()).days
+    clock = local.strftime("%H:%M")
+    if days <= 0:
+        return clock
+    if days == 1:
+        return f"tomorrow {clock}"
+    if days < 7:
+        return f"{local.strftime('%a')} {clock}"
+    return f"{local.strftime('%b %d')}, {clock}"
+
+
 def chat_time_title(value: datetime | None) -> str:
     """Full local timestamp exposed by transcript time elements."""
     if value is None:
@@ -209,6 +231,7 @@ def register_filters(templates: Jinja2Templates) -> None:
     templates.env.filters["issue_href"] = issue_latest_comment.issue_href
     templates.env.filters["reltime_ago"] = reltime_ago
     templates.env.filters["chat_time"] = chat_time
+    templates.env.filters["back_time"] = back_time
     templates.env.filters["chat_time_title"] = chat_time_title
     templates.env.filters["ktok"] = ktok
     templates.env.filters["ctx_level"] = ctx_level
@@ -219,6 +242,12 @@ def register_filters(templates: Jinja2Templates) -> None:
     templates.env.filters["display_message"] = display_chat_message
     templates.env.globals["voice_line"] = VOICE_LINE
     templates.env.globals["place_groups"] = PLACE_GROUPS
+    # Where each count in the front page's top line jumps (#5324): "new" to the first new row,
+    # "running" to Working now, the rest to the groups they count, in the page's order.
+    templates.env.globals["front_jumps"] = {
+        "new": "new", "running": "working",
+        **{key: " ".join(groups) for key, groups in SUMMARY_GROUPS.items()},
+    }
     templates.env.globals["front_group_parts"] = frozenset(
         category for groups in PLACE_GROUPS.values() for category in groups
     )
@@ -320,6 +349,18 @@ def _row_pace(windows: list[dict]) -> dict | None:
     return max(flagged, key=lambda pace: pace["level"] == "crit")
 
 
+def _level_for(window: str, *, pct, resets, now: datetime) -> str:
+    level = sufficiency_level(window, pct=pct, resets_at=resets, now=now)
+    return _fill_level(pct) if level is None else level
+
+
+def _fill_level(pct) -> str:
+    """The plain meter colour: '' (green) / 'warn' at 70% / 'crit' at 90%."""
+    if pct is None or pct < 70:
+        return ""
+    return "crit" if pct >= 90 else "warn"
+
+
 def _window_row(snap, window: str, now: datetime) -> dict:
     """One quota window's meter, with how far through the window the clock is."""
     pct, resets = snap.window(window) if snap else (None, None)
@@ -332,6 +373,9 @@ def _window_row(snap, window: str, now: datetime) -> dict:
         # Whether this meter is running ahead of the window it has to last (#1137).
         # None means on pace, which is the silent case: the row says nothing extra.
         "pace": _pace_cell(window, pct=pct, resets=resets, now=now),
+        # The meter's colour: for a week, whether what is left lasts until the
+        # reset (#5413); otherwise, or with no reset time, how full it is.
+        "level": _level_for(window, pct=pct, resets=resets, now=now),
         # How far through the window the clock is, drawn as a second layer in
         # the meter so usage can be read against time at a glance (#2181).
         "elapsed_pct": _elapsed_pct(window, resets=resets, now=now),
@@ -385,6 +429,8 @@ def _usage_rows(
                     # point, not a warning (#3379).
                     row["planned_reset"] = planned
                     row["pace"] = None
+                    # Lasting until the natural reset is beside the point too.
+                    row["level"] = _fill_level(row["pct"])
         rows.append(
             {
                 "account": acc,
@@ -596,13 +642,25 @@ WORKER_EXIT_MESSAGES = {
 }
 
 
-def worker_exit_message(reason: str | None) -> str:
-    """Human sentence for a named worker death, or "" for an ordinary one.
+# The same death with a memory wake already planned (#5204): asking for a message here made
+# the owner cancel the wake and write by hand.
+WORKER_WAKING_MESSAGE = (
+    "This chat's worker was using far more memory than a worker may, so it was stopped on "
+    "its own — the rest of the deck kept running. AgentDeck starts it again by itself in a "
+    "minute or two, so you need not write."
+)
+
+
+def worker_exit_message(reason: str | None, *, waking: bool = False) -> str:
+    """Human sentence for a named worker death, or "" for an ordinary one. ``waking``: a
+    planned message starts the chat again, so the sentence asks for none.
 
     An unmapped token is deliberately silent rather than humanized: a death the
     deck cannot explain in its own words is better left to the status the chat
     already shows than dressed up as an explanation.
     """
+    if waking and reason == EXIT_MEMORY_CAP:
+        return WORKER_WAKING_MESSAGE
     return WORKER_EXIT_MESSAGES.get(reason or "", "")
 
 
@@ -1065,94 +1123,6 @@ def chat_board_service(app_state: object) -> ChatBoardService | None:
 
 
 @dataclass(frozen=True)
-class HeadReviewChip:
-    """Whether this chat's current commit has been reviewed (#1127).
-
-    Three states, and each one is a different control. ``unreviewed`` is a button
-    that starts a review; ``reviewing`` links to the chat doing it; ``reviewed``
-    shows the verdict a review reached for exactly this commit. Nothing here reads
-    GitHub or shells out — the commit comes from the git context Deckhand already
-    resolved and the verdict from the deck's own record — so the chip is a plain
-    signature-gated fragment like the pull-request chips beside it.
-
-    ``dirty`` is said out loud rather than hiding the chip: uncommitted changes
-    mean the checkout is no longer only what the reviewed commit contains, and a
-    reader who can see that decides what the verdict is still worth.
-    """
-
-    session_key: str
-    repo: str
-    sha: str
-    short_sha: str
-    state: str  # "unreviewed" | "reviewing" | "reviewed"
-    dirty: bool = False
-    verdict: str = ""
-    review_session_key: str = ""
-
-    @property
-    def label(self) -> str:
-        if self.state == "reviewing":
-            return f"{self.short_sha} · reviewing…"
-        if self.state == "reviewed":
-            return f"{self.short_sha} · {self.verdict}"
-        if self.dirty:
-            return f"{self.short_sha} · commit first"
-        return f"{self.short_sha} · review & fix?"
-
-    @property
-    def verdict_kind(self) -> str:
-        """CSS modifier for a recorded verdict: passed, or anything else."""
-        return "pass" if self.verdict == "pass" else "changes"
-
-
-def session_head_review_chip(
-    session: Session,
-    context: GitContext | None,
-    state: AppState,
-    injector: InjectionService | None = None,
-) -> HeadReviewChip | None:
-    """The commit chip for one session, or None when there is no commit to show.
-
-    Absent whenever the deck cannot name both the repository and the commit: a
-    chat outside a checkout, a shared checkout sitting on another chat's branch,
-    a directory git could not read. A chip that could not say *which* commit it
-    means would be a button with no subject.
-
-    ``reviewing`` needs the launched chat to still be running, which only the
-    injector knows — so a review that failed to start, ended without reporting, or
-    has aged out of the delegation records leaves a pressable button rather than a
-    chip stuck on "reviewing…" forever.
-    """
-    commit = reviewable_commit(context)
-    if commit is None or context is None:
-        return None
-    repo, sha = commit
-    verdict = state.review_verdict(repo, sha)
-    launch = state.head_review_launch(repo, sha)
-    running = (
-        injector.delegation_status(launch.delegation_id)
-        if launch is not None and injector is not None
-        else None
-    )
-    if verdict is not None:
-        chip_state, review_session_key = "reviewed", ""
-    elif running is not None and running.state in ("starting", "running"):
-        chip_state, review_session_key = "reviewing", running.session_key or ""
-    else:
-        chip_state, review_session_key = "unreviewed", ""
-    return HeadReviewChip(
-        session_key=session.key,
-        repo=repo,
-        sha=sha,
-        short_sha=context.short_head_sha or "",
-        state=chip_state,
-        dirty=context.dirty,
-        verdict=verdict.verdict if verdict is not None else "",
-        review_session_key=review_session_key,
-    )
-
-
-@dataclass(frozen=True)
 class SessionView:
     """One session-detail tick, shared by initial paint and the live stream."""
 
@@ -1168,13 +1138,18 @@ class SessionView:
     # lookup; the view carries only the result, so the chips stay a plain
     # signature-gated fragment like every other live piece of the page.
     pull_requests: tuple[PullRequestContext, ...] = ()
-    # This chat's current commit and its review state, rendered beside the PR
-    # chips (#1127). None when the deck cannot name the commit.
-    head_review: HeadReviewChip | None = None
     # The epic's pick for each question of ``interaction``, as (question id, Advice) (#4980).
     advice: tuple = ()
     # On an epic's chat: its parts' open questions, each answered in its part (#4980, #5092).
     step_questions: tuple = ()
+    # A memory wake of the chat's current death waits to be sent (#5204).
+    memory_waking: bool = False
+
+    @property
+    def worker_exit_message(self) -> str:
+        return worker_exit_message(
+            self.current.worker_exit_reason, waking=self.memory_waking
+        )
 
     @property
     def background_only(self) -> bool:
@@ -1275,14 +1250,12 @@ SESSION_FRAGMENTS = (
         signature=lambda view: (
             view.issues,
             view.pull_requests,
-            view.head_review,
         ),
         context=lambda view: {
             "session_key": view.current.key,
             "issues": view.issues,
             "pull_requests": fold_pull_requests(view.pull_requests)[0],
             "pull_request_fold": fold_pull_requests(view.pull_requests)[1],
-            "head_review": view.head_review,
         },
     ),
     # The numbers behind the header's dot (#4168). A fragment of its own, inside a panel the
@@ -1305,6 +1278,14 @@ SESSION_FRAGMENTS = (
             "interaction": view.interaction,
             "advice": dict(view.advice),
         },
+    ),
+    # Live, as it asks for a message or says none is needed: that flips when the planned
+    # wake is cancelled, fails or starts the chat again (#5204).
+    LiveFragment(
+        name="worker-exit",
+        template="partials/worker_exit_notice.html",
+        signature=lambda view: (view.worker_exit_message,),
+        context=lambda view: {"worker_exit_message": view.worker_exit_message},
     ),
     LiveFragment(
         name="step-questions",

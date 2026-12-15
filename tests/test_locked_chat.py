@@ -201,6 +201,9 @@ def _certificates(tmp_path: Path, name: str):
 
     now = datetime.datetime.now(datetime.UTC)
 
+    # Python 3.13 turns on VERIFY_X509_STRICT, which refuses a certificate without
+    # key identifiers, so both carry a Subject Key Identifier and the leaf an
+    # Authority Key Identifier, as real certificates do (#5375).
     def make(subject, issuer, key, signer, *, ca, san=None):
         builder = (
             x509.CertificateBuilder()
@@ -212,6 +215,13 @@ def _certificates(tmp_path: Path, name: str):
             .not_valid_after(now + datetime.timedelta(hours=1))
             .add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True)
         )
+        builder = builder.add_extension(
+            x509.SubjectKeyIdentifier.from_public_key(key.public_key()), False
+        )
+        if signer is not key:
+            builder = builder.add_extension(
+                x509.AuthorityKeyIdentifier.from_issuer_public_key(signer.public_key()), False
+            )
         if ca:
             builder = builder.add_extension(
                 x509.KeyUsage(False, False, False, False, False, True, True, False, False), True

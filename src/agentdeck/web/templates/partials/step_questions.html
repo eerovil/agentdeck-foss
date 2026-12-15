@@ -1,5 +1,3 @@
-{#- An epic's parts asking the owner (#4980, #5092). Each is answered in its step's own box,
-    never here: this panel has no answer box, so one question has one place to answer. #}
 {%- if step_questions %}
 <section class="step-questions" aria-label="Steps asking you">
   <h2>Steps asking you</h2>
@@ -7,15 +5,22 @@
       no new default height); the open state is kept across live swaps by body_disclosure. #}
   <button type="button" class="step-questions-toggle" data-body-toggle="step-questions-open"
           data-toggle-key="agentdeck.stepQuestionsOpen">
-    {{ step_questions | map(attribute='step') | unique | join(', ') }} {{ 'needs' if (step_questions | map(attribute='step') | unique | list | length) == 1 else 'need' }} your answer
+    {% for group in step_questions | groupby('step') %}
+      {% set count = group.list | selectattr('box') | map(attribute='box.questions') | map('length') | sum %}
+      {{ group.grouper }} · {% if count %}{{ count }} question{{ 's' if count != 1 }} left{% else %}{{ group.list[0].prompt if group.list[0].status_id else "needs your answer" }}{% endif %}{{ ', ' if not loop.last }}
+    {% endfor %}
   </button>
   <div class="step-question-list">
   {% for q in step_questions %}
   <div class="step-question">
-    <div><strong>{{ q.step }}{% if q.title %} {{ q.title }}{% endif %} asks:</strong> {{ q.prompt }}</div>
-    {% if q.options %}<div class="muted small">{{ q.options | join(' · ') }}</div>{% endif %}
-    {% if q.pick %}<div class="question-advice"><strong>The epic recommends: {{ q.pick }}.</strong>{% if q.why %} {{ q.why }}{% endif %}</div>{% endif %}
-    <a class="step-question-go" href="{{ q.href }}">Answer in {{ q.step }} &rarr;</a>
+    <div><strong>{{ q.step }} {{ q.title }}</strong> · <a class="step-question-go" href="{{ q.href }}">Open {{ q.step }} &rarr;</a></div>
+    {% if q.box %}
+    <div data-fr-box data-step-box="{{ q.target[-1] }}">
+      {% with session_key=q.target[-1], interaction=q.box, advice=dict(q.picks), scoped=true, epic_target=q.target, epic_keys=q.keys %}
+      {% include "partials/pending_interaction.html" %}
+      {% endwith %}
+    </div>
+    {% else %}<div role="status">{{ q.prompt }}</div>{% endif %}
   </div>
   {% endfor %}
   </div>

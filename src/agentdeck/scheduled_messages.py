@@ -14,8 +14,9 @@ import json
 import logging
 import os
 import signal
+import uuid
 from collections.abc import Callable, Hashable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -32,6 +33,25 @@ log = logging.getLogger(__name__)
 RUNTIME_HOLD = "runtime"
 QUOTA_RETRY_PREFIX = "quota:"
 QUOTA_RETRY_SUPERSEDED = "the quota retry was superseded by newer chat activity"
+#: ``hold_reason`` of a memory wake (#5204): the leg it was planned for.
+MEMORY_WAKE_SOURCE_PREFIX = "memory:"
+MEMORY_WAKE_MOVED = (
+    "not sent again: the chat moved to another session while the wake was being sent, "
+    "and the earlier one may have got it"
+)
+#: The deck chat's deck messages that fall due close together go as one message
+#: (#5228): a row ``batch:<uuid>`` whose ``hold_reason`` is ``batch:<leg>`` and, after a
+#: newline, the voice line it was sent with, and whose members carry ``with:<its id>``.
+SCHEDULED_BATCH_PREFIX = "batch:"
+SCHEDULED_RIDER_PREFIX = "with:"
+#: How long the deck waits for more once the newest deck message fell due, and how long
+#: past the oldest it waits at most, quiet or busy chat alike (#5228).
+GATHER_QUIET = timedelta(seconds=8)
+GATHER_LIMIT = timedelta(minutes=5)
+BATCH_MOVED = (
+    "not sent again: the chat moved to another session while these messages were being "
+    "sent, and the earlier one may have got them"
+)
 #: How long a held message waits for the runtime before it is reported unsent: a
 #: message landing hours late would be read out of context (#2847).
 HOLD_LIMIT = timedelta(minutes=30)
@@ -48,6 +68,7 @@ HOLD_EXPIRED_MID_SEND_REASON = (
 #: How long a held answer waits, once the runtime is back, for its question to show:
 #: a restarted app-server replays an unanswered prompt a moment after it starts (#4106).
 QUESTION_RETURN_WAIT = timedelta(seconds=60)
+QUESTION_UNCERTAIN_REASON = "the deck cannot tell whether this answer reached the agent"
 QUESTION_GONE_REASON = "the question had closed by the time the runtime came back"
 #: The same, for a row a web restart left mid-handoff: a closed question may be the very
 #: answer that went out, so the deck cannot say it was not sent.
@@ -56,6 +77,18 @@ QUESTION_TAKEN_REASON = "the question already had another answer, so this one wa
 QUESTION_GONE_MID_SEND_REASON = (
     "the question has closed; the deck cannot tell whether this answer reached the agent"
 )
+#: A spec approval's rows (#5383, ``spec_approval``): a recovered one mid-send is checked too,
+#: and one whose Work moved on is settled unsent with words that say it may have gone out.
+SPEC_APPROVAL_PREFIX = "approve-spec:"
+SPEC_APPROVAL_STALE_MID_SEND_REASON = (
+    "the spec approval was mid-send when its Work moved on, so it may have reached the agent"
+)
+
+_OBSOLETE_REVIEW_NOTICES = {
+    "AgentDeck review notice. Weekly review allowance reached. Code and design starts are paused.",
+    "AgentDeck review notice. Cannot verify the pinned weekly review allowance. "
+    "Starts are on hold.",
+}
 
 #: How often a new web worker looks whether the worker it replaced has exited (#5107).
 PREDECESSOR_POLL_S = 1.0
@@ -179,6 +212,8 @@ class HeldAnswer:
     # The first try lost its connection, perhaps after the runtime took the answer, so a
     # question that then closes may be this very answer.
     attempted: bool = False
+    keys: dict[str, str] | None = None
+    epic: tuple[str, ...] = ()
 
     def to_json(self) -> str:
         return json.dumps(
@@ -190,6 +225,8 @@ class HeldAnswer:
                 "answers": self.answers,
                 "decision": self.decision,
                 "attempted": self.attempted,
+                "keys": self.keys,
+                "epic": self.epic,
             }
         )
 
@@ -207,6 +244,8 @@ class HeldAnswer:
                 {str(key): list(values) for key, values in data["answers"].items()},
                 data["decision"] if isinstance(data.get("decision"), str) else None,
                 data.get("attempted") is True,
+                data.get("keys"),
+                tuple(data.get("epic", ())),
             )
         except (ValueError, KeyError, TypeError, AttributeError):
             return None
@@ -225,7 +264,11 @@ class HeldAnswer:
             return False
         if self.interaction_id.startswith(OPEN_QUESTIONS_PREFIX) and live.dismissible:
             # Open questions come and go one by one: any left of these is still open.
-            return any(question.id in self.closes for question in live.questions)
+            if self.keys is None:
+                return live.fingerprint() == self.fingerprint
+            current = step_questions.question_keys(live)
+            targets = self.closes.intersection(current)
+            return bool(targets) and all(current[k] == self.keys.get(k) for k in targets)
         return live.kind == self.kind and live.fingerprint() == self.fingerprint
 
     def answers_for(self, live: PendingInteraction) -> dict[str, list[str]]:
@@ -268,6 +311,49 @@ class ScheduledMessage:
         return (source, epoch) if epoch > 0 else None
 
     @property
+    def memory_wake_source(self) -> str | None:
+        """The session a memory wake was planned for (#5204), or None for any other row."""
+        reason = self.hold_reason or ""
+        if not reason.startswith(MEMORY_WAKE_SOURCE_PREFIX):
+            return None
+        return reason[len(MEMORY_WAKE_SOURCE_PREFIX):] or None
+
+    @property
+    def batch_leg(self) -> str | None:
+        """The session a batch of deck messages was sent to (#5228), or None."""
+        reason = self.hold_reason or ""
+        if not reason.startswith(SCHEDULED_BATCH_PREFIX):
+            return None
+        return reason[len(SCHEDULED_BATCH_PREFIX):].partition("\n")[0] or None
+
+    @property
+    def batch_line(self) -> str:
+        """The voice line a batch went with, kept so a retry sends the same bytes."""
+        reason = self.hold_reason or ""
+        if not reason.startswith(SCHEDULED_BATCH_PREFIX):
+            return ""
+        return reason.partition("\n")[2]
+
+    @property
+    def rides_in(self) -> str | None:
+        """The batch whose message carried this row (#5228), or None."""
+        reason = self.reason or ""
+        if self.state != "dispatching" or not reason.startswith(SCHEDULED_RIDER_PREFIX):
+            return None
+        return reason[len(SCHEDULED_RIDER_PREFIX):] or None
+
+    @property
+    def gatherable(self) -> bool:
+        """A deck message not yet sent that may go together with others (#5228): no hold,
+        no held answer and no files, whose delivery is its text alone."""
+        return (
+            self.state == "scheduled"
+            and self.hold_reason is None
+            and self.interaction_answer is None
+            and not self.attachments
+        )
+
+    @property
     def images(self) -> list[Path]:
         return [item.path for item in self.attachments if item.kind == "image"]
 
@@ -282,8 +368,13 @@ class ScheduledMessage:
     def may_have_reached_the_agent(self) -> bool:
         """An answer given up on that the agent may have got anyway (#4106): the person
         must look at the chat before answering again, not just send it once more."""
+        # A batch a restart left mid-send to a leg the chat has left (#5228) may have
+        # reached that leg: sending it again could say it all twice.
+        if self.batch_leg is not None and self.reason == BATCH_MOVED:
+            return True
         return self.interaction_answer is not None and self.reason in (
             QUESTION_GONE_MID_SEND_REASON,
+            QUESTION_UNCERTAIN_REASON,
             HOLD_EXPIRED_MID_SEND_REASON,
         )
 
@@ -328,6 +419,23 @@ def _must_wait(
     )
 
 
+def _keeps_its_leg(message: ScheduledMessage) -> bool:
+    """A deck message that goes in the batch form even alone, keeping its leg (#5333)."""
+    return message.id.startswith("work-notice-wake:")
+
+
+def batch_text(members: Iterable[ScheduledMessage]) -> str:
+    """The one message several deck messages go as, oldest first (#5228)."""
+    rows = list(members)
+    head = (
+        f"AgentDeck: {len(rows)} deck messages arrived together. Name each one in your "
+        "reply. Ask at most one question, the one that matters most; say the others are "
+        "waiting, and ask them in later turns."
+    )
+    parts = [f"Message {index} of {len(rows)}:\n{row.text}" for index, row in enumerate(rows, 1)]
+    return "\n\n".join([head, *parts])
+
+
 def _retry_still_applies(message: ScheduledMessage, session: Session) -> bool:
     """Whether a quota retry would still be sent: its chat is as the limit stopped it.
 
@@ -369,6 +477,8 @@ class ScheduledMessageService:
         on_delivered: Callable[[str, str], None] | None = None,
         voice_line: Callable[[ScheduledMessage, ScheduledTarget], str] | None = None,
         still_wanted: Callable[[ScheduledMessage, Session], bool] | None = None,
+        gathers: Callable[[str], bool] = lambda _chat_id: False,
+        too_long: Callable[[str], bool] = lambda _text: False,
         bus=None,
         predecessors: Callable[[], Iterable[Hashable]] = frozenset,
         alive: Callable[[Hashable], bool] = still_running,
@@ -399,6 +509,14 @@ class ScheduledMessageService:
         # Whether an unsent row is still to go, asked just before its claim: an epic's
         # hourly wake whose Work moved, was stopped or spoke since is cancelled (#5092).
         self._still_wanted = still_wanted or (lambda _message, _session: True)
+        # Whether a chat's deck messages wait a moment and go together (#5228): the deck
+        # chat's, whose voice replies were muddled by several arriving at once. A batch
+        # holds no more than the deck's length limit lets one message say.
+        self._gathers = gathers
+        self._too_long = too_long
+        # When each gathering chat's deck messages go at the latest, unless a chat change
+        # or a new row comes first. In memory: a web restart starts the wait again.
+        self._gather_deadlines: dict[str, datetime] = {}
         self._wake = asyncio.Event()
         self._task: asyncio.Task | None = None
         self._chat_tasks: dict[str, asyncio.Task] = {}
@@ -472,6 +590,15 @@ class ScheduledMessageService:
     def ids_since(self, chat_id: str, prefix: str, since: datetime) -> list[str]:
         """Ids starting with ``prefix`` stored for ``chat_id`` since ``since`` (#4253)."""
         return self._store.scheduled_message_ids_since(chat_id, prefix, since)
+
+    def ids_with_prefix_since(self, prefix: str, since: datetime) -> list[str]:
+        """Ids starting with ``prefix`` stored for any chat since ``since`` (#5204)."""
+        return self._store.scheduled_message_ids_with_prefix_since(prefix, since)
+
+    def ids_with_prefix_sent_since(self, prefix: str, since: datetime) -> list[str]:
+        """Ids starting with ``prefix`` handed to a runtime, or tried, since ``since``
+        (#5204)."""
+        return self._store.scheduled_message_ids_with_prefix_sent_since(prefix, since)
 
     def visible(self, chat_id: str) -> tuple[ScheduledMessage, ...]:
         """The chat's waiting bubbles, without a quota retry that would not be sent (#4671).
@@ -564,6 +691,9 @@ class ScheduledMessageService:
         self._question_deadlines = {
             key: moment for key, moment in self._question_deadlines.items() if key in due
         }
+        self._gather_deadlines = {
+            key: moment for key, moment in self._gather_deadlines.items() if key in grouped
+        }
         for chat_id, messages in grouped.items():
             if skip_waiting and chat_id in self._blocked:
                 continue
@@ -616,7 +746,26 @@ class ScheduledMessageService:
                 live.append(message)
             else:
                 self._give_up(message, HOLD_EXPIRED_REASON, HOLD_EXPIRED_MID_SEND_REASON)
+        gathers = self._gathers(chat_id)
+        gathered: list[ScheduledMessage] = []
+        handed = False
         for message in live:
+            if message.rides_in is not None:
+                # Its batch row sends it and settles it, in one transaction (#5228).
+                continue
+            # Legacy notices outlive their review_alert rows. Drop only unsent deck
+            # messages, before batching. Mid-send retries keep their original payload.
+            if (
+                message.gatherable
+                and message.id.startswith("review-")
+                and message.text in _OBSOLETE_REVIEW_NOTICES
+            ):
+                self.cancel(message.id, message.chat_id)
+                continue
+            if gathers and message.gatherable:
+                # Waits for the rest of the chat's rows to go first, never blocks them.
+                gathered.append(message)
+                continue
             waiting = message.state == "scheduled"
             # A ``dispatching`` row is one a web restart left mid-handoff. It is
             # retried under the same id, so the runtime's fence replays a write
@@ -637,9 +786,27 @@ class ScheduledMessageService:
                 else:
                     self._fail_mid_send(message, QUOTA_RETRY_SUPERSEDED)
                 continue
+            source = message.memory_wake_source or message.batch_leg
+            if not waiting and source is not None and source != target.session.key:
+                # A memory wake (#5204) or a batch (#5228) a restart left mid-send replays
+                # only to its own leg, whose fence knows whether it already got it; another
+                # leg's cannot.
+                self._fail_mid_send(
+                    message, BATCH_MOVED if message.batch_leg else MEMORY_WAKE_MOVED
+                )
+                continue
             if waiting and not self._still_wanted(message, target.session):
                 # Only a row still unsent: one in delivery is retried under its own id.
                 self.cancel(message.id, message.chat_id)
+                continue
+            if (
+                not waiting
+                and message.id.startswith(SPEC_APPROVAL_PREFIX)
+                and not self._still_wanted(message, target.session)
+            ):
+                # A recovered approval whose Work moved on (#5383): never sent again, and
+                # never said to be unsent, since the first try may have reached the agent.
+                self._fail_mid_send(message, SPEC_APPROVAL_STALE_MID_SEND_REASON)
                 continue
             if _must_wait(message, target, self._injector):
                 # The chat is the deck's own and its runtime is restarting: wait for
@@ -647,6 +814,7 @@ class ScheduledMessageService:
                 self._question_deadlines.pop(message.id, None)
                 return False
             if message.interaction_answer is not None:
+                handed = True
                 if await self._deliver_answer(message, target, message.interaction_answer):
                     continue
                 return False
@@ -660,59 +828,164 @@ class ScheduledMessageService:
                 continue
             if not self._store.claim_scheduled_message(message.id):
                 continue
-            self._on_change(chat_id)
-            self._on_delivering(target.session.key)
-            uploads = (
-                {"images": message.images, "files": message.files}
-                if message.attachments
-                else {}
-            )
-            line = self._voice_line(message, target)
-            result = await self._injector.start(
-                target.account,
-                target.session,
-                target.provider,
-                f"{message.text}\n\n{line}" if line else message.text,
-                **uploads,
-                effort=message.effort,
-                client_action_id=message.id,
-                allow_over_budget=True,
-            )
-            if not result.accepted:
-                cleanup_uploaded_files([item.path for item in message.attachments])
-                self._store.settle_scheduled_message(
-                    message.id, "failed", result.reason or "delivery refused"
-                )
-                self._on_change(chat_id)
-                continue
-            # start() publishes the new mutable queue item before returning.
-            # Keep it across the wait: status() only shows the last twelve items,
-            # so a busy chat can evict this message before its delivery settles.
-            # A replay may also leave an older item with the same action ID.
-            status = self._injector.status(target.session.key)
-            item = next(
-                (
-                    item
-                    for item in reversed(status.items if status is not None else ())
-                    if item.client_action_id == message.id
-                ),
-                None,
-            )
-            await self._injector.wait_for_delivery(target.session.key)
-            if item is None or item.state not in {"accepted", "observed", "complete", "failed"}:
-                # Missing evidence is not success or proof that nothing was sent.
-                # Leave the row dispatching for recovery under the same stable ID.
-                log.warning("scheduled message outcome unavailable for %s", message.id)
-                return False
-            if item.state == "failed":
-                self._store.settle_scheduled_message(
-                    message.id, "failed", item.reason or "delivery failed"
-                )
+            if message.batch_leg is not None:
+                # A batch a restart left mid-send goes again exactly as it went (#5228).
+                line = message.batch_line
+                members = self._store.scheduled_batch_members(message.id)
             else:
-                self._store.settle_scheduled_message(message.id, "delivered")
-                self._on_delivered(target.session.key, message.text)
-            self._on_change(chat_id)
+                line = self._voice_line(message, target)
+                members = (message,)
+            handed = True
+            if not await self._hand_over(chat_id, message, target, line, members):
+                return False
+        # Rows may have arrived while a send was awaited: a fresh pass gathers from what
+        # is due then, and still sends any other row first (#5228 review).
+        if gathered and not handed:
+            return await self._deliver_gathered(chat_id, gathered)
         return True
+
+    async def _deliver_gathered(
+        self, chat_id: str, rows: list[ScheduledMessage]
+    ) -> bool:
+        """Send the deck chat's due deck messages together, once no more arrive (#5228).
+
+        They wait until the newest has been due ``GATHER_QUIET`` and while the chat runs a
+        turn or owes an answer, ``GATHER_LIMIT`` past the oldest at most. Then as many as
+        fit one message go as one; one alone goes as itself. False while they wait.
+        """
+        target = self._resolve_target(chat_id)
+        if target is None:
+            return False
+        wanted = []
+        for message in rows:
+            if self._still_wanted(message, target.session):
+                wanted.append(message)
+            else:
+                self.cancel(message.id, message.chat_id)
+        if not wanted:
+            self._gather_deadlines.pop(chat_id, None)
+            return True
+        if _must_wait(wanted[0], target, self._injector):
+            return False
+        now = datetime.now(UTC)
+        limit = min(message.due_at for message in wanted) + GATHER_LIMIT
+        quiet = max(message.due_at for message in wanted) + GATHER_QUIET
+        key = target.session.key
+        # Best effort: a turn that starts between this read and the send is not waited for.
+        busy = self._injector.session_busy(key) or self._injector.awaits_answer(key)
+        if now < limit and (now < quiet or busy):
+            self._gather_deadlines[chat_id] = limit if busy else min(quiet, limit)
+            return False
+        self._gather_deadlines.pop(chat_id, None)
+        batch = ScheduledMessage(
+            id=f"{SCHEDULED_BATCH_PREFIX}{uuid.uuid4().hex}",
+            chat_id=chat_id,
+            text="",
+            due_at=now,
+            created_at=now,
+        )
+        line = self._voice_line(batch, target)
+        members: list[ScheduledMessage] = []
+        for message in wanted:
+            text = batch_text([*members, message])
+            if members and self._too_long(f"{text}\n\n{line}" if line else text):
+                break  # the rest go in the next pass
+            members.append(message)
+        # A Work notice's wake goes in the batch form even alone (#5333): the notes it carries
+        # are kept under its id, so a send a restart cut short must replay to its own leg.
+        if len(members) < 2 and not _keeps_its_leg(members[0]):
+            single = members[0]
+            if not self._store.claim_scheduled_message(single.id):
+                return True
+            return await self._hand_over(
+                chat_id, single, target, self._voice_line(single, target), (single,)
+            )
+        batch = replace(
+            batch,
+            text=batch_text(members) if len(members) > 1 else members[0].text,
+            state="dispatching",
+            hold_reason=f"{SCHEDULED_BATCH_PREFIX}{key}\n{line}",
+        )
+        if not self._store.form_scheduled_batch(batch, [message.id for message in members]):
+            # One of them was cancelled or sent meanwhile: look again on the next pass.
+            return True
+        return await self._hand_over(chat_id, batch, target, line, members)
+
+    async def _hand_over(
+        self,
+        chat_id: str,
+        message: ScheduledMessage,
+        target: ScheduledTarget,
+        line: str,
+        members: Iterable[ScheduledMessage],
+    ) -> bool:
+        """Send a claimed row with ``line`` added and settle it; False when its outcome is
+        not known, leaving it ``dispatching`` for a retry under the same id.
+
+        Each of ``members`` is reported delivered with its own text: for a batch, every row
+        it carried, so another Work's agent's message stays one (#3909, #5228).
+        """
+        self._on_change(chat_id)
+        self._on_delivering(target.session.key)
+        uploads = (
+            {"images": message.images, "files": message.files}
+            if message.attachments
+            else {}
+        )
+        result = await self._injector.start(
+            target.account,
+            target.session,
+            target.provider,
+            f"{message.text}\n\n{line}" if line else message.text,
+            **uploads,
+            effort=message.effort,
+            client_action_id=message.id,
+            allow_over_budget=True,
+        )
+        if not result.accepted:
+            cleanup_uploaded_files([item.path for item in message.attachments])
+            self._store.settle_scheduled_message(
+                message.id, "failed", result.reason or "delivery refused"
+            )
+            self._on_change(chat_id)
+            return True
+        # start() publishes the new mutable queue item before returning.
+        # Keep it across the wait: status() only shows the last twelve items,
+        # so a busy chat can evict this message before its delivery settles.
+        # A replay may also leave an older item with the same action ID.
+        status = self._injector.status(target.session.key)
+        item = next(
+            (
+                item
+                for item in reversed(status.items if status is not None else ())
+                if item.client_action_id == message.id
+            ),
+            None,
+        )
+        await self._injector.wait_for_delivery(target.session.key)
+        if item is None or item.state not in {"accepted", "observed", "complete", "failed"}:
+            # Missing evidence is not success or proof that nothing was sent.
+            # Leave the row dispatching for recovery under the same stable ID.
+            log.warning("scheduled message outcome unavailable for %s", message.id)
+            return False
+        if item.state == "failed":
+            self._store.settle_scheduled_message(
+                message.id, "failed", item.reason or "delivery failed"
+            )
+            if message.batch_leg is not None:
+                # The queue's own "Not sent" row shows it and sends it again (#5228
+                # review): the batch row steps aside, so it never shows twice or stale.
+                self._store.cancel_scheduled_message(message.id, chat_id)
+        else:
+            self._store.settle_scheduled_message(message.id, "delivered")
+            for member in members:
+                self._on_delivered(target.session.key, member.text)
+        self._on_change(chat_id)
+        return True
+
+    def clear_answer_notices(self, chat_id, session_key, box, closed):
+        keys = {key for q, key in step_questions.question_keys(box).items() if q in closed}
+        return bool(keys) and self._store.clear_answer_notices(chat_id, session_key, keys)
 
     async def _deliver_answer(
         self, message: ScheduledMessage, target: ScheduledTarget, answer: HeldAnswer
@@ -749,6 +1022,16 @@ class ScheduledMessageService:
             if gate.first is not None:
                 self._give_up(message, QUESTION_TAKEN_REASON, QUESTION_TAKEN_REASON)
                 return True
+            # The box could have changed while waiting for another submission.
+            current = target.provider.live_interaction(target.account, target.session)
+            if (
+                not answer.still_open_in(current)
+                or answer.answers_for(current) != answers
+                or (claims and step_questions.answer_claims(current, answers) != claims)
+            ):
+                gate.release()
+                return False
+            live = current
             if not self._store.claim_scheduled_message(message.id):
                 gate.release()
                 return True
@@ -766,11 +1049,19 @@ class ScheduledMessageService:
                 return False
             if result.accepted:
                 self._store.settle_scheduled_message(message.id, "delivered")
+                if not result.write_uncertain:
+                    self.clear_answer_notices(
+                        message.chat_id, answer.session_key, live, answer.closes
+                    )
             else:
                 if not result.write_uncertain:
                     gate.release()
                 self._store.settle_scheduled_message(
-                    message.id, "failed", result.reason or "delivery refused"
+                    message.id,
+                    "failed",
+                    QUESTION_UNCERTAIN_REASON
+                    if result.write_uncertain
+                    else result.reason or "delivery refused",
                 )
             self._on_change(message.chat_id)
             return True
@@ -787,6 +1078,7 @@ class ScheduledMessageService:
         """
         moments = [] if self._hold_deadline is None else [self._hold_deadline]
         moments.extend(self._question_deadlines.values())
+        moments.extend(self._gather_deadlines.values())
         later = getattr(self._store, "next_scheduled_message_due", None)
         if later is not None:
             upcoming = later(now)

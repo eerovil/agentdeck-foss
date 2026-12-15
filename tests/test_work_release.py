@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from agentdeck.design_review import OWNER_WAIT
+from agentdeck.epic_release_press import SubIssue
 from agentdeck.poller_ops import release_policies
 from agentdeck.review_history import (
     CHECK_NAME,
@@ -29,20 +30,27 @@ from agentdeck.work_release import (
     ACCEPT_OPTION_ASK,
     ACCEPT_RECOMMEND,
     ALREADY_MERGED,
+    AWAITING_MERGE,
     CHECKS_NEVER_REPORTED,
     CHECKS_STUCK_S,
     DESIGN_FINDING_MARK,
+    EDGE_CASE_TEST,
+    EPIC_PARTS,
     FAILED,
     HELD_PASSES,
+    LANDED,
     MERGED,
+    MINOR_TEXT,
     NO_CODE_TEXT,
     OWNER_CALL_ASK,
     PASS_HELD,
     PRE_REVIEW_GRACE_S,
+    PRE_REVIEW_IDLE,
     RETRY_FIRST_S,
     RETRY_MAX_AGE_S,
     RETRY_MAX_S,
     REVIEW_FIX_PRICE_ASK,
+    REVIEW_ROUND_COST,
     SHIP_ASK,
     SIBLING_SWEEP_ASK,
     Policy,
@@ -60,6 +68,7 @@ from agentdeck.work_release import (
     hold_words,
     merge_outcome,
     pending_since,
+    pre_review_notice_wanted,
     rollup_items,
     same_commit,
     verdict_settled,
@@ -85,6 +94,11 @@ class Fake:
         self.paused = False
         self.merged: list[tuple[str, str]] = []
         self.merge_heads: list[str] = []
+        self.merge_epic: list[str] = []
+        self.merge_part: list[str] = []
+        # What the live epic read answers for each call, the last one kept (#5260); and its asks.
+        self.epic_answers: list[str] = ["not read"]
+        self.epic_asked: list[tuple[str, int, str, str]] = []
         self.updated: list[str] = []
         self.reread: list[str] = []  # merged rows read again (#5032)
         self.told: list[tuple[str, str, str]] = []
@@ -93,6 +107,7 @@ class Fake:
         self.merge_answer = MERGED
         self.busy = False
         self.design_waits = False
+        self.asking = False
         self.green_heads_fail = False
         self.labels: set[str] | None = set()
         self.update_ok = True
@@ -124,6 +139,7 @@ class Fake:
                 digest=self.digest,
                 green_heads=self.green_heads,
                 merge=self.merge,
+                epic_part=self.epic_part,
                 update_branch=self.update_branch,
                 reread_pull=self.reread_pull,
                 tell=lambda chat, message_id, text: self.told.append((chat, message_id, text)),
@@ -132,6 +148,7 @@ class Fake:
                 ),
                 clock=lambda: self.now,
                 busy=lambda work_id: self.busy,
+                asking=lambda work_id: self.asking,
                 design_waits=lambda work_id: self.design_waits,
                 issue_labels=self.issue_labels,
                 verifying=self.is_verifying,
@@ -147,8 +164,10 @@ class Fake:
             ),
         )
 
-    def note(self, pull, head, kind, key, at, data):
+    def note(self, pull, head, kind, key, at=None, data=None):
         """The deck's ``review_events`` table: a stored key adds nothing (#3957)."""
+        if at is None:
+            at = self.now
         self.history.append((pull, head, kind, key, data, at))
         if all(event.key != key for event in self.events):
             seq = len(self.events) + 1
@@ -196,8 +215,14 @@ class Fake:
             raise OSError("no answer")
         return set(self.green)
 
-    async def merge(self, ref, method, head):
+    async def epic_part(self, repository, number, base, pull_repository):
+        self.epic_asked.append((repository, number, base, pull_repository))
+        return self.epic_answers.pop(0) if len(self.epic_answers) > 1 else self.epic_answers[0]
+
+    async def merge(self, ref, method, head, *, epic="", part=""):
         self.merged.append((ref, method))
+        self.merge_epic.append(epic)
+        self.merge_part.append(part)
         self.merge_heads.append(head)
         if self.merge_answer == MERGED:
             self.set(ref, state="MERGED", merge_commit=self.merge_commit)
@@ -214,6 +239,12 @@ class Fake:
         return self.labels
 
     def set(self, ref, **changes):
+        if self.pulls[ref].state == "MERGED" and changes.get("state") == "OPEN":
+            # GitHub never reopens a merged pull request; a test that does stands for a later
+            # one at the same ref, which the deck has not seen merge (#5215).
+            seen = self.entry.get("reread")
+            if isinstance(seen, list) and ref in seen:
+                seen.remove(ref)
         self.pulls[ref] = Pull(**{**self.pulls[ref].__dict__, **changes})
 
     @property
@@ -267,9 +298,48 @@ def opened(fake, head, number, round_id, pulls=(PR,), *, asked_for="", ask=True)
 # --- the verdict ---
 
 
+def review_waits(tmp_path, monkeypatch, mode="single"):
+    from types import SimpleNamespace
+
+    from agentdeck import work_services
+    from agentdeck.wake_on import WakeOnRegistry, WakeRequest
+
+    registry = WakeOnRegistry(tmp_path / "reviews.json")
+    for number in (7, 9, 11):
+        registry.add(
+            WakeRequest(str(number), "session", "chat-a", "review", "eerovil/agentdeck", number)
+        )
+
+    def rounds(ids):
+        assert ids == [WORK]
+        if mode == "unreadable":
+            raise OSError("no rounds")
+        return {}
+
+    db = SimpleNamespace(load_work_rounds=rounds)
+    pulls = (PR, "other/repo#9") if mode == "multiple" else (PR,)
+    monkeypatch.setattr(work_services, "work_pulls", lambda state, work: pulls)
+    other = WakeOnRegistry(registry.path)
+
+    def answer(chat, refs, work_id):
+        return work_services._answer_reviews(other, None, db, chat, refs, work_id)
+
+    return registry, answer
+
+
+@pytest.mark.parametrize("mode", ["single", "multiple", "unreadable"])
+async def test_release_answers_review_targets(fake, tmp_path, monkeypatch, mode):
+    registry, fake.service.on_review_answer = review_waits(tmp_path, monkeypatch, mode)
+    issue, pull, _ = registry.all()
+    await passed(fake)
+    assert {w.number for w in registry.all()} == ({11} if mode == "single" else {7, 11})
+    for wait in (pull, issue) if mode == "single" else (pull,):
+        assert registry.revise(wait.id, 1, expected=wait, pending_text="stale") is None
+
+
 async def test_a_pass_at_the_current_head_and_diff_merges_a_tested_work_at_that_head(fake):
     answered = []
-    fake.service.on_review_answer = lambda chat, pulls: answered.append(pulls)
+    fake.service.on_review_answer = lambda chat, pulls, work_id: answered.append(pulls)
     answer = await passed(fake)
     assert "review pass recorded" in answer
     # #4303: the pass at a tested head wakes nobody, but the chat hears it with its next
@@ -305,6 +375,30 @@ async def test_a_merge_read_live_with_no_webhook_reads_its_row_again_once(fake):
     assert fake.reread == [PR] and fake.merged == []
     await fake.service.evaluate(WORK)
     assert fake.reread == [PR], "once per pull request"
+
+
+@pytest.mark.parametrize("port", [True, False])
+async def test_a_pull_the_deck_merged_is_not_read_back_as_open_and_behind(fake, port):
+    """#5215: GitHub can answer open for seconds after the deck's own merge, and a merged head
+    always reads behind; a look then must neither update it nor ask its agent to merge the
+    base in. The record holds with no row-refresh port too."""
+    if not port:
+        fake.service.ports.reread_pull = None
+    await passed(fake)
+    assert fake.merged == [(PR, "merge")]
+    told = list(problems(fake))
+    # GitHub's lagging answer, not a test reusing the ref: written past ``Fake.set``.
+    fake.pulls[PR] = replace(fake.pulls[PR], state="OPEN", behind_by=2)
+    fake.update_ok = False
+    await fake.service.evaluate(WORK)
+    assert fake.updated == [] and fake.merged == [(PR, "merge")]
+    assert problems(fake) == told, "no behind-base, conflict or red message"
+    # A merge GitHub's webhook announces counts the same, by hand or by the deck.
+    other = "eerovil/agentdeck#10"
+    fake.pulls[other] = Pull(other, "OPEN", False, HEAD, "MERGEABLE", "CLEAN", "green", behind_by=2)
+    await fake.service.on_pull_event(WORK, other, "closed", True)
+    assert fake.updated == [] and problems(fake) == told
+    assert other in fake.entry["reread"]
 
 
 async def test_a_pass_whose_note_cannot_be_kept_is_sent_as_a_message_instead(fake):
@@ -386,6 +480,14 @@ async def test_a_merge_seen_live_asks_for_a_live_check_once_nothing_is_open(fake
     assert "not already running" in text
     assert "read-only Mac command" in text and "last resort" in text
     assert "`needs_person`" in text and "trying it is not such a step" in text
+    # #5325: a page the agent cannot open is `verified` with a note of what it did not see;
+    # a person is asked only for their senses or phone, real data or another person.
+    assert "only a look at a page you cannot open is left" in text
+    assert "record `verified` and name in the note what you could not see" in text
+    # #5329: a page the repository's guide says how to open is opened and looked at first.
+    assert "open it that way and look before you record: only look, change no data" in text
+    assert "voice, sound, touch or flicker on their own phone" in text
+    assert "a try that changes real data or needs another person" in text
     # #3220: each pull request is told how it goes live, not the deck's way for all of them.
     said = deploy_sentence(Policy(), ["eerovil/agentdeck#3196", "eerovil/other-tool#7"])
     assert said.startswith("eerovil/agentdeck#3196: This deck deploys it")
@@ -482,6 +584,43 @@ async def test_a_reopened_works_next_round_asks_about_its_own_merge_alone(fake):
     assert PR not in waits[-1][2]
     assert fake.entry["live_check_asked"]["pulls"] == [new]
     assert fake.entry["round_seen"] == work_rounds.started_epoch(round_)
+
+
+async def test_a_pull_request_open_again_merges_and_is_checked_live(fake, tmp_path):
+    """#5300: #9 was closed, filed by a new round and opened again. The check takes it out
+    of the earlier round, so its review pass merges it and the live check asks about it alone:
+    the merged #5 stays in the earlier round."""
+    from agentdeck import work_rounds
+    from agentdeck.db import Db
+    from agentdeck.round_checks import RoundChecks
+    from agentdeck.work_router import PendingActions
+
+    db, old = Db(tmp_path / "control.db"), "eerovil/agentdeck#5"
+    db.start_work_round(WORK, [PR, old], work_rounds.REOPENED)
+    waits = waiting_deploys(fake)
+    fake.merge_commit = MERGE_SHA
+    fake.pulls[old] = Pull(old, "MERGED", False, OTHER, "", "", "green")
+    ports = fake.service.ports
+    ports.round_of = lambda work_id: db.load_work_rounds()[work_id]
+    ports.pulls = lambda work_id: work_rounds.current(fake.pulls, ports.round_of(work_id))
+    assert not ports.pulls(WORK)
+
+    async def live(pull):
+        return fake.pulls[pull].state
+
+    checks = RoundChecks(db, live, fake.service.evaluate, lambda: 1000.0)
+    pending = PendingActions(tmp_path / "pending.json")
+    for pull in (PR, old):  # a late event about the merged one brings nothing back
+        checks.note(pending, pull, "reopened", "open")
+        key = f"reopened-pull:{pull}"
+        await checks.run(pending, key, dict(pending.entries[key]))
+    assert ports.round_of(WORK).earlier == {old}
+    assert fake.merged == []  # in the round again, and held for its review
+    await passed(fake)
+    assert fake.merged == [(PR, "merge")]
+    assert fake.entry["live_check_asked"]["pulls"] == [PR]
+    [(_chat, _bodies, then)] = waits
+    assert PR in then and old not in then
 
 
 async def test_a_hand_merge_right_after_a_reopen_is_the_new_rounds_fresh_merge(fake):
@@ -614,6 +753,92 @@ async def test_a_docs_only_merge_asks_for_nothing_to_check_with_no_deploy_wait(f
     assert fake.entry["live_check_asked"]["pulls"] == [PR]
 
 
+@pytest.mark.parametrize(
+    ("base", "epic"),
+    [("epic/5236", True), ("master", False), ("epic/x", False), ("epic/5236/y", False)],
+)
+async def test_a_part_merged_into_an_epic_branch_finishes_with_no_deploy_wait(fake, base, epic):
+    """#5238: a merge into ``epic/<n>`` is never deployed, so no deploy wait. The part is
+    neither checked nor closed: it waits for the epic's release (#5269). Any other base is
+    as today."""
+    waits = waiting_deploys(fake)
+    merged_files(fake, {PR: {"src/agentdeck/jobs.py"}})
+    fake.set(PR, base=base)
+    fake.merge_commit = MERGE_SHA
+    await passed(fake)
+    told = live_checks(fake)
+    if not epic:
+        assert len(waits) == 1 and "epic" not in waits[0][2]
+        return
+    assert waits == []
+    [text] = told
+    assert text.startswith(f"AgentDeck: {PR} merged into the epic branch `epic/5236`")
+    assert "No deploy follows this merge" in text and "short check" not in text
+    assert "nothing_to_check" not in text and "close the issue yourself" not in text
+    assert "Leave the issue open and record no live check" in text
+    assert "live_check_asked" not in fake.entry
+    row = {"commit": MERGE_SHA, "base": "epic/5236", "branch": "epic/5236"}
+    assert fake.entry["epic_wait"]["pulls"] == {PR: row}
+
+
+async def test_an_epic_part_beside_a_master_merge_leaves_the_check_and_close_to_it(fake):
+    """#5240 review: one message for the batch. The master merge keeps its deploy wait, the
+    short check and its ``verified`` rule; the epic part is named as left out, with no
+    ``nothing_to_check`` or close of its own; a draft beside it is the same."""
+    epic, other, draft = "eerovil/agentdeck#7", "eerovil/agentdeck#8", "eerovil/agentdeck#9"
+    waits = waiting_deploys(fake)
+    merged_files(fake, {other: {"src/agentdeck/jobs.py"}, draft: {"src/a.py"}})
+    fake.pulls = {
+        epic: Pull(epic, "MERGED", base="epic/5236", merge_commit=MERGE_SHA),
+        other: Pull(other, "MERGED", base="master", merge_commit="f" * 40),
+        draft: Pull(draft, "OPEN", draft=True, base="master"),
+    }
+    service, entry = fake.service, fake.entry
+    await service._ask_live_check(WORK, entry, fake.policy, [epic, other])
+    [(_chat, bodies, then)] = waits
+    assert bodies == [{"deck_deploy": "f" * 40}]
+    assert then.startswith(f"AgentDeck: {other} merged.") and "short check" in then
+    assert f"{epic} merged into the epic branch `epic/5236` instead" in then
+    assert "leave it out of this live check" in then and "nothing_to_check" not in then
+    assert entry["live_check_asked"]["pulls"] == [epic, other]
+    assert list(entry["epic_wait"]["pulls"]) == [epic] and entry["check_open"]
+    # #5269: the first check is not answered, so a second ask is held back, not mixed with it.
+    await service._ask_live_check(WORK, entry, fake.policy, [epic, draft], landed=[epic])
+    assert live_checks(fake) == [] and entry["live_deferred"]["pulls"] == [epic, draft]
+    service.ports.live_answer = lambda work_id: ("verified", fake.now + 1)
+    await service._ask_live_check(WORK, entry, fake.policy, [epic, draft], landed=[epic])
+    [text] = live_checks(fake)
+    assert f"{epic} merged into the epic branch" in text and "nothing_to_check" not in text
+
+
+async def test_an_unread_base_is_read_once_and_named_in_the_message(fake):
+    """#5240 review: the first read failed and a later one would find an epic base. The
+    deck reads each pull request once, so the wait and the message agree: no deploy wait,
+    and the message tells the agent to check the base before waiting on a deploy."""
+    waits = waiting_deploys(fake)
+    merged_files(fake, {PR: {"src/agentdeck/jobs.py"}})
+    reads = []
+    epic = Pull(PR, "MERGED", base="epic/5236", merge_commit=MERGE_SHA)
+
+    async def read_pull(ref):
+        reads.append(ref)
+        return None if len(reads) == 1 else epic
+
+    fake.service.ports.read_pull = read_pull
+    await fake.service._ask_live_check(WORK, fake.entry, fake.policy, [PR])
+    assert waits == []
+    [text] = live_checks(fake)
+    assert f"could not read {PR}: first check its base" in text
+    assert "wait for none, leave it out of the live check and keep the issue open" in text
+
+
+def test_a_shipped_epic_part_keeps_the_issue_open():
+    from agentdeck.work_release import _epic_part_text
+
+    text = _epic_part_text([PR], ["epic/7"], [PR])
+    assert "Leave the issue open" in text and "close the issue yourself" not in text
+
+
 @pytest.mark.parametrize("pulled", ["unread", "raised"])
 async def test_a_merge_whose_files_are_unread_gets_the_full_live_check(fake, pulled):
     walks = merged_files(fake, None if pulled == "unread" else OSError("no answer"))
@@ -636,6 +861,13 @@ async def test_a_deck_code_merge_gets_the_short_check_naming_its_processes(fake,
     [text] = [waits[0][2]] if waited else told
     assert told == ([] if waited else [text])
     assert "short check of about 10 tool calls" in text
+    # #5325: the short check carries the same tighter try rule.
+    assert "Only a look at a page you cannot open is left: `verified`" in text
+    assert "naming in the note what you could not see" in text
+    assert "a staging copy with production data and a test login): open" in text
+    assert "only look, change no data, and use no login the guide does not name" in text
+    assert "(voice, sound, touch, flicker)" in text
+    assert "the try changes real data or needs another person: `needs_person`" in text
     assert "code the runtime process loads" in text and "Unit tests and a deploy" not in text
     assert ("registered the wait" in text) is waited
     assert "Do not stage a path only real use starts" in text
@@ -715,7 +947,11 @@ async def test_a_merge_github_refuses_is_told_once_and_tried_again(fake):
 
 async def test_an_already_merged_pull_request_is_not_told(fake):
     fake.merge_answer = ALREADY_MERGED
-    assert "already merged" in (await passed(fake) and await fake.service.evaluate(WORK))
+    assert "review pass recorded" in await passed(fake)
+    assert fake.merged == [(PR, "merge")]
+    # #5215: GitHub still reading it open is not believed over its own "already merged".
+    assert "no open pull request" in await fake.service.evaluate(WORK)
+    assert fake.merged == [(PR, "merge")]
     assert problems(fake) == []
     assert set(fake.reread) == {PR}  # #5032: merged elsewhere, still read again
 
@@ -941,7 +1177,14 @@ def test_merge_asks_github_through_the_api_so_a_ruleset_bypass_counts(monkeypatc
     from agentdeck import gh_cli, work_release
 
     calls: list[list[str]] = []
-    pull = {"merged": False, "ref": "agent/x", "repo": "EeroVil/AgentDeck"}
+    pull = {
+        "merged": False,
+        "ref": "agent/x",
+        "repo": "EeroVil/AgentDeck",
+        "base": "master",
+        "default": "master",
+        "base_repo": "eerovil/agentdeck",
+    }
 
     async def read(argv, **_kw):
         calls.append(list(argv))
@@ -970,6 +1213,212 @@ def test_merge_asks_github_through_the_api_so_a_ruleset_bypass_counts(monkeypatc
     pull["merged"] = True
     assert asyncio.run(work_release.merge(PR, "merge", HEAD))[0] == ALREADY_MERGED
     assert len(calls) == 1
+
+    # An epic's release squashes whatever the project's style (#5239); a fork's branch of
+    # that name, or an epic branch into another branch, keeps the project's style.
+    pull.update(merged=False, ref="epic/7", repo="eerovil/agentdeck")
+    for base, repo, method in [
+        ("master", "eerovil/agentdeck", "squash"),
+        ("epic/8", "eerovil/agentdeck", "merge"),
+        ("master", "someone/agentdeck", "merge"),
+    ]:
+        pull.update(base=base, repo=repo)
+        calls.clear()
+        assert asyncio.run(work_release.merge(PR, "merge", HEAD))[0] == MERGED
+        assert f"merge_method={method}" in calls[1]
+    # Unread, an epic head's style is unknown, and a release merged in the wrong one cannot be
+    # undone: nothing is merged, and the next event tries again. Any other pull request merges
+    # in the project's style, as before.
+    for blank in ({}, {"merged": False}):
+        pull.clear()
+        pull.update(blank)
+        calls.clear()
+        assert asyncio.run(work_release.merge(PR, "merge", HEAD, epic="master"))[0] == FAILED
+        assert len(calls) == 1
+        calls.clear()
+        assert asyncio.run(work_release.merge(PR, "merge", HEAD))[0] == MERGED
+        assert "merge_method=merge" in calls[1]
+    # A read that lacks the default branch cannot tell a release either: it waits too.
+    pull.update(merged=False, ref="epic/7", repo="eerovil/agentdeck", base="master")
+    pull.update(base_repo="eerovil/agentdeck")
+    calls.clear()
+    assert asyncio.run(work_release.merge(PR, "merge", HEAD, epic="master"))[0] == FAILED
+    assert len(calls) == 1
+    # Read whole: it merges into the base its diff was checked against, and only that one. A
+    # release retargeted after that check, even before this read, is not merged (#5242 review).
+    pull.update(default="master")
+    calls.clear()
+    assert asyncio.run(work_release.merge(PR, "merge", HEAD, epic="master"))[0] == MERGED
+    assert "merge_method=squash" in calls[1]
+    pull.update(base="epic/8")
+    calls.clear()
+    outcome, words = asyncio.run(work_release.merge(PR, "merge", HEAD, epic="master"))
+    assert outcome == FAILED and "now targets epic/8" in words and len(calls) == 1
+    # #5261: a release keeps ``epic/<n>``; "already merged" counts only into the checked base;
+    # and an ``epic/<n>`` head merges only into the current default branch, so one retargeted
+    # at the same tip, or a default switched, is refused before any write.
+    pull.update(base="master")
+    calls.clear()
+    assert asyncio.run(work_release.merge(PR, "merge", HEAD, epic="master"))[0] == MERGED
+    assert len(calls) == 2, "no branch delete for an epic's release"
+    pull.update(merged=True, base="epic/8")
+    assert asyncio.run(work_release.merge(PR, "merge", HEAD, epic="master"))[0] == FAILED
+    pull.update(base="master")
+    assert asyncio.run(work_release.merge(PR, "merge", HEAD, epic="master"))[0] == ALREADY_MERGED
+    for base, default in (("epic/9", "master"), ("trunk", "master"), ("master", "trunk")):
+        pull.update(merged=False, base=base, default=default)
+        calls.clear()
+        outcome, words = asyncio.run(work_release.merge(PR, "merge", HEAD, epic=base))
+        assert outcome == FAILED and "not the default branch" in words and len(calls) == 1
+
+
+def _two_projects(tmp_path):
+    """A review-only tracker project holding ``eerovil/agentdeck``'s issues and a code project
+    proving its repositories by CI (#5258), as real manifests."""
+    for instance, body in (
+        (
+            "tasks",
+            '[[repos]]\nid = "agentdeck"\nholds_issues = true\nverification = "review_only"\n'
+            '[[repos]]\nid = "shared"\nverification = "agentdeck_job"\n'
+            '[[repos]]\nid = "mixed"\nverification = "review_only"\n'
+            '[[repos]]\nid = "same"\nverification = "github_checks"\n',
+        ),
+        (
+            "code",
+            '[[repos]]\nid = "code"\nholds_issues = true\nverification = "github_checks"\n'
+            '[[repos]]\nid = "lite"\nlight_review = "guarded.json"\n'
+            'test_command = ["bin/check"]\ngithub_checks_required = true\n'
+            '[[repos]]\nid = "shared"\nverification = "github_checks"\n'
+            '[[repos]]\nid = "mixed"\nverification = "github_checks"\n'
+            '[[repos]]\nid = "same"\nverification = "github_checks"\n',
+        ),
+        # A third project declaring neither contested repository (#5258 review round 4).
+        ("other", '[[repos]]\nid = "other"\nholds_issues = true\n'),
+    ):
+        path = tmp_path / "instances" / instance / "poller.toml"
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            f'contract = 1\n[board]\norg = "eerovil"\nproject_number = 1\n'
+            f"[capabilities]\nauto_release = {'true' if instance == 'tasks' else 'false'}\n" + body
+        )
+
+
+def test_a_pull_request_in_another_projects_repository_is_proven_by_that_project(tmp_path):
+    """#5258: a Work's issue in a review-only tracker project, its pull request in a repository
+    another project proves by its GitHub CI. The release read the tracker's policy, found no
+    rule for that repository and asked for a verification job, which the job queue refused
+    (#5256) as it reads the repository's own project. Every repository's test rule is now its
+    own project's, the one the job queue, a rerun's allowlist and the lighter review read."""
+    from agentdeck.work_release import Policies
+
+    _two_projects(tmp_path)
+    raw = release_policies(tmp_path)
+    work = Policies(tmp_path)("eerovil/agentdeck")
+    code = Policies(tmp_path)("eerovil/code")
+    # A repository two projects declare alike keeps that rule; declared differently (a
+    # verification job against CI, the review alone against CI), no reader may take the
+    # weaker one, so it needs a verification job in every project (#5258 review).
+    for policy in (work, code, raw["eerovil/agentdeck"], raw["eerovil/code"]):
+        assert not {"eerovil/shared", "eerovil/mixed"} & (policy.github_checks | policy.review_only)
+        assert "eerovil/same" in policy.github_checks
+    for policy in (work, code):
+        assert policy.github_checks == {"eerovil/code", "eerovil/same"}
+        assert policy.review_only == {"eerovil/agentdeck"}
+        # A contested repository that any project proves by CI keeps its checks too.
+        assert policy.checks_required == {"eerovil/lite", "eerovil/shared", "eerovil/mixed"}
+        assert policy.light("eerovil/lite") == ("guarded.json", 15, "")
+        assert policy.test_command("eerovil/lite") == ("bin/check",)
+        # Each repository's rule is the one every other reader takes from ``release_policies``.
+        for repo in (
+            "eerovil/code",
+            "eerovil/shared",
+            "eerovil/mixed",
+            "eerovil/same",
+            "eerovil/lite",
+            "eerovil/agentdeck",
+        ):
+            own = raw[repo]
+            assert (repo in policy.github_checks) == (repo in own.github_checks)
+            assert (repo in policy.review_only) == (repo in own.review_only)
+            assert policy.light(repo) == own.light(repo)
+            assert policy.test_command(repo) == own.test_command(repo)
+        # An undeclared repository still needs a verification job.
+        assert "eerovil/elsewhere" not in policy.github_checks | policy.review_only
+    # Only the projects declaring a contested repository list it as theirs: a start brief
+    # (``work_start._merge_text``) never names another project's repositories.
+    contested = {"eerovil/shared", "eerovil/mixed"}
+    assert contested <= raw["eerovil/agentdeck"].checks_required
+    assert contested <= raw["eerovil/code"].checks_required
+    assert not contested & raw["eerovil/other"].checks_required
+    assert contested <= Policies(tmp_path)("eerovil/other").checks_required
+    # Who releases stays each Work's own project's.
+    assert work.auto_release and not code.auto_release
+    # #5344: a repository two projects review at different levels takes the stricter, both
+    # one whose other rules differ and one whose rules agree; the rest keep their own level.
+    # The first project read ("code") is the lighter, so the order alone would pick it.
+    for instance, level in (("code", "light"), ("tasks", "normal")):
+        path = tmp_path / "instances" / instance / "poller.toml"
+        policy = f'[policy]\nreview_strictness = "{level}"\n[capabilities]'
+        path.write_text(path.read_text().replace("[capabilities]", policy))
+    levels = release_policies(tmp_path)
+    assert levels["eerovil/agentdeck"].review_strictness == "normal"
+    assert levels["eerovil/code"].review_strictness == "light"
+    assert levels["eerovil/lite"].review_strictness == "light"
+    for shared in ("eerovil/shared", "eerovil/same"):
+        assert levels[shared].review_strictness == "normal"
+
+
+async def test_a_work_merges_its_pull_request_in_another_project_on_that_ones_ci(fake, tmp_path):
+    """#5258: a tracker Work's pull request in a CI-proven repository
+    of another project waits on its checks, not on a verification job, hears when they are
+    red and merges on green under the tracker's own auto release. One in a repository
+    nobody declares still waits on a verification job."""
+    from agentdeck.work_release import Policies
+
+    _two_projects(tmp_path / "poller")
+    fake.policy = Policies(tmp_path / "poller")("eerovil/agentdeck")
+    fake.green = set()  # no verification job ran: CI alone proves it
+    foreign = "eerovil/code#3"
+    fake.pulls = {foreign: Pull(foreign, "OPEN", False, HEAD, "MERGEABLE", "CLEAN", "pending")}
+    fake.digests = {(foreign, HEAD): DIGEST}
+    await passed(fake)
+    assert fake.merged == []
+    assert not fake.entry.get("waiting_tests")
+    assert not [text for _c, _m, text in problems(fake) if "verification" in text]
+    assert "checks are pending" in await fake.service.evaluate(WORK)
+    fake.set(foreign, checks="red")
+    assert await fake.service.evaluate(WORK) == f"{foreign}'s checks are red at {HEAD[:12]}"
+    assert [m for _c, m, _t in problems(fake)] == [f"work-release:{WORK}:red:{foreign}@{HEAD[:12]}"]
+    fake.set(foreign, checks="green")
+    await fake.service.on_status("eerovil/code", HEAD)
+    assert fake.merged == [(foreign, "merge")]
+
+    # Nobody declares it, or two projects declare it differently: a verification job only.
+    for number, (job_only, head) in enumerate(
+        (("eerovil/elsewhere", OTHER), ("eerovil/mixed", "c" * 40)), start=4
+    ):
+        ref = f"{job_only}#{number}"
+        fake.pulls = {ref: Pull(ref, "OPEN", False, head, "MERGEABLE", "CLEAN", "green")}
+        fake.digests = {(ref, head): DIGEST}
+        fake.merged.clear()
+        fake.entry.pop("waiting_tests", None)
+        await passed(fake, head=head)
+        assert fake.merged == [] and fake.entry.get("waiting_tests"), job_only
+
+    # Declared differently with CI on one side: a green verification job still waits on
+    # green checks, whether they are absent, pending or red (#5258 review, round 3).
+    ref = "eerovil/mixed#5"
+    head = "c" * 40
+    fake.green = {head}
+    for checks in ("none", "pending", "red"):
+        fake.set(ref, checks=checks)
+        fake.merged.clear()
+        await passed(fake, head=head)
+        assert fake.merged == [], checks
+        assert f"checks are {checks}" in await fake.service.evaluate(WORK), checks
+    fake.set(ref, checks="green")
+    await fake.service.on_status("eerovil/mixed", head)
+    assert fake.merged == [(ref, "merge")]
 
 
 def test_release_policies_come_from_switched_manifests(tmp_path):
@@ -1009,6 +1458,46 @@ def test_release_policies_come_from_switched_manifests(tmp_path):
     assert policy.testing_marker == "board:test-for"
     assert policies["eerovil/review-chats"] is policy
     assert policy.auto_release_repos == set()
+    # [policy] review_strictness (#5344): strict when unnamed or unknown; a Work's issue
+    # label wins over it, and labels that do not read are reviewed strictly.
+    assert policy.review_strictness == "strict"
+    squash = 'merge_method = "squash"\n'
+    path.write_text(path.read_text().replace(squash, squash + 'review_strictness = "Light"\n'))
+    lighter = release_policies(tmp_path)
+    assert lighter["eerovil/agentdeck"].review_strictness == "light"
+    from agentdeck.work_release import review_strictness
+
+    async def labels(work_id):
+        return {"review:normal"} if work_id.endswith("#1") else None
+
+    work = "github_issue:eerovil/agentdeck#{}"
+    assert asyncio.run(review_strictness(work.format(1), lighter.__getitem__, labels)) == "normal"
+    assert asyncio.run(review_strictness(work.format(2), lighter.__getitem__, labels)) == "strict"
+
+    async def unlabelled(work_id):
+        return set()
+
+    assert asyncio.run(review_strictness(work.format(2), lighter.__getitem__, unlabelled)) == (
+        "light"
+    )
+    # A policy that cannot be read never makes a review lighter.
+    assert asyncio.run(review_strictness(work.format(2), {}.__getitem__, labels)) == "strict"
+    # Nor does a manifest that does not parse: ``Policies`` would read it as the default.
+    from agentdeck.work_release import Policies
+
+    async def light(work_id):
+        return {"review:light"}
+
+    assert asyncio.run(review_strictness(work.format(2), Policies(tmp_path), light)) == "light"
+    broken = tmp_path / "instances" / "broken" / "poller.toml"
+    broken.parent.mkdir()
+    broken.write_text("[policy\n")
+    assert asyncio.run(review_strictness(work.format(2), Policies(tmp_path), light)) == "strict"
+    broken.unlink()
+    broken.parent.rmdir()
+    path.write_text(path.read_text().replace('"Light"\n', '"lax"\n'))
+    assert release_policies(tmp_path)["eerovil/agentdeck"].review_strictness == "strict"
+    path.write_text(path.read_text().replace('review_strictness = "lax"\n', ""))
     # One repository's own switch (#4172), as the deck reads it from [[repos]].
     path.write_text(
         path.read_text()
@@ -1021,6 +1510,12 @@ def test_release_policies_come_from_switched_manifests(tmp_path):
     assert policy.tests_checked == set()
     path.write_text(path.read_text().replace('id = "site"\n', 'id = "site"\ncheck_tests = true\n'))
     assert release_policies(tmp_path)["eerovil/agentdeck"].tests_checked == {"eerovil/site"}
+    # Its first code reviews may run as one package (#5553), as the reviewer reads it.
+    assert policy.review_package == set()
+    path.write_text(
+        path.read_text().replace('id = "site"\n', 'id = "site"\nreview_package = true\n')
+    )
+    assert release_policies(tmp_path)["eerovil/agentdeck"].review_package == {"eerovil/site"}
     # Lighter review (#4399): the path, the limit (15 by default) and the overlay's checkout.
     assert policy.light_review == () and policy.light("eerovil/site") is None
     path.write_text(
@@ -1148,6 +1643,8 @@ def test_a_work_job_with_no_run_proves_its_work_head():
     assert script_green_head_for_work_alone(uv_green, work_id=WORK, commands=named) == HEAD
     assert script_failed_head_for_work_alone(uv_red, work_id=WORK, commands=named) == HEAD
     assert script_failed_head_for_work_alone(failed, work_id=WORK, jobs=rows) == HEAD
+    preparing = dict(failed, preparing=True)
+    assert script_failed_head_for_work_alone(preparing, work_id=WORK, jobs=[preparing]) == ""
     unsettled = [*rows, {**rerun, "id": "q", "state": "running"}]
     assert script_failed_head_for_work_alone(failed, work_id=WORK, jobs=unsettled) == ""
 
@@ -1390,6 +1887,11 @@ async def test_the_deck_reviewers_findings_reach_the_works_chat_once(fake):
     assert [m for _c, m, _t in fake.told] == [f"work-release:{WORK}:findings:abcdefgh12"]
     chat, _id, text = fake.told[0]
     assert chat == "chat-a" and "Review of #9: fix x" in text and url in text
+    assert "check the patched code against the reported case" in text
+    assert "one plausible variant per shared cause" in text
+    assert "zero writes even with an earlier update pending" in text
+    assert "give the assertion and result or explain the gap" in text
+    assert "If no distinct variant applies, skip it" in text
     assert not fake.merged
 
 
@@ -1403,6 +1905,19 @@ async def test_findings_the_chats_cli_would_drop_are_sent_as_a_link(fake):
     # And still asks for the sweep and the shared cause, then the push (#4497 review).
     assert f"Fix the findings. {SIBLING_SWEEP_ASK} Then push" in text
     assert "fix the cause they share" in text
+    # #5506: a fix that misses a variant costs another paid review, and a design finding still
+    # waits for the owner's pick. Only a fix after a minor or no-code verdict can skip the
+    # review, never one after changes-needed, whatever its size (review of a1738cb7).
+    assert "A push that needs a new review costs a full paid review whatever its size." in text
+    assert "An eligible fix after a minor or no-code verdict can skip that review." in text
+    assert "Cover each finding's variants in this one push to avoid paying" in text
+    assert "any fix beyond a minor" not in text
+    # Self-contained: some messages carry the sweep without the design or rare-case asks.
+    assert "not for a design finding, however it is marked" in SIBLING_SWEEP_ASK
+    # Review of 674e42ff: the sweep reaches messages without EDGE_CASE_ASK, so it carries the
+    # whole rare-case test: a rare security, data, money, person or owner's-call case is fixed.
+    assert f"nor for a rare case, one where {EDGE_CASE_TEST} (list it" in SIBLING_SWEEP_ASK
+    assert "below" not in SIBLING_SWEEP_ASK.split("Before you push")[0]
     assert SIBLING_SWEEP_ASK in text  # #4499: and still asks for the sweep and the defaults
 
 
@@ -1567,6 +2082,10 @@ async def test_a_design_reviewer_that_stopped_with_no_verdict_is_told_once_per_s
         assert await tell_design_dropped(fake.service, other, {**line, "token": "t3"}, []) is None
     assert await tell_design_dropped(fake.service, verdicts, {"pull": "owner/repo#7"}, []) is None
     assert len(fake.told) == 4
+    for _ in range(2):
+        await fake.service.on_design_dropped(WORK, "5", "t7", unconfirmed=True)
+    assert len(fake.told) == 5 and "Do not retry" in fake.told[-1][2]
+    assert await fake.service.on_design_dropped(WORK, "5", "t7")
 
 
 async def test_a_stopped_design_reviewer_is_told_again_once_the_works_chat_is_back(fake, tmp_path):
@@ -1610,7 +2129,7 @@ async def test_a_stopped_design_reviewer_is_told_again_once_the_works_chat_is_ba
     fake.service.ports.chat = chat
     verdicts = Verdicts(tmp_path / "v-v.json")
     verdicts.record("eerovil/agentdeck#7", "6", "pass")
-    await dropped.retell([])
+    await dropped.retell([{**line, "token": "late", "unconfirmed": True}])
     assert not dropped.unheard and len(fake.told) == 1
     # Two reviewers, on designs 7 and 8, stop in one sweep: only the newest is told, in either
     # order, and a retry of 7 later still knows 8 stopped (review round 4).
@@ -1815,7 +2334,7 @@ async def test_one_repository_merges_on_its_own_in_a_project_that_does_not(fake,
     # reviewer's pass there needs only Work, as before.
     store = "eerovil/store#4"
     fake.merged.clear()
-    fake.pulls[PR] = Pull(PR, "OPEN", False, OTHER, "MERGEABLE", "CLEAN", "green")
+    fake.set(PR, state="OPEN", head=OTHER)  # a later pull request at the same ref (#5215)
     fake.pulls[store] = Pull(store, "OPEN", False, OTHER, "MERGEABLE", "CLEAN", "green")
     fake.digests.update({(PR, OTHER): DIGEST, (store, OTHER): DIGEST})
     fake.green = {OTHER}
@@ -1904,6 +2423,14 @@ async def test_a_comment_author_holds_work_by_role_or_allowlist(
     fake.service.ports.permission = permission
     assert await fake.service.holds_work("Eerovil/AgentDeck", login, association) is counts
     assert bool(asked) is looked_up
+    # A repository in no project (#5315): the Work's project's rules, its own permission.
+    policies = {"eerovil/agentdeck": fake.policy}
+    fake.service.ports.policy = lambda repository: policies.get(repository, Policy())
+    asked.clear()
+    holds = fake.service.holds_work
+    assert await holds("x/lib", login, association, rules_of="eerovil/AgentDeck") is counts
+    assert asked == ([("x/lib", login)] if looked_up else [])
+    assert await holds("x/lib", login, association) is False
 
 
 async def test_an_unswitched_repository_admits_no_comment_author(fake):
@@ -2344,7 +2871,9 @@ async def test_merge_when_ready_is_cleared_by_a_changed_diff_or_a_new_pull_reque
     )
 
 
-async def test_a_joint_round_fixed_on_two_pull_requests_says_what_holds_and_then_merges(fake):
+async def test_a_joint_round_fixed_on_two_pull_requests_says_what_holds_and_then_merges(
+    fake, tmp_path
+):
     """#4589: one review round found a minor fix on one pull request and a bug on the other.
     The first's fix passed with no new review and went green; the second's fixed head got its
     checklist and its agent never called ``pre-review-done``, so both sat unmerged with nothing
@@ -2376,8 +2905,69 @@ async def test_a_joint_round_fixed_on_two_pull_requests_says_what_holds_and_then
     assert "quarry#77: its review waits on the Work's design review" in hold_line(
         fake.entry["hold"]
     )
-    fake.design_waits = False
+    fake.design_waits = None
     await fake.service.evaluate(WORK)
+    assert "the design review needs attention" in hold_line(fake.entry["hold"])
+    assert PRE_REVIEW_IDLE not in fake.entry
+    from agentdeck import work_router
+    from agentdeck.db import Db
+    from agentdeck.review_pool import Pool
+
+    database = tmp_path / "pool.db"
+    Db(database).close()
+
+    Pool(database, "codex:test")
+    root = tmp_path / "streams"
+    pending = work_router.pending_path(root)
+    pending.write_text("{")
+    fake.service.ports.design_waits = lambda work_id: work_router.design_asked(
+        root, tmp_path / "ledger.json", work_id.split(":", 1)[1], fake.now, database
+    )
+    for _ in range(2):
+        fake.now += PRE_REVIEW_GRACE_S + 1
+        await fake.service.evaluate(WORK)
+        assert "the design review needs attention" in hold_line(fake.entry["hold"])
+        assert PRE_REVIEW_IDLE not in fake.entry
+        assert not any(":pre-review:" in t[1] for t in fake.told)
+    pending.unlink()
+    # A box opened and answered between two looks, inside a running grace (#5203 review): the
+    # chat move that shows it open drops that grace, so the grace's own timer tells nothing.
+    await fake.service.evaluate(WORK)
+    assert fake.entry[PRE_REVIEW_IDLE]
+    fake.asking = True
+    await fake.service.on_tests(jobs=False)
+    assert PRE_REVIEW_IDLE not in fake.entry and fake.entry["waiting_answer"] is True
+    fake.asking = False
+    fake.now += PRE_REVIEW_GRACE_S
+    await fake.service.evaluate(WORK)
+    assert [t for t in fake.told if ":pre-review:" in t[1]] == []
+    # Nor while its agent waits on a person's answer in its question box (#5201): the grace
+    # starts again once the box closes.
+    fake.asking = True
+    await fake.service.evaluate(WORK)
+    fake.now += PRE_REVIEW_GRACE_S
+    await fake.service.evaluate(WORK)
+    assert [t for t in fake.told if ":pre-review:" in t[1]] == []
+    assert "quarry#77: its review waits on its agent's pre-review-done" in hold_line(
+        fake.entry["hold"]
+    )
+    assert fake.entry["waiting_answer"] is True
+    # The answer's turn may never be read busy: the chat move that shows the box closed and
+    # the chat idle looks again by itself, and a move while it is still open does not.
+    looks, evaluate = [], fake.service.evaluate
+
+    async def counted(work_id):
+        looks.append(work_id)
+        return await evaluate(work_id)
+
+    fake.service.evaluate = counted
+    await fake.service.on_tests(jobs=False)
+    assert looks == [], "no look while the box is open"
+    fake.asking = False
+    await fake.service.on_tests(jobs=False)
+    assert looks == [WORK] and "waiting_answer" not in fake.entry
+    fake.service.evaluate = evaluate
+    assert [t for t in fake.told if ":pre-review:" in t[1]] == []
     fake.now += PRE_REVIEW_GRACE_S
     await fake.service.evaluate(WORK)
     [(_c, _m, verify)] = [t for t in fake.told if ":verify:" in t[1]]
@@ -2397,6 +2987,10 @@ async def test_a_joint_round_fixed_on_two_pull_requests_says_what_holds_and_then
     assert f"the review of {second} at {fixed[:12]} has not started" in text
     assert f'`{{"pull_request": "{second}"}}`' in text and "/pre-review-done" in text
     assert "not `review-request`" in text
+    # Where the checklist went, and its saved copy (#5360).
+    copy = f"~/.local/share/agentdeck/pre-review/{second.split('#')[0]}/{second.split('#')[1]}"
+    assert f"checklist at `{copy}@{fixed[:12]}.md` if that file exists" in text
+    assert "else in this chat" in text
     assert f"so {PR} waits for it too, though it is reviewed" in text
     hold = fake.entry["hold"]
     assert hold["words"] == "its review waits on its agent's pre-review-done"
@@ -2484,6 +3078,97 @@ async def test_a_pre_review_done_landing_during_a_look_is_not_answered_by_the_nu
     fake.service._pull_waits = done_meanwhile
     await fake.service.evaluate(WORK)
     assert not [t for t in fake.told if ":pre-review:" in t[1]]
+
+
+async def test_a_queued_nudge_is_dropped_once_pre_review_done_lands(fake):
+    """#5519: the nudge waits in the chat's queue while its turn runs; a ``pre-review-done``
+    in that turn leaves nothing owed, so it is dropped before it is sent."""
+    fake.green = {HEAD}
+    fake.note(PR, HEAD, "checklist", f"work-event:pre-review:{PR}@{HEAD}", fake.now, {})
+    await fake.service.evaluate(WORK)
+    fake.now += PRE_REVIEW_GRACE_S
+    await fake.service.evaluate(WORK)
+    [row] = [SimpleNamespace(id=t[1]) for t in fake.told if ":pre-review:" in t[1]]
+    reviews = fake.service.ports.reviews
+    assert pre_review_notice_wanted(reviews, row, pooled=False)
+    other = SimpleNamespace(id="work-release:x:merged:y")
+    assert pre_review_notice_wanted(reviews, other, pooled=False)
+
+    def unread(_pull):
+        raise OSError("db locked")
+
+    assert pre_review_notice_wanted(unread, row, pooled=False)  # unread: sent, never lost
+    fake.note(PR, HEAD, "checklist_done", f"checklist-done:{PR}@{HEAD}", fake.now + 1, {})
+    fake.note(PR, HEAD, "asked", f"asked:{PR}@{HEAD}", fake.now + 2, {})
+    assert not pre_review_notice_wanted(reviews, row, pooled=False)
+    # A checklist at another head owes nothing at this one either.
+    older = SimpleNamespace(id=row.id.replace(f"@{HEAD[:12]}", f"@{OTHER[:12]}"))
+    fake.note(PR, HEAD, "checklist", f"work-event:pre-review:{PR}@{HEAD}:2", fake.now + 3, {})
+    assert pre_review_notice_wanted(reviews, row, pooled=False)
+    assert not pre_review_notice_wanted(reviews, older, pooled=False)
+    # Asked at HEAD, then a later head's checklist waits: HEAD's reminder owes nothing.
+    fake.note(PR, HEAD, "asked", f"asked:{PR}@{HEAD}:2", fake.now + 4, {})
+    fake.note(PR, OTHER, "checklist", f"work-event:pre-review:{PR}@{OTHER}", fake.now + 5, {})
+    assert not pre_review_notice_wanted(reviews, row, pooled=False)
+    assert pre_review_notice_wanted(reviews, older, pooled=False)
+
+
+def test_a_queued_nudge_for_a_head_passed_without_an_ask_is_dropped():
+    """#5519 review: a head settled by a pass (a minor fix, an owner's acceptance) with no
+    checklist-done or ask owes nothing, though a later head's checklist now waits."""
+    events = [
+        ReviewEvent(PR, HEAD, 1.0, "checklist", "c1", {}, 1),
+        ReviewEvent(PR, HEAD, 2.0, "pass", "p1", {}, 2),
+        ReviewEvent(PR, OTHER, 3.0, "checklist", "c2", {"covered": True}, 3),
+    ]
+    reviews = lambda _pull: list(events)  # noqa: E731
+    row = SimpleNamespace(id=f"work-release:{WORK}:pre-review:{PR}@{HEAD[:12]}")
+    assert not pre_review_notice_wanted(reviews, row, pooled=False)
+    later = SimpleNamespace(id=row.id.replace(f"@{HEAD[:12]}", f"@{OTHER[:12]}"))
+    assert pre_review_notice_wanted(reviews, later, pooled=False)
+    # The pass alone, with no later checklist, settles it the same way.
+    assert not pre_review_notice_wanted(lambda _pull: events[:2], row, pooled=False)
+
+
+def test_the_nudge_reads_history_as_the_look_does(monkeypatch):
+    """#5519 review: the look resolves history only with a review pool; the delivery check
+    follows the same switch, so a derived pass the look counts settles the reminder too."""
+    import agentdeck.work_release as release
+
+    seen = []
+    monkeypatch.setattr(
+        release.review_authority, "resolve", lambda events: seen.append(1) or list(events)
+    )
+    events = [ReviewEvent(PR, HEAD, 1.0, "checklist", "c1", {}, 1)]
+    row = SimpleNamespace(id=f"work-release:{WORK}:pre-review:{PR}@{HEAD[:12]}")
+    assert pre_review_notice_wanted(lambda _pull: events, row, pooled=False)
+    assert seen == []
+    assert pre_review_notice_wanted(lambda _pull: events, row, pooled=True)
+    assert seen == [1]
+
+
+def test_the_nudge_is_sent_when_the_real_review_table_is_unread(tmp_path, monkeypatch):
+    """#5519 review: the production reader must raise on a failed read; the plain read answers
+    no events, which would cancel a reminder still owed."""
+    import sqlite3
+
+    from agentdeck.db import Db
+
+    db = Db(tmp_path / "control.db")
+    db.append_review_event(PR, HEAD, "checklist", "c1", 1.0)
+    row = SimpleNamespace(id=f"work-release:{WORK}:pre-review:{PR}@{HEAD[:12]}")
+    assert pre_review_notice_wanted(db.review_events_or_raise, row, pooled=False)
+
+    def broken(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(db, "_query", lambda *_a, **_k: [])
+    monkeypatch.setattr(db, "_query_or_raise", broken)
+    assert db.review_events(PR) == []  # the plain read hides the failure
+    assert pre_review_notice_wanted(db.review_events_or_raise, row, pooled=False)
+    monkeypatch.undo()
+    db.append_review_event(PR, HEAD, "asked", "a1", 2.0)
+    assert not pre_review_notice_wanted(db.review_events_or_raise, row, pooled=False)
 
 
 @pytest.mark.parametrize("label", ["paused", "spec-only"])
@@ -2707,9 +3392,9 @@ async def test_a_paused_label_on_the_issue_holds_and_calls_off(fake):
 
 
 def test_busy_reads_the_live_sessions_of_the_works_chats():
-    from agentdeck.work_router import work_busy
+    from agentdeck.work_router import work_asking, work_busy
 
-    session = SimpleNamespace(thinking=False, stalled=False)
+    session = SimpleNamespace(thinking=False, stalled=False, asks_the_person=False)
     state = SimpleNamespace(
         chat_by_id=lambda chat_id: None,
         current_session_for_chat=lambda chat: None,
@@ -2719,6 +3404,10 @@ def test_busy_reads_the_live_sessions_of_the_works_chats():
         ),
     )
     assert work_busy(state, WORK) is False
+    assert work_asking(state, WORK) is False
+    session.asks_the_person = True  # a question box open is no turn, but asks (#5201)
+    assert work_busy(state, WORK) is False
+    assert work_asking(state, WORK) is True
     session.thinking = True
     assert work_busy(state, WORK) is True
     session.thinking, session.stalled = False, True
@@ -2780,7 +3469,7 @@ def _pass(head=HEAD):
 async def test_a_pass_at_an_untested_head_tells_the_agent_to_verify_in_that_one_message(fake):
     fake.green = set()
     answered = []
-    fake.service.on_review_answer = lambda chat, pulls: answered.append(pulls)
+    fake.service.on_review_answer = lambda chat, pulls, work_id: answered.append(pulls)
     await passed(fake)
     assert answered == [[PR]]  # an accepted pass ends the review wait (#3183)
     await fake.service.evaluate(WORK)
@@ -2941,6 +3630,9 @@ def test_only_this_works_unfinished_verification_counts_as_verifying():
 
     assert verifies([job()], WORK)
     assert verifies([job(state="queued", work_id=WORK.upper())], WORK)
+    assert verifies([job(state="failed", preparing=True)], WORK)
+    for commands in (None, [["true"]]):
+        assert not verifies([job(state="unresolved", command=["true"])], WORK, commands)
     assert not verifies([job(work_id="github_issue:eerovil/agentdeck#8")], WORK)
     assert not verifies([job(state="done")], WORK)
     assert not verifies([job(purpose="")], WORK)
@@ -2985,6 +3677,97 @@ async def test_only_the_hold_that_stops_it_now_leaves_its_mark(fake):
     fake.paused = True
     await fake.service.evaluate(WORK)
     assert "waiting_tests" not in fake.entry, "a pause stops it now, not its tests"
+
+
+@pytest.mark.parametrize("light", [False, True])
+async def test_author_finishes_during_robot_fetch_before_the_test_wait_is_saved(fake, light):
+    from agentdeck.events import EventBus
+
+    green = _light(fake)[1] if light else fake.green
+    green.clear()
+    tick, _ = timed(fake)
+    bus = EventBus()
+    drained = asyncio.Event()
+    on_tests = fake.service.on_tests
+
+    async def consume(**topics):
+        await on_tests(**topics)
+        drained.set()
+
+    async def rerun(work_id, repository, head, command=None):
+        assert not fake.entry.get("waiting_tests")
+        green.add(head)
+        bus.publish("jobs")
+        await asyncio.wait_for(drained.wait(), timeout=1)
+        return True  # the runtime reused the author's green job, no further event
+
+    fake.service.on_tests = consume
+    fake.service.ports.rerun_verification = rerun
+    watcher = asyncio.create_task(fake.service.watch_jobs(bus))
+    await asyncio.sleep(0)
+    try:
+        if light:
+            await fake.service.evaluate(WORK)
+        else:
+            await passed(fake)
+        assert drained.is_set() and fake.entry["waiting_tests"]
+        await tick(1)
+        assert fake.merged == [(PR, "merge")]
+    finally:
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
+
+
+@pytest.mark.parametrize("failure", ["ledger", "queue", "start", "cancel"])
+async def test_a_waiting_release_hears_when_the_executor_lost_its_result(
+    fake, tmp_path, monkeypatch, failure
+):
+    from test_jobs import _queue
+
+    from agentdeck.events import EventBus
+
+    queue = _queue(tmp_path)
+    command = ["./missing"] if failure == "start" else ["true"]
+    job = queue.submit(command=command, cwd=str(tmp_path), purpose="verification", work_id=WORK)
+    bus = EventBus()
+    seen = asyncio.Event()
+
+    async def verifying(work):
+        active = verifies([queue.live_row(queue.get(job.id))], work)
+        if not active:
+            seen.set()
+        return active
+
+    fake.service.ports.verifying = verifying
+    fake.green = set()
+    await passed(fake)
+    assert fake.entry["waiting_tests"] and not fake.told
+    watcher = asyncio.create_task(fake.service.watch_jobs(bus))
+    await asyncio.sleep(0)
+    try:
+        # Subscribe at completion so the initial running event cannot wake the release.
+        finish = queue._finish
+
+        def lose_result(*args, **kwargs):
+            queue.on_change = lambda: bus.publish("jobs")
+            if failure == "queue":
+                monkeypatch.setattr(queue, "_save", lambda: False)
+            else:
+                monkeypatch.setattr(queue._evidence, "record", lambda row: False)
+            return finish(*args, **kwargs)
+
+        monkeypatch.setattr(queue, "_finish", lose_result)
+        queue._start_what_fits()
+        worker = queue._running[job.id].task
+        if failure == "cancel":
+            await queue.cancel(job.id)
+        await worker
+        await asyncio.wait_for(seen.wait(), timeout=1)
+        assert not fake.merged
+        assert any("check storage and retry" in text for _, _, text in fake.told)
+    finally:
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
 
 
 async def test_the_watch_tells_jobs_from_chats_even_when_the_queue_overflowed(fake):
@@ -3330,7 +4113,7 @@ async def test_a_recorded_pass_is_told_once_naming_the_pull_head_and_review_chat
     # The head reviewed again on request (#3183) passes again in a new chat: told, once, and
     # only that message ends the agent's review wait.
     answered = []
-    fake.service.on_review_answer = lambda chat, pulls: answered.append(pulls)
+    fake.service.on_review_answer = lambda chat, pulls, work_id: answered.append(pulls)
     fake.note(PR, HEAD, "chat", "c2", 1.0, {"chat": "eerovil/review-chats#5170"})
     await passed(fake)
     await passed(fake)
@@ -3485,7 +4268,7 @@ async def test_a_held_pass_that_reads_wrong_or_moved_is_refused_and_told(fake):
     reaches the chat, which only had the comment to go on."""
     timed(fake)
     answered = []
-    fake.service.on_review_answer = lambda chat, pulls: answered.append(pulls)
+    fake.service.on_review_answer = lambda chat, pulls, work_id: answered.append(pulls)
     del fake.digests[(PR, HEAD)]
     await passed(fake)
     fake.digests[(PR, HEAD)] = "e" * 64
@@ -3503,7 +4286,7 @@ async def test_a_held_pass_at_a_head_the_branch_left_keeps_the_wait(fake):
     """Told, but the chat's wait is on the new head's review now."""
     timed(fake)
     answered = []
-    fake.service.on_review_answer = lambda chat, pulls: answered.append(pulls)
+    fake.service.on_review_answer = lambda chat, pulls, work_id: answered.append(pulls)
     del fake.digests[(PR, HEAD)]
     await passed(fake)
     fake.set(PR, head=OTHER)
@@ -3531,7 +4314,7 @@ async def test_a_verdict_older_than_a_held_pass_only_leaves_its_row(fake, verdic
     its wait on the review or take it out of line; the pass merges once it reads."""
     timed(fake)
     answered = []
-    fake.service.on_review_answer = lambda chat, pulls: answered.append(pulls)
+    fake.service.on_review_answer = lambda chat, pulls, work_id: answered.append(pulls)
     del fake.digests[(PR, HEAD)]
     at = fake.now + 50
     await fake.service.on_verdict(WORK, "pass", HEAD[:12], DIGEST, (), at=at)
@@ -3640,7 +4423,7 @@ async def test_a_verdict_after_a_merge_by_hand_still_reaches_the_work(fake):
     """#4189: the owner merged a pull request while its review ran, and the reviewer's clean pass
     was dropped without a word, so the Work waited on a verdict that never came."""
     answered = []
-    fake.service.on_review_answer = lambda chat, pulls: answered.append(pulls)
+    fake.service.on_review_answer = lambda chat, pulls, work_id: answered.append(pulls)
     fake.set(PR, state="MERGED")
     # A digest that is not the merged diff's passed nothing that landed (#4189 review).
     assert "told" not in await passed(fake, digest="0" * len(DIGEST))
@@ -3720,7 +4503,7 @@ async def test_a_held_pass_on_a_pull_closed_unmerged_is_refused_and_told(fake):
     """#4124: nothing will merge it, so the chat must not go on waiting for the pass."""
     timed(fake)
     answered = []
-    fake.service.on_review_answer = lambda chat, pulls: answered.append(pulls)
+    fake.service.on_review_answer = lambda chat, pulls, work_id: answered.append(pulls)
     del fake.digests[(PR, HEAD)]
     await passed(fake)
     fake.set(PR, state="CLOSED")
@@ -3947,7 +4730,7 @@ async def test_a_second_no_code_fix_at_one_head_writes_its_own_pass(fake):
 
 async def test_changes_needed_and_a_refused_pass_are_told(fake):
     answered = []
-    fake.service.on_review_answer = lambda chat, pulls: answered.append((chat, pulls))
+    fake.service.on_review_answer = lambda chat, pulls, work_id: answered.append((chat, pulls))
     assert "digest does not match" in await passed(fake, digest="e" * 64)
     # The refusal is told, which ends the chat's wait as a verdict would (#4124).
     assert answered == [(fake.told[0][0], [PR])]
@@ -3967,6 +4750,15 @@ async def test_changes_needed_and_a_refused_pass_are_told(fake):
     assert ACCEPT_RECOMMEND in SHIP_ASK and ACCEPT_RECOMMEND in REVIEW_FIX_PRICE_ASK
     assert ACCEPT_OPTION_ASK in NO_CODE_TEXT
     assert ACCEPT_RECOMMEND.startswith('Recommend "Accept as is"')  # not Ship now
+    # #5539: the questions these messages ask price each option with its review rounds.
+    assert REVIEW_ROUND_COST in ACCEPT_OPTION_ASK and REVIEW_ROUND_COST in NO_CODE_TEXT
+    assert REVIEW_ROUND_COST in MINOR_TEXT and REVIEW_ROUND_COST in OWNER_CALL_ASK
+    # The agent cannot read its project's level, so the message names it (#5539 helpers).
+    assert fake.told[0][2].endswith("This Work's project reviews at `strict` strictness.")
+    fake.policy = replace(fake.policy, review_strictness="light")
+    light = fake.service._with_level(WORK, "x")
+    assert light == "x This Work's project reviews at `light` strictness."
+    fake.policy = replace(fake.policy, review_strictness="strict")
     # Findings the store would not keep leave the wait, and are told again next time.
     ports = fake.service.ports
     fake.service.ports = replace(ports, tell=lambda chat, message_id, text: False)
@@ -4051,7 +4843,11 @@ async def test_a_no_code_verdict_holds_the_merge_and_its_fix_passes_with_no_revi
     fake.digests[(PR, OTHER)] = "e" * 64
     fake.green = {OTHER}
     assert "not open at" in await fake.service.no_code_fixed(WORK, PR, "c" * 40)
-    answer = await fake.service.no_code_fixed(WORK, PR, OTHER)
+    # #5509 review: a proof made for another verdict answers nothing and writes nothing.
+    stale = await fake.service.no_code_fixed(WORK, PR, OTHER, source="pass:replaced")
+    assert "changed while its push was compared" in stale and fake.merge_heads == []
+    held = fake.service._doc_fix_verdict(PR)
+    answer = await fake.service.no_code_fixed(WORK, PR, OTHER, source=held.key)
     assert verdict_settled(answer) and fake.merge_heads == [OTHER]
     assert fake.passed().head == OTHER and fake.passed().data["no-code"] == HEAD
     # Tested, so the pass sends nothing (#4253); it is recorded as told all the same.
@@ -4101,6 +4897,62 @@ async def test_a_minor_verdict_lets_a_small_fix_pass_with_no_review(fake):
 
 
 @pytest.mark.parametrize("verdict", ["minor", "no-code"])
+async def test_a_no_code_verdict_holds_at_a_head_that_waited_on_its_review(fake, verdict):
+    """#5190 design review: a push with the same diff waits on the running review instead of
+    replacing it. That review's ``minor`` or ``no-code`` verdict names the head it read, which
+    the branch has left: it holds at the waiting live head, as it would at its own; the same
+    verdict about a head nothing waits on is dropped as moved past."""
+    fake.set(PR, head=OTHER)
+    fake.digests[(PR, OTHER)] = DIGEST
+    fake.note(PR, HEAD, "asked", f"asked:{PR}@{HEAD}", fake.now, {"digest": DIGEST})
+    answer = await fake.service.on_verdict(WORK, verdict, HEAD[:12], DIGEST)
+    assert "moved past" in answer and fake.service.no_code_head(WORK, PR) is None
+    fake.now += 5
+    data = {"on": HEAD, "chat": "review-1", "digest": DIGEST, "via": HEAD}
+    fake.note(PR, OTHER, "waits", f"waits:{PR}@{OTHER}", fake.now, data)
+    fake.now += 5
+    answer = await fake.service.on_verdict(WORK, verdict, HEAD[:12], DIGEST)
+    assert answer == f"{verdict} fixes needed on {PR}" and fake.merged == []
+    assert fake.service.no_code_head(WORK, PR)[0] == OTHER
+    # Recorded at the live head, where the router's held start finds it.
+    row = [event for event in fake.events if event.kind == "no_code"][-1]
+    assert row.head == OTHER.lower()
+
+
+@pytest.mark.parametrize("verdict", ["pass", "no-code", "changes-needed"])
+@pytest.mark.parametrize("link", ["carried", "waits"])
+async def test_an_older_heads_late_verdict_answers_no_round_asked_at_the_live_head(
+    fake, verdict, link
+):
+    """#5193 review: HEAD's answer reached OTHER (carried by a base merge, or OTHER waited on
+    HEAD's running review), then a review was asked at OTHER itself. A verdict about HEAD
+    posted after that ask answers OTHER's new round of nothing: no row, nothing merges."""
+    fake.green = set()
+    fake.note(PR, HEAD, "asked", "ask:1", fake.now, {"digest": DIGEST})
+    fake.set(PR, head=OTHER)
+    fake.digests[(PR, OTHER)] = DIGEST
+    fake.now += 5
+    if link == "carried":
+        await fake.service.on_verdict(WORK, "changes-needed", HEAD[:12], "", at=fake.now)
+        fake.note(PR, OTHER, "changes", "carried:1", fake.now, {"carried_from": HEAD})
+    else:
+        data = {"on": HEAD, "chat": "", "digest": DIGEST, "via": HEAD}
+        fake.note(PR, OTHER, "waits", "waits:1", fake.now, data)
+        await fake.service.on_verdict(WORK, "changes-needed", HEAD[:12], "", at=fake.now + 1)
+        assert standing_verdict(at_head(fake.events, OTHER)) is not None
+    fake.now += 5
+    fake.note(PR, OTHER, "asked", "ask:2", fake.now, {"digest": DIGEST})
+    rows = len(fake.events)
+    fake.now += 5
+    await fake.service.on_verdict(WORK, verdict, HEAD[:12], DIGEST, source="comment:9", at=fake.now)
+    assert len(fake.events) == rows
+    assert standing_verdict(at_head(fake.events, OTHER)) is None
+    fake.green = {OTHER}
+    await fake.service.evaluate(WORK)
+    assert fake.merge_heads == []
+
+
+@pytest.mark.parametrize("verdict", ["minor", "no-code"])
 async def test_a_minor_verdict_on_a_design_finding_holds_as_changes_needed(fake, verdict):
     """#4858: a reviewer sent a design finding, then ``minor``; the deck told the agent a
     small push would pass, skipping the redesign the owner approves first. Findings a base
@@ -4126,6 +4978,21 @@ async def test_a_minor_verdict_on_a_design_finding_holds_as_changes_needed(fake,
     fake.note(PR, HEAD, "findings", f"findings:2:{PR}", fake.now, {"text": "1. a typo"})
     answer = await fake.service.on_verdict(WORK, verdict, HEAD[:12], DIGEST)
     assert answer == f"{verdict} fixes needed on {PR}"
+    # #5193 review: OTHER waited on HEAD's review, so the router wrote HEAD's design findings
+    # at OTHER, naming HEAD; the minor verdict about HEAD that follows holds as well.
+    fake.set(PR, head=OTHER)
+    fake.digests[(PR, OTHER)] = DIGEST
+    fake.now += 5
+    fake.note(PR, HEAD, "asked", f"asked:3:{PR}", fake.now, {"digest": DIGEST})
+    fake.now += 5
+    data = {"on": HEAD, "chat": "", "digest": DIGEST, "via": HEAD}
+    fake.note(PR, OTHER, "waits", f"waits:{PR}@{OTHER}", fake.now, data)
+    fake.now += 5
+    data = {"told": True, "text": text, "carried_from": HEAD}
+    fake.note(PR, OTHER, "findings", f"findings:3:{PR}", fake.now, data)
+    answer = await fake.service.on_verdict(WORK, verdict, HEAD[:12], DIGEST)
+    assert answer.startswith(f"changes needed on {PR}") and "design finding" in answer
+    assert fake.service.no_code_head(WORK, PR) is None and fake.merged == []
 
 
 def test_a_design_finding_is_read_in_every_shape_a_reviewer_writes():
@@ -4470,11 +5337,10 @@ async def test_a_late_verdict_answers_only_the_round_at_the_head_it_names(fake, 
         assert "review round is settled" not in answer
         assert fake.events[-1].kind in ("changes", "no_code")
         return
-    assert "review round is settled" in answer and fake.told == told
-    if case == "unaccepted":
-        assert len(fake.events) == rows
-    else:
-        assert fake.events[-1].head == HEAD and fake.service.no_code_head(WORK, PR) is None
+    # The ask at OTHER ends HEAD's link to it (#5193 review): HEAD's line is refused as about
+    # a head the branch left, and writes no row, accepted or not.
+    assert verdict_settled(answer) and "moved past" in answer and fake.told == told
+    assert len(fake.events) == rows and fake.service.no_code_head(WORK, PR) is None
     fake.now += 5
     answer = await fake.service.on_verdict(WORK, "changes-needed", OTHER[:12], "", at=fake.now)
     assert answer == f"changes needed on {PR}" and fake.events[-1].head == OTHER
@@ -4505,7 +5371,10 @@ async def test_a_replaced_review_chats_stamped_line_answers_nothing(fake, verdic
     answer = await fake.service.on_verdict(
         WORK, verdict, HEAD[:12], DIGEST, source="comment:6", at=fake.now, stamp=RX
     )
-    assert verdict_settled(answer) and f"{CHATS}#3" in answer
+    # Carried twice, the ask at Y's head ends the link to HEAD (#5193 review): a verdict
+    # other than a pass is then refused as about a head the branch left, before its stamp.
+    named = f"{CHATS}#3" if asked_at == "same head" or verdict == "pass" else "moved past"
+    assert verdict_settled(answer) and named in answer
     assert fake.told == told and len(fake.events) == rows
     assert standing_verdict(at_head(fake.events, y_head)) is None
     fake.green = {HEAD, y_head}
@@ -4688,7 +5557,10 @@ async def test_a_replaced_review_chats_stamped_findings_are_dropped(fake, headin
         assert await fake.service.stale_findings(WORK, kept, "eerovil/agentdeck") == ""
 
 
-async def test_the_router_sends_nothing_from_a_replaced_review_chat(fake, tmp_path):
+@pytest.mark.parametrize("recover", [False, True])
+async def test_the_router_sends_nothing_from_a_replaced_review_chat(
+    fake, tmp_path, monkeypatch, recover
+):
     """#4386 review, through ``WorkRouter.apply`` with webhook deliveries: after Y replaced X,
     X's stamped verdict line, findings and escalation reach no chat, end no wait for Y and
     write no row; Y's own stamped findings are sent. A recovered copy of X's findings, which
@@ -4701,6 +5573,7 @@ async def test_the_router_sends_nothing_from_a_replaced_review_chat(fake, tmp_pa
     repo = Repository(owner="eerovil", name="agentdeck")
     reviewer = {"login": "review-bot[bot]", "type": "Bot"}
     sent, waits = [], []
+    registry, answer = review_waits(tmp_path, monkeypatch)
     fake.policy = release_policy(release={"allow": ["review-bot[bot]"]})
     opened(fake, HEAD, 3, RX)
     opened(fake, HEAD, 4, RY)
@@ -4713,6 +5586,8 @@ async def test_the_router_sends_nothing_from_a_replaced_review_chat(fake, tmp_pa
         "y-findings": stamped(f"/claude {findings}", RY),
     }
     for number, (delivery, body) in enumerate(bodies.items(), start=40):
+        if recover and delivery == "y-findings":
+            continue
         payload = {
             "repository": {"full_name": repo.slug},
             "action": "created",
@@ -4739,14 +5614,32 @@ async def test_the_router_sends_nothing_from_a_replaced_review_chat(fake, tmp_pa
         release=fake.service,
         ready_head=open_head,
         open_head=open_head,
-        on_verdict=lambda chat, pulls: waits.append(pulls),
+        on_verdict=lambda chat, pulls, work_id: waits.append(answer(chat, pulls, work_id)),
         review_event=fake.note,
         reviews=lambda pull: [event for event in fake.events if event.pull == pull],
     )
     rows = len(fake.events)
     await service.apply(list(WebhookTailer(root, consumer="t").deliveries()))
-    assert [message.id for message in sent] == ["work-event:y-findings"]
-    assert len(waits) == 1 and fake.told == []
+    if recover:
+        assert not sent and not waits
+
+        async def latest(repository, ident):
+            return {
+                "id": 43,
+                "body": bodies["y-findings"],
+                "user": reviewer,
+                "created_at": "2026-11-16T10:00:00Z",
+            }
+
+        service._read_comment = latest
+        link = "https://github.com/eerovil/agentdeck/pull/9#issuecomment-43"
+        owner = ("chat-a", "eerovil/agentdeck#7")
+        assert await service._recover_findings(owner, PR, HEAD, link) == link
+        assert len(sent) == 1
+    else:
+        assert [message.id for message in sent] == ["work-event:y-findings"]
+    assert waits == [2] and fake.told == []
+    assert [w.number for w in registry.all()] == [11]
     assert [event.kind for event in fake.events[rows:]] == ["findings"]
 
     async def read_comment(repository, ident):
@@ -4870,6 +5763,33 @@ async def test_a_timed_out_wait_on_the_work_issue_reads_back_its_pull_requests_v
     rows += 1
     assert await service.recover_review("eerovil/agentdeck", 7) == ""
     assert (len(fake.told), len(fake.noted)) == told and len(fake.events) == rows
+
+
+async def test_a_missed_verdict_about_the_head_a_new_one_waits_on_is_recovered(
+    fake, tmp_path, monkeypatch
+):
+    """#5193 review: OTHER waits on HEAD's running review (the same diff). Its verdict names
+    HEAD and lands at OTHER, so a timed-out wait reads it back there; a second pull request at
+    the same commit that waits on nothing neither borrows nor hides it."""
+    from agentdeck import work_router
+
+    monkeypatch.setattr(work_router, "reviewer_logins", lambda: frozenset({"review-bot[bot]"}))
+    fake.policy = release_policy(release={"allow": ["review-bot[bot]"]})
+    second = "eerovil/agentdeck#11"
+    opened(fake, HEAD, 3, RX, pulls=(PR, second))
+    fake.set(PR, head=OTHER)
+    fake.digests[(PR, OTHER)] = DIGEST
+    fake.green = {OTHER}
+    fake.now += 5
+    data = {"on": HEAD, "chat": f"{CHATS}#3", "digest": DIGEST, "via": HEAD}
+    fake.note(PR, OTHER, "waits", f"waits:{PR}@{OTHER}", fake.now, data)
+    missed = _verdict_comment(50, stamped(f"/reviewed pass {HEAD[:12]} {DIGEST}", RX))
+    service, reads = _recovering_router(fake, tmp_path, {9: [missed]}, [])
+    service._work_pulls = lambda owner: sorted([PR, second])
+    assert await service.recover_review("eerovil/agentdeck", 7) == missed["html_url"]
+    passes = [event for event in fake.events if event.kind == "pass"]
+    assert [(event.pull, event.head) for event in passes] == [(PR, OTHER.lower())]
+    assert fake.merge_heads == [OTHER]
 
 
 async def test_a_ship_now_pass_merges_only_once_its_press_finished(fake):
@@ -5307,6 +6227,399 @@ async def test_stuck_checks_leave_the_queue_only_when_they_are_the_hold(fake):
     assert [key for _chat, key, _text in fake.told if "queue-stuck" in key]
 
 
+REQUIRED = "continuous-integration/drone/pr"
+
+
+def required(fake, reported=("continuous-integration/drone/push",)):
+    """Answer the release's live required-check read (#5536) as the deck's merge login got it:
+    a ruleset requires ``REQUIRED``; ``state["reported"]`` is what reported on the head, and a
+    ``state["fail"]`` read raises. ``state["asked"]`` counts the reads."""
+    state = {"reported": tuple(reported), "fail": False, "asked": 0}
+
+    async def read(ref):
+        state["asked"] += 1
+        if state["fail"]:
+            raise OSError("no answer")
+        pull = fake.pulls[ref]
+        nodes = [{"__typename": "StatusContext", "context": name} for name in state["reported"]]
+        commit = {
+            "oid": pull.head,
+            "statusCheckRollup": {"contexts": {"pageInfo": {"hasNextPage": False}, "nodes": nodes}},
+        }
+        base = {
+            "name": state.get("base", "master"),
+            "refUpdateRule": {"requiredStatusCheckContexts": [REQUIRED]},
+            "branchProtectionRule": None,
+        }
+        pr = {"headRefOid": pull.head, "baseRef": base, "commits": {"nodes": [{"commit": commit}]}}
+        return {
+            "data": {"repository": {"pullRequest": pr}},
+            "errors": [{"path": ["repository", "pullRequest", "baseRef", "branchProtectionRule"]}],
+        }
+
+    fake.service.ports = replace(fake.service.ports, required_checks=read)
+    fake.set(PR, base="master")
+    return state
+
+
+def seen_key(ref=None, head=HEAD, base="master"):
+    return f"{ref or PR}@{head}@{base}:{REQUIRED}"
+
+
+def missing_told(fake):
+    return [text for _chat, key, text in fake.told if ":missing-check:" in key]
+
+
+@pytest.mark.parametrize("checks_gate", [True, False])
+async def test_a_required_check_that_never_reported_holds_the_merge(fake, checks_gate):
+    """#5536: a ruleset requires drone/pr; Drone missed the event and only drone/push
+    reported, so the deck said "ready for merge" and GitHub refused it (405). It now holds,
+    keeps the first sighting through other holds, tells the agent once at the grace by its own
+    timer, leaves the merge queue then, and merges once the check reports."""
+    tick, timers = timed(fake)
+    fake.policy = Policy(
+        auto_release=True, github_checks=frozenset({"eerovil/agentdeck"} if checks_gate else ())
+    )
+    state = required(fake)
+    fake.service._join(WORK, "eerovil/agentdeck", PR)
+    await passed(fake)
+    assert fake.merged == []
+    waiting = f"{PR}'s required check {REQUIRED} has not started at {HEAD[:12]}"
+    assert fake.entry["hold"]["why"] == f"{waiting} (merge queue 1 of 1)"
+    assert fake.entry["hold"]["words"] == f"waiting for its required check {REQUIRED} to start"
+    assert not [key for _chat, key, _text in fake.told if "ready" in key]
+    assert fake.entry["hold"].get("pulls") == [
+        {"pull": PR, "lacks": f"waiting for its required check {REQUIRED} to start"}
+    ]
+    start = fake.now
+    assert fake.entry["required_seen"] == {seen_key(): start}
+    assert [t[0] for t in timers if not t[2]] == [start + 601]
+    # A busy look at minute nine keeps the first sighting; nothing is told yet.
+    await tick(540)
+    fake.busy = True
+    await fake.service.evaluate(WORK)
+    assert fake.entry["required_seen"] == {seen_key(): start}
+    assert missing_told(fake) == []
+    assert [ref for ref, *_rest in fake.service.store.place(WORK)] == [PR]
+    await tick(61)  # the required timer, with no webhook; still busy
+    told = missing_told(fake)
+    assert len(told) == 1 and REQUIRED in told[0] and "--allow-empty" in told[0]
+    assert fake.service.store.place(WORK) == [], "out of line: the next Work goes"
+    fake.busy = False
+    await fake.service.evaluate(WORK)
+    assert len(missing_told(fake)) == 1, "once per head"
+    never = f"{PR}'s required check {REQUIRED} never started at {HEAD[:12]}"
+    assert fake.entry["hold"]["why"] == never
+    assert "never started" in fake.entry["hold"]["words"]
+    assert fake.entry["hold"]["pulls"][0]["lacks"].startswith(f"required check {REQUIRED} never")
+    assert [t for t in timers if not t[2]] == [], "nothing more due by time"
+    # The check starts: a running check gets the normal pending treatment, its sighting goes.
+    state["reported"] = ("continuous-integration/drone/push", REQUIRED)
+    fake.set(PR, checks="pending")
+    await fake.service.on_status("eerovil/agentdeck", HEAD)
+    assert "required_seen" not in fake.entry
+    assert fake.entry["hold"]["why"].startswith(f"{PR}'s checks are pending at {HEAD[:12]}")
+    fake.set(PR, checks="green")
+    await fake.service.on_status("eerovil/agentdeck", HEAD)
+    assert fake.merged == [(PR, "merge")]
+
+
+async def test_a_required_check_read_that_fails_is_never_green(fake):
+    """#5536 design review: a failed or partial read holds as unknown, withdraws a Ready for
+    merge already offered, and is read again on its own timer, backing off to ten minutes;
+    past the grace it frees the merge queue too. A new head starts afresh."""
+    tick, timers = timed(fake)
+    fake.policy = Policy(auto_release=False, github_checks=frozenset({"eerovil/agentdeck"}))
+    state = required(fake, reported=("continuous-integration/drone/push", REQUIRED))
+    await passed(fake)
+    assert fake.entry.get("awaiting_merge") == {PR: HEAD}, "Ready for merge"
+    assert "required_seen" not in fake.entry
+    asked = state["asked"]
+    state["fail"] = True
+    await fake.service.evaluate(WORK)
+    assert state["asked"] == asked + 1
+    assert "awaiting_merge" not in fake.entry, "the Merge offer is withdrawn"
+    assert fake.entry["hold"]["why"] == f"{PR}'s required checks are unknown at {HEAD[:12]}"
+    words = "its required checks could not be confirmed; looking again"
+    assert fake.entry["hold"]["words"] == words
+    assert [t[0] - fake.now for t in timers if not t[2]] == [61]
+    await tick(61)
+    assert [t[0] - fake.now for t in timers if not t[2]] == [121]
+    await tick(121)
+    assert [t[0] - fake.now for t in timers if not t[2]] == [241]
+    assert missing_told(fake) == [], "nothing to push for an unknown answer"
+    state["fail"] = False
+    await tick(241)
+    assert fake.entry.get("awaiting_merge") == {PR: HEAD}
+    assert "required_retry" not in fake.entry and "required_seen" not in fake.entry
+    # A retarget to a base the answer is not about is unknown too.
+    state["base"] = "release"
+    await fake.service.evaluate(WORK)
+    assert fake.entry["hold"]["why"] == f"{PR}'s required checks are unknown at {HEAD[:12]}"
+
+
+async def test_an_unknown_required_check_frees_the_merge_queue_at_the_grace(fake):
+    """#5536 design review: first in line and unknown from its first read, it leaves the queue
+    at ten minutes by its timer, with no webhook, and keeps reading."""
+    tick, timers = timed(fake)
+    fake.policy = Policy(auto_release=True, github_checks=frozenset({"eerovil/agentdeck"}))
+    state = required(fake)
+    state["fail"] = True
+    fake.service._join(WORK, "eerovil/agentdeck", PR)
+    await passed(fake)
+    for _ in range(10):
+        await tick(60)
+        if not fake.service.store.place(WORK):
+            break
+    assert fake.service.store.place(WORK) == []
+    assert 600 <= fake.now - 1000 <= 660
+    assert [t for t in timers if not t[2]], "still read again"
+    assert fake.merged == []
+
+
+async def test_a_required_check_message_not_stored_is_sent_again_once(fake):
+    """#5536 design review: a store that failed at the grace is tried again in a minute with
+    the same id, and a sent one is never sent twice, over a restart too."""
+    tick, timers = timed(fake)
+    fake.policy = Policy(auto_release=True, github_checks=frozenset({"eerovil/agentdeck"}))
+    required(fake)
+    stored = {"ok": False}
+    sent = []
+
+    def tell(chat, message_id, text):
+        if not stored["ok"]:
+            return False
+        sent.append(message_id)
+        return None
+
+    fake.service.ports = replace(fake.service.ports, tell=tell)
+    await passed(fake)
+    await tick(601)
+    assert sent == [] and [t[0] - fake.now for t in timers if not t[2]] == [61]
+    stored["ok"] = True
+    await tick(61)
+    assert sent == [f"work-release:{WORK}:missing-check:{PR}@{HEAD[:12]}"]
+    await fake.service.evaluate(WORK)
+    restarted = WorkReleaseService(ReleaseStore(fake.service.store.path), fake.service.ports)
+    await restarted.evaluate(WORK)
+    assert len(sent) == 1
+
+
+async def test_two_pull_requests_missing_required_checks_are_each_timed_and_told(fake):
+    """#5536 design review: the second reviewed pull request missing a check is timed and
+    told too, though the hold names only the first."""
+    tick, _timers = timed(fake)
+    fake.policy = Policy(auto_release=True, github_checks=frozenset({"eerovil/agentdeck"}))
+    required(fake)
+    sibling = "eerovil/agentdeck#10"
+    fake.pulls[sibling] = Pull(
+        sibling, "OPEN", False, OTHER, "MERGEABLE", "CLEAN", "green", base="master"
+    )
+    fake.digests[(sibling, OTHER)] = DIGEST
+    await passed(fake, targets=[PR])
+    await passed(fake, head=OTHER, targets=[sibling])
+    assert set(fake.entry["required_seen"]) == {seen_key(), seen_key(sibling, OTHER)}
+    await tick(601)
+    keys = sorted(key for _chat, key, _text in fake.told if ":missing-check:" in key)
+    assert keys == sorted(
+        [
+            f"work-release:{WORK}:missing-check:{PR}@{HEAD[:12]}",
+            f"work-release:{WORK}:missing-check:{sibling}@{OTHER[:12]}",
+        ]
+    )
+    assert fake.merged == []
+
+
+async def test_a_new_head_still_missing_its_required_check_starts_its_own_wait(fake):
+    """#5536 A3: after the message for one head, a new push with the check still missing gets
+    a fresh ten minutes and then its own message; the old head's sighting is gone."""
+    tick, _timers = timed(fake)
+    fake.policy = Policy(auto_release=True, github_checks=frozenset({"eerovil/agentdeck"}))
+    required(fake)
+    await passed(fake)
+    await tick(601)
+    assert len(missing_told(fake)) == 1
+    fake.set(PR, head=OTHER)
+    await fake.service.evaluate(WORK)
+    assert fake.entry["required_seen"] == {seen_key(head=OTHER): fake.now}
+    assert len(missing_told(fake)) == 1, "the new head waits its own grace"
+    await tick(601)
+    told = missing_told(fake)
+    assert len(told) == 2 and OTHER[:12] in told[1]
+    assert fake.merged == []
+
+
+async def test_unknown_and_missing_required_checks_keep_their_own_grace(fake):
+    """#5552 review: unknown time never counts as a missing check's grace, nor the reverse,
+    and a retarget on the same head starts the missing check's grace afresh."""
+    tick, _timers = timed(fake)
+    fake.policy = Policy(auto_release=True, github_checks=frozenset({"eerovil/agentdeck"}))
+    state = required(fake)
+    state["fail"] = True
+    fake.service._join(WORK, "eerovil/agentdeck", PR)
+    await passed(fake)
+    while fake.now - 1000 < 660:
+        await tick(60)
+    assert fake.entry["required_unknown"] == {f"{PR}@{HEAD}@master": 1000.0}
+    # Eleven minutes unknown, then first seen missing: no message yet, ten more minutes.
+    state["fail"] = False
+    await fake.service.evaluate(WORK)
+    first = fake.now
+    assert "required_unknown" not in fake.entry
+    assert fake.entry["required_seen"] == {seen_key(): first}
+    assert missing_told(fake) == []
+    await tick(first + 601 - fake.now)
+    assert len(missing_told(fake)) == 1
+
+
+async def test_a_short_unknown_run_keeps_a_missing_check_in_line_and_its_sighting(fake):
+    """#5552 review: nine minutes missing, then unknown: still in the merge queue at minute
+    ten (the unknown run is short), and the missing sighting is kept for when it reads again."""
+    tick, _timers = timed(fake)
+    fake.policy = Policy(auto_release=True, github_checks=frozenset({"eerovil/agentdeck"}))
+    state = required(fake)
+    fake.service._join(WORK, "eerovil/agentdeck", PR)
+    await passed(fake)
+    await tick(540)
+    state["fail"] = True
+    await fake.service.evaluate(WORK)
+    await tick(61)
+    assert fake.now - 1000 >= 600
+    assert [ref for ref, *_rest in fake.service.store.place(WORK)] == [PR], "still in line"
+    assert missing_told(fake) == []
+    assert fake.entry["required_seen"] == {seen_key(): 1000.0}
+    state["fail"] = False
+    await fake.service.evaluate(WORK)
+    assert len(missing_told(fake)) == 1, "its own grace already ran out"
+    assert fake.service.store.place(WORK) == []
+
+
+async def test_a_retarget_on_the_same_head_starts_the_missing_grace_afresh(fake):
+    """#5552 review: a missing check seen on one base lends no grace to another base."""
+    tick, _timers = timed(fake)
+    fake.policy = Policy(auto_release=True, github_checks=frozenset({"eerovil/agentdeck"}))
+    state = required(fake)
+    await passed(fake)
+    await tick(540)
+    state["base"] = "release"
+    fake.set(PR, base="release")
+    await fake.service.evaluate(WORK)
+    retarget = fake.now
+    assert fake.entry["required_seen"] == {seen_key(base="release"): retarget}
+    await tick(61)
+    assert missing_told(fake) == [], "the old base's minutes do not count"
+    await tick(retarget + 601 - fake.now)
+    told = missing_told(fake)
+    assert len(told) == 1 and "merge queue" not in told[0], "it was never in the queue"
+
+
+@pytest.mark.parametrize("fail", [False, True])
+async def test_a_running_ci_keeps_the_ordinary_pending_hold(fake, fail):
+    """#5552 review: a first CI stage running past ten minutes, its required later stage not
+    posted yet (or the read unknown), is ordinary pending: no empty-commit request, no leaving
+    the merge queue, and no required sighting to inherit once it settles."""
+    tick, _timers = timed(fake)
+    fake.policy = Policy(auto_release=True, github_checks=frozenset({"eerovil/agentdeck"}))
+    state = required(fake)
+    state["fail"] = fail
+    fake.set(PR, checks="pending")
+    fake.service._join(WORK, "eerovil/agentdeck", PR)
+    await passed(fake)
+    while fake.now - 1000 < 900:
+        await tick(60)
+    assert state["asked"] > 0
+    assert missing_told(fake) == []
+    assert [ref for ref, *_rest in fake.service.store.place(WORK)] == [PR], "still in line"
+    assert fake.entry["hold"]["why"].startswith(f"{PR}'s checks are pending at {HEAD[:12]}")
+    assert "required_seen" not in fake.entry and "required_unknown" not in fake.entry
+    # It settles green with the required stage still absent: its own grace starts now.
+    state["fail"] = False
+    fake.set(PR, checks="green")
+    await fake.service.evaluate(WORK)
+    assert fake.entry["required_seen"] == {seen_key(): fake.now}
+    assert missing_told(fake) == []
+
+
+async def test_a_sibling_not_in_line_past_its_grace_frees_the_merge_queue(fake):
+    """#5552 review: one pull request in line with its CI running, a sibling never in line
+    missing its required check: at the sibling's grace the Work leaves the queue, as it cannot
+    release, so other Works are not held behind it."""
+    tick, _timers = timed(fake)
+    fake.policy = Policy(auto_release=True, github_checks=frozenset({"eerovil/agentdeck"}))
+    required(fake)
+    sibling = "eerovil/agentdeck#10"
+    fake.pulls[sibling] = Pull(
+        sibling, "OPEN", False, OTHER, "MERGEABLE", "CLEAN", "green", base="master"
+    )
+    fake.digests[(sibling, OTHER)] = DIGEST
+    fake.set(PR, checks="pending")
+    fake.service._join(WORK, "eerovil/agentdeck", PR)
+    await passed(fake, targets=[PR])
+    await passed(fake, head=OTHER, targets=[sibling])
+    assert [ref for ref, *_rest in fake.service.store.place(WORK)] == [PR]
+    await tick(601)
+    assert fake.service.store.place(WORK) == [], "the Work cannot release: out of line"
+    assert len(missing_told(fake)) == 1 and sibling in missing_told(fake)[0]
+    assert fake.merged == []
+
+
+async def test_a_conflicting_pull_request_gets_no_missing_check_message(fake):
+    """#5552 review: a conflict comes first; an empty commit cannot fix it and a PR CI may skip
+    a conflicting head. The missing check's grace starts once the conflict is gone."""
+    tick, _timers = timed(fake)
+    fake.policy = Policy(auto_release=True, github_checks=frozenset({"eerovil/agentdeck"}))
+    state = required(fake)
+    fake.set(PR, mergeable="CONFLICTING", merge_state="DIRTY")
+    await passed(fake)
+    while fake.now - 1000 < 900:
+        await tick(60)
+    assert len([k for _c, k, _t in problems(fake) if ":conflict:" in k]) == 1
+    assert missing_told(fake) == [] and "required_seen" not in fake.entry
+    assert state["asked"] == 0
+    fake.set(PR, mergeable="MERGEABLE", merge_state="CLEAN")
+    await fake.service.evaluate(WORK)
+    cleared = fake.now
+    assert fake.entry["required_seen"] == {seen_key(): cleared}
+    assert missing_told(fake) == []
+    await tick(cleared + 601 - fake.now)
+    assert len(missing_told(fake)) == 1
+
+
+@pytest.mark.parametrize("fail", [False, True])
+async def test_a_restart_during_the_required_wait_arms_its_deadline_again(fake, fail):
+    """#5552 review: a deploy during the grace lost its timer, and a Work with no ordinary
+    review pass (a light bench) was skipped at start, so with no webhook nothing ever came.
+    The start sweep now looks at a Work keeping a required-check sighting or unknown run."""
+    tick, timers = timed(fake)
+    fake.policy = Policy(auto_release=False, github_checks=frozenset({"eerovil/agentdeck"}))
+    state = required(fake)
+    state["fail"] = fail
+    await passed(fake)
+    assert fake.entry.get("required_unknown" if fail else "required_seen")
+    await tick(300)
+    for timer in timers:
+        timer[2] = True  # the old process and its timers are gone
+    restarted = WorkReleaseService(ReleaseStore(fake.service.store.path), fake.service.ports)
+    restarted._has_pass = lambda *_args, **_kwargs: False  # no ordinary review verdict
+    asked = state["asked"]
+    await restarted.look_at_reviewed()
+    assert state["asked"] == asked + 1, "looked at once at start"
+    assert [t for t in timers if not t[2]], "its deadline is armed again"
+    if not fail:
+        await tick(301)
+        told = missing_told(fake)
+        assert len(told) == 1 and "merges once" not in told[0]
+
+
+async def test_no_required_check_read_where_it_cannot_change_the_answer(fake):
+    """#5536: a review-only repository, red checks and a draft are not read; with no port the
+    release is as before."""
+    fake.policy = Policy(auto_release=True, review_only=frozenset({"eerovil/agentdeck"}))
+    state = required(fake)
+    await passed(fake)
+    assert state["asked"] == 0 and fake.merged == [(PR, "merge")]
+
+
 @pytest.mark.parametrize("checks_gate", [True, False])
 async def test_checks_pending_with_no_start_time_count_from_when_first_seen(fake, checks_gate):
     """#4328 review: a rollup giving no start time (or GitHub's zero time) would have waited
@@ -5618,7 +6931,10 @@ async def test_a_light_head_with_no_green_bin_test_has_the_deck_run_it_once(fake
     assert [m for _c, m, _t in problems(fake)] == [told]
     # #4401 review: the command it gives runs as written (the CLI needs the token).
     [text] = [t for _c, _m, t in problems(fake)]
-    assert '--verification --session-token "$AGENTDECK_SESSION_TOKEN"' in text
+    assert '--verification --session-token "<token>"' in text
+    assert "a literal token or a shell variable" in text
+    assert "report the missing token and do not submit" in text
+    assert "$AGENTDECK_SESSION_TOKEN" not in text
     assert "--work eerovil/agentdeck#7" in text
     assert text.endswith("-- bin/test.sh`, with no other arguments and no shell around it.")
     assert await _waits(fake) == [{"pull": PR, "lacks": "bin/test.sh is not green"}]
@@ -5948,3 +7264,763 @@ async def test_a_failed_run_at_a_proven_doc_only_head_shows_on_the_work_page(fak
     assert fake.merged == [] and PR not in fake.entry.get("doc_updates", {})
     waits = await fake.service._pull_waits(WORK, fake.policy, fake.pulls, [PR], None, fake.entry)
     assert {"pull": PR, "lacks": "tests are not green"} in waits
+
+
+async def test_an_epic_release_merges_only_while_its_diff_is_the_one_its_pass_named(fake):
+    """A pass is kept by head; a release retargeted to another base keeps its head and changes
+    its diff, so the release reads the diff again right before merging it (#5239)."""
+    from dataclasses import replace
+
+    fake.pulls[PR] = replace(
+        fake.pulls[PR], checks="pending", head_branch="epic/7", base="master"
+    )
+    await passed(fake)
+    assert fake.merged == []
+    fake.pulls[PR] = replace(fake.pulls[PR], checks="green")
+    # It waits for a person's Merge, even here where the project merges on its own (#5260), and
+    # the page offers one.
+    assert await fake.service.evaluate(WORK) == AWAITING_MERGE
+    assert fake.merged == [] and fake.service.approval(WORK, [(PR, "OPEN", False)]) == "offered"
+    fake.busy = True  # pressed while its chat works, so the press alone merges nothing yet
+    await fake.service.request_merge(WORK)
+    fake.busy = False
+    fake.digests[(PR, HEAD)] = "e" * 64
+    await fake.service.evaluate(WORK)
+    assert fake.merged == []
+    assert any("no longer the diff its review passed" in text for _c, _m, text in fake.told)
+    # The diff back as it was reviewed: it merges.
+    fake.digests[(PR, HEAD)] = DIGEST
+    await fake.service.evaluate(WORK)
+    assert fake.merged == [(PR, "merge")]
+    assert fake.merge_epic == ["master"], "the port is told the base the diff was checked on"
+
+
+# --- an epic's Release (#5261) ---
+
+RA, RB = "eerovil/agentdeck#20", "eerovil/other#21"
+REPOS = ["eerovil/agentdeck", "eerovil/other"]
+
+
+class FakeReleaseGitHub:
+    """GitHub as an epic's Release reads it: ``epic/7`` ahead in both code repositories."""
+
+    def __init__(self, fake) -> None:
+        self.fake = fake
+        self.issues: list[tuple] | None = []  # ``SubIssue``'s fields
+        self.reopened: float | None = None  # when a reopened one was; ``None`` unread
+        self.into: dict[str, list[str]] = {}
+        self.ahead: dict[str, int] = {repo: 2 for repo in REPOS}
+        self.released: dict[str, str] = {}  # repository -> head its merged release had
+        self.after: dict[str, int] = {}  # commits on epic/7 after that head
+        self.opened: list[str] = []
+        self.owners: dict[str, str] = {}  # repository -> why another epic owns epic/7
+        self.numbers = {"eerovil/agentdeck": 20, "eerovil/other": 21}
+        self.heads = {"eerovil/agentdeck": HEAD, "eerovil/other": OTHER}
+        self.defaults: dict[str, str] = {}  # repository -> its default branch, else master
+        self.left = ""  # why the epic is not open and labelled now
+
+    async def not_open_epic(self, repository, number):
+        assert (repository, number) == ("eerovil/agentdeck", 7)
+        return self.left
+
+    async def sub_issues(self, repository, number):
+        if self.issues is None:
+            return None, "HTTP 502"
+        return [SubIssue(*row) for row in self.issues], ""
+
+    async def reopened_at(self, issue):
+        return self.reopened, "" if self.reopened is not None else "HTTP 502"
+
+    async def open_into(self, repository, branch):
+        return list(self.into.get(repository, [])), ""
+
+    async def default_branch(self, repository):
+        return self.defaults.get(repository, "master"), ""
+
+    async def merged_release(self, repository, number, default):
+        return self.released.get(repository, ""), ""
+
+    async def merged_release_pull(self, repository, number, default):
+        head = self.released.get(repository, "")
+        return f"{repository}#{self.numbers[repository]}" if head else "", head, ""
+
+    async def merged_from(self, repository, branch):
+        return [], ""
+
+    async def ahead_by(self, repository, base, head):
+        if base == self.defaults.get(repository, "master"):
+            return self.ahead.get(repository, 0), ""
+        return self.after.get(repository, 0), ""
+
+    async def open_release(self, repository, number, default, epic):
+        ref = f"{repository}#{self.numbers[repository]}"
+        self.opened.append(ref)
+        self.fake.pulls[ref] = Pull(
+            ref,
+            "OPEN",
+            False,
+            self.heads[repository],
+            "MERGEABLE",
+            "CLEAN",
+            "green",
+            head_branch="epic/7",
+            base="master",
+        )
+        return ref, ""
+
+    async def owner_problem(self, repository, number, epic, trackers):
+        return self.owners.get(repository, "")
+
+
+@pytest.fixture
+def release(fake):
+    """An epic Work with no open pull request of its own, ready to be released: the pull
+    requests the press opens are the Work's, as the web registers them."""
+    fake.pulls.clear()
+    fake.green = {HEAD, OTHER}
+    github = FakeReleaseGitHub(fake)
+    fake.service.ports.release_github = github
+    return github
+
+
+def release_pass(fake, ref, head):
+    """A light release pass, as #5239 records it: by head, with the diff's digest."""
+    fake.digests[(ref, head)] = DIGEST
+    fake.note(ref, head, "pass", f"pass:{ref}@{head}", fake.now, {"digest": DIGEST})
+
+
+async def pressed(fake):
+    return await fake.service.release_press(WORK, list(REPOS))
+
+
+async def test_a_release_opens_every_pull_request_and_merges_them_once_all_are_ready(fake, release):
+    """The press opens one per repository ahead; the ordinary Work gate then merges none
+    until every one is reviewed and green, and keeps ``epic/7`` (the merge port's part).
+    A release waits for a person's Merge even where the project merges on its own (#5260),
+    so the press is that Merge: without it, nothing merges."""
+    answer = await pressed(fake)
+    assert answer["refs"] == [RA, RB] and release.opened == [RA, RB]
+    assert answer["approve"] is True, "every release waits for a person's Merge"
+    release_pass(fake, RA, HEAD)
+    await fake.service.evaluate(WORK)
+    assert fake.merged == [], "one reviewed is not all reviewed"
+    release_pass(fake, RB, OTHER)
+    await fake.service.evaluate(WORK)
+    assert fake.merged == [], "a project that merges on its own still waits for the press"
+    await fake.service.request_merge(WORK, only=answer["refs"])
+    await fake.service.evaluate(WORK)
+    assert fake.merged == [(RA, "merge"), (RB, "merge")]
+    assert fake.merge_epic == ["master", "master"]
+    # Pressed again: nothing is left to release.
+    release.released = {repo: "c" * 40 for repo in REPOS}
+    with pytest.raises(PressRefused, match="already released. A later .* merges by Merge"):
+        await pressed(fake)
+    # The page offers Merge at once, not at the next sweep (#5317).
+    kept = fake.entry["release_prepare"]
+    assert (kept["text"], kept["over"]) == ("already released", True)
+
+
+async def test_a_release_on_a_project_that_waits_for_a_person_is_their_merge(fake, release):
+    """The design review's note: on a project that does not merge on its own the press
+    answers ``approve``, and the web records it as Merge for these diffs."""
+    fake.policy = Policy(auto_release=False)
+    answer = await pressed(fake)
+    assert answer["approve"] is True
+    release_pass(fake, RA, HEAD)
+    release_pass(fake, RB, OTHER)
+    # A pull request registered to the Work between the press and its Merge (review
+    # r-742aa65daeb0): the Merge is for exactly the release's, so none is recorded.
+    late = "eerovil/agentdeck#31"
+    fake.pulls[late] = Pull(late, "OPEN", False, HEAD, "MERGEABLE", "CLEAN", "green")
+    with pytest.raises(PressRefused, match="not one of the release's"):
+        await fake.service.request_merge(WORK, only=answer["refs"])
+    assert "asked" not in fake.entry and fake.merged == []
+    fake.pulls.pop(late)
+    # One not yet registered here (the registration still on its way): no Merge either.
+    held = fake.pulls.pop(RB)
+    with pytest.raises(PressRefused, match="not open and registered"):
+        await fake.service.request_merge(WORK, only=answer["refs"])
+    fake.pulls[RB] = held
+    await fake.service.request_merge(WORK, only=answer["refs"])
+    assert fake.merged == [(RA, "merge"), (RB, "merge")]
+
+
+async def test_a_release_press_refuses_before_any_write(fake, release):
+    """Unfinished parts, a part open into the branch, commits after a merged release,
+    another epic owning the branch, and another open pull request on the Work each refuse,
+    with nothing opened."""
+    release.issues = [("eerovil/agentdeck#8", True)]
+    with pytest.raises(PressRefused, match="not finished: sub-issue eerovil/agentdeck#8 has no"):
+        await pressed(fake)
+    release.issues = []
+    release.into = {"eerovil/other": ["eerovil/other#30"]}
+    with pytest.raises(PressRefused, match="other#30"):
+        await pressed(fake)
+    release.into = {}
+    release.released, release.after = {"eerovil/other": "c" * 40}, {"eerovil/other": 1}
+    # Beside one that is ahead it is only left out.
+    release.ahead = {"eerovil/agentdeck": 0, "eerovil/other": 1}
+    with pytest.raises(PressRefused, match="commits after its release merged"):
+        await pressed(fake)
+    release.released, release.after, release.ahead = {}, {}, {repo: 2 for repo in REPOS}
+    release.owners = {"eerovil/other": "claimed by eerovil/tracker#7"}
+    with pytest.raises(PressRefused, match="claimed"):
+        await pressed(fake)
+    release.owners = {}
+    fake.pulls[PR] = Pull(PR, "OPEN", False, HEAD, "MERGEABLE", "CLEAN", "green", base="master")
+    with pytest.raises(PressRefused, match="other open pull requests"):
+        await pressed(fake)
+    # Epic-shaped but not this release's (review r-742aa65daeb0): another epic's branch, and
+    # this epic's branch in a repository the press does not release.
+    for ref, branch in (("eerovil/agentdeck#40", "epic/8"), ("eerovil/elsewhere#41", "epic/7")):
+        fake.pulls[PR] = Pull(
+            ref, "OPEN", False, HEAD, "MERGEABLE", "CLEAN", "green", head_branch=branch
+        )
+        fake.pulls[ref] = fake.pulls.pop(PR)
+        with pytest.raises(PressRefused, match=f"other open pull requests: {ref}"):
+            await pressed(fake)
+        fake.pulls.pop(ref)
+    assert release.opened == [] and fake.merged == []
+
+
+async def test_a_press_cut_off_partway_is_finished_by_pressing_again(fake, release):
+    """One repository's release merged before the rest was registered: pressing again reads
+    it as released and opens or finds only the other's; a failed open names those open."""
+    original = release.open_release
+
+    async def open_release(repository, number, default, epic):
+        if repository == "eerovil/other":
+            return "", "HTTP 502"
+        return await original(repository, number, default, epic)
+
+    release.open_release = open_release
+    # GitHub was written: answered, not refused, so the web registers it and says the press
+    # is unfinished (review r-6c2e51170ca2).
+    answer = await pressed(fake)
+    assert answer["refs"] == [RA] and answer["approve"] is False
+    assert "HTTP 502" in answer["unfinished"] and f"already open: {RA}" in answer["unfinished"]
+    release.open_release = original
+    release.released = {"eerovil/agentdeck": HEAD}  # merged; epic/7 not ahead of it
+    fake.pulls.pop(RA)
+    answer = await pressed(fake)
+    assert answer["refs"] == [RB] and release.opened == [RA, RB]
+
+
+async def test_a_press_after_one_repository_merged_releases_the_others(fake, release):
+    """The others follow whatever part came since, without the merged one's newer commits,
+    which no release of this epic carries (#5269)."""
+    release.released = {"eerovil/agentdeck": HEAD}
+    release.after = {"eerovil/agentdeck": 1}
+    release.issues = [("eerovil/agentdeck#8", True)]
+    answer = await pressed(fake)
+    assert answer["refs"] == [RB] and "Left out: epic/7 has commits" in answer["text"]
+
+
+async def prepared(fake):
+    return await fake.service.prepare_release(WORK, list(REPOS))
+
+
+@pytest.mark.parametrize("after", [0, 1])
+async def test_an_epic_with_no_release_left_merges_its_later_pull_request_by_merge(
+    fake, release, after
+):
+    """#5317: Release was its only merge button and could only refuse. Commits that no release
+    carries do not bring Release back either, as an epic has one per repository."""
+    release.released = {repo: "c" * 40 for repo in REPOS}
+    release.after = {REPOS[0]: after}
+    release.ahead = {REPOS[0]: after}
+    answer = await prepared(fake)
+    assert answer["refs"] == [] and fake.entry["release_prepare"]["over"] is True
+    fake.policy = Policy(auto_release=False)
+    fake.pulls[PR] = Pull(PR, "OPEN", False, HEAD, "MERGEABLE", "CLEAN", "green", base="master")
+    release_pass(fake, PR, HEAD)
+    await fake.service.request_merge(WORK)
+    assert fake.merged == [(PR, "merge")]
+    # Another repository is ahead now, with a later pull request still open: no release opens
+    # beside it, its Merge merges it alone, and the release then waits for a press of its own.
+    release.released, release.after = {REPOS[0]: "c" * 40}, {}
+    release.ahead = {REPOS[1]: 1}
+    later = f"{REPOS[0]}#77"
+    fake.pulls.clear()
+    fake.pulls[later] = Pull(
+        later, "OPEN", False, OTHER, "MERGEABLE", "CLEAN", "green", base="master"
+    )
+    answer = await prepared(fake)
+    assert answer["refs"] == [] and later in answer["unfinished"]
+    assert "over" not in fake.entry["release_prepare"]
+    release_pass(fake, later, OTHER)
+    await fake.service.request_merge(WORK)
+    assert fake.merged == [(PR, "merge"), (later, "merge")]
+    assert (await prepared(fake))["refs"] == [RB]
+    release_pass(fake, RB, OTHER)
+    await fake.service.evaluate(WORK)
+    assert len(fake.merged) == 2, "the Merge of the later one is not a Release press"
+
+
+async def test_parts_nothing_will_bring_in_are_told_to_the_epics_chat_once(fake, release):
+    """#5304: a go-live step waits for the release that waited for it, and nobody was told."""
+    release.issues = [("eerovil/agentdeck#8", True), ("eerovil/agentdeck#9", True)]
+    chats = {"github_issue:eerovil/agentdeck#9": "chat-9", WORK: "chat-a"}
+    fake.service.ports.chat = chats.get
+
+    def told():
+        return [text for _chat, key, text in fake.told if ":parts-idle:" in key]
+
+    async def later():
+        fake.now += 900
+        return await prepared(fake)
+
+    await later()
+    await later()
+    assert told() == [], "a part with a chat may still bring its code"
+    del chats["github_issue:eerovil/agentdeck#9"]
+    await prepared(fake)
+    assert told() == [], "the same reason is old, but nothing was idle until now"
+    release.into = {REPOS[0]: [f"{REPOS[0]}#30"]}
+    await later()
+    assert told() == [], "an open pull request into the branch is on its way"
+    release.into = {}
+    release.ahead = {}
+    await later()
+    await later()
+    assert told() == [], "the branch holds nothing to release"
+    release.ahead = {repo: 2 for repo in REPOS}
+    await prepared(fake)
+    await later()
+    assert len(told()) == 1 and "#8, eerovil/agentdeck#9" in told()[0]
+    assert "`after-release`" in told()[0]
+    await later()
+    assert len(told()) == 1
+    # One is labelled: the other is a new set, told once it has held a while.
+    release.issues[0] = (*release.issues[0], False, True)
+    await later()
+    assert len(told()) == 1
+    await later()
+    assert len(told()) == 2 and "#8" not in told()[1]
+    release.issues[1] = (*release.issues[1], False, True)
+    assert "gets the label after-release" in fake.entry["release_prepare"]["text"]
+    answer = await later()
+    assert answer["refs"] == [RA, RB]
+    # The page names them by the Release button (#5305), also while the release merges.
+    left = ["eerovil/agentdeck#8", "eerovil/agentdeck#9"]
+    assert fake.entry["release_set"]["after"] == left
+    assert answer["text"].endswith(f"Left for after the release: {', '.join(left)}.")
+    release.released = {REPOS[0]: HEAD}
+    await later()
+    assert fake.entry["release_set"]["after"] == left
+    release.released = {}
+    await later()
+    # Reviewed, it is the owner's: the Work reads Ready for merge with a Release to press.
+    release_pass(fake, RA, HEAD)
+    release_pass(fake, RB, OTHER)
+    await fake.service.evaluate(WORK)
+    open_pulls = [(RA, "OPEN", False), (RB, "OPEN", False)]
+    assert fake.service.approval(WORK, open_pulls) == "offered" and fake.merged == []
+
+
+async def test_idle_parts_are_timed_by_the_whole_set_not_by_the_reason_shown(fake, release):
+    """#5304 review: the reason names five parts, so a changed sixth reads the same."""
+    release.issues = [(f"eerovil/agentdeck#{n}", True) for n in (1, 2, 3, 4, 5, 6)]
+    fake.service.ports.chat = {WORK: "chat-a"}.get
+
+    def told():
+        return [text for _chat, key, text in fake.told if ":parts-idle:" in key]
+
+    reason = (await prepared(fake))["unfinished"]
+    assert "and 1 more" in reason
+    fake.now += 900
+    release.issues[5] = ("eerovil/agentdeck#8", True)
+    assert (await prepared(fake))["unfinished"] == reason and told() == []
+    # A look that cannot tell starts the time again.
+    parts, release.issues = release.issues, None
+    fake.now += 900
+    await prepared(fake)
+    release.issues = parts
+    await prepared(fake)
+    assert told() == []
+    fake.now += 900
+    await prepared(fake)
+    assert len(told()) == 1 and "#8" in told()[0] and "#6" not in told()[0]
+
+
+async def test_the_release_is_opened_and_reviewed_before_the_press(fake, release):
+    """#5269: opened with no press; nothing merges, reviewed or not, until one press."""
+    release.issues = [("eerovil/agentdeck#8", True)]
+    answer = await prepared(fake)
+    assert answer["refs"] == [] and "sub-issue eerovil/agentdeck#8" in answer["unfinished"]
+    assert fake.entry["release_prepare"]["text"] == answer["unfinished"]
+    assert release.opened == []
+    release.issues = []
+    answer = await prepared(fake)
+    assert (answer["refs"], answer["approve"]) == ([RA, RB], False)
+    assert "Release opened" in answer["text"] and "until Release is pressed" in answer["text"]
+    assert fake.entry["release_prepare"]["text"] == ""
+    assert fake.entry["release_set"]["pulls"] == [RA, RB]
+    release_pass(fake, RA, HEAD)
+    release_pass(fake, RB, OTHER)
+    await fake.service.evaluate(WORK)
+    assert fake.merged == [] and fake.service.approval(
+        WORK, [(RA, "OPEN", False), (RB, "OPEN", False)]
+    ) == "offered"
+    # The one press approves what was reviewed and merges both.
+    answer = await pressed(fake)
+    assert answer["approve"] is True and "Release pressed" in answer["text"]
+    await fake.service.request_merge(WORK, only=answer["refs"])
+    assert fake.merged == [(RA, "merge"), (RB, "merge")]
+
+
+async def test_an_epic_closed_or_unlabelled_since_the_sweep_is_not_prepared(fake, release):
+    """Nothing is opened or kept (#5269 review); a press already made still merges."""
+    before = dict(fake.entry)
+    release.left = "the epic is not open"
+    answer = await prepared(fake)
+    assert answer == {"refs": [], "unfinished": release.left, "approve": False}
+    assert release.opened == [] and fake.entry == before
+    answer = await pressed(fake)  # a person's own press is not the deck's doing
+    release_pass(fake, RA, HEAD)
+    fake.digests[(RB, OTHER)] = DIGEST
+    await fake.service.request_merge(WORK, only=answer["refs"])
+    assert (await prepared(fake))["unfinished"] == release.left
+    release_pass(fake, RB, OTHER)
+    await fake.service.evaluate(WORK)
+    assert fake.merged == [(RA, "merge"), (RB, "merge")]
+
+
+@pytest.mark.parametrize(
+    "case, said",
+    [
+        ("no-set", "is being prepared"),
+        ("unregistered", "is not registered yet"),
+        ("closed", "was closed"),
+        ("draft", "is a draft"),
+        ("late-part", "pull request eerovil/other#30 into epic/7"),
+        ("new-repository", "ahead in eerovil/third too"),
+        ("unread", "could not be read"),
+    ],
+)
+async def test_one_missing_member_holds_the_whole_release(fake, release, case, said):
+    """A standing press never carries one repository alone: each member is there and out of
+    draft, and the set still matches GitHub right before the first merge (#5269)."""
+    answer = await pressed(fake)
+    release_pass(fake, RA, HEAD)
+    fake.digests[(RB, OTHER)] = DIGEST
+    await fake.service.request_merge(WORK, only=answer["refs"])
+    entry = fake.entry
+    held = fake.pulls[RB]
+    if case == "no-set":
+        kept = entry.pop("release_set")
+    elif case == "unregistered":
+        fake.pulls.pop(RB)
+    elif case == "closed":
+        fake.pulls[RB] = replace(held, state="CLOSED")
+    elif case == "draft":
+        fake.pulls[RB] = replace(held, draft=True)
+    elif case == "late-part":
+        release.into = {"eerovil/other": ["eerovil/other#30"]}
+    elif case == "new-repository":
+        entry["release_set"]["repositories"].append("eerovil/third")
+        release.ahead["eerovil/third"] = 1
+    elif case == "unread":
+        release.issues = None
+    fake.service.store.put(WORK, entry)
+    release_pass(fake, RB, OTHER)
+    answer = await fake.service.evaluate(WORK)
+    assert fake.merged == [] and said in answer
+    # Put right, the press that stands merges both.
+    entry = fake.entry
+    if case == "no-set":
+        entry["release_set"] = kept
+    release.into, release.issues = {}, []
+    release.ahead.pop("eerovil/third", None)
+    fake.pulls[RB] = held
+    fake.service.store.put(WORK, entry)
+    fake.now += 3600
+    await fake.service.evaluate(WORK)
+    assert fake.merged == [(RA, "merge"), (RB, "merge")]
+
+
+async def test_an_unregistered_member_beside_a_draft_one_is_no_error(fake, release):
+    await pressed(fake)
+    entry, facts = fake.entry, {RA: replace(fake.pulls[RA], draft=True)}
+    assert await fake.service._release_moved(WORK, entry, facts) == ""
+
+
+async def test_a_part_coming_after_the_first_repository_merged_holds_nothing(fake, release):
+    """Once one release merged the others follow at what was approved (#5269)."""
+    answer = await pressed(fake)
+    fake.digests.update({(RA, HEAD): DIGEST, (RB, OTHER): DIGEST})
+    await fake.service.request_merge(WORK, only=answer["refs"])
+    fake.pulls[RA] = replace(fake.pulls[RA], state="MERGED")
+    release.released = {"eerovil/agentdeck": HEAD}
+    release.issues = [("eerovil/agentdeck#8", True)]
+    release_pass(fake, RB, OTHER)
+    await fake.service.evaluate(WORK)
+    assert fake.merged == [(RB, "merge")]
+    # And a later prepare keeps the merged one in the set, leaving out its newer commits.
+    release.after = {"eerovil/agentdeck": 1}
+    answer = await prepared(fake)
+    assert answer["refs"] == [RB] and "Left out: epic/7 has commits" in answer["text"]
+    assert fake.entry["release_set"]["pulls"] == [RA, RB]
+
+
+async def test_a_press_on_a_draft_release_is_refused(fake, release):
+    await prepared(fake)
+    fake.pulls[RB] = replace(fake.pulls[RB], draft=True)
+    original = release.open_release
+
+    async def found(repository, number, default, epic):
+        ref = f"{repository}#{release.numbers[repository]}"
+        return (ref, "") if ref in fake.pulls else await original(repository, number, default, epic)
+
+    release.open_release = found
+    with pytest.raises(PressRefused, match="is a draft; mark it ready"):
+        await pressed(fake)
+
+
+PART_POLICY = Policy(auto_release=False, merge_method="merge")
+
+
+def _part(fake, **changes):
+    """``PR`` as a part of the Work's epic #5, into ``epic/5``, in a project that waits for a
+    person's Merge (#5260)."""
+    fake.policy = PART_POLICY
+    fake.epic_answers = [""]
+    fake.set(PR, base="epic/5", head_branch="agent/issue-7", cross=False, **changes)
+
+
+def _verdict(fake, data, kind="pass", head=HEAD):
+    fake.note(PR, head, kind, f"{kind}:{len(fake.events)}", fake.now, data)
+
+
+async def test_an_epic_part_merges_into_its_branch_with_no_press(fake):
+    """A part's pull request into ``epic/<n>`` merges once its review passed and its tests are
+    green, though the project waits for a Merge everywhere else (#5260): into the branch by
+    name, after a live read of the epic at the look and again right before the write."""
+    _part(fake)
+    await passed(fake)
+    assert fake.merged == [(PR, "merge")] and fake.merge_part == ["epic/5"]
+    assert fake.epic_asked[-1] == ("eerovil/agentdeck", 7, "epic/5", "eerovil/agentdeck")
+    assert len(fake.epic_asked) == 2, "read at the look and again before the merge"
+    assert fake.entry.get(EPIC_PARTS) == [PR]
+    assert fake.service.approval(WORK, [(PR, "OPEN", False)]) == ""
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "not-a-part",
+        "unread-at-merge",
+        "squash",
+        "master",
+        "blocked",
+        "work-tier",
+        "press",
+        "no-digest",
+        "light",
+        "fork",
+    ],
+)
+async def test_an_epic_part_waits_for_a_press_when_its_merge_is_not_proven(fake, case):
+    """Anything the part's merge rests on that does not hold, or cannot be read, leaves the
+    press as it was (#5260 design review): it waits for a person's Merge, merging nothing."""
+    _part(fake)
+    if case == "not-a-part":
+        fake.epic_answers = ["has no parent epic labelled `epic-branch`"]
+    elif case == "unread-at-merge":
+        fake.epic_answers = ["", "the parent could not be read"]
+    elif case == "squash":
+        fake.policy = replace(PART_POLICY, merge_method="squash")
+    elif case == "master":
+        fake.set(PR, base="master")
+    elif case == "blocked":
+        fake.set(PR, merge_state="BLOCKED")
+    elif case == "fork":
+        # Merged through its pull request on a press, never by a write to the branch.
+        fake.set(PR, cross=True)
+    if case == "work-tier":
+        # A login with no Release tier, its pass carried from the head it read.
+        _verdict(fake, {"digest": DIGEST, "by": "some-bot"}, head=OTHER)
+        _verdict(fake, {"digest": DIGEST, "by": "some-bot", "carried_from": OTHER})
+    elif case == "press":
+        _verdict(fake, {"digest": DIGEST, "by": "a Merge press"})
+    elif case == "no-digest":
+        _verdict(fake, {"by": ""}, kind="accepted")
+    elif case == "light":
+        # A light head merges on its bench with no reviewer's pass, which a part needs.
+        _light(fake)
+        fake.policy = replace(
+            PART_POLICY, light_review=(("eerovil/agentdeck", "guarded.json", 15, "~/x"),)
+        )
+    else:
+        await passed(fake)
+    answer = await fake.service.evaluate(WORK)
+    assert fake.merged == []
+    if case == "unread-at-merge":
+        # The look found a part; the read right before the write did not, so nothing merged.
+        assert len(fake.epic_asked) >= 2
+    else:
+        assert answer == AWAITING_MERGE
+        assert fake.service.approval(WORK, [(PR, "OPEN", False)]) == "offered"
+
+
+@pytest.mark.parametrize("trusted", [True, False])
+async def test_a_part_merges_on_the_reviewers_asked_carried_pass_only_while_it_holds_work(
+    fake, monkeypatch, trusted
+):
+    """The ``[reviewers]`` account's pass, on a review the deck asked for at the head it was
+    carried from, merges a part as #4187 counts it: while that login holds Work (#5266
+    review). With no Work tier (here no readable authorization at all), it waits for a press."""
+    from agentdeck.poller_engine import authorization
+    from agentdeck.poller_engine.authorization import parse_policy
+
+    monkeypatch.setattr(authorization, "reviewer_logins", lambda: frozenset({"review-bot[bot]"}))
+    _part(fake)
+    if trusted:
+        fake.policy = replace(
+            PART_POLICY,
+            authorization=parse_policy({"work": {"role": "admin"}, "release": {"role": "admin"}}),
+        )
+    fake.note(PR, OTHER, "asked", "asked:1", 1.0, {})
+    _verdict(fake, {"digest": DIGEST, "by": "review-bot[bot]"}, head=OTHER)
+    _verdict(fake, {"digest": DIGEST, "by": "review-bot[bot]", "carried_from": OTHER})
+    answer = await fake.service.evaluate(WORK)
+    if trusted:
+        assert fake.merged == [(PR, "merge")] and fake.merge_part == ["epic/5"]
+    else:
+        assert fake.merged == [] and answer == AWAITING_MERGE
+
+
+async def test_a_part_beside_a_pull_request_that_waits_waits_with_it(fake):
+    """A press is per Work: a part beside a pull request into the default branch merges only
+    with it, on a person's Merge (#5260)."""
+    other = "eerovil/agentdeck#10"
+    fake.pulls[other] = Pull(other, "OPEN", False, OTHER, "MERGEABLE", "CLEAN", "green")
+    fake.digests[(other, OTHER)] = DIGEST
+    fake.green.add(OTHER)
+    _part(fake)
+    await passed(fake, targets=(PR,))
+    await passed(fake, head=OTHER, targets=(other,))
+    assert await fake.service.evaluate(WORK) == AWAITING_MERGE
+    assert fake.merged == []
+
+
+async def test_a_part_landed_but_not_read_merged_is_not_counted_merged(fake):
+    """GitHub marks a pull request merged once it reads the push into its base; until then the
+    part is not merged, and the next look reads it so (#5260 design review)."""
+    _part(fake)
+    fake.merge_answer = LANDED
+    await passed(fake)
+    assert fake.merged == [(PR, "merge")] and fake.reread == []
+    assert fake.pulls[PR].state == "OPEN"
+
+
+def test_a_part_merges_into_its_branch_by_name_only_when_github_reads_it_mergeable(monkeypatch):
+    """The part's merge names the branch (#5260): a retarget in the last moment cannot land it
+    on the default branch. It skips the pull request's own rules, so GitHub must read it
+    mergeable first; and it counts as merged only once GitHub reads it merged."""
+    from agentdeck import gh_cli, work_release
+
+    calls: list[list[str]] = []
+    pull = {
+        "merged": False,
+        "ref": "agent/x",
+        "repo": "eerovil/agentdeck",
+        "base": "epic/5",
+        "default": "master",
+        "base_repo": "eerovil/agentdeck",
+        "state": "clean",
+        "sha": HEAD,
+        "open": "open",
+        "draft": False,
+    }
+    merged = {"now": "true"}
+    behind = {"by": "0"}
+
+    async def read(argv, **_kw):
+        calls.append(list(argv))
+        if argv[-1] == ".merged":
+            return 0, merged["now"].encode()
+        if argv[-1] == ".behind_by":
+            return 0, behind["by"].encode()
+        return 0, json.dumps(pull).encode()
+
+    refused = {"now": False}
+
+    async def write(argv, **_kw):
+        calls.append(list(argv))
+        if refused["now"]:
+            return 1, b"", b"Update is not a fast forward"
+        return 0, b"{}", b""
+
+    monkeypatch.setattr(gh_cli, "run", read)
+    monkeypatch.setattr(gh_cli, "run_once", write)
+
+    def go():
+        calls.clear()
+        return asyncio.run(work_release.merge(PR, "merge", HEAD, part="epic/5"))[0]
+
+    assert go() == MERGED
+    compare = f"repos/eerovil/agentdeck/compare/epic/5...{HEAD}"
+    assert calls[1][-3:] == [compare, "--jq", ".behind_by"]
+    # A fast-forward by name, never forced: GitHub refuses it if the branch moved since.
+    assert calls[2] == [
+        "gh", "api", "-X", "PATCH", "repos/eerovil/agentdeck/git/refs/heads/epic/5",
+        "-f", f"sha={HEAD}", "-F", "force=false",
+    ]  # fmt: skip
+    assert not any("PUT" in argv for argv in calls)
+    assert calls[-1][-1] == "repos/eerovil/agentdeck/git/refs/heads/agent/x"
+    # The branch moved between the read and the write: GitHub refuses, nothing is deleted.
+    refused["now"] = True
+    assert go() == FAILED and not any("DELETE" in argv for argv in calls)
+    refused["now"] = False
+    # Landed, not yet read merged: its branch is kept.
+    merged["now"] = "false"
+    assert go() == LANDED and not any("DELETE" in argv for argv in calls)
+    # Each of these writes nothing.
+    for change in (
+        {"base": "master"},
+        {"state": "blocked"},
+        {"state": "unknown"},
+        {"state": ""},
+        {"repo": "someone/agentdeck"},
+        {"sha": OTHER},  # pushed to since the look
+        {"sha": ""},
+        {"open": "closed"},
+        {"draft": True},
+        {"draft": None},
+    ):
+        saved = dict(pull)
+        pull.update(change)
+        assert go() == FAILED and len(calls) == 1, change
+        pull.clear()
+        pull.update(saved)
+    # Behind its branch's tip (a sibling part landed this look), or unread: not merged.
+    for by in ("1", ""):
+        behind["by"] = by
+        assert go() == FAILED and not any("PATCH" in argv for argv in calls), by
+    behind["by"] = "0"
+
+
+async def test_managed_release_waits_for_live_diff(fake):
+    from unittest.mock import AsyncMock
+
+    fake.policy = Policy(auto_release=True)
+    fake.set(PR, checks="green")
+    fake.service.validate_review = AsyncMock(return_value=False)
+    await passed(fake)
+    fake.service.validate_review.assert_awaited_with(PR, HEAD)
+    assert not fake.merged
+
+    async def rerun(*_):
+        opened(fake, HEAD, 222, "another")
+        return True
+
+    fake.service.validate_review.side_effect = rerun
+    await fake.service.evaluate(WORK)
+    assert not fake.merged
+    fake.service.validate_review.side_effect = None
+    fake.service.validate_review.return_value = True
+    fake.now += 1
+    fake.note(PR, HEAD, "accepted", "owner-accepted", fake.now, {})
+    await fake.service.evaluate(WORK)
+    assert fake.merged

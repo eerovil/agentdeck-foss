@@ -176,6 +176,22 @@ async def test_a_continued_leg_of_the_chat_carries_its_notes(tmp_path):
     assert leg.started == [with_notes(["Review passed."], "carry on")]
     assert notes.waiting(CHAT) == []
 
+    # The deck chat's next leg after an idle hour is the same chat (#5227): it carries them.
+    notes.add(CHAT, "n3", "agentdeck#5227: All in.")
+    idle = Provider(InjectResult(True, session_id="deck-two"))
+    await service.start_new(
+        account,
+        idle,
+        tmp_path,
+        "Any news?",
+        client_action_id="c3",
+        origin="deck_chat",
+        source_session_key="codex:test:sid",
+    )
+    await service.new_start_answer(account.key)
+    assert idle.started == [with_notes(["agentdeck#5227: All in."], "Any news?")]
+    assert notes.waiting(CHAT) == []
+
     # A brand-new chat is not a continuation and takes nothing.
     notes.add(CHAT, "n2", "Deploy landed.")
     fresh = Provider(InjectResult(True, session_id="other"))

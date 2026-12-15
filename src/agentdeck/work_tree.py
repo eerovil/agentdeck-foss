@@ -108,6 +108,25 @@ def root_of(
     return root
 
 
+def working_now(row: FrontRow) -> bool:
+    """A row whose Work is working now (#5247): in progress and waiting on nothing, neither a
+    job, a park, a live check nor a person's try or test."""
+    return (
+        row.section == IN_PROGRESS and _place(row) == "active" and not (row.trying or row.testing)
+    )
+
+
+def finish_only(row: FrontRow) -> bool:
+    """A row that only asks to be finished: its issue closed, nothing else to do (#5247)."""
+    from .work_attention import ISSUE_CLOSED
+
+    return (
+        row.section == NEEDS_YOU
+        and row.attention is not None
+        and row.attention.category == ISSUE_CLOSED
+    )
+
+
 def progress(counts: tuple[int, int] | None, children: Sequence[FrontRow]) -> str:
     """The parent row's progress line: "3/7 done · 1 waits for you · 2 working".
 
@@ -117,11 +136,15 @@ def progress(counts: tuple[int, int] | None, children: Sequence[FrontRow]) -> st
     if counts is not None:
         parts.append(f"{counts[0]}/{counts[1]} done")
     waits = sum(1 for child in children if child.section == NEEDS_YOU)
-    working = sum(1 for child in children if child.section == IN_PROGRESS)
+    working = sum(1 for child in children if working_now(child))
+    # In progress but waiting on something, a job or a person's try (#5247): not working.
+    waiting = sum(1 for child in children if child.section == IN_PROGRESS) - working
     if waits:
         parts.append(f"{waits} {'waits' if waits == 1 else 'wait'} for you")
     if working:
         parts.append(f"{working} working")
+    if waiting:
+        parts.append(f"{waiting} waiting")
     if not parts and children:
         parts.append(f"{len(children)} {'sub-issue' if len(children) == 1 else 'sub-issues'}")
     return " · ".join(parts)
@@ -155,11 +178,7 @@ def map_progress(
     ]
     blocked = [row for row in open_rows if row.card.work_id in held]
     unlisted = max(0, counts[1] - counts[0] - len(open_rows) - elsewhere) if counts else 0
-    working = sum(
-        1
-        for row in open_rows
-        if row.section == IN_PROGRESS and not row.waits
-    )
+    working = sum(1 for row in open_rows if working_now(row))
     return wayfinder_map.Progress(
         work_id=own.card.work_id,
         title=own.card.issue_title or own.card.title,
@@ -214,13 +233,14 @@ def _demoted(own: FrontRow, *, tree_only: bool, open_work: bool) -> FrontRow:
     A parent the front page lists only for its children (``tree_only``) is never Needs you
     on its own. One no agent works on is not either while a sub-issue is still to do
     (``open_work``): they are the work (#3622). With all of them done it is an ordinary
-    unstarted issue again."""
-    from .work_attention import UNSTARTED
+    unstarted issue again. Nor is one whose own issue closed asking for Finish while a
+    sub-issue is still to do (#5247): it asks once the last one is done."""
+    from .work_attention import ISSUE_CLOSED, UNSTARTED
 
     if own.section != NEEDS_YOU:
         return own
-    unstarted = own.attention is not None and own.attention.category == UNSTARTED
-    if not (tree_only or (unstarted and open_work)):
+    category = own.attention.category if own.attention is not None else ""
+    if not (tree_only or (category in {UNSTARTED, ISSUE_CLOSED} and open_work)):
         return own
     return _quiet(own)
 
@@ -268,7 +288,11 @@ def _folded(
     own = _demoted(own, tree_only=tree_only, open_work=_open_work(counts, children))
     held = _held_tickets(own, children)
     # Only for where the row stands and what it leads with: each child keeps its own row.
-    standing = [_quiet(row) if row.card.work_id in held else row for row in children]
+    # A closed part still folded here has work under it still to do (``fold``): it asks for
+    # Finish only once that is done, so it neither leads nor counts as waiting for you.
+    standing = [
+        _quiet(row) if row.card.work_id in held or finish_only(row) else row for row in children
+    ]
     waiting = [row for row in (own, *standing) if row.section == NEEDS_YOU]
     if waiting:
         # ``min`` keeps the first of equals, so the parent's own question leads a tie.
@@ -278,10 +302,18 @@ def _folded(
         # goes past either (a working child does not bring a hidden parent back).
         lead = own
     else:
-        # D5's order; the parent first among equals, then the newest child.
+        # D5's order; the parent first among equals, then the newest child. A finished child
+        # never leads (#5247): a parent is finished only by its own Work.
         lead = min(
-            (own, *sorted(standing, key=_stamp, reverse=True)),
-            key=lambda row: _PLACE.get(_place(row), len(_PLACE)),
+            (
+                own,
+                *sorted(
+                    (row for row in standing if row.section != FINISHED),
+                    key=_stamp,
+                    reverse=True,
+                ),
+            ),
+            key=lambda row: (not working_now(row), _PLACE.get(_place(row), len(_PLACE))),
         )
     activity = [row.card.last_activity for row in (own, *children) if row.card.last_activity]
     # Steps left for a person in a folded child show on the row too (#5039), like a star.
@@ -297,17 +329,24 @@ def _folded(
         for_person_count=count,
         last_activity=max(activity) if activity else None,
     )
-    if lead is not own and lead.section == FINISHED:
-        # Recently finished goes by when the Work finished: the child's, which the row shows.
-        card = replace(card, finished_at=lead.card.finished_at)
     found = map_progress(own, children, counts, elsewhere, held)
+    status = lead.status
+    if (
+        lead.section != NEEDS_YOU
+        and working_now(lead)
+        and not status.headline.startswith("Working")
+    ):
+        # One of it works, nothing asks (#5247): the parent says Working, whatever step that
+        # one is at (In review, say); the line under it names the step.
+        status = replace(status, headline="Working")
     return replace(
         lead,
+        status=status,
         card=card,
         children=tuple(children),
         own=own,
         lead=None if lead is own else lead,
-        progress=found.line if found is not None else progress(counts, children),
+        progress=found.line if found is not None else progress(counts, standing),
         map=found,
         held=held,
     )
@@ -325,7 +364,8 @@ def fold(
 
     ``parents`` maps a Work id to its direct parent's (``parents_of``), ``counts`` a parent's
     Work id to its ``sub_issue_counts``. A child the owner hid out of Needs you or Recently
-    finished is left out of its parent's row and kept as its own, for the Hidden list.
+    finished is left out of its parent's row and kept as its own, for the Hidden list, and so
+    is one that only asks Finish (#5247).
     ``tree_only`` are parents listed only because a child is: one left with no child to show
     is dropped. A row with no listed ancestor and no child is returned as it was.
     """
@@ -336,10 +376,26 @@ def fold(
     # A Work the owner hid keeps its own row, for the Hidden list to bring back, and what
     # hangs under it folds into it and is hidden with it.
     put = {row.card.work_id for row in rows if _put_away(row, hidden)}
+    # So does a part that only asks Finish (#5247): an epic row never says "finish it?" for a
+    # part, and the part stays in the Issue closed group for Finish all. What hangs under it
+    # still folds into the epic. A closed part that is itself a parent with work still to do
+    # (``_open_work``: its count, else its listed descendants) asks nothing yet: it folds in,
+    # quiet (``_folded``).
+    under: dict[str, list[FrontRow]] = {}
+    for row in rows:
+        for ancestor in ancestors(row.card.work_id, parents):
+            if ancestor in present:
+                under.setdefault(ancestor, []).append(row)
+    alone = {
+        row.card.work_id
+        for row in rows
+        if finish_only(row)
+        and not _open_work(counts.get(row.card.work_id), under.get(row.card.work_id, ()))
+    }
     roots = {
         row.card.work_id: (
             row.card.work_id
-            if row.card.work_id in put
+            if row.card.work_id in put | alone
             else root_of(row.card.work_id, parents, present, stop=put)
         )
         for row in rows

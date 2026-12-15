@@ -1575,7 +1575,8 @@ def _contributed_diff(output: str) -> str | None:
 
     The one exception is a Ship now pass (#4576): the owner shipped that code, so
     ``work_router.ship_merge_between`` lets an agent's push carry it when the push is only
-    merge commits of the base and every code file's contributed lines are the same.
+    merge commits of the base and every code file's contributed lines are the same. Since
+    #5509 any verdict takes that proof too, when its digest is also the same.
 
     One deliberate loss remains here. A base edit landing in the few lines *between* two
     nearby hunks can split one hunk in two, which changes the marker count and costs a review;

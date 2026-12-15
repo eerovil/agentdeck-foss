@@ -147,6 +147,8 @@ FINISH_ROLES: dict[str, str] = {
 }
 
 
+#: ``[policy] review_strictness`` (#5344), as ``work_release.REVIEW_STRICTNESS`` names them.
+_REVIEW_STRICTNESS = ("strict", "normal", "light")
 _MERGE_METHODS = ("merge", "squash", "rebase")
 
 # How far a worker may deploy when a requester on its card explicitly asks it to (#2656). The
@@ -555,6 +557,14 @@ def parse_manifest(raw: dict, report: Report) -> Manifest:
             f"use one of {', '.join(_MERGE_METHODS)}",
         )
         merge_method = "merge"
+    strictness = policy.get("review_strictness", "strict")
+    if not isinstance(strictness, str) or strictness.strip().lower() not in _REVIEW_STRICTNESS:
+        # The deck reads an unknown level as ``strict`` (#5344): said here so a typo shows.
+        report.add(
+            "manifest.policy.review_strictness",
+            f"{strictness!r} is not a review strictness",
+            f"use one of {', '.join(_REVIEW_STRICTNESS)}",
+        )
     worker_cap = policy.get("worker_cap", 10)
     if not isinstance(worker_cap, int) or isinstance(worker_cap, bool) or worker_cap < 1:
         report.add(
@@ -766,6 +776,9 @@ AUTO_RELEASE = "auto_release"
 #: A ``[[repos]]`` switch the deck's router alone reads (#4326): pre-review-done there also
 #: refuses a head with no test run, or Python code changed with no test.
 CHECK_TESTS = "check_tests"
+#: A ``[[repos]]`` switch the deck's reviewer alone reads (#5553): every code review there,
+#: retries too, runs as one prepared package with no tools; none goes to a chat.
+REVIEW_PACKAGE = "review_package"
 #: ``[[repos]]`` keys the deck's light review alone reads (#4399): the guarded list's path
 #: (a non-empty string) and the review point's limit (a positive integer, beside it only).
 LIGHT_REVIEW = "light_review"
@@ -1344,6 +1357,15 @@ def _parse_repos(raw: object, report: Report) -> tuple[Repo, ...]:
                 "must be true or false, and true only on a repository that holds code",
                 "set it only where a pull request's review should wait for a test run and a "
                 "changed test",
+            )
+        # Read by the deck's reviewer alone (#5553), as ``check_tests`` is.
+        packaged = entry.get(REVIEW_PACKAGE, False)
+        if not isinstance(packaged, bool) or (packaged and not flags["holds_code"]):
+            report.add(
+                f"{location}.{REVIEW_PACKAGE}",
+                "must be true or false, and true only on a repository that holds code",
+                "set it only where a pull request's first review may run as one prepared "
+                "package with no tools",
             )
         # Read by the deck alone (#4399), as ``check_tests`` is: a pull request that stays
         # outside the guarded list merges on its tests and bench verdict, with no reviewer.

@@ -406,3 +406,104 @@ async def test_merge_answers_are_read_oldest_first_past_the_limit(tmp_path, monk
     context._metadata = cache
     await context.refresh_merge_checks(refs, limit=1)
     assert asked == [refs[2]], "the one never read goes first"
+
+
+def _live(*, reported=(RAN,), head: str = HEAD, base: str = "master", refused: bool = True):
+    """The answer the deck's own merge login got for the #5536 pull request: a ruleset names
+    the required check in ``refUpdateRule``; the App is refused ``branchProtectionRule``."""
+    answer = {
+        "data": {
+            "repository": {
+                "pullRequest": {
+                    "state": "OPEN",
+                    "headRefOid": head,
+                    "baseRef": {
+                        "name": base,
+                        "refUpdateRule": {"requiredStatusCheckContexts": [REQUIRED]},
+                        "branchProtectionRule": None,
+                    },
+                    "commits": {
+                        "nodes": [
+                            {
+                                "commit": {
+                                    "oid": head,
+                                    "statusCheckRollup": {
+                                        "contexts": {
+                                            "pageInfo": {"hasNextPage": False},
+                                            "nodes": [
+                                                {"__typename": "StatusContext", "context": name}
+                                                for name in reported
+                                            ],
+                                        }
+                                    },
+                                }
+                            }
+                        ]
+                    },
+                }
+            }
+        }
+    }
+    if refused:
+        answer["errors"] = [
+            {
+                "type": "FORBIDDEN",
+                "path": ["repository", "pullRequest", "baseRef", "branchProtectionRule"],
+                "message": "Resource not accessible by integration",
+            }
+        ]
+    return answer
+
+
+def test_release_evidence_counts_only_a_whole_answer_about_this_head_and_base():
+    """#5536: only drone/push reported, the ruleset requires drone/pr, and the deck called the
+    head green; GitHub refused the merge. The release reads the missing check, and anything
+    short of a whole answer about exactly this head and base is unknown, never green."""
+    read = merge_checks.release_evidence
+    known, unknown = merge_checks.KNOWN, merge_checks.UNKNOWN
+    assert read(_live(), head=HEAD, base="master") == (known, (REQUIRED,))
+    assert read(_live(reported=(RAN, REQUIRED)), head=HEAD, base="master") == (known, ())
+    # The App's refused classic field alone is no gap; a readable classic rule still counts.
+    classic = _answer(reported=(RAN,), required=(REQUIRED,))
+    classic["data"]["repository"]["pullRequest"]["baseRef"]["name"] = "master"
+    assert read(classic, head=HEAD, base="master") == (known, (REQUIRED,))
+    # No rule at all on an unprotected base clears, from a whole answer.
+    bare = _live(refused=False)
+    bare["data"]["repository"]["pullRequest"]["baseRef"]["refUpdateRule"] = None
+    assert read(bare, head=HEAD, base="master") == (known, ())
+    # A list cut off at 100 checks holds nothing, whether or not the first page holds every
+    # required check: the approved exception (#5536 design point 2, #5552 review).
+    cut = _live(reported=(RAN, REQUIRED))
+    rollup = cut["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]
+    rollup["statusCheckRollup"]["contexts"]["pageInfo"]["hasNextPage"] = True
+    assert read(cut, head=HEAD, base="master") == (merge_checks.CUT_OFF, ())
+    rollup["statusCheckRollup"]["contexts"]["nodes"].pop()
+    assert read(cut, head=HEAD, base="master") == (merge_checks.CUT_OFF, ())
+    # A rule whose list is null requires no status check (#5552 helpers), as ``parse`` reads it.
+    empty = _live(refused=False)
+    empty["data"]["repository"]["pullRequest"]["baseRef"]["refUpdateRule"] = {
+        "requiredStatusCheckContexts": None
+    }
+    assert read(empty, head=HEAD, base="master") == (known, ())
+    # Nothing reported yet is a whole answer: every required check is missing.
+    none = _live()
+    none["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"][
+        "statusCheckRollup"
+    ] = None
+    assert read(none, head=HEAD, base="master") == (known, (REQUIRED,))
+    # Unknown: no answer, another base (a retarget), another head, another last commit, an
+    # error on anything but the classic field, a rule field not asked for.
+    assert read(None, head=HEAD, base="master") == (unknown, ())
+    assert read({"data": {"repository": None}}, head=HEAD, base="master") == (unknown, ())
+    assert read(_live(), head=HEAD, base="release") == (unknown, ())
+    assert read(_live(), head="0" * 40, base="master") == (unknown, ())
+    moved = _live()
+    moved["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]["oid"] = "1" * 40
+    assert read(moved, head=HEAD, base="master") == (unknown, ())
+    other = _live()
+    other["errors"][0]["path"] = ["repository", "pullRequest", "baseRef", "refUpdateRule"]
+    assert read(other, head=HEAD, base="master") == (unknown, ())
+    unasked = _live()
+    del unasked["data"]["repository"]["pullRequest"]["baseRef"]["refUpdateRule"]
+    assert read(unasked, head=HEAD, base="master") == (unknown, ())
+    assert "name" in merge_checks.QUERY.split("baseRef {", 1)[1].split("}", 1)[0]

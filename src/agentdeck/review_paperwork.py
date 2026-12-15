@@ -52,6 +52,11 @@ In a repository whose manifest entry says ``check_tests = true`` (#4326, read as
 Assumed (#4326): the wording, the ``No test:`` escape, and the robot repository only at first;
 looked at again after its next 10 pull requests that reach review (issues#1297).
 
+A pull request into a branch other than the default one (a part of an epic, into ``epic/<n>``)
+is checked by its own files only: one that came in unchanged by merging the default branch is
+not counted in any point above (``review_refs.own_lines``, #5301). When that cannot be read, the
+whole diff is checked.
+
 A read that fails checks nothing: the review starts as before, and the reviewer still
 checks each point.
 """
@@ -64,7 +69,7 @@ import logging
 import re
 from dataclasses import dataclass
 
-from . import code_lines, gh_cli
+from . import code_lines, gh_cli, review_refs
 
 log = logging.getLogger(__name__)
 
@@ -491,59 +496,22 @@ def untested_gap(paper: Paperwork) -> str:
     )
 
 
-def verification_gap(rows: list[object], work: str, head: str) -> str:
-    """The gap when ``head`` has no verification job of ``work`` queued, running or green, or
-    its newest run there is red, or "" (#4326). ``rows`` are the Work's jobs: the retained
-    evidence and the live queue.
+def verification_gap(rows: list[object], work: str, head: str, repository: str = "") -> str:
+    from .poller_engine.verification import verification_at
 
-    One rule, in submission order (#4327 review): the newest job of the Work that speaks for
-    ``head`` decides. A queued or running one speaks for it unless it already read another
-    head (a queued job has not read its head yet), and the merge still waits on a green run.
-    A finished one speaks only when it ran at ``head``: green there clears it, and so does a
-    failure its reruns or merge-base run forgive, or one still being followed up; any other
-    failure there is named. A job that proves nothing either way (cancelled, a pass on a tree
-    that moved) is passed over for the one before it.
-    """
-    from .jobs import QUEUED, RUNNING, VERIFICATION
-    from .poller_engine.verification import credited_head_for_work_alone
-    from .poller_engine.workspace import WorkspaceSnapshot
-
-    wanted = (work or "").strip().lower()
-    head = (head or "").strip().lower()
-    # Every job of the Work, follow-ups included: a rerun or a merge-base run carries no
-    # verification purpose, yet it is what forgives a failure the release credits (#4327).
-    work_rows = [
-        row
-        for row in rows
-        if isinstance(row, dict) and str(row.get("work_id") or "").strip().lower() == wanted
-    ]
-    mine = [row for row in work_rows if row.get("purpose") == VERIFICATION]
-    for row in sorted(mine, key=lambda row: float(row.get("submitted_at") or 0), reverse=True):
-        tested = WorkspaceSnapshot.from_record(row.get("tested_workspace")).head.lower()
-        if row.get("state") in {QUEUED, RUNNING}:
-            if not tested or tested == head:
-                return ""
-            continue
-        if tested != head:
-            continue
-        if credited_head_for_work_alone(row, work_id=work, jobs=work_rows).lower() == head:
-            return ""
-        # A rerun or merge-base run of it still going on may yet forgive it.
-        if any(
-            str(other.get("follows") or "") == str(row.get("id") or "")
-            and other.get("state") in {QUEUED, RUNNING}
-            for other in work_rows
-        ):
-            return ""
-        if row.get("state") == "failed":
-            return (
-                f"verification job {row.get('id')} failed at {head[:12]}: fix the tests, push,"
-                " and run this Work's verification job on the new head"
-            )
-    return (
-        f"no verification job of this Work is queued, running or green at {head[:12]}: run"
-        " this Work's verification job on it (`agentdeck job submit --verification`)"
-    )
+    found = verification_at(rows, work, head, repository)
+    if found is None:
+        return (
+            f"no verification job of this Work is queued, running or green at {head[:12]}. "
+            "Submit the selected suite with job submit --verification --if-needed "
+            "--session-token <token> --cwd <checkout> -- <command>"
+        )
+    if found.status == "failed":
+        return (
+            f"verification job {found.row.get('id')} failed at {head[:12]}: fix the tests, push,"
+            " and run this Work's verification job on the new head"
+        )
+    return found.gap
 
 
 async def _read(argv: list[str], what: str, *, repo: str | None = None) -> dict | None:
@@ -606,13 +574,29 @@ async def read_drawn(repository: str, base: str, head: str, paths: list[str]) ->
     return tuple(drawn)
 
 
+async def _whole_size(repository: str, pull: dict) -> int:
+    """The changed lines of the pull request's whole diff: code lines without whole-line
+    comments when a local checkout holds both commits (#4812), else GitHub's count of every
+    line."""
+    counted = await code_lines.COUNTER.count(
+        repository, str(pull.get("baseRefOid") or ""), str(pull.get("headRefOid") or "")
+    )
+    if counted is not None:
+        return counted.total
+    return sum(
+        value
+        for value in (pull.get("additions"), pull.get("deletions"))
+        if isinstance(value, int) and not isinstance(value, bool)
+    )
+
+
 async def read(pull_repository: str, number: int, repository: str, issue: int) -> Paperwork | None:
     """The pull request's and its Work issue's paperwork read from GitHub, ``None`` if
     either read failed."""
     pull = await _read(
         [
             *("gh", "pr", "view", str(number), "--repo", pull_repository),
-            *("--json", "author,body,files,baseRefOid,headRefOid,additions,deletions"),
+            *("--json", "author,body,files,baseRefName,baseRefOid,headRefOid,additions,deletions"),
         ],
         f"{pull_repository}#{number}",
     )
@@ -625,6 +609,13 @@ async def read(pull_repository: str, number: int, repository: str, issue: int) -
     files = tuple(
         str(item.get("path") or "") for item in pull.get("files") or () if isinstance(item, dict)
     )
+    head = str(pull.get("headRefOid") or "")
+    by_head = await review_refs.own_lines(
+        pull_repository, str(pull.get("baseRefName") or ""), (head,)
+    )
+    own = by_head[head] if by_head is not None else None
+    if own is not None:
+        files = tuple(path for path in files if path in own)
     rows = [item for item in thread.get("comments") or () if isinstance(item, dict)]
     comments = tuple(str(item.get("body") or "") for item in rows)
     authors = tuple(
@@ -645,24 +636,14 @@ async def read(pull_repository: str, number: int, repository: str, issue: int) -
         drawn = await read_drawn(
             pull_repository,
             str(pull.get("baseRefOid") or ""),
-            str(pull.get("headRefOid") or ""),
+            head,
             edited,
         )
         drawn = tuple(path for path in diagrams if path in added or path in drawn)
-    # Code lines without whole-line comments when a local checkout holds both commits
-    # (#4812), else GitHub's count of every line.
-    counted = await code_lines.COUNTER.count(
-        pull_repository, str(pull.get("baseRefOid") or ""), str(pull.get("headRefOid") or "")
-    )
-    changed = (
-        counted.total
-        if counted is not None
-        else sum(
-            value
-            for value in (pull.get("additions"), pull.get("deletions"))
-            if isinstance(value, int) and not isinstance(value, bool)
-        )
-    )
+    if own is not None:
+        changed = sum(own.values())
+    else:
+        changed = await _whole_size(pull_repository, pull)
     return Paperwork(str(pull.get("body") or ""), files, comments, drawn, changed, authors, author)
 
 

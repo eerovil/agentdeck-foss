@@ -17,7 +17,7 @@
       its card moves, and Bring back ends it now. Rows and controls are the front page's own. #}
   {%- set hidden_rows = work_overview.front.hidden %}
   <h1 class="wd-title">Hidden Works <span class="rt-count" data-hidden-count sse-swap="works-hidden-count" hx-swap="innerHTML">{{ hidden_rows | length }}</span></h1>
-  <p class="rt-note">Hidden from Needs you until its issue gets a new comment or its board card moves.</p>
+  <p class="rt-note">Hidden from Needs you until its issue gets a new comment or its board card moves; one put off with Later also comes back at its time or on a new question.</p>
   <div class="front-rows" id="works-hidden" sse-swap="works-hidden" hx-swap="keyed-works">
     {%- set part = "hidden" %}{% include "partials/work_front.html" %}
   </div>

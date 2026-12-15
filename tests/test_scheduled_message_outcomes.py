@@ -96,9 +96,26 @@ def _setup(injector):
     return service, store, message, delivered
 
 
+async def _settled(*awaitables, timeout=10.0):
+    """Wait for the awaitables and judge by their state, not by the clock (#5540).
+
+    `asyncio.wait_for` raises when its deadline fires, even when a stalled test process wakes
+    up with the work already done. `asyncio.wait` reports what finished, so only real
+    unfinished work fails; the deadline is a hang guard, not a speed check.
+    """
+    tasks = [asyncio.ensure_future(item) for item in awaitables]
+    if not tasks:
+        return []
+    _done, pending = await asyncio.wait(tasks, timeout=timeout)
+    for task in pending:
+        task.cancel()
+    assert not pending, f"{len(pending)} task(s) still running after {timeout} s"
+    return [task.result() for task in tasks]
+
+
 async def _dispatch(service):
     await service.dispatch_due()
-    await asyncio.wait_for(asyncio.gather(*tuple(service._chat_tasks.values())), timeout=2.0)
+    await _settled(*tuple(service._chat_tasks.values()))
 
 
 @pytest.mark.parametrize("outcome", ["failed", "accepted", "observed", "complete"])
@@ -215,7 +232,7 @@ async def test_cancellation_preserves_dispatching_row_for_same_id_recovery():
     service, store, message, delivered = _setup(injector)
     try:
         await service.dispatch_due()
-        await asyncio.wait_for(waiting.wait(), timeout=2.0)
+        await _settled(waiting.wait())
         await service.stop()
         assert store.rows[message.id].state == "dispatching"
         assert delivered == []

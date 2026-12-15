@@ -61,6 +61,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from .epic_branch import EpicBase, epic_base
 from .models import IssueRef
 from .work import WorkRef, work_id_for
 from .work_facts import work_finished_at
@@ -149,6 +150,125 @@ NO_WORKTREE_TEXT = (
     "checkout `{main}`: make `{path}` on `{branch}` yourself before editing anything."
 )
 
+#: What a part of an epic that opted in to its own branch is told (#5237): its worktree starts
+#: there, and every rule naming ``origin/HEAD`` as the base means that branch instead. When the
+#: deck could not settle the branch, the agent does not recover by itself: it stops and says so
+#: (the owner chose this over agent-side recovery in #5241's review).
+EPIC_BRANCH_TEXT = (
+    "This issue is a part of {epic}, which gathers its parts on the branch `{branch}`: your "
+    "worktree starts from `origin/{branch}`. If it is not on it (`git merge-base --is-ancestor "
+    "origin/{branch} HEAD` fails), say so on the issue and stop before editing anything. Open "
+    "your pull request with `--base {branch}`, and wherever a rule says to merge the base in "
+    "or names `origin/HEAD` as the base, use `origin/{branch}` instead."
+)
+#: A part whose issues live in a tracker and whose code lives in its project's code
+#: repositories (#5250): the branch is there, one name in each, and the part's own worktree
+#: holds no code. The releases of those repositories go together.
+EPIC_CODE_BRANCH_TEXT = (
+    "This issue is a part of {epic}, which gathers its parts on the branch `{branch}` in each "
+    "of its code repositories: {repositories}. In each of them, start your worktree from "
+    "`origin/{branch}` (fetch first); if one is not on it (`git merge-base --is-ancestor "
+    "origin/{branch} HEAD` fails), say so on the issue and stop before editing anything. Open "
+    "each pull request there with `--base {branch}`, and wherever a rule says to merge the base "
+    "in or names `origin/HEAD` as the base, use `origin/{branch}` there instead. The epic "
+    "reaches each default branch in one release pull request per repository, released together."
+)
+#: When the deck could not settle the branch, the agent stops; a person's "go on" makes it
+#: ask the deck again (#5250 design): the same read and makes, idempotent, never a new start.
+EPIC_UNSETTLED_TEXT = (
+    "The deck could not settle whether this Work starts from an epic branch ({problem}). Say "
+    "so on the issue and stop before editing anything. When a person tells you to go on, ask "
+    "the deck again with `POST $AGENTDECK_URL/api/works/{owner}/{repo}/{number}/epic-base`; go "
+    "on only if its answer has no `problem`, and then do what its `text` says."
+)
+#: What that recheck answers with no problem: the start's own line, and how a worktree that
+#: started on the default branch gets onto the epic branch without losing work.
+EPIC_RESUME_TEXT = (
+    "Your worktree may have started from the default branch: fetch and merge "
+    "`origin/{branch}` into it (`git fetch origin && git merge origin/{branch}`, never a reset), "
+    "and check `git merge-base --is-ancestor origin/{branch} HEAD` before editing."
+)
+EPIC_CODE_RESUME_TEXT = (
+    "A code worktree you already made may have started from the default branch: in each, "
+    "`git fetch origin && git merge origin/{branch}` (never a reset), check "
+    "`git merge-base --is-ancestor origin/{branch} HEAD`, and point a pull request already "
+    "open at it with `gh pr edit <n> --repo <owner>/<repo> --base {branch}`, only the bottom "
+    "one of a stack: one stacked on another keeps its base. Read the code repositories at "
+    "`origin/{branch}`, not `origin/HEAD`."
+)
+#: Added to both lines above (#5260): a part's merge into the epic branch deploys nothing, so
+#: the deck merges it by itself after its review, even where the project waits for a Merge.
+EPIC_PART_MERGE_TEXT = (
+    "Nothing deploys from `{branch}`: once your pull request into it passed its review and its "
+    "tests are green, the deck merges it there by itself, even where this project otherwise "
+    "waits for a person's Merge (not in a project that squashes or rebases). The epic "
+    "reaches the default branch only in its release, which always waits for a person's Merge."
+)
+EPIC_FOREIGN_TEXT = (
+    "This issue's epic {epic} is in another repository; an epic branch works only within one "
+    "repository, so this part starts from and targets the default branch as usual."
+)
+
+
+def epic_text(epic: EpicBase, ref: WorkRef | None = None) -> str:
+    """The brief's line about the Work's epic branch; "" when it has none (#5237). ``ref`` is
+    the Work, for the recheck route a stopped one is told of (#5250)."""
+    if epic.problem:
+        owner, _, repo = (ref.repository if ref else "<owner>/<repo>").partition("/")
+        return EPIC_UNSETTLED_TEXT.format(
+            problem=epic.problem, owner=owner, repo=repo, number=ref.number if ref else "<n>"
+        )
+    if epic.branch and epic.repositories:
+        text = EPIC_CODE_BRANCH_TEXT.format(
+            epic=epic.epic,
+            branch=epic.branch,
+            repositories=", ".join(epic.repositories),
+        )
+        return f"{text} {EPIC_PART_MERGE_TEXT.format(branch=epic.branch)}"
+    if epic.branch:
+        text = EPIC_BRANCH_TEXT.format(epic=epic.epic, branch=epic.branch)
+        return f"{text} {EPIC_PART_MERGE_TEXT.format(branch=epic.branch)}"
+    if epic.epic:
+        return EPIC_FOREIGN_TEXT.format(epic=epic.epic)
+    return ""
+
+
+def epic_resume_text(epic: EpicBase, ref: WorkRef) -> str:
+    """The recheck route's ``text`` (#5250): the start's line, and how to bring the part's
+    worktrees (its own, or a tracker's code worktrees) onto the branch they may not have
+    started from."""
+    text = epic_text(epic, ref)
+    if not epic.problem and epic.branch and not epic.repositories:
+        text = f"{text} {EPIC_RESUME_TEXT.format(branch=epic.branch)}"
+    elif not epic.problem and epic.branch:
+        text = f"{text} {EPIC_CODE_RESUME_TEXT.format(branch=epic.branch)}"
+    return text
+
+
+def epic_read_ref(epic: EpicBase) -> str:
+    """The ref a part reads its project's other code at: ``origin/epic/<n>`` for a tracker's
+    part whose branch is settled in those code repositories (#5250), so a later part reads
+    what earlier parts merged there; otherwise ``origin/HEAD``, as before."""
+    if epic.repositories and epic.branch and not epic.problem:
+        return f"origin/{epic.branch}"
+    return "origin/HEAD"
+
+
+def epic_layout(app: Any):
+    """The projects' code repositories, for an epic branch (#5250); none when unread."""
+    from .epic_branch import NO_LAYOUT
+    from .poller_ops import work_epic_layout
+
+    poller = getattr(getattr(app.state, "config", None), "poller", None)
+    if poller is None:
+        return NO_LAYOUT
+    try:
+        return work_epic_layout(poller.root)
+    except Exception:  # noqa: BLE001 - read as before: the issue's own repository
+        log.warning("work start: could not read the projects' code repositories", exc_info=True)
+        return NO_LAYOUT
+
+
 #: What an agent started before its issue exists is first told (#3590), and then, once GitHub
 #: answers, what tells it the issue; the brief after it is a deck start's own.
 BEFORE_ISSUE_TEXT = (
@@ -181,19 +301,33 @@ CLAIMS_PATH = "/work-workspaces/claims"
 ENSURE_TIMEOUT_S = 30.0
 
 
+def start_block_path(db, work_id: str) -> Path:
+    """Fallback for a filing whose start reservation could not reach SQLite."""
+    return db.path.with_name(f"{db.path.name}.{start_action_id(work_id)}.blocked")
+
+
 def start_action_id(work_id: str) -> str:
     """The one action id, and session token, a Work's deck start may ever use."""
     return "work-start-" + hashlib.sha256(work_id.encode()).hexdigest()[:20]
 
 
 #: Whose accounts a person may pick for a Work's agent in New work (#4181). The deck's own
-#: choice stays on Claude (``AUTO_PROVIDERS``): a Codex pool is far smaller.
+#: choice defaults to Claude (``AUTO_PROVIDERS``): a Codex pool is far smaller.
 PICK_PROVIDERS = ("claude_code", "codex")
 AUTO_PROVIDERS = ("claude_code",)
 
 
+def codex_policy(app: Any, repository: str) -> bool | None:
+    from .poller_ops import codex_work
+
+    poller = getattr(getattr(app.state, "config", None), "poller", None)
+    if not poller or not repository:
+        return False
+    return codex_work(poller.root, repository)
+
+
 def work_accounts(
-    app: Any, repository: str = "", *, providers: tuple[str, ...] = AUTO_PROVIDERS
+    app: Any, repository: str = "", *, providers: tuple[str, ...] | None = None
 ) -> list[Any] | None:
     """The accounts this repository's Work may run on, in the project's order.
 
@@ -201,30 +335,34 @@ def work_accounts(
     keeping only accounts of ``providers`` that may start a chat now. A project that names
     accounts runs only on them, as its Poller would. A readable overlay that names none takes
     every such account the new-chat form would offer. An unreadable overlay fails closed
-    (``None``). The deck's own choice is Claude only; a New work pick may also name a Codex
-    account (``PICK_PROVIDERS``). Work start and the usage move (#3362) both choose from
+    (``None``). Automatic selection includes listed Codex accounts only on opt-in.
+    New Work picks, Work starts and the usage move (#3362) all choose from
     this list.
     """
-    from .poller_ops import work_accounts
+    from .poller_ops import project_accounts
     from .providers import PROVIDERS
 
     inject = getattr(app.state.config, "inject", None)
     if inject is None or not inject.enabled:
         return None
-    eligible = [account for account in app.state.accounts if account.provider_id in providers]
+    mixed = False
     preferred: tuple[str, ...] = ()
     poller = getattr(app.state.config, "poller", None)
     if repository and poller is not None:
         try:
-            choices = work_accounts(poller.root)
+            configured, mixed = project_accounts(poller.root, repository)
         except Exception:  # noqa: BLE001 - no configured answer must fail closed
             log.warning("work start: could not read the account choice", exc_info=True)
             return None
-        configured = choices.get(repository.lower(), ())
         if configured is None:
             log.warning("work start: the account choice for %s is unreadable", repository)
             return None
         preferred = configured
+    if providers is None:
+        providers = (
+            PICK_PROVIDERS if preferred and mixed else AUTO_PROVIDERS
+        )
+    eligible = [account for account in app.state.accounts if account.provider_id in providers]
     if preferred:
         by_key = {account.key: account for account in eligible}
         eligible = [by_key[key] for key in preferred if key in by_key]
@@ -233,8 +371,8 @@ def work_accounts(
     ]
 
 
-def start_account(app: Any, repository: str = "") -> Any:
-    """The Claude account to start this repository's Work on, or ``None``.
+def start_account(app: Any, repository: str = "", *, choice: Any = None) -> Any:
+    """The account to start this repository's Work on, or ``None``.
 
     Of the project's own accounts (``work_accounts``), usage balances the choice as it does
     a Poller's new card (#3304).
@@ -242,21 +380,30 @@ def start_account(app: Any, repository: str = "") -> Any:
     from .delivery_scheduling import choose_account
     from .providers.usage import shared_cache_dir
 
-    accounts = work_accounts(app, repository)
+    # Auto's explicit model and effort are chosen from the Claude menu, even
+    # when the spelling of an effort is also valid on Codex.
+    restricted = choice and (choice.model or choice.effort)
+    accounts = work_accounts(app, repository, providers=AUTO_PROVIDERS if restricted else None)
     if not accounts:
         return None
     startable = {account.key: account for account in accounts}
     usage = getattr(app.state.config, "usage", None)
     notes: list[str] = []
+    cache = shared_cache_dir(usage.shared_cache_dir) if usage is not None else None
     chosen = choose_account(
         list(startable),
-        shared_cache_dir(usage.shared_cache_dir) if usage is not None else None,
+        cache,
         notes,
         cold=True,
         planned_resets=app.state.db.planned_resets(),
     )
     for note in notes:
         log.info("work start: %s", note)
+    if chosen and codex_policy(app, repository):
+        from .poller_engine.github import account_refusal_detail
+
+        if account_refusal_detail(cache, chosen)[0]:
+            return None
     return startable.get(chosen)
 
 
@@ -265,7 +412,7 @@ def chosen_account(app: Any, repository: str, choice: Any = None) -> Any:
     ``start_account``'s. A picked account that may not start this repository's chat now is
     ``None``: the start waits for it rather than running elsewhere."""
     if choice is None or not choice.account_key:
-        return start_account(app, repository)
+        return start_account(app, repository, choice=choice)
     for account in work_accounts(app, repository, providers=PICK_PROVIDERS) or ():
         if account.key == choice.account_key:
             return account
@@ -504,8 +651,8 @@ OTHER_CHECKOUTS_TEXT = (
     "Your project's other code is in {paths}. Those are shared checkouts: the deck moves each "
     "to GitHub's default branch as this Work starts, but leaves one with local changes where "
     "it is. Before you read one, fetch it (`git -C <path> fetch -q origin`) and read its "
-    "`origin/HEAD` (`git -C <path> show origin/HEAD:<file>`, `git -C <path> grep <text> "
-    "origin/HEAD`), not its files on disk; change one only in your own worktree under its "
+    "`{read}` (`git -C <path> show {read}:<file>`, `git -C <path> grep <text> "
+    "{read}`), not its files on disk; change one only in your own worktree under its "
     "`.worktrees/`, with one branch name for this Work in every one of them: the name of a "
     "branch an open pull request of this Work already has in one of them, if any, so CI pairs "
     "a new one with it; otherwise {branch_rule}"
@@ -530,9 +677,12 @@ def sibling_branch(repository: str, number: int) -> str:
     return f"agent/{repository.split('/', 1)[-1].lower()}-{number}"
 
 
-def _other_checkouts_text(app: Any, repository: str, number: int, main: str) -> str:
+def _other_checkouts_text(
+    app: Any, repository: str, number: int, main: str, read: str = "origin/HEAD"
+) -> str:
     """Where the project's other code lives, for the first message; empty when its overlay
-    names no checkout but the Work's own."""
+    names no checkout but the Work's own. ``read`` is the ref the agent reads them at: an
+    epic's branch for a tracker's part, whose code repositories are these (#5250)."""
     from .poller_ops import work_code_checkouts, work_code_repositories
 
     poller = getattr(app.state.config, "poller", None)
@@ -553,7 +703,7 @@ def _other_checkouts_text(app: Any, repository: str, number: int, main: str) -> 
     else:
         rule = SIBLING_BRANCH_TEXT.format(branch=sibling_branch(repository, number), number=number)
     return OTHER_CHECKOUTS_TEXT.format(
-        paths=", ".join(f"`{path}`" for path in others), branch_rule=rule
+        paths=", ".join(f"`{path}`" for path in others), branch_rule=rule, read=read
     )
 
 
@@ -702,12 +852,13 @@ def _existing_worktree(path: str, repository: str) -> bool:
     return seen.readable and seen.repository == repository.lower() and seen.toplevel == path
 
 
-async def work_worktree(app: Any, ref: WorkRef, main: str) -> tuple[str, str]:
+async def work_worktree(app: Any, ref: WorkRef, main: str, base: str = "") -> tuple[str, str]:
     """The folder the Work's agent starts in and the sentence that says so (#3274).
 
     The Work's claimed worktree; one already at its path that the claim would not take over
     (an earlier agent's, holding unpushed work), unclaimed, so Finish never removes it; else
-    the main checkout, with the reason. Never raises.
+    the main checkout, with the reason. ``base`` is the branch a new worktree starts from,
+    the default branch when empty (an epic part's ``epic/<n>``, #5237). Never raises.
     """
     path = str(Path(main) / ".worktrees" / f"issue-{ref.number}")
     branch = f"agent/issue-{ref.number}"
@@ -717,7 +868,7 @@ async def work_worktree(app: Any, ref: WorkRef, main: str) -> tuple[str, str]:
         log.warning("work start: %s starts in the main checkout: %s", ref.work_id, why)
         return main, NO_WORKTREE_TEXT.format(why=why, main=main, path=path, branch=branch)
 
-    base = await asyncio.to_thread(default_branch, main)
+    base = base or await asyncio.to_thread(default_branch, main)
     if not base:
         return fallback("the main checkout's default branch could not be read")
     await asyncio.to_thread(exclude_worktrees, main)
@@ -874,9 +1025,23 @@ async def start_work_agent(
     work_id = ref.work_id
     action_id = start_action_id(work_id)
     db = app.state.control_db
+    # Recover before selecting an account or releasing any retryable action.
+    blocked = start_block_path(db, work_id)
+    try:
+        blocked.stat()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return "not recorded"
+    else:
+        if db.reserve_work_action(action_id, work_id, work_actions.NEW_CHAT):
+            blocked.unlink(missing_ok=True)
+        return "already started"
     saved = db.work_start_choice(work_id)
-    choice = with_project_model(app, repository, saved)
-    account = chosen_account(app, repository, choice)
+    mixed = codex_policy(app, repository)
+    if mixed is None:
+        return "no account"
+    account = chosen_account(app, repository, saved)
     if account is None:
         log.warning("work start: no account may start a chat for %s", work_id)
         return "no account"
@@ -884,27 +1049,50 @@ async def start_work_agent(
     if not folder:
         log.warning("work start: no checkout of %s on this host for %s", repository, work_id)
         return "no checkout"
+    # Keep the press separate from defaults. A later move must not mistake
+    # the project's model for the person's explicit provider constraint.
+    if mixed:
+        from .db import StartChoice
+
+        choice = with_project_model(
+            app, repository, (saved or StartChoice())._replace(account_key=account.key)
+        )
+    else:
+        choice = with_project_model(app, repository, saved)
     provider = PROVIDERS[account.provider_id]
     options = chosen_options(choice, provider)
     # A start refused before anything ran is not spent: free it, so this try can be the start.
+    if mixed:
+        previous = db.work_action(action_id)
+        if previous and previous.result == "no early start":
+            return "already started"  # an old uncertain press could have left this result
     db.release_failed_work_action(action_id)
     if db.work_action(action_id) is not None:
         return "already started"  # spent: no wait, no second start
+    # Read live before the reservation and the worktree: an epic part starts from its epic's
+    # branch (#5237), made in its code repositories (#5250). Making it is idempotent, so a
+    # deck that dies here has reserved nothing, and the replay or the backstop runs it again.
+    epic = await epic_base(repository, number, epic_layout(app))
     if wait:
         await app.state.injector.wait_for_new_start(account.key, START_SPACING_S)
+    if codex_policy(app, repository) != mixed or (
+        mixed and chosen_account(app, repository, saved) != account
+    ):
+        return "no account"
     reserved = db.reserve_work_action(action_id, work_id, work_actions.NEW_CHAT)
     if not reserved:
         # Spent (``False``) or unrecordable (``None``): either way, never a second start.
         return "already started" if reserved is False else "not recorded"
-    if choice is not saved and not db.record_work_start_choice(work_id, choice):
+    if not mixed and choice is not saved and not db.record_work_start_choice(work_id, choice):
         # Saved once this start is the Work's, so a later leg of its chat keeps the model.
         log.warning("work start: the project model for %s was not saved", work_id)
     # A Work spare an open New work form kept for this repository takes it warm (#3590).
     from .web.start_spares import WORK
 
-    # Spares are Claude workers: a Codex pick always starts cold.
+    # Spares are Claude workers: a Codex pick always starts cold. A spare sits at the default
+    # branch, so an epic part never takes one.
     spares = getattr(app.state, "start_spares", None)
-    if account.provider_id != "claude_code":
+    if mixed or account.provider_id != "claude_code" or epic.start:
         spares = None
     taken = spares.claim_work(repository, account_key=account.key, **options) if spares else None
     token = taken[0] if taken is not None else action_id
@@ -930,13 +1118,15 @@ async def start_work_agent(
     if taken is not None:
         folder, where = await adopt_spare_worktree(app, ref, folder, taken[2])
     else:
-        folder, where = await work_worktree(app, ref, folder)
+        folder, where = await work_worktree(app, ref, folder, epic.start)
     timing.mark("worktree")
     # After the worktree claim, which fetches in the same main checkout.
     _refresh_checkouts_in_background(app, repository, main)
-    brief = _brief(app, ref, FIRST_TEXT, labels, where, main, folder)
+    brief = _brief(app, ref, FIRST_TEXT, labels, where, main, folder, epic_read_ref(epic))
     if merged_text := await merged:
         brief = f"{brief} {merged_text}"
+    if epic_line := epic_text(epic, ref):
+        brief = f"{brief} {epic_line}"
     pasted = await issue
     if pasted and provider.user_message_refusal(pasted) is not None:
         # The CLI would drop the whole first message for a word in the issue ("Stuck?"):
@@ -1056,10 +1246,12 @@ def _brief(
     where: str,
     main: str = "",
     folder: str = "",
+    read: str = "origin/HEAD",
 ) -> str:
     """A deck start's brief after its opening line: spec-only, merging, evidence, the
     project's other checkouts, an oversized guide, folder. ``main`` is the Work's own main
-    checkout, ``folder`` the one its agent works in, whose guide it reads."""
+    checkout, ``folder`` the one its agent works in, whose guide it reads; ``read`` the ref
+    the other checkouts are read at (``epic_read_ref``)."""
     return " ".join(
         filter(
             None,
@@ -1069,7 +1261,7 @@ def _brief(
                 _merge_text(app, ref.repository),
                 _evidence_text(app, ref.repository, ref.number),
                 _open_pull_text(app, ref.repository, ref.number),
-                _other_checkouts_text(app, ref.repository, ref.number, main),
+                _other_checkouts_text(app, ref.repository, ref.number, main, read),
                 _big_guide_text(folder),
                 where,
             ),
@@ -1207,6 +1399,8 @@ async def start_before_issue(
     from .providers import PROVIDERS
     from .web.start_spares import WORK
 
+    if codex_policy(app, repository) is not False:
+        return None
     timing = StartTiming(time.monotonic(), press=press)
     account = chosen_account(app, repository, choice)
     if account is None:
@@ -1251,7 +1445,7 @@ async def start_before_issue(
         log.exception("work start: the early start in %s did not report", repository)
         if taken is not None:
             spares.release(WORK)
-        return None
+        raise
     if not result.accepted:
         log.info("work start: no early start in %s: %s", repository, result.reason)
         if taken is not None:
@@ -1389,7 +1583,9 @@ async def _tell(provider: Any, early: EarlyStart, message: str, work_id: str) ->
     return False
 
 
-async def stop_before_issue(app: Any, early: EarlyStart, why: str, *, maybe: bool = False) -> bool:
+async def stop_before_issue(
+    app: Any, early: EarlyStart, why: str, *, maybe: bool = False, filed: bool = False
+) -> bool:
     """Tell an early start its issue was not filed (``maybe``: may not have been), and stop it.
 
     A refused filing interrupts the agent and leaves it the reason; an uncertain one only
@@ -1401,7 +1597,10 @@ async def stop_before_issue(app: Any, early: EarlyStart, why: str, *, maybe: boo
         return True  # refused before anything ran: nothing to stop or tell
     provider = PROVIDERS[early.account.provider_id]
     stopped = True if maybe else await _interrupt(provider, early)
-    text = (MAYBE_FILED_TEXT if maybe else NOT_FILED_TEXT).format(why=why.rstrip("."))
+    if filed:
+        text = f"The issue was filed but the start was blocked ({why}). Stop here."
+    else:
+        text = (MAYBE_FILED_TEXT if maybe else NOT_FILED_TEXT).format(why=why.rstrip("."))
     sent = await provider.message_worker(
         early.account, early.key, text, delivery_id=f"{early.action_id}:not-filed"
     )

@@ -630,6 +630,8 @@ def test_the_workspace_is_served_only_inside_the_work_page(tmp_path):
         # A chat starts an issue with its project's own label (#4141); no workspace.
         "/api/works/{work_id:path}/start",
         "/api/works/{work_id:path}/keeper/steps",
+        # A stopped epic part rechecks its branch (#5250); no workspace.
+        "/api/works/{work_id:path}/epic-base",
         # An epic keeper's pick for a step's question (#4980); this deck's record only.
         "/api/works/{work_id:path}/keeper/advice",
         "/api/works/{work_id:path}/map-layout",
@@ -651,6 +653,7 @@ def test_the_workspace_is_served_only_inside_the_work_page(tmp_path):
         "/works/{work_id:path}/chat",
         "/works/seen",
         # The staging population report (#2250) reads the built overview; no workspace.
+        "/api/works/close-check",
         "/api/works/filed",
         # An agent's `gh pr ready` (#3903) re-reads a pull request's row; no workspace.
         "/api/works/pr-ready",
@@ -676,6 +679,12 @@ def test_the_workspace_is_served_only_inside_the_work_page(tmp_path):
         # The Work page's own stream (#3228) sends the page's sections, the workspace's among
         # them: the same section the page renders, never the workspace on its own.
         "/events/works/{work_id:path}",
+        # A Needs-you row's panel (#5341): its summary and question, never the workspace.
+        "/works/{work_id:path}/inbox",
+        # The Work page's open question boxes (#5400), as the row draws them; no workspace.
+        "/works/{work_id:path}/questions",
+        # Approve spec's claim (#5383): whether its agent may act on it; no workspace.
+        "/api/works/{work_id:path}/approve-spec/claim",
     }
 
 

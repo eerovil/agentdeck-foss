@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from agentdeck.models import FIVE_HOUR, MONTH, SEVEN_DAY
-from agentdeck.usage_pace import elapsed_share, overspend_pace
+from agentdeck.usage_pace import elapsed_share, overspend_pace, sufficiency_level
 
 T0 = datetime(2026, 7, 29, 8, 0, tzinfo=UTC)
 RESET = datetime(2026, 7, 29, 12, 0, tzinfo=UTC)
@@ -49,6 +49,28 @@ def test_the_weekly_window_is_paced_against_its_own_length():
     assert (early.part, early.on_pace_pct) == (2, 20.0)  # a day in of seven
     assert early.level == "crit"
     assert late is None  # five days in, on pace is ~80%
+
+
+def _lasts(pct, *, left, window=SEVEN_DAY):
+    return sufficiency_level(window, pct=pct, resets_at=T0 + left, now=T0)
+
+
+def test_a_week_meter_is_coloured_by_whether_it_lasts_until_the_reset():
+    """#5413. 99% an hour before the reset is green; 40% on the first day is not."""
+    assert _lasts(99.0, left=timedelta(hours=1)) == ""
+    assert _lasts(100.0, left=timedelta(hours=1)) == "crit"  # nothing left
+    # A day in of seven: on pace is the exact 14.3%; red past the flag's 2.5x of
+    # its coarse 20% part (50%), so the colour and the red flag agree.
+    assert _lasts(14.0, left=timedelta(days=6)) == ""
+    assert _lasts(20.0, left=timedelta(days=6)) == "warn"  # runs out on day five
+    assert _lasts(50.0, left=timedelta(days=6)) == "warn"
+    assert _lasts(9.0, left=timedelta(days=6, hours=23)) == ""  # first tenth: headroom
+    assert _lasts(51.0, left=timedelta(days=6)) == "crit"
+    # The 5h window, a billing cycle and an unknown reset keep the plain thresholds.
+    assert _lasts(99.0, left=timedelta(minutes=10), window=FIVE_HOUR) is None
+    assert _lasts(99.0, left=timedelta(days=1), window=MONTH) is None
+    assert sufficiency_level(SEVEN_DAY, pct=99.0, resets_at=None, now=T0) is None
+    assert sufficiency_level(SEVEN_DAY, pct=None, resets_at=T0 + timedelta(days=1), now=T0) is None
 
 
 def test_pacing_needs_a_meter_a_boundary_and_a_known_window_length():
@@ -218,6 +240,25 @@ def test_summed_week_chart_adds_each_accounts_rise_and_meter():
     # turns over from 100% to 0% while the second is at 4/7.
     assert chart.pace == "0,50 192,21.43 192,71.43 480,28.57 480,78.57 672,50"
     assert summed_week_chart([one, two], start, week_end, resets=resets[:1]).pace == ""
+    # #5412: a silent account's held figure ends at its known reset; a reset with
+    # no zone is read as UTC.
+    quiet = [(at(1), 90.0)]
+    later = [(at(20), 5.0)]
+    naive = (start + timedelta(hours=10, minutes=30)).replace(tzinfo=None)
+    chart = summed_week_chart([quiet, later], start, week_end, resets=[naive, None])
+    assert chart.bars[1].week_pct == 90.0 and chart.bars[20].week_pct == 5.0
+    # #5412 review: the last reading earlier in the reset's own hour ends there too;
+    # a reading at or after the reset is the new week's and stays.
+    same_hour = [(at(1), 90.0), (at(10), 92.0)]  # 10:10, reset 10:30
+    chart = summed_week_chart([same_hour, later], start, week_end, resets=[naive, None])
+    assert chart.bars[10].week_pct == 0.0 and chart.bars[20].week_pct == 5.0
+    fresh = [(at(1), 90.0), (start + timedelta(hours=10, minutes=40), 3.0)]
+    chart = summed_week_chart([fresh, later], start, week_end, resets=[naive, None])
+    assert chart.bars[10].week_pct == 3.0 and chart.bars[20].week_pct == 8.0
+    # A reading days after the reset does not keep the old figure in between.
+    late_read = [(at(1), 90.0), (at(50), 4.0)]
+    chart = summed_week_chart([late_read, later], start, week_end, resets=[naive, None])
+    assert chart.bars[20].week_pct == 5.0
     # Two meters falling in one hour are one drop of the sum.
     three = [(at(2), 30.0), (at(3), 10.0)]
     chart = summed_week_chart([two, three], start, start + timedelta(days=1))

@@ -100,14 +100,24 @@ call link and opens it again for the page within a second, so the app (Android 1
 takes a drop of the call link that comes back within 2.5 s as a press too, when at
 both ends the phone is in call mode and every Bluetooth media output (A2DP, BLE
 headset) is earbuds, and call mode ending (the page closing its microphone) forgets
-a drop. The call-link (SCO) device itself is not checked: without the Bluetooth
+a drop. What Android answers at the drop itself is not enough to say no (#5276): the
+mode can read normal for the length of a press, and the earbuds' media output can be
+gone while their call link goes on, and each threw real presses away. So call mode
+lasts until its end is announced, and with no Bluetooth media output left the last
+one seen decides. That one is forgotten when voice mode starts again, or when the
+call link comes up without having gone down within the last 2.5 s: another device may
+hold it. The call-link (SCO) device itself is not checked: without the Bluetooth
 permission Android gives the app no address for it. So a car on hands-free only,
-beside earbuds playing media, is not told apart (accepted by the owner). The page
+beside earbuds playing media (accepted by the owner) or taking the call link within
+2.5 s of their leaving, is not told apart. The page
 takes such a press only while its own microphone is open, so another call's drop
 never opens it. Not told apart either: another app's call on the earbuds, or a short
 drop of the link on its own, while the deck's microphone is open (Android reports
-this app's recording stopped on every drop, so that is no guide). A single press while on the call link sends nothing; with the
-microphone open, double press. Not yet these, accepted as they are on
+this app's recording stopped on every drop, so that is no guide). A single press while
+on the call link sends the phone nothing, on the AirPods or the AirPods Pro: in the
+phone's Bluetooth log of 10 Dec the Pro's double presses and volume swipes are there,
+and nothing for the single presses the owner tried (#5276). With the microphone open,
+double press. Not yet these, accepted as they are on
 #5003: "stop listening" after a press turns 🎤 on; "cancel" and "stop" keep
 listening until silence; its own reading heard back keeps listening until silence;
 a question box with several parts reads the next one with the microphone still

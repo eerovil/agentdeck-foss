@@ -22,7 +22,18 @@ from .voice_mode import without_voice_line
 
 #: ``scheduled_messages`` ID prefixes the deck writes for its own messages to a chat.
 DECK_KINDS = frozenset(
-    {"wake-on", "work-release", "work-ending", "work-event", "work-handover", "keep-warm"}
+    {
+        "wake-on",
+        "work-release",
+        "work-ending",
+        "work-event",
+        "work-handover",
+        "keep-warm",
+        # Several of the above sent to the deck chat as one message (#5228).
+        "batch",
+        # A Work's notice waking the deck chat (#5333).
+        "work-notice-wake",
+    }
 )
 
 #: The ping that keeps a waiting Work chat's one-hour prompt cache alive (#4737). It asks
@@ -188,6 +199,8 @@ def label(text: str, kind: str) -> str:
     if kind == "keep-warm":
         return "Cache kept warm"
     text = without_routine(text)
+    if kind == "batch" and (m := re.match(r"AgentDeck: (\d+) deck messages", text)):
+        return f"{m.group(1)} deck messages together"
     body = text.split(": ", 1)[1] if ": " in text[:40] else text
     first = body.split("\n", 1)[0]
     if kind == "wake-on":
@@ -217,6 +230,8 @@ def label(text: str, kind: str) -> str:
         if m := _JOB_RE.match(text):
             return _clip(f"Job {m.group(2)} · {m.group(1)[:8]}")
     if kind == "work-event":
+        if m := re.match(r"the ChatGPT reviewer's model changed from `(.+?)` to `(.+?)`", first):
+            return _clip(f"ChatGPT model changed · {m.group(1)} → {m.group(2)}")
         if m := re.match(rf"(.+?) (?:commented|posted) on (?:issue|pull request) {_REF}", first):
             return _clip(
                 f"{m.group(1)[:1].upper()}{m.group(1)[1:]} commented on {m.group(3)}#{m.group(4)}"

@@ -1,8 +1,10 @@
 import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
+from agentdeck import step_questions
 from agentdeck.db import Db
 from agentdeck.inject import InjectionStatus, QueuedMessage
 from agentdeck.models import (
@@ -13,9 +15,13 @@ from agentdeck.models import (
 )
 from agentdeck.scheduled_messages import (
     HOLD_EXPIRED_REASON,
+    MEMORY_WAKE_MOVED,
+    MEMORY_WAKE_SOURCE_PREFIX,
     QUESTION_GONE_MID_SEND_REASON,
     QUESTION_GONE_REASON,
     RUNTIME_HOLD,
+    SCHEDULED_BATCH_PREFIX,
+    SPEC_APPROVAL_STALE_MID_SEND_REASON,
     HeldAnswer,
     ScheduledMessage,
     ScheduledMessageService,
@@ -36,6 +42,19 @@ async def test_dispatching_message_retries_with_stable_id_after_restart(tmp_path
     # This is the durable shape left when an earlier web process died after
     # claiming the row but before it could record the provider receipt.
     assert store.claim_scheduled_message(message.id) is True
+    # A memory wake left mid-send to a leg the chat has since moved off (#5204): the new
+    # leg's fence cannot tell whether the old one got it, so it is settled, not sent.
+    moved = replace(
+        message, id="memory-retry:w:d", chat_id="chat-2",
+        hold_reason=f"{MEMORY_WAKE_SOURCE_PREFIX}codex:test:old",
+    )
+    store.record_scheduled_message(moved)
+    assert store.claim_scheduled_message(moved.id) is True
+    # A spec approval left mid-send whose Work moved on (#5383): its guard runs for a
+    # recovered row too, and it is settled as maybe sent, never sent again.
+    approval = replace(message, id="approve-spec:github_issue:o/r#1@30-ab:1", chat_id="chat-3")
+    store.record_scheduled_message(approval)
+    assert store.claim_scheduled_message(approval.id) is True
 
     class Injector:
         def __init__(self):
@@ -76,15 +95,20 @@ async def test_dispatching_message_retries_with_stable_id_after_restart(tmp_path
         lambda _chat_id: target,
         on_delivering=lambda key: delivering.append(key),
         on_delivered=lambda key, text: delivered.append((key, text)),
+        still_wanted=lambda message, _session: not message.id.startswith("approve-spec:"),
     )
 
     await service.dispatch_due(now)
     await asyncio.gather(*service._chat_tasks.values())
 
     assert injector.ids == ["scheduled-action-789"]
+    stale = store.load_scheduled_message(approval.id)
+    assert (stale.state, stale.reason) == ("failed", SPEC_APPROVAL_STALE_MID_SEND_REASON)
     assert delivering == ["codex:test:sid"]
     assert delivered == [("codex:test:sid", "Wake up now")]
     assert store.load_visible_scheduled_messages("chat-1") == ()
+    settled = store.load_scheduled_message(moved.id)
+    assert (settled.state, settled.reason) == ("failed", MEMORY_WAKE_MOVED)
 
 
 class _HeldInjector:
@@ -92,6 +116,13 @@ class _HeldInjector:
 
     def __init__(self):
         self.calls = []
+        self.busy = False
+
+    def session_busy(self, _session_key):
+        return self.busy
+
+    def awaits_answer(self, _session_key):
+        return False
 
     async def start(self, _account, _session, _provider, text, images=None, **kwargs):
         self.calls.append((text, images, kwargs.get("files"), kwargs["client_action_id"]))
@@ -227,6 +258,7 @@ def _answer_row(now, asked=None, *, answers=None, decision=None, created_at=None
             asked.fingerprint(),
             {"q1": ["yes"]} if answers is None else answers,
             decision,
+            keys=step_questions.question_keys(asked),
         ),
     )
 
@@ -566,13 +598,24 @@ async def test_an_open_question_answer_goes_on_when_one_of_its_questions_closed(
     live = _asked("questions-new", question_ids=("q2", "q3"), dismissible=True)
     box = _Box(live, up=True)
     store, service = _answer_service(tmp_path, box)
-    service.schedule(
-        _answer_row(now, answered, answers={"q1": ["yes"], "q2": ["no"]})
-    )
+    row = _answer_row(now, answered, answers={"q1": ["yes"], "q2": ["no"]})
+    epic = ("parent", "keeper", "child", row.chat_id, row.interaction_answer.session_key)
+    old = replace(row.interaction_answer, epic=epic)
+    service.schedule(replace(row, id="previous", interaction_answer=old))
+    assert service.cancel("previous", row.chat_id)
+    service.schedule(row)
 
     await _sweep(service, now)
 
     assert box.answered == [("questions-new", {"q2": ["no"]}, None)]
+    # The child replayed q2 only. The cancellation still applies to q1.
+    assert _row(store, "previous").interaction_answer.keys == {"q1": old.keys["q1"]}
+    held = _answer_row(now, answered, answers={"q2": ["no"]}).interaction_answer
+    assert not held.still_open_in(
+        replace(live, questions=(replace(live.questions[0], allow_other=True),))
+    )
+    assert not replace(held, keys=None).still_open_in(live)
+    assert replace(held, keys=None).still_open_in(answered)
     store.close()
 
 
@@ -683,6 +726,291 @@ async def test_a_deck_message_gains_the_voice_line_as_it_goes(tmp_path):
     await _sweep(service, now)
     assert [call[0] for call in injector.calls] == ["Merged\n\n(Voice mode: speak.)", "Merged"]
     assert asked == [("wake-on:1", "codex:test:sid"), ("wake-on:2", "codex:test:sid")]
+
+
+def _deck_rows(store, now, *ages):
+    """Wake-on rows in chat-1 that fell due ``ages`` seconds ago, oldest first."""
+    for n, age in enumerate(ages, 1):
+        due = now - timedelta(seconds=age)
+        store.record_scheduled_message(
+            ScheduledMessage(
+                id=f"wake-on:{n}", chat_id="chat-1", text=f"Merged #{n}", due_at=due,
+                created_at=due,
+            )
+        )
+
+
+def _gathering(store, injector, **kwargs):
+    return ScheduledMessageService(
+        store,
+        injector,
+        _held_target(reachable={"up": True}),
+        gathers=lambda chat_id: chat_id == "chat-1",
+        voice_line=lambda message, _target: (
+            "(Voice mode: speak.)" if message.id.startswith(SCHEDULED_BATCH_PREFIX) else ""
+        ),
+        **kwargs,
+    )
+
+
+async def test_the_deck_chats_messages_that_arrive_together_go_as_one(tmp_path):
+    """Deck messages wait for the newest to be 8 s old and for the chat's turn to end, then
+    go as one message with the batch's voice line, each still delivered as itself (#5228).
+    A row that is not a deck message goes at once, beside them."""
+    store = Db(tmp_path / "agentdeck.db")
+    now = datetime.now(UTC)
+    _deck_rows(store, now, 30, 2)
+    store.record_scheduled_message(_held(tmp_path, now))
+    injector = _HeldInjector()
+    delivered = []
+    service = _gathering(
+        store, injector, on_delivered=lambda key, text: delivered.append((key, text))
+    )
+
+    await _sweep(service, now)
+    assert [call[3] for call in injector.calls] == ["held-1"]
+    # A pass that sent something leaves the gathering to a fresh one, which the finished
+    # delivery wakes (#5228 review).
+    assert service._wake.is_set()
+    await _sweep(service, now)
+    quiet = service.next_due(datetime.now(UTC))
+    assert quiet is not None and abs((quiet - now).total_seconds() - 6) < 1
+
+    # Quiet long enough, but the chat runs a turn: they wait for it, 5 minutes at most.
+    store.cancel_scheduled_message("wake-on:2", "chat-1")
+    store.record_scheduled_message(
+        ScheduledMessage(id="wake-on:3", chat_id="chat-1", text="Merged #3",
+                         due_at=now - timedelta(seconds=20), created_at=now)
+    )
+    injector.busy = True
+    await _sweep(service, now)
+    assert len(injector.calls) == 1
+    limit = service.next_due(datetime.now(UTC))
+    assert limit is not None and abs((limit - now).total_seconds() - 270) < 1
+
+    injector.busy = False
+    await _sweep(service, now)
+    (text, _images, _files, action), = injector.calls[1:]
+    assert action.startswith(SCHEDULED_BATCH_PREFIX)
+    assert text == (
+        "AgentDeck: 2 deck messages arrived together. Name each one in your reply. Ask at "
+        "most one question, the one that matters most; say the others are waiting, and ask "
+        "them in later turns.\n\nMessage 1 of 2:\nMerged #1\n\nMessage 2 of 2:\nMerged #3"
+        "\n\n(Voice mode: speak.)"
+    )
+    assert [store.scheduled_message_state(key) for key in ("wake-on:1", "wake-on:3", action)] == [
+        "delivered"
+    ] * 3
+    assert delivered[-2:] == [("codex:test:sid", "Merged #1"), ("codex:test:sid", "Merged #3")]
+    # The transcript's copy, voice line taken off, shows as the deck's own message, and
+    # the batch row is no person's held send.
+    shown = text.removesuffix("\n\n(Voice mode: speak.)")
+    assert list(store.deck_message_ids("chat-1", [shown])) == [shown]
+    assert [row.id for row in store.load_visible_scheduled_messages("chat-1")] == []
+    assert service.next_due(datetime.now(UTC)) is None
+
+
+async def test_a_deck_message_stored_while_another_is_sent_is_waited_for(tmp_path):
+    """Two deck messages quiet long enough, and a third stored while a held send is handed
+    over: the gathering waits for the third to go quiet too, never sending the two
+    without it (#5228 review)."""
+    store = Db(tmp_path / "agentdeck.db")
+    now = datetime.now(UTC)
+    _deck_rows(store, now, 30, 20)
+    store.record_scheduled_message(_held(tmp_path, now))
+
+    arrived = []
+
+    class _Arriving(_HeldInjector):
+        async def start(self, *args, **kwargs):
+            late = datetime.now(UTC)
+            arrived.append(late)
+            store.record_scheduled_message(
+                ScheduledMessage(id="wake-on:3", chat_id="chat-1", text="Merged #3",
+                                 due_at=late, created_at=late)
+            )
+            return await super().start(*args, **kwargs)
+
+    injector = _Arriving()
+    service = _gathering(store, injector)
+    await _sweep(service, now)
+    await _sweep(service, datetime.now(UTC))
+    assert [call[3] for call in injector.calls] == ["held-1"]
+    quiet = service.next_due(datetime.now(UTC))
+    # Measured from the third's own due time, not the test's start: on a loaded host the
+    # held send can begin over a second after ``now`` (#5546).
+    assert quiet is not None and abs((quiet - arrived[0]).total_seconds() - 8) < 0.01
+
+
+async def test_only_as_many_as_fit_one_message_go_together(tmp_path):
+    """A batch stops at the deck's length limit; the rest go next, one alone as itself."""
+    store = Db(tmp_path / "agentdeck.db")
+    now = datetime.now(UTC)
+    _deck_rows(store, now, 30, 20, 10)
+    injector = _HeldInjector()
+    service = _gathering(store, injector, too_long=lambda text: "Merged #3" in text)
+
+    await _sweep(service, now)
+    await _sweep(service, now)
+    assert [call[3] for call in injector.calls][1:] == ["wake-on:3"]
+    assert "Merged #1" in injector.calls[0][0] and "Merged #2" in injector.calls[0][0]
+    assert injector.calls[1][0] == "Merged #3"
+
+
+async def test_restart_discards_stored_weekly_notices_before_delivery(tmp_path):
+    store = Db(tmp_path / "agentdeck.db")
+    due = datetime.now(UTC) - timedelta(seconds=30)
+    prefix = "AgentDeck review notice. "
+    pause = prefix + "Weekly review allowance reached. Code and design starts are paused."
+    clock = prefix + "Cannot verify the pinned weekly review allowance. Starts are on hold."
+    handoff = prefix + "Review handoff pending. New reviews are queued."
+
+    def save(n, text, chat="chat-1", source="review-"):
+        row = ScheduledMessage(
+            id=f"{source}{n:032x}", chat_id=chat, text=text, due_at=due, created_at=due
+        )
+        store.record_scheduled_message(row)
+        return row.id
+
+    obsolete = [save(1, pause), save(2, clock), save(3, pause, "chat-2")]
+    genuine = save(4, handoff)
+    unrelated = save(5, clock, "chat-2", "wake-on:")
+    uncertain = save(6, pause, "chat-3")
+    assert store.claim_scheduled_message(uncertain)
+    injector = _HeldInjector()
+    injector.busy = True
+    service = _gathering(store, injector)
+    await _sweep(service, datetime.now(UTC))
+    assert all(store.scheduled_message_state(key) == "cancelled" for key in obsolete)
+    assert store.scheduled_message_state(genuine) == "scheduled"
+    injector.busy = False
+    await _sweep(service, datetime.now(UTC))
+    assert sorted((call[3], call[0]) for call in injector.calls) == sorted(
+        [(genuine, handoff), (unrelated, clock), (uncertain, pause)]
+    )
+
+
+async def test_a_work_notice_wake_alone_keeps_its_leg_and_goes_only_while_wanted(tmp_path):
+    """A Work notice's wake (#5333) goes in the batch form even alone: its own text, the
+    batch's voice line, and its leg kept on the row for a retry. One whose note another
+    message already carried is cancelled, not sent."""
+    store = Db(tmp_path / "agentdeck.db")
+    now = datetime.now(UTC) - timedelta(seconds=30)
+    for id_ in ("work-notice-wake:a", "work-notice-wake:b"):
+        store.record_scheduled_message(
+            ScheduledMessage(id=id_, chat_id="chat-1", text="Notes above.", due_at=now,
+                             created_at=now)
+        )
+    injector = _HeldInjector()
+    service = _gathering(
+        store, injector, still_wanted=lambda message, _session: message.id.endswith(":a")
+    )
+
+    await _sweep(service, datetime.now(UTC))
+    (text, _images, _files, action), = injector.calls
+    assert action.startswith(SCHEDULED_BATCH_PREFIX)
+    assert text == "Notes above.\n\n(Voice mode: speak.)"
+    assert store.scheduled_message_state("work-notice-wake:a") == "delivered"
+    assert store.scheduled_message_state("work-notice-wake:b") == "cancelled"
+    (batch,) = store._query(
+        "SELECT hold_reason FROM scheduled_messages WHERE id = ?", (action,)
+    )
+    assert batch[0].startswith(f"{SCHEDULED_BATCH_PREFIX}codex:test:sid\n")
+
+
+async def test_a_batch_left_mid_send_goes_again_only_as_it_went_to_its_own_leg(tmp_path):
+    """A retry sends the same bytes, frozen voice line and all, under the same id; a chat
+    that moved leg meanwhile gets nothing, and the batch and its members say so (#5228).
+    A failed batch shows in the chat as one unsent message, with its reason, as a refused
+    one does: nothing else would show it (#5228 review)."""
+    from agentdeck.scheduled_messages import BATCH_MOVED
+
+    now = datetime.now(UTC)
+    for leg in ("codex:test:sid", "codex:test:other"):
+        store = Db(tmp_path / f"{leg.rsplit(':', 1)[1]}.db")
+        _deck_rows(store, now, 30, 20)
+        batch = ScheduledMessage(
+            id=f"{SCHEDULED_BATCH_PREFIX}{leg}", chat_id="chat-1", text="Two together",
+            due_at=now, created_at=now, state="dispatching",
+            hold_reason=f"{SCHEDULED_BATCH_PREFIX}{leg}\n(Voice mode: speak.)",
+        )
+        assert store.form_scheduled_batch(batch, ["wake-on:1", "wake-on:2"]) is True
+        # A member already gone stops a second batch from taking it.
+        assert store.form_scheduled_batch(replace(batch, id="batch:x"), ["wake-on:1"]) is False
+        injector = _HeldInjector()
+        service = ScheduledMessageService(
+            store, injector, _held_target(reachable={"up": True}),
+            gathers=lambda _chat_id: True, voice_line=lambda _message, _target: "",
+        )
+        await _sweep(service, now)
+        keys = ("wake-on:1", "wake-on:2", batch.id)
+        states = [store.scheduled_message_state(key) for key in keys]
+        if leg == "codex:test:sid":
+            assert injector.calls == [
+                ("Two together\n\n(Voice mode: speak.)", None, None, batch.id)
+            ]
+            assert states == ["delivered"] * 3
+            assert store.load_visible_scheduled_messages("chat-1") == ()
+        else:
+            assert injector.calls == []
+            assert states == ["failed"] * 3
+            assert {row.reason for row in store.scheduled_batch_members(batch.id)} == set()
+            assert store._query(
+                "SELECT DISTINCT reason FROM scheduled_messages WHERE state = 'failed'", ()
+            ) == [(BATCH_MOVED,)]
+            (shown,) = store.load_visible_scheduled_messages("chat-1")
+            assert (shown.id, shown.text, shown.reason) == (batch.id, "Two together", BATCH_MOVED)
+            # The old leg may have got it: the row says so, and asks no resend.
+            html = _held_html(shown)
+            assert "May have been sent" in html and "Check the chat before" in html
+            assert ">Not sent</span>" not in html and "send it again" not in html
+
+    class _Refusing(_HeldInjector):
+        async def start(self, *_args, **_kwargs):
+            return InjectResult(False, "sending is turned off")
+
+    store = Db(tmp_path / "refused.db")
+    _deck_rows(store, now, 30, 20)
+    await _sweep(_gathering(store, _Refusing()), now)
+    (shown,) = store.load_visible_scheduled_messages("chat-1")
+    assert shown.state == "failed" and shown.reason == "sending is turned off"
+    assert "Message 1 of 2:\nMerged #1" in shown.text and "Merged #2" in shown.text
+    assert [store.scheduled_message_state(f"wake-on:{n}") for n in (1, 2)] == ["failed"] * 2
+    assert ">Not sent</span>" in _held_html(shown) and "send it again" in _held_html(shown)
+
+    # Taken by the queue and failed there: the queue's own "Not sent" row shows it and
+    # sends it again, so the batch row steps aside rather than show a second, stale one.
+    class _FailingLater(_HeldInjector):
+        def status(self, _session_key):
+            (_text, _images, _files, action), = self.calls
+            return InjectionStatus("failed", items=(
+                QueuedMessage(1, _text, client_action_id=action, state="failed",
+                              reason="the turn failed"),
+            ))
+
+    store = Db(tmp_path / "queued.db")
+    _deck_rows(store, now, 30, 20)
+    failing = _FailingLater()
+    await _sweep(_gathering(store, failing), now)
+    (_text, _images, _files, action), = failing.calls
+    assert store.scheduled_message_state(action) == "cancelled"
+    assert [store.scheduled_message_state(f"wake-on:{n}") for n in (1, 2)] == ["failed"] * 2
+    assert store.load_visible_scheduled_messages("chat-1") == ()
+
+
+def _held_html(*rows):
+    """The chat's held-message rows as the page draws them."""
+    from fastapi.templating import Jinja2Templates
+
+    from agentdeck.web.render import register_filters
+
+    templates = Jinja2Templates(
+        directory=str(Path(__file__).parents[1] / "src/agentdeck/web/templates")
+    )
+    register_filters(templates)
+    return templates.get_template("partials/held_messages.html").render(
+        held_messages=rows, session_key="k"
+    )
 
 
 async def test_a_held_message_waits_until_the_chat_can_take_it_again(tmp_path):
@@ -828,5 +1156,8 @@ async def test_a_chat_change_landing_with_a_wake_still_releases_waiting_chats():
         await asyncio.sleep(0)
         bus.publish("sessions", "chat-1")
         service._wake.set()
-        await asyncio.wait_for(waiting, 2.0)
+        # Judge by the task, not the clock: a stalled runner may wake late with it done (#5540).
+        await asyncio.wait({waiting}, timeout=10.0)
+        assert waiting.done(), "the wait did not finish within 10 s"
+        waiting.result()
     assert service._blocked == set()

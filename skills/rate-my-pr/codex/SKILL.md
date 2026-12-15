@@ -60,6 +60,7 @@ the architecture pass always runs), the correctness and architecture lanes, the
 verdict, and the exact output format.
 
 Invocation examples:
-- `rate-my-pr` — correctness and architecture review of the working diff, high effort.
-- `rate-my-pr high` — a wider correctness scan on the working diff.
+- `rate-my-pr` — correctness and architecture review of the working diff, in one chat (effort `solo`).
+- `rate-my-pr high` — a wider correctness read on the working diff, still in one chat.
+- `rate-my-pr solo` — both passes in this one chat, with no sub-reviewer (the Solo shape in `REVIEW.md`).
 - `rate-my-pr max 2646` — full review of PR #2646.

@@ -7,6 +7,7 @@ from agentdeck.gh_shim.classify import (
     is_terminal,
     misplaced_start_label,
     ownership_label_to_add,
+    prepare_close,
     sub_issue_parent,
 )
 from agentdeck.poller_ops import LabelTarget
@@ -235,3 +236,13 @@ def test_only_a_post_to_an_issues_sub_issues_is_a_sub_issue_link():
         ["issue", "view", "7"],
     ):
         assert sub_issue_parent(other) is None, other
+
+
+def test_close_distinguishes_public_host_from_two_part_repo():
+    env = {"AGENTDECK_URL": "http://deck", "CODEX_THREAD_ID": "thread", "GH_HOST": "www.github.com"}
+    for repo in ("o/right", "github.com/right"):
+        command = ["issue", "close", "7", "-R", repo]
+        assert prepare_close(command, env) == (
+            ["issue", "close", f"https://github.com/{repo}/issues/7", "-R", repo],
+            f"{repo}#7",
+        )

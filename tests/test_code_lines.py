@@ -104,6 +104,60 @@ def test_a_patch_counts_code_lines_per_file_and_both_names_of_a_rename(repo):
     }
     assert counted.renamed == {"old.py", "new name.py"}
     assert counted.total == 4
+    assert counted.whole == {"gone.c": "deleted", "b.bin": "created"}
+
+
+async def test_a_minor_fix_may_touch_an_existing_file_the_pull_request_had_not(repo, monkeypatch):
+    """#5296: a fix of three comment lines in a script no earlier commit of the pull request had
+    touched was refused as a file it adds. Read from real ``git diff`` output: a line edit
+    passes; a file created, deleted or changed with no lines to count is refused, and why."""
+    from agentdeck import work_router
+
+    script = "#!/bin/sh\n# Takes the lock of the old suite,\n# which sets HELD=1.\nset -u\n"
+    files = {"src/a.py": "x = 1\n", "bin/test.sh": script, "pic.webp": "\0\1", "run.sh": "ls\n"}
+    base = _commit(repo, files, "base")
+
+    async def pull_files(repository, number):
+        return {*files, "new.py", "sub"}
+
+    counter = LocalCounter()
+    counter.remember("o/r", str(repo))
+    monkeypatch.setattr(code_lines, "COUNTER", counter)
+    monkeypatch.setattr(work_router, "pull_files", pull_files)
+
+    async def refusal(head: str, old: str = base) -> str:
+        why: list[str] = []
+        before = frozenset({"src/a.py"})
+        passed = await work_router.no_code_between("o/r", 9, old, head, before, minor=True, why=why)
+        assert passed is not bool(why)
+        return "".join(why)
+
+    reworded = script.replace("# which sets HELD=1.\n", "").replace("the old suite,", "all runs.")
+    comment = _commit(repo, {"bin/test.sh": reworded}, "comment only")
+    assert (await counter.count("o/r", base, comment, ancestor=True)).whole == {}
+    assert await refusal(comment) == ""
+    code = _commit(repo, {"run.sh": "ls -l\n"}, "one line of code")
+    assert await refusal(code) == ""
+
+    for changed, said in (
+        ({"new.py": "# only a comment\n"}, "it creates the code file `new.py`"),
+        ({"run.sh": None}, "it deletes the code file `run.sh`"),
+        ({"pic.webp": "\0\2"}, "it changes `pic.webp`, which the pull request did not"),
+    ):
+        _git(repo, "checkout", "-q", "--detach", base)
+        assert (await refusal(_commit(repo, changed, "whole"))).startswith(said), changed
+
+    _git(repo, "checkout", "-q", "--detach", base)
+    (repo / "run.sh").chmod(0o755)
+    assert "has no lines to count" in await refusal(_commit(repo, {}, "mode only"))
+
+    def submodule(sha: str) -> str:
+        _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{sha},sub")
+        _git(repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "s")
+        return _git(repo, "rev-parse", "HEAD")
+
+    was = submodule("a" * 40)
+    assert "a submodule" in await refusal(submodule("b" * 40), was)
 
 
 def test_a_removed_line_is_read_by_the_old_name_of_a_rename():
@@ -250,7 +304,9 @@ async def test_the_review_counters_take_the_local_count_and_fall_back_to_github(
             return 0, json.dumps({**row, "additions": 700, "deletions": 400}).encode()
         if argv[1:3] == ["issue", "view"]:
             return 0, b'{"comments": []}'
-        return 0, b'{"files": 1, "lines": 50}'
+        if argv[2] == "repos/o/r":
+            return 0, b'{"default": "master"}'
+        return 0, b'{"files": [["src/a.py", 50]]}'
 
     monkeypatch.setattr(review_refs.gh_cli, "run", run)
     monkeypatch.setattr(review_paperwork.gh_cli, "run", run)

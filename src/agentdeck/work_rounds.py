@@ -11,9 +11,12 @@ the round's ``earlier`` set (``work_rounds`` in the control database), and from 
 merge release, the live check, the blockers and the Work page count only the others. The
 old ones stay on the Work page under "Earlier rounds".
 
-Two writers, one row per Work, joined as a union (``Db.start_work_round``): the Work router
-on an ``issues`` ``reopened`` delivery, and the web on a Work-page message or New chat.
-``started_at`` moves only when the set grows, so a repeat never ages the current round.
+Two writers start a round, one row per Work, joined as a union (``Db.start_work_round``): the
+Work router on an ``issues`` ``reopened`` delivery, and the web on a Work-page message or New
+chat. ``started_at`` moves only when the set grows, so a repeat never ages the current round.
+
+A third takes a pull request out again: one that was only closed, and is open on GitHub
+(``round_checks``, #5300). So ``start`` files a closed one only once its check is recorded.
 """
 
 from __future__ import annotations
@@ -65,29 +68,39 @@ def settled(
     pulls: Iterable[str],
     cached_pulls: Callable[[set], Mapping],
     state_of: Callable[[Any], str],
-) -> list[str]:
+) -> dict[str, str]:
     """The pull requests among ``pulls`` whose cached row ``state_of`` reads as merged or
-    closed (``work_facts.pull_state``).
+    closed (``work_facts.pull_state``), each with that state.
 
     One whose row is missing or whose state is unknown stays out, so a missed cache entry
     never hides an open pull request from the release (#4585 design D4)."""
     refs = {ref: pull.lower() for pull in pulls if (ref := _ref(pull)) is not None}
     if not refs:
-        return []
+        return {}
     rows = cached_pulls(set(refs))
-    found = []
+    found = {}
     for ref, pull in refs.items():
         row = rows.get(ref)
-        if row is not None and state_of(row) in {"merged", "closed"}:
-            found.append(pull)
-    return sorted(found)
+        if row is not None and (state := state_of(row)) in {"merged", "closed"}:
+            found[pull] = state
+    return found
 
 
-def start(db: Any, work_id: str, earlier: Iterable[str], reason: str) -> bool:
-    """Start a round of ``work_id`` with ``earlier`` settled; whether one started."""
+def start(db: Any, work_id: str, earlier: Mapping[str, str], reason: str) -> bool:
+    """Start a round of ``work_id`` with ``earlier`` settled (each pull request's state, as
+    ``settled`` gives it); whether one started.
+
+    A closed one may be open by now, or be opened later, so it is filed only with a check of
+    it recorded first (``round_checks``, #5300). One whose check was not recorded stays in
+    the new round, which hides nothing."""
     writer = getattr(db, "start_work_round", None)
     if writer is None:
         return False
+    from . import round_checks
+
+    closed = [pull for pull, state in earlier.items() if state != "merged"]
+    unchecked = {pull for pull in closed if not round_checks.request_filed(pull)}
+    earlier = [pull for pull in earlier if pull not in unchecked]
     try:
         started = bool(writer(work_id, earlier, reason))
     except Exception:  # noqa: BLE001 - logged; no round is what a Work had before
@@ -99,6 +112,10 @@ def start(db: Any, work_id: str, earlier: Iterable[str], reason: str) -> bool:
         from . import work_published
 
         work_published.request([work_id])
+        for pull in closed:
+            if pull not in unchecked:
+                # Again now the row is there, in case the write outlasted the first one's wait.
+                round_checks.request_filed(pull)
     return started
 
 

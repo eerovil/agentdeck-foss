@@ -26,16 +26,18 @@ does across one wake.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
 import sqlite3
 import time
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
 from ..poller_engine import rate_limits as shared_limits
-from ..sqlite_open import sync_by_journal_mode
+from ..sqlite_open import note_write_error, sync_by_journal_mode, write_wait
 
 log = logging.getLogger(__name__)
 
@@ -220,8 +222,10 @@ class CallAccounting:
         self._prepare()
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path, timeout=2.0)
-        connection.execute("PRAGMA busy_timeout = 2000")
+        # A `gh` shim call spends one short allowance across all its waits (#5198).
+        wait = write_wait(2.0)
+        connection = sqlite3.connect(self.path, timeout=wait)
+        connection.execute(f"PRAGMA busy_timeout = {int(wait * 1000)}")
         # Once the cache file is in WAL, a lost count after a power cut is harmless (#4894).
         sync_by_journal_mode(connection)
         return connection
@@ -242,6 +246,7 @@ class CallAccounting:
                     """
                 )
         except sqlite3.Error as exc:
+            note_write_error(exc)
             log.debug("gh shim call accounting init failed: %s", exc)
 
     def record(self, consumer: str, kind: str, *, now: float | None = None) -> None:
@@ -264,6 +269,7 @@ class CallAccounting:
                     (int(moment - ACCOUNTING_RETENTION_S),),
                 )
         except sqlite3.Error as exc:
+            note_write_error(exc)
             log.debug("gh shim call accounting write failed: %s", exc)
 
     def totals(self, *, since: float) -> list[tuple[str, str, int]]:
@@ -308,8 +314,10 @@ class FetchBudget:
         return self.burst if quota.has_headroom() else self.capacity
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path, timeout=2.0)
-        connection.execute("PRAGMA busy_timeout = 2000")
+        # A `gh` shim call spends one short allowance across all its waits (#5198).
+        wait = write_wait(2.0)
+        connection = sqlite3.connect(self.path, timeout=wait)
+        connection.execute(f"PRAGMA busy_timeout = {int(wait * 1000)}")
         # Once the cache file is in WAL, a lost count after a power cut is harmless (#4894).
         sync_by_journal_mode(connection)
         return connection
@@ -328,6 +336,7 @@ class FetchBudget:
                     """
                 )
         except sqlite3.Error as exc:
+            note_write_error(exc)
             log.debug("gh shim budget init failed: %s", exc)
 
     def spend(
@@ -372,12 +381,13 @@ class FetchBudget:
                 )
                 return (True, spent)
         except sqlite3.Error as exc:
+            note_write_error(exc)
             log.debug("gh shim budget claim failed: %s", exc)
             return (True, 0)
 
 
 def session_identity(environment: dict[str, str] | None = None) -> str:
-    """Whose bucket this invocation spends from.
+    """Whose calls to report, also the default budget key.
 
     A deck-owned worker carries its session key; anything else falls back to
     its process group, so an unowned shell still gets a bucket rather than
@@ -391,3 +401,59 @@ def session_identity(environment: dict[str, str] | None = None) -> str:
     if key:
         return key
     return f"pgid:{os.getpgrp()}"
+
+
+def budget_identity(environment: dict[str, str]) -> str:
+    """Codex shares an app-server, but only a chat and its helpers share a cap."""
+    account = session_identity(environment)
+    thread = environment.get("CODEX_THREAD_ID")
+    home = environment.get("CODEX_HOME")
+    if not (environment.get(CONSUMER_ENV, "").startswith("codex:") and thread and home):
+        return account
+
+    # Codex owns this schema. On unknown shapes or contention keep the old
+    # account bucket instead of handing an unidentified helper a fresh one.
+    path = Path(home) / "state_5.sqlite"
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+            db.execute("BEGIN")
+            seen = set()
+            while thread not in seen:
+                seen.add(thread)
+                row = db.execute(
+                    """
+                    SELECT source, parent_thread_id, rollout_path FROM threads
+                    LEFT JOIN thread_spawn_edges ON child_thread_id = threads.id
+                    WHERE threads.id = ?
+                    """,
+                    (thread,),
+                ).fetchone()
+                if row is None:
+                    return account
+                source, parent, rollout = row
+                if source in ("vscode", "exec", "cli", "appServer"):
+                    return f"{account}:{thread}" if parent is None else account
+                agent = json.loads(source)["subagent"]
+                if agent == {"other": "guardian"} and parent is None:
+                    # Guardians only name their parent in the rollout header (#706).
+                    file = Path(rollout)
+                    if not file.is_absolute() or not file.is_file():
+                        return account
+                    with file.open("rb") as stream:
+                        header = json.loads(stream.readline(65536))
+                    meta = header["payload"]
+                    if (
+                        header["type"] != "session_meta"
+                        or meta["id"] != thread
+                        or meta["source"] != {"subagent": agent}
+                    ):
+                        return account
+                    parent = meta["parent_thread_id"]
+                elif agent["thread_spawn"]["parent_thread_id"] != parent:
+                    return account
+                if not isinstance(parent, str) or not parent:
+                    return account
+                thread = parent
+    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, RecursionError):
+        pass
+    return account

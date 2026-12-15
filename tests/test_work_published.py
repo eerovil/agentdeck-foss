@@ -275,7 +275,7 @@ def test_a_new_round_records_an_intent(tmp_path, monkeypatch):
             def start_work_round(self, work_id, earlier, reason):
                 return True
 
-        assert work_rounds.start(Db(), "github_issue:acme/issues#5", (), "follow_up")
+        assert work_rounds.start(Db(), "github_issue:acme/issues#5", {}, "follow_up")
     finally:
         work_published.configure(None)
     pending = PendingActions(pending_path(tmp_path / "github-webhooks"))

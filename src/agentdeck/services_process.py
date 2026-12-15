@@ -38,6 +38,7 @@ from . import agent_review, runtime_feed, session_copy, work_published, work_ser
 from .config import AppConfig
 from .db import open_db
 from .issue_context import IssueResolver
+from .loop_watchdog import EVENT_LOOP
 from .providers import PROVIDERS
 from .providers.codex.runtime_client import runtime_socket_path
 from .scheduled_messages import ScheduledMessage
@@ -187,8 +188,13 @@ def remote_hooks(
             return str(answer.get("outcome") or "uncertain")
         return "uncertain"
 
-    async def review_chat(pull: str, work: str, *, note: str = "", again: bool = False):
+    async def review_chat(
+        pull: str, work: str, *, note: str = "", again: bool = False, epic=None
+    ):
         body = {"pull": pull, "work": work, "note": note, "again": again}
+        if epic is not None:
+            # An epic release's review note (#5239), as plain fields over the web hop.
+            body["epic"] = epic.as_dict()
         try:
             answer = await web.post("review_chat", body, timeout=REVIEW_TIMEOUT_S)
         except WebUnreachable as exc:
@@ -212,18 +218,31 @@ def remote_hooks(
             providers=PROVIDERS,
         )["checkout_of"]
 
-        async def start(kind: str, cwd: Path, text: str, token: str) -> tuple[bool, str]:
+        async def start(
+            kind: str, cwd: Path, text: str, token: str, *, astra=None
+        ) -> tuple[bool, str]:
             body = {"kind": kind, "cwd": str(cwd), "text": text, "token": token}
+            if astra:
+                # An older web must never silently use the default Codex account.
+                body.update(kind="managed" if astra.get("managed") else "astra", astra=astra)
             for attempt in range(2):
                 try:
                     answer = await web.post("start_reviewer", body, timeout=START_TIMEOUT_S)
                 except WebUnreachable as exc:
+                    if astra and attempt:
+                        return True, "not confirmed"
                     return False, f"the deck's web is not reachable ({exc})"
                 except WebNoAnswer:
                     if attempt == 0:
                         continue
                     # Sent with no answer: counted as started, never a second kind (#4013).
                     return True, "not confirmed"
+                if astra and attempt and answer.get("started") is False:
+                    # Only the durable failed action can disprove a lost first send.
+                    if not work_services.failed_start(db, token):
+                        return True, "not confirmed"
+                if astra and answer.get("started") is not False:
+                    return True, str(answer.get("why") or "")
                 return bool(answer.get("started")), str(answer.get("why") or "")
             return True, "not confirmed"
 
@@ -335,6 +354,7 @@ def remote_hooks(
         scanned=scanned,
         wake_registry=wake_registry,
         register_pull=register_pull,
+        complete=complete,
     )
 
 
@@ -599,7 +619,13 @@ def create_services_app(
         except LookupError as exc:
             return JSONResponse({"error": {"type": "LookupError", "message": str(exc)}}, 404)
         except tuple(work_services.ERRORS.values()) as exc:
-            return JSONResponse({"error": {"type": type(exc).__name__, "message": str(exc)}})
+            # By the name the web knows: a narrower refusal (``ReleaseOver``) is its parent there.
+            refused = isinstance(exc, work_services.ERRORS["PressRefused"])
+            name = "PressRefused" if refused else type(exc).__name__
+            error = {"type": name, "message": str(exc)}
+            if getattr(exc, "hold", None):
+                error["hold"] = exc.hold  # why a held review start waits (#5532)
+            return JSONResponse({"error": error})
         return JSONResponse({"result": result})
 
     @app.get("/changes")
@@ -686,7 +712,7 @@ def main(argv: list[str]) -> None:
     socket.unlink(missing_ok=True)
     os.umask(0o077)
     app = create_services_app(config)
-    server = uvicorn.Server(uvicorn.Config(app, uds=str(socket), log_level="info"))
+    server = uvicorn.Server(uvicorn.Config(app, uds=str(socket), log_level="info", loop=EVENT_LOOP))
     handle_exit = server.handle_exit
 
     def stop(sig, frame) -> None:

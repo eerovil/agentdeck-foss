@@ -1,7 +1,7 @@
 """An epic's step questions: one place to answer each, with the epic's pick beside it (#4980).
 
 A keeper epic (#4865) runs its steps as child Works. When a step asks the owner a question,
-the question box stays in the step's own chat, the only place it is answered. The keeper
+the step owns the question, even when the owner answers it from the epic. The keeper
 chat's page shows a panel listing those questions with a link to each (``for_keeper``), drawn
 by the deck outside the transcript, so the epic's card never shows a question of its own.
 The keeper may save its pick for a question (``question_advice``), shown in the box.
@@ -19,7 +19,7 @@ import hashlib
 import json
 import logging
 import sqlite3
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from .models import InteractionQuestion, PendingInteraction
@@ -30,7 +30,13 @@ log = logging.getLogger(__name__)
 
 def question_key(interaction: PendingInteraction, question: InteractionQuestion) -> str:
     asking = question.id if interaction.dismissible else f"{interaction.id}\n{question.id}"
-    return hashlib.sha256(f"{asking}\n{question.prompt}".encode()).hexdigest()[:24]
+    legacy = hashlib.sha256(f"{asking}\n{question.prompt}".encode()).hexdigest()[:24]
+    content = json.dumps(asdict(question), sort_keys=True)
+    return f"v2:{legacy}:" + hashlib.sha256(content.encode()).hexdigest()[:24]
+
+
+def question_keys(box: PendingInteraction) -> dict[str, str]:
+    return {q.id: question_key(box, q) for q in box.questions}
 
 
 def answer_digest(values: list[str]) -> str:
@@ -145,9 +151,64 @@ class StepQuestion:
     title: str
     href: str
     prompt: str
-    options: tuple[str, ...] = ()
-    pick: str = ""
-    why: str = ""
+    target: tuple[str, ...] = ()
+    box: PendingInteraction | None = None
+    picks: tuple[tuple[str, Advice], ...] = ()
+    status_id: str = ""
+
+    @property
+    def keys(self):
+        return question_keys(self.box) if self.box else {}
+
+
+def eligible(app, target, box):
+    from .work_keeper import _ref, current_leg, issue_open, open_parent, owner_chat
+
+    parent, keeper, child, chat, session = target
+    state, issues = app.state.app_state, app.state.issues
+    step, epic = _ref(child), _ref(parent)
+    return bool(
+        step
+        and epic
+        and issue_open(issues, step)
+        and open_parent(issues, step.repository, step.number) == parent
+        and owner_chat(state, epic) == keeper
+        and owner_chat(state, step) == chat
+        and getattr(current_leg(state, chat), "key", None) == session
+        and box
+        and box.kind == "question"
+        and box.questions
+        and not any(q.secret for q in box.questions)
+    )
+
+
+def notices(db, target):
+    """Newest disposition per question, independent of the provider's open box."""
+    seen = set()
+    for row in db.epic_answer_rows(target[3]):
+        if not row or not row.interaction_answer:
+            raise ValueError("unreadable held answer")
+        answer = row.interaction_answer
+        if answer.epic[:4] != target[:4]:
+            continue
+        keys = set((answer.keys or {}).values())
+        if keys and keys <= seen:
+            continue
+        seen.update(keys)
+        if row.state == "delivered":
+            continue
+        status = {
+            "scheduled": "Queued",
+            "dispatching": "Sending",
+            "failed": "Delivery failed",
+            "cancelled": "Cancelled",
+        }.get(row.state)
+        if not status or (
+            row.state in ("failed", "cancelled")
+            and (answer.attempted or row.may_have_reached_the_agent)
+        ):
+            status = "Delivery unknown"
+        yield row.id, f"{status} · {row.created_at:%H:%M UTC}"
 
 
 SECRET_PROMPT = "a secret answer is needed"
@@ -160,7 +221,7 @@ def _waiting_prompt(interaction: Any) -> str:
     return f"{what} is needed" + (f": {named}" if named else "")
 
 
-def for_keeper(app: Any, session: Any) -> tuple[StepQuestion, ...]:
+def for_keeper(app: Any, session: Any, watch=None) -> tuple[StepQuestion, ...]:
     """The open questions of the open parts of every open epic this chat owns (#4980,
     #5092), for the chat's panel. An epic is any Work with sub-issues."""
     from .work_keeper import _ref, issue_open, owner_chat
@@ -168,7 +229,7 @@ def for_keeper(app: Any, session: Any) -> tuple[StepQuestion, ...]:
     state = getattr(app.state, "app_state", None)
     db = getattr(app.state, "db", None)
     accounts = getattr(getattr(app.state, "assistant", None), "accounts", None)
-    if state is None or db is None or accounts is None:
+    if state is None or db is None:
         return ()
     chat_id = state.chat_identity_key(session.key)
     projection = state.work_projection()
@@ -181,14 +242,16 @@ def for_keeper(app: Any, session: Any) -> tuple[StepQuestion, ...]:
         # Only an open epic: a closed or unread one has no parts to pick for.
         if not issue_open(issues, ref):
             continue
-        out.extend(_open_questions(app, state, db, accounts, ref))
+        out.extend(_open_questions(app, state, db, accounts, ref, watch))
     return tuple(out)
 
 
-def _open_questions(app: Any, state: Any, db: Any, accounts: Any, ref: Any) -> list[StepQuestion]:
-    from .providers import pending_interaction_for
+def _open_questions(
+    app: Any, state: Any, db: Any, accounts: Any, ref: Any, watch
+) -> list[StepQuestion]:
+    from .providers import chat_target_for
     from .work import WorkRef
-    from .work_keeper import held_steps
+    from .work_keeper import held_steps, issue_open, open_parent, owner_chat
     from .work_router import owner_of_issue
 
     out: list[StepQuestion] = []
@@ -209,26 +272,38 @@ def _open_questions(app: Any, state: Any, db: Any, accounts: Any, ref: Any) -> l
         )
         title = str(sub.get("title") or "")
         href = getattr(leg, "detail_path", "") or f"/sessions/{leg.key}"
-        interaction = pending_interaction_for(leg, accounts)
+        target = (ref.work_id, owner_chat(state, ref), step.work_id, owner[0], leg.key)
+        if watch is not None:
+            watch.update((owner[0], leg.key))
+        try:
+            if (
+                issue_open(app.state.issues, step)
+                and open_parent(app.state.issues, step.repository, step.number) == ref.work_id
+            ):
+                for row_id, status in notices(db, target):
+                    out.append(StepQuestion(name, title, href, status, status_id=row_id))
+            child = chat_target_for(leg, accounts or ())
+            interaction = child.provider.pending_interaction(child.account, leg) if child else None
+            if interaction is None and (
+                child is None or child.provider.interactions_unknown(child.account)
+            ):
+                out.append(StepQuestion(name, title, href, "Couldn’t check questions"))
+                continue
+        except (sqlite3.Error, ValueError, OSError):
+            out.append(StepQuestion(name, title, href, "Couldn’t check questions"))
+            continue
         if interaction is not None and interaction.kind == "question":
-            picks = advice_for(db, state.chat_identity_key(leg.key), interaction)
-            for question in interaction.questions:
-                if question.secret:
-                    # Only a link: a secret's prompt, options and pick stay in its own chat.
-                    out.append(StepQuestion(name, title, href, SECRET_PROMPT))
-                    continue
-                advice = picks.get(question.id)
+            if any(q.secret for q in interaction.questions):
+                out.append(StepQuestion(name, title, href, SECRET_PROMPT))
+            elif eligible(app, target, interaction):
+                picks = advice_for(db, state.chat_identity_key(leg.key), interaction)
                 out.append(
                     StepQuestion(
-                        name,
-                        title,
-                        href,
-                        question.prompt or question.header,
-                        tuple(o.label for o in question.options),
-                        advice.option if advice else "",
-                        advice.why if advice else "",
+                        name, title, href, "", target, interaction, tuple(sorted(picks.items()))
                     )
                 )
+            else:
+                out.append(StepQuestion(name, title, href, "Couldn’t check questions"))
             continue
         if interaction is not None:
             # An approval or a form is answered only in its own chat: the page only links it.
@@ -241,12 +316,12 @@ def _open_questions(app: Any, state: Any, db: Any, accounts: Any, ref: Any) -> l
     return out
 
 
-def view_parts(app: Any, session: Any, interaction: PendingInteraction | None) -> dict:
+def view_parts(app: Any, session: Any, interaction: PendingInteraction | None, watch=None) -> dict:
     """The chat page's #4980 parts: the epic's picks for this box, and a keeper's panel."""
     state = getattr(app.state, "app_state", None)
     db = getattr(app.state, "db", None)
     chat_id = state.chat_identity_key(session.key) if state is not None else session.key
     return {
         "advice": tuple(sorted(advice_for(db, chat_id, interaction).items())),
-        "step_questions": for_keeper(app, session),
+        "step_questions": for_keeper(app, session, watch),
     }

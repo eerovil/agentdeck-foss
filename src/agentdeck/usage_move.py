@@ -50,6 +50,7 @@ class Move:
     # Picked in New work (#4181); None is the new account's saved default.
     model: str | None = None
     effort: str | None = None
+    repository: str = ""
 
 
 def move_token(session: Session) -> str | None:
@@ -161,6 +162,8 @@ class UsageMoveService:
         candidates = self._accounts_for(repository)
         if not candidates:
             return None
+        if choice and (choice.model or choice.effort):
+            candidates = [a for a in candidates if a.provider_id == "claude_code"]
         account = pick_account(
             candidates, session.account_key, self._usage_cache(), self._db.planned_resets()
         )
@@ -178,6 +181,7 @@ class UsageMoveService:
             account,
             token,
             move_reason(session.account_key, reset, account),
+            repository=repository,
             model=(choice.model or None) if choice is not None else None,
             effort=(choice.effort or None) if choice is not None else None,
         )
@@ -308,7 +312,14 @@ async def start_moved_leg(app: Any, move: Move) -> str:
     # What New work picked (#4181), else the account's saved new-chat defaults, as a
     # Continue with nothing picked uses.
     stored = db.load_account_new_chat_defaults(account.key)
-    model = move.model or stored.get("model")
+    model = move.model
+    if not model and move.repository:
+        from .db import StartChoice
+        from .work_start import codex_policy, with_project_model
+
+        if codex_policy(app, move.repository):
+            model = with_project_model(app, move.repository, StartChoice(account.key)).model
+    model = model or stored.get("model")
     effort = move.effort or stored.get("effort")
     # The limit stopped this chat in the middle of a task, so the note says to read how it
     # ended in full.
@@ -321,6 +332,12 @@ async def start_moved_leg(app: Any, move: Move) -> str:
         before=f"{move.message}\n\n",
         mid_task=True,
     )
+    if move.repository:
+        from .work_start import work_accounts
+
+        eligible = work_accounts(app, move.repository)
+        if not any(candidate.key == account.key for candidate in eligible or ()):
+            return nothing_started("the project no longer permits this account")
     result = await injector.start_new(
         account,
         provider,

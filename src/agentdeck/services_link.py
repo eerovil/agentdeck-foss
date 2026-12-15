@@ -40,7 +40,19 @@ from typing import Any
 import httpx
 
 from . import review_history, runtime_feed, work_release
-from .work_router import KeyFile, SwitchedRepositories, handed_over_path
+from .work_router import (
+    HANDED_OVER,
+    KeyFile,
+    Owner,
+    PendingActions,
+    SwitchedRepositories,
+    handed_over_path,
+    owner_of_pull,
+    pending_path,
+    review_hold,
+    runs_pull,
+    work_id_of,
+)
 from .work_services import ERRORS, make_deck_claims, services_enabled, work_reviewer
 
 log = logging.getLogger(__name__)
@@ -152,7 +164,12 @@ class SocketTransport:
             raise ServicesUncertain() from exc
         error = answer.get("error") if isinstance(answer, dict) else None
         if isinstance(error, dict):
-            raise ERRORS.get(str(error.get("type")), RuntimeError)(str(error.get("message") or ""))
+            kind = ERRORS.get(str(error.get("type")), RuntimeError)
+            message = str(error.get("message") or "")
+            hold = error.get("hold")
+            if kind is ERRORS["AgainBusy"] and isinstance(hold, dict):
+                raise kind(message, hold=hold)  # why a held review start waits (#5532)
+            raise kind(message)
         if response.status_code != 200 or not isinstance(answer, dict):
             raise ServicesUncertain()
         return answer.get("result")
@@ -238,6 +255,8 @@ class RouterLink:
         # Settable, as a test sets the router's own: the review routes read it (#3849).
         self.reviewer_off = work_reviewer(config) == "off"
         self.pre_review_on = True
+        # The router's pending starts, read for why a review has not started (#5532).
+        self._pending = PendingActions(pending_path(config.github_webhook.path))
 
     @property
     def enabled(self) -> bool:
@@ -256,6 +275,22 @@ class RouterLink:
         if not self._enabled or not self.switched(repository):
             return ""
         return label
+
+    def runs_pull(self, repository: str, number: int) -> bool:
+        """``WorkRouterService.runs_pull``, from the web's own registrations (#5315)."""
+        repository = repository.lower()
+
+        def owner() -> Owner | None:
+            found = owner_of_pull(self._state, repository, number)
+            if found is None or f"{HANDED_OVER}{work_id_of(found)}" in self.handed_over:
+                return None
+            return found
+
+        return runs_pull(self.switched, owner, repository)
+
+    def review_hold(self, pull: str, head: str = "") -> dict | None:
+        """``WorkRouterService.review_hold``, read from the router's pending file (#5532)."""
+        return review_hold(self._pending.entries, pull.lower(), head.lower(), now=time.time())
 
     def pre_review_held(self, pull: str) -> bool:
         """Whether ``owner/repo#n``'s review waits on its agent's checklist (#3880)."""
@@ -300,6 +335,9 @@ class RouterLink:
         """Start what ``repository#number`` blocks, now it is deployed (#4384): awaited, so the
         web notes the record only once the router saw it in the saved set."""
         return await self._transport.call("router", "note_deployed", (repository, number), {})
+
+    async def managed_request(self, repository, number):
+        return await self._transport.call("router", "managed_request", (repository, number), {})
 
     async def ask_again(self, *args: Any, **kwargs: Any) -> dict:
         return await self._transport.call("router", "ask_again", args, kwargs)
@@ -380,6 +418,12 @@ class ReleaseLink:
     def handles(self, work_id: str) -> bool:
         return self._reader.handles(work_id)
 
+    async def review_strictness(self, work_id: str) -> str:
+        # The reader's ports read no labels; the web reads them itself, one gh read (#5344).
+        return await work_release.review_strictness(
+            work_id, self.ports.policy, work_release.issue_labels
+        )
+
     def queue(self, repository: str) -> list[dict]:
         return self._reader.queue(repository)
 
@@ -429,6 +473,23 @@ class ReleaseLink:
 
     async def reorder_and_wake(self, repository: str, pulls: list[str]) -> list[dict]:
         return await self._call("reorder_and_wake", (repository, list(pulls)), {})
+
+    async def release_press(
+        self, work_id: str, repositories: list[str], trackers: dict | None = None
+    ) -> dict:
+        return await self._call(
+            "release_press", (work_id, list(repositories), dict(trackers or {})), {}
+        )
+
+    async def prepare_release(
+        self, work_id: str, repositories: list[str], trackers: dict | None = None
+    ) -> dict:
+        return await self._call(
+            "prepare_release", (work_id, list(repositories), dict(trackers or {})), {}
+        )
+
+    def live_recorded(self, work_id: str) -> None:
+        self._later.send("release", "live_recorded", work_id)
 
     def star(self, work_id: str) -> None:
         self._later.send("release", "star", work_id)

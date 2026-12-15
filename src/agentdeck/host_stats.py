@@ -1,10 +1,37 @@
-"""Lightweight Linux host CPU and memory sampling from procfs."""
+"""Lightweight Linux host CPU, memory and disk sampling from procfs."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import dataclasses
+import os
+import re
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+
+# Mounts that are not a disk of their own worth a bar (#5212): boot partitions are small and
+# fixed, and on an ostree host /etc and /sysroot are the root disk's own subvolume again.
+_SKIPPED_MOUNTS = ("/boot", "/efi", "/etc", "/sysroot")
+
+
+@dataclass(frozen=True)
+class DiskUsage:
+    """One block device's filesystem, named by where it is mounted."""
+
+    mount: str
+    used_bytes: int
+    total_bytes: int
+    # What an ordinary user may still write: less than total minus used by the blocks
+    # reserved for root. Required, since a missing one would read as a full disk.
+    available_bytes: int
+    # What the bar calls it: the shortest end of the mount path no other disk shares.
+    name: str = ""
+
+    @property
+    def pct(self) -> float:
+        """Full as `df` counts it, so the deck and a shell agree: reserved blocks left out."""
+        usable = self.used_bytes + self.available_bytes
+        return 100.0 * self.used_bytes / usable if usable else 0.0
 
 
 @dataclass(frozen=True)
@@ -14,11 +41,40 @@ class HostStats:
     memory_used_bytes: int
     memory_total_bytes: int
     sampled_at: datetime
+    disks: tuple[DiskUsage, ...] = field(default_factory=tuple)
+    # The disk figures are from an earlier read: the latest one failed or has not answered.
+    disks_stale: bool = False
+
+
+def _unescape_mount(raw: str) -> str:
+    """`/proc/mounts` writes a space in a path as `\\040`, and likewise tab, newline, `\\`."""
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), raw)
+
+
+def _names(mounts: list[str]) -> list[str]:
+    """Each mount's shortest path end no other mount shares (#5212): `ssd` beside `hdd`,
+    `a/backup` beside `b/backup`, and the whole path when that is all there is."""
+    parts = [mount.strip("/").split("/") if mount.strip("/") else [] for mount in mounts]
+    names = []
+    for i, own in enumerate(parts):
+        k = len(own)
+        for k in range(1, len(own) + 1):
+            end = own[-k:]
+            if all(other[-k:] != end for j, other in enumerate(parts) if j != i):
+                break
+        # A name that is the whole path reads as one: `/data` beside `mnt/data`.
+        names.append("/".join(own[-k:]) if k < len(own) else "/" + "/".join(own))
+    return names
+
+
+def _skipped(mount: str) -> bool:
+    return any(mount == skip or mount.startswith(skip + "/") for skip in _SKIPPED_MOUNTS)
 
 
 class HostStatsSampler:
-    def __init__(self, proc_root: Path = Path("/proc")) -> None:
+    def __init__(self, proc_root: Path = Path("/proc"), statvfs=os.statvfs) -> None:
         self.proc_root = proc_root
+        self._statvfs = statvfs
         self._previous_cpu: tuple[int, int] | None = None
 
     def _cpu_counters(self) -> tuple[int, int]:
@@ -45,6 +101,54 @@ class HostStatsSampler:
             available = sum(values.get(key, 0) for key in ("MemFree", "Buffers", "Cached"))
         used = min(total, max(0, total - available))
         return used, total
+
+    def disks(self) -> tuple[DiskUsage, ...]:
+        """Each block device once (#5212), under its shortest mount point.
+
+        Only `/dev/` sources: a network or FUSE mount can hang a `statvfs`, and tmpfs and
+        overlays are not disks; nor are loop devices, whose read-only images are always
+        full. A device mounted several times (btrfs subvolumes, bind mounts) shares one
+        filesystem, so it gets one bar. This stats every disk, so it may block on a stalled
+        one: `sample` leaves it out, and the collector runs it on its own.
+
+        Returns only a whole read: a mount table or a disk that cannot be read raises
+        `OSError`, so the collector keeps the last figures and marks them stale rather
+        than showing a list with that disk missing (the owner's pick on #5212).
+        """
+        table = (self.proc_root / "self" / "mounts").read_text()
+        # Later lines mount over earlier ones, and `statvfs` on a path reads the topmost
+        # mount there, so a path belongs to the device listed last for it.
+        # Every source counts here, a tmpfs or FUSE mount on top included, so a covered
+        # disk's path is dropped below rather than stat'ed through what covers it.
+        on_path: dict[str, str] = {}
+        for line in table.splitlines():
+            fields = line.split()
+            if len(fields) >= 2:
+                on_path[_unescape_mount(fields[1])] = fields[0]
+        mounts: dict[str, str] = {}
+        for mount, device in on_path.items():
+            if not device.startswith("/dev/") or device.startswith("/dev/loop"):
+                continue
+            if _skipped(mount):
+                continue
+            known = mounts.get(device)
+            if known is None or (len(mount), mount) < (len(known), known):
+                mounts[device] = mount
+        disks = []
+        for mount in sorted(mounts.values()):
+            st = self._statvfs(mount)
+            total = st.f_blocks * st.f_frsize
+            if not total:
+                continue
+            used = (st.f_blocks - st.f_bfree) * st.f_frsize
+            available = st.f_bavail * st.f_frsize
+            disks.append(
+                DiskUsage(
+                    mount=mount, used_bytes=used, total_bytes=total, available_bytes=available
+                )
+            )
+        names = _names([disk.mount for disk in disks])
+        return tuple(dataclasses.replace(d, name=n) for d, n in zip(disks, names, strict=True))
 
     def sample(self) -> HostStats:
         total, idle = self._cpu_counters()

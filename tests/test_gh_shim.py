@@ -1,14 +1,21 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
 
+from agentdeck import sqlite_open
 from agentdeck.gh_shim import install, limits, main
 from agentdeck.gh_shim.classify import classify, credential_identity
 from agentdeck.github_cache import GitHubLookup, GitHubMetadataCache
@@ -75,6 +82,12 @@ class FakeGh:
 # It passed in CI, whose environment is bare, and failed for exactly the agents validating changes
 # on this host (#1112). The floors and the budget have the same reach; they are just not set here.
 _SHIM_ENVIRONMENT = (
+    "AGENTDECK_DONE",
+    "CODEX_HOME",
+    "CODEX_THREAD_ID",
+    "CLAUDE_CODE_SESSION_ID",
+    "GH_REPO",
+    "GH_HOST",
     "AGENTDECK_GH_CONSUMER",
     "AGENTDECK_GH_CORE_FLOOR",
     "AGENTDECK_GH_FETCH_BUDGET",
@@ -96,6 +109,8 @@ _SHIM_ENVIRONMENT = (
 def _no_inherited_shim_environment(monkeypatch):
     for name in _SHIM_ENVIRONMENT:
         monkeypatch.delenv(name, raising=False)
+    # Nor a rate-limit reading an earlier test's call left in this process (#5198).
+    monkeypatch.setattr(main, "_LIVE_READINGS", {})
 
 
 @pytest.fixture
@@ -384,6 +399,144 @@ def test_an_exhausted_session_bucket_stops_that_worker_only(shim, monkeypatch, c
     assert main.main(["issue", "view", "3"]) == 0
 
 
+@pytest.fixture
+def codex_state(tmp_path, monkeypatch):
+    monkeypatch.setenv(limits.CONSUMER_ENV, "codex:main")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setenv("CODEX_THREAD_ID", "a")
+    with closing(sqlite3.connect(tmp_path / "state_5.sqlite", isolation_level=None)) as db:
+        db.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, source TEXT NOT NULL)")
+        db.execute(
+            "CREATE TABLE thread_spawn_edges (child_thread_id TEXT PRIMARY KEY, "
+            "parent_thread_id TEXT NOT NULL, status TEXT NOT NULL)"
+        )
+        db.execute("INSERT INTO threads VALUES ('a','vscode'), ('b','appServer')")
+        for child, parent in [("helper", "a"), ("nested", "helper"), ("cycle", "cycle")]:
+            source = {"subagent": {"thread_spawn": {"parent_thread_id": parent, "depth": 1}}}
+            db.execute("INSERT INTO threads VALUES (?,?)", (child, json.dumps(source)))
+            db.execute("INSERT INTO thread_spawn_edges VALUES (?,?,'running')", (child, parent))
+        db.execute("ALTER TABLE threads ADD COLUMN rollout_path TEXT")
+        yield db
+
+
+def _last_slot(tmp_path, key):
+    path = tmp_path / "github.sqlite3"
+    GitHubMetadataCache(path)
+    limits.FetchBudget(path)
+    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+        db.execute("INSERT INTO gh_shim_budget_v1 VALUES (?, ?, 119)", (key, time.time()))
+
+
+@pytest.mark.parametrize("fresh", [True, False])
+@pytest.mark.parametrize("other_first", [True, False])
+def test_codex_only_helpers_share_a_chats_limit(
+    shim, codex_state, tmp_path, monkeypatch, fresh, other_first
+):
+    _last_slot(tmp_path, "codex:main:a")
+    assert main.main(["issue", "view", "1"]) == 0
+    assert main.main(["issue", "view", "1"]) == 0  # cache hit
+    reads = [("a", main.EXIT_REFUSED), ("b", 0)]
+    if other_first:
+        reads.reverse()
+    for thread, expected in reads:
+        monkeypatch.setenv("CODEX_THREAD_ID", thread)
+        args = ["issue", "view", "2" if thread == "a" else "3"]
+        assert main.main(args + (["--agentdeck-fresh"] if fresh else [])) == expected
+    for thread in ("helper", "nested"):
+        monkeypatch.setenv("CODEX_THREAD_ID", thread)
+        assert main.main(["issue", "view", "4", "-R", "o/other"]) == main.EXIT_REFUSED
+    assert len(shim.reads) == 2
+    assert main.main(["issue", "comment", "1", "--body", "ok"]) == 0
+    totals = limits.CallAccounting(tmp_path / "github.sqlite3").totals(since=0)
+    assert ("codex:main", "read", 2) in totals
+    assert ("codex:main", "write", 1) in totals
+    monkeypatch.setattr(main, "_quota", lambda *_: limits.RateLimits(core=1))
+    for thread in ("a", "b"):
+        monkeypatch.setenv("CODEX_THREAD_ID", thread)
+        assert main.main(["issue", "view", "5"]) == main.EXIT_REFUSED
+    assert [r["cause"] for r in _logged(tmp_path, "refused")][-2:] == ["quota", "quota"]
+
+
+def test_codex_last_slot_is_shared_across_read_routes(shim, codex_state, tmp_path, monkeypatch):
+    _last_slot(tmp_path, "codex:main:a")
+    cache = GitHubMetadataCache(tmp_path / "github.sqlite3")
+    monkeypatch.setattr(main, "_quota", lambda *_: limits.RateLimits())
+    start = Barrier(2, timeout=30)  # 1 s broke on a loaded host (#5527)
+
+    def read(thread):
+        env = dict(os.environ, CODEX_THREAD_ID=thread)
+        args = ["issue", "view", "1" if thread == "a" else "2"]
+        decision = classify(args, environment=env, remote="git@github.com:o/r.git")
+        start.wait()
+        return main._read(decision, args, env, cache, fresh=thread == "a")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(read, ["a", "helper"])) == [0, main.EXIT_REFUSED]
+    assert len(shim.reads) == 1
+
+
+@pytest.mark.parametrize("fresh", [True, False])
+def test_budget_timeout_leaves_the_last_slot(shim, codex_state, tmp_path, monkeypatch, fresh):
+    _last_slot(tmp_path, "codex:main:a")
+    monkeypatch.setattr(main, "CACHE_LOCK_WAIT_S", 0.05)
+    monkeypatch.setattr(main, "_quota", lambda *_: limits.RateLimits())
+    with closing(sqlite3.connect(tmp_path / "github.sqlite3")) as holder:
+        holder.execute("BEGIN IMMEDIATE")
+        args = ["issue", "view", "1"]
+        assert main.main(args + (["--agentdeck-fresh"] if fresh else [])) == 0
+    monkeypatch.setenv("CODEX_THREAD_ID", "helper")
+    assert main.main(["issue", "view", "2"]) == 0
+    assert main.main(["issue", "view", "3"]) == main.EXIT_REFUSED
+    assert len(shim.reads) == 2
+
+
+def test_codex_state_lock_still_charges_the_account(shim, codex_state, tmp_path, monkeypatch):
+    _last_slot(tmp_path, "codex:main")
+    codex_state.execute("BEGIN EXCLUSIVE")
+    assert main.main(["issue", "view", "1"]) == 0
+    monkeypatch.setattr(GitHubMetadataCache, "is_fresh", lambda *_, **__: True)
+    assert main.main(["issue", "view", "2"]) == main.EXIT_REFUSED
+    codex_state.rollback()
+    assert main.main(["issue", "view", "2"]) == 0
+
+
+def test_guardian_uses_only_its_own_rollout_header(codex_state, tmp_path):
+    source = {"subagent": {"other": "guardian"}}
+    path = tmp_path / "guardian.jsonl"
+    codex_state.execute(
+        "INSERT INTO threads VALUES ('guardian', ?, ?)", (json.dumps(source), str(path))
+    )
+    env = dict(os.environ, CODEX_THREAD_ID="guardian")
+    assert limits.budget_identity(env) == "codex:main"
+    for thread in ("guardian", "wrong"):
+        meta = {"id": thread, "source": source, "parent_thread_id": "helper"}
+        path.write_text(json.dumps({"type": "session_meta", "payload": meta}) + "\n")
+        expected = "codex:main:a" if thread == "guardian" else "codex:main"
+        assert limits.budget_identity(env) == expected
+
+
+def test_unknown_codex_ancestry_keeps_account_budget(codex_state, tmp_path):
+    env = dict(os.environ)
+    env.pop("CODEX_THREAD_ID")
+    assert limits.budget_identity(env) == "codex:main"
+    for thread in ("missing", "cycle"):
+        assert limits.budget_identity(dict(env, CODEX_THREAD_ID=thread)) == "codex:main"
+    env["CODEX_THREAD_ID"] = "nested"
+    assert limits.budget_identity(env) == "codex:main:a"
+    for statement in (
+        "UPDATE thread_spawn_edges SET parent_thread_id='b' WHERE child_thread_id='helper'",
+        "UPDATE threads SET source='{' WHERE id='helper'",
+        "DELETE FROM thread_spawn_edges WHERE child_thread_id='helper'",
+        "DROP TABLE threads",
+    ):
+        codex_state.execute(statement)
+        assert limits.budget_identity(env) == "codex:main"
+    other = tmp_path / "empty"
+    other.mkdir()
+    assert limits.budget_identity(dict(env, CODEX_HOME=str(other))) == "codex:main"
+    assert not list(other.iterdir())
+
+
 def test_a_watch_loop_is_refused_rather_than_made_cheap(shim, capsys):
     code = main.main(["pr", "checks", "--watch"])
 
@@ -441,6 +594,166 @@ def test_a_read_still_leased_after_waiting_is_refused_as_github_not_quota(
         for line in (tmp_path / main.FAILURE_LOG_NAME).read_text().splitlines()
     ]
     assert [(entry["kind"], entry["cause"]) for entry in logged] == [("refused", "github")]
+
+
+@pytest.fixture
+def held_cache(shim, monkeypatch):
+    """The shim's cache file with another process holding its write lock (#5198)."""
+    monkeypatch.setattr(main, "CACHE_LOCK_WAIT_S", 0.1)
+    monkeypatch.setattr(GitHubMetadataCache, "LOOP_WAIT_S", 0.05)
+    path = os.environ["AGENTDECK_GITHUB_CACHE"]
+    GitHubMetadataCache(limits.Path(path))  # the file and its tables, in WAL
+    holder = sqlite3.connect(path, isolation_level=None)
+
+    def hold():
+        holder.execute("BEGIN IMMEDIATE")
+
+    yield hold
+    if holder.in_transaction:
+        holder.execute("ROLLBACK")
+    holder.close()
+
+
+def _logged(tmp_path, kind):
+    log = tmp_path / main.FAILURE_LOG_NAME
+    lines = log.read_text().splitlines() if log.exists() else []
+    return [entry for entry in map(json.loads, lines) if entry["kind"] == kind]
+
+
+def test_a_locked_cache_file_costs_a_read_its_allowance_not_minutes(
+    shim, held_cache, tmp_path, capsys, monkeypatch
+):
+    """#5198: a lock held for minutes stalled every worker's `gh` until its caller gave up.
+    One call now waits a fixed allowance in all, says the file was busy, and asks GitHub.
+
+    The waits are checked as handed out, not by the clock: on a loaded host the call's own
+    work alone took 1.8 s and failed a one-second limit (#5528). Every wait SQLite is told
+    to make is recorded too, so a wait that skips the allowance shows however fast it ran;
+    the clock only guards against minutes."""
+    granted = []
+    told = []
+    real_wait = sqlite_open.WaitAllowance.wait
+    real_connect = sqlite3.connect
+
+    def wait(allowance, wanted):
+        given = real_wait(allowance, wanted)
+        granted.append((allowance.busy, given))
+        return given
+
+    class Recording(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if sql.replace(" ", "").lower().startswith("pragmabusy_timeout="):
+                told.append(int(sql.split("=")[1]) / 1000)
+            return super().execute(sql, *args)
+
+    def connect(*args, timeout=5.0, **kwargs):
+        told.append(timeout)
+        return real_connect(*args, timeout=timeout, factory=Recording, **kwargs)
+
+    def waits_kept_to_the_allowance():
+        assert granted and all(given <= main.CACHE_LOCK_WAIT_S for _, given in granted)
+        # Once one write met the lock, the rest of the call does not wait at all, and
+        # the allowance stays spent: no later write is handed a fresh one.
+        first_busy = next((i for i, (busy, _) in enumerate(granted) if busy), None)
+        assert first_busy is not None
+        assert all(busy and given == 0.0 for busy, given in granted[first_busy:])
+        # SQLite itself is never told to wait past the allowance. The invalidation after
+        # a `gh` write keeps its own `LOOP_WAIT_S` on purpose (#5198), patched under it.
+        assert told and max(told) <= main.CACHE_LOCK_WAIT_S
+
+    monkeypatch.setattr(sqlite_open.WaitAllowance, "wait", wait)
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    held_cache()
+    started = time.monotonic()
+    assert main.main(["issue", "view", "814"]) == 0
+    assert time.monotonic() - started < 15.0
+    waits_kept_to_the_allowance()
+    captured = capsys.readouterr()
+    assert captured.out == "ISSUE BODY"
+    assert "cache file is busy" in captured.err
+    assert [entry["command"] for entry in _logged(tmp_path, "cache-busy")] == ["issue view"]
+
+    granted.clear()
+    told.clear()
+    started = time.monotonic()
+    assert main.main(["issue", "comment", "814", "--body", "secret words"]) == 0
+    assert time.monotonic() - started < 15.0
+    waits_kept_to_the_allowance()
+    err = capsys.readouterr().err
+    assert "may be stale until they expire" in err
+    # One line per call, however many of its writes met the lock (#5202 review).
+    write = _logged(tmp_path, "cache-busy")[1:]
+    assert [entry["command"] for entry in write] == ["issue comment"]
+    assert write[0]["stale"] and "secret" not in json.dumps(write)
+
+
+def test_a_busy_calls_log_line_names_the_command_never_its_arguments(
+    shim, held_cache, tmp_path
+):
+    """#5202 review: a read's endpoint and query, or a leading option's value, can carry a
+    search or a body, so the log keeps the command's name alone."""
+    held_cache()
+    shim.answer = "{}"
+    assert main.main(["api", "-H", "X-Secret: v", "search/issues?q=secret+plan"]) == 0
+    assert main.main(["api", "search/issues?q=secret+plan"]) == 0
+    assert main.main(["api", "graphql", "-f", "query=query { secret }"]) == 0
+    assert main.main(["--repo", "o/secret", "issue", "view", "9"]) == 0
+    logged = _logged(tmp_path, "cache-busy")
+    commands = [entry["command"] for entry in logged]
+    assert commands == ["api", "api", "api graphql", "issue view"]
+    assert "secret" not in json.dumps(logged).lower()
+
+
+def test_an_unlocked_cache_file_adds_no_note(shim, held_cache, tmp_path, capsys):
+    assert main.main(["issue", "view", "814"]) == 0
+    assert main.main(["issue", "comment", "814", "--body", "hi"]) == 0
+    assert "busy" not in capsys.readouterr().err
+    assert _logged(tmp_path, "cache-busy") == []
+
+
+def test_a_locked_cache_file_still_serves_a_fresh_answer_without_asking(shim, held_cache, capsys):
+    assert main.main(["issue", "view", "814"]) == 0
+    held_cache()
+    shim.answer = "NEVER FETCHED"
+    assert main.main(["issue", "view", "814"]) == 0
+    assert capsys.readouterr().out == "ISSUE BODY" * 2
+    assert len(shim.reads) == 1
+
+
+def test_a_read_that_looked_fresh_is_still_gated_before_it_asks(
+    shim, tmp_path, monkeypatch, capsys
+):
+    """#5198: a hit skips the gates, so a fetch it ends in after all checks them itself,
+    and a refusal there is the floor speaking, not GitHub failing the shared key."""
+    monkeypatch.setattr(GitHubMetadataCache, "is_fresh", lambda *_, **__: True)
+    shim.rate_limit = NEARLY_GONE
+
+    assert main.main(["issue", "view", "814"]) == main.EXIT_REFUSED
+    assert shim.reads == []
+    assert "below the worker floor" in capsys.readouterr().err
+    assert [entry["cause"] for entry in _logged(tmp_path, "refused")] == ["quota"]
+
+    shim.rate_limit = PLENTY
+    monkeypatch.setattr(limits, "LIMITS_TTL_S", 0.0)
+    assert main.main(["issue", "view", "814"]) == 0  # no back-off left on the key
+    assert len(shim.reads) == 1
+
+
+def test_the_floor_reads_this_calls_own_headers_when_the_store_cannot_keep_them(
+    tmp_path, monkeypatch
+):
+    """#5198: with the file locked the shared store keeps no reading, so the floor reads
+    the headers this process saw itself rather than going unknown."""
+    store = rate_limits.RateLimitStore(tmp_path / "github.sqlite3")
+    now = time.time()
+    main._LIVE_READINGS["cred"] = {
+        "core": rate_limits.Reading("core", 600, observed_at=now),
+        "graphql": rate_limits.Reading("graphql", 9, observed_at=now - 3600),
+    }
+
+    readings = main._fresh_readings(store, "cred")
+
+    assert {name: reading.remaining for name, reading in readings.items()} == {"core": 600}
 
 
 def test_a_pending_pr_checks_keeps_exit_8_and_is_cached(shim, capsys):
@@ -695,6 +1008,35 @@ def test_a_graphql_query_is_bounded_but_a_graphql_mutation_passes_through(shim):
     assert main.main(["api", "graphql", "-f", mutation]) == 0
     assert main.main(["api", "graphql", "-f", mutation]) == 0
     assert len(shim.reads) == 3  # every mutation reaches GitHub
+
+    # A mutation behind a comment or a second operation, or behind `--paginate`
+    # (which no longer hides `graphql`, #5262), is still a write.
+    for argv in (
+        ["api", "graphql", "-f", "query=# note\nmutation{addComment(input:{}){id}}"],
+        ["api", "graphql", "-f", "query=query A{viewer{login}} mutation B{x}",
+         "-f", "operationName=B"],
+        ["api", "--paginate", "graphql", "-f", mutation],
+        # Attached field flags behind a boolean flag (#5263 review).
+        ["api", "--include", "graphql", "-fquery=mutation{addComment(input:{}){id}}"],
+        ["api", "--include", "graphql", "-Fquery=@mutation.graphql"],
+        ["api", "--include", "graphql", "-XPOST", "-f", "query=query{x}"],
+    ):
+        assert classify(argv, remote="").kind == "write", argv
+    # A variable that only mentions the word is not a mutation (#5263 review).
+    search = ["api", "graphql", "-f", "query=query($q:String!){search(query:$q){x}}",
+              "-f", "q=fix mutation handling"]
+    assert classify(search, remote="").kind == "read"
+    attached = ["api", "--include", "graphql", "-fquery=query{viewer{login}}"]
+    assert classify(attached, remote="").kind == "read"
+
+
+def test_search_comments_takes_a_value_so_two_searches_never_share_a_key():
+    """`--comments` is a count filter in `search issues`/`prs`, a switch in `view` (#5263)."""
+    for verb in ("issues", "prs"):
+        first = classify(["search", verb, "3", "--comments", "5"], remote="")
+        second = classify(["search", verb, "--comments", "3", "5"], remote="")
+        assert first.kind == second.kind == "read"
+        assert first.key != second.key, verb
 
 
 def test_a_flag_value_is_never_mistaken_for_the_subcommand(shim):
@@ -1005,6 +1347,7 @@ def test_a_ready_press_is_told_to_the_deck_so_its_row_is_read_again(
     monkeypatch.setattr(main, "_current_branch", lambda: "agent/issue-5")
     monkeypatch.setenv("AGENTDECK_URL", "http://127.0.0.1:9/")
     monkeypatch.delenv("AGENTDECK_SESSION_TOKEN", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))  # the checklist's copy lands here (#5360)
 
     assert main.main(["pr", "ready", "https://github.com/o/r/pull/13"]) == 0
     assert main.main(["pr", "ready", "12", "--repo", "o/r", "--undo"]) == 0
@@ -1030,11 +1373,45 @@ def test_a_ready_press_is_told_to_the_deck_so_its_row_is_read_again(
     told.clear()
     checklist.update(text="AgentDeck: before o/r#12 at abc goes to review, check these.", number=12)
     main._tell_deck_ready(["pr", "ready", "--repo", "o/r"], environment, "git@github.com:o/r.git")
-    assert capsys.readouterr().out == f"\n{checklist['text']}\n"
+    # Its last line names where it went and a saved copy, so `| tail -1` still finds it
+    # (#5360).
+    copy = tmp_path / ".local/share/agentdeck/pre-review/o/r/12@abc.md"
+    assert capsys.readouterr().out == (
+        f"\n{checklist['text']}\nAgentDeck: that was the pre-review checklist for o/r#12 at"
+        " abc. A copy is at ~/.local/share/agentdeck/pre-review/o/r/12@abc.md.\n"
+    )
+    assert copy.read_text() == checklist["text"] + "\n"
     assert told[-1] == (
         f"{url}/received",
         {"repository": "o/r", "number": 12, "heads": ["abc"], "session_token": "tok"},
     )
+    # A copy that cannot be saved is noted, and the deck is not told it was printed, so it
+    # still sends the checklist to the chat; the last line says so.
+    # A non-empty folder where the copy goes blocks it for root too, which ignores a
+    # read-only folder: test pods run as root (#5463).
+    copy.unlink()
+    (copy / "blocker").mkdir(parents=True)
+    told.clear()
+    try:
+        main._tell_deck_ready(["pr", "ready", "--repo", "o/r", "12"], environment, None)
+    finally:
+        (copy / "blocker").rmdir()
+        copy.rmdir()
+    assert [p.name for p in copy.parent.iterdir()] == [], "no stray temporary copy is left"
+    out = capsys.readouterr()
+    assert out.out.endswith("for o/r#12; it also comes to this chat in a minute.\n")
+    assert "could not save a copy" in out.err and [u for u, _ in told] == [url]
+    # No home to expand `~` to: the same, never a crash.
+    real_path = main.pre_review_copy.path
+
+    def no_home(*_):
+        raise RuntimeError("no home")
+
+    monkeypatch.setattr(main.pre_review_copy, "path", no_home)
+    main._tell_deck_ready(["pr", "ready", "--repo", "o/r", "12"], environment, None)
+    assert "it also comes to this chat" in capsys.readouterr().out
+    monkeypatch.setattr(main.pre_review_copy, "path", real_path)
+    told.clear()
     # An answer with a checklist but no pull request named is not printed, nor confirmed.
     told.clear()
     checklist["number"] = None
@@ -1050,9 +1427,18 @@ def test_a_ready_press_is_told_to_the_deck_so_its_row_is_read_again(
         return Answer()
 
     monkeypatch.setattr(main.urllib.request, "urlopen", answer_then_down)
-    main._tell_deck_ready(["pr", "ready", "12", "--repo", "o/r"], environment, None)
-    out = capsys.readouterr()
-    assert checklist["text"] in out.out and "it will send it" in out.err
+    # Both streams into one, as `2>&1 | tail -1` reads them (#5363 review): the note comes
+    # first, and the last line names the copy and claims nothing about the chat, which a
+    # lost answer leaves unknown.
+    both = io.StringIO()
+    with monkeypatch.context() as streams:
+        streams.setattr(main.sys, "stdout", both)
+        streams.setattr(main.sys, "stderr", both)
+        main._tell_deck_ready(["pr", "ready", "12", "--repo", "o/r"], environment, None)
+    combined = both.getvalue()
+    assert checklist["text"] in combined and "could not confirm to the deck" in combined
+    assert "it will send it" not in combined
+    assert combined.endswith("A copy is at ~/.local/share/agentdeck/pre-review/o/r/12@abc.md.\n")
 
     def down(request, timeout):
         raise OSError("down")
@@ -1285,3 +1671,344 @@ def test_a_failed_comments_read_prints_no_body_as_if_whole(shim, monkeypatch, ca
 
     assert main.main(["issue", "view", "814", "--comments"]) == 1
     assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    ("args", "repo", "expected"),
+    [
+        (["7"], "", "o/a#7"),
+        *[
+            (["7", f"--help={flag}", "-cdone"], "", "o/a#7")
+            for flag in ("0", "f", "F", "false", "False", "FALSE")
+        ],
+        (["7", "--help=true", "--help=false", "-cdone"], "", "o/a#7"),
+        (["7", "-cdone"], "www.github.com/o/right", "o/right#7"),
+        (["7", "--repo=WWW.GITHUB.COM/o/right", "-cdone"], "o/a", "o/right#7"),
+        (["7", "-Rapi.github.com/o/right", "-cdone"], "", "o/right#7"),
+        (["https://api.github.com/o/right/issues/7", "-cdone"], "", "o/right#7"),
+        (["7", "-cdone"], "git@www.github.com:o/b.git", "o/b#7"),
+        (["7", "-cdone"], "git@api.github.com:o/b.git", "o/b#7"),
+        (["https://github.com:65536/o/b/issues/%37?%ZZ", "-cdone"], "", "o/b#7"),
+        (["+7", "--duplicate-of=", "-cdone"], "", "o/a#7"),
+        (["7", "--repo=", "--comment", "done"], "o/b", "o/b#7"),
+        (["7", "-Ro/c", "--repo=", "--duplicate-of", ""], "o/b", "o/b#7"),
+        (["7", "--duplicate-of=8", "--duplicate-of="], "o/b", "o/b#7"),
+        (["https://github.com:443/o/b/issues/7", "--comment", "done"], "", "o/b#7"),
+        (["https://user@github.com/o/%62/issues/%37?x#ref", "-Rx/y", "-cdone"], "o/a", "o/b#7"),
+        (["https://www.github.com/o/b/issues/7/extra", "-cdone"], "o/a", "o/b#7"),
+        (["http://github.com/o/b/pull/7", "-cdone"], "o/a", "o/b#7"),
+        (["https://github.com/o/b/issues/7extra", "-cdone"], "o/a", "o/b#7"),
+        (["7", "-R", "https://github.com/o/%62.git", "-cdone"], "o/a", "o/b#7"),
+        (["7", "-R", "https://github.com/o/b.git/", "-cdone"], "o/a", "o/b#7"),
+        (["7", "--comment", "done"], "git@github.com:o/b.git", "o/b#7"),
+        (["7", "--repo=ssh://git@github.com/o/b.git"], "", "o/b#7"),
+        (["7", "-cdone"], "github.com/o/b.git", "o/b.git#7"),
+        (["7", "-cdone"], "https://github.com/o/b.GIT", "o/b.git#7"),
+        (["7", "-cdone"], "https://github.com:443/o/b.git#ref", "o/b#7"),
+        (["7", "-cdone"], "git://github.com/o/b.git", "o/b#7"),
+        (["7", "-cdone"], "https://user@github.com/o/b.git?foo", "o/b#7"),
+        (["7", "--reason=Completed", "--comment", "done"], "", "o/a#7"),
+        (["7", "-r", "COMPLETED", "-cdone"], "o/b", "o/b#7"),
+        (["7", "--comment", "done"], "o/b", "o/b#7"),
+        (["--repo", "o/c", "--", "7"], "o/b", "o/c#7"),
+        (["#7", "--comment", "done"], "github.com/O/B", "o/b#7"),
+        (["--comment", "https://github.com/o/x/issues/8", "7", "-R", "o/c"], "o/b", "o/c#7"),
+        (["7", "--repo=github.com/O/C", "-rcompleted"], "o/b", "o/c#7"),
+        (["7", "-Ro/c", "-cdone"], "o/b", "o/c#7"),
+        (["https://github.com/o/D/issues/7", "--repo", "o/c"], "o/b", "o/d#7"),
+    ],
+)
+def test_close_preflight_binds_both_writes_to_the_effective_issue(
+    shim, monkeypatch, capsys, tmp_path, args, repo, expected
+):
+    from agentdeck.work_endings import COMPLETION_CHECK
+
+    monkeypatch.setenv("AGENTDECK_URL", "http://deck")
+    monkeypatch.setenv("GH_REPO", repo)
+    monkeypatch.chdir(tmp_path)
+    subprocess.run(["git", "init", "-q"], check=True)
+    subprocess.run(["git", "remote", "add", "origin", "git@github.com:o/a.git"], check=True)
+    seen = []
+
+    def lookup(request, timeout):
+        assert request.full_url == "http://deck/api/works/close-check" and timeout == 3
+        seen.append(json.loads(request.data))
+        return io.BytesIO(b'{"current":true}')
+
+    monkeypatch.setattr(main.urllib.request, "urlopen", lookup)
+    command = ["issue", "close", *args]
+    pinned = command.copy()
+    repo_name, number = expected.split("#")
+    index = command.index("7") if args[0].startswith("-") else 2
+    pinned[index] = f"https://github.com/{repo_name}/issues/{number}"
+    for statement in (
+        "",
+        "o/a#8 saved | 3 files",
+        "o/a#7" if expected == "o/a#7" else "o/a#7 saved | 3 files",
+        expected + " saved | ",
+        expected + " result | evidence",
+    ):
+        monkeypatch.setenv("AGENTDECK_DONE", statement)
+        assert main.main(command) == main.EXIT_COMPLETION_CHECK
+        assert seen[-1] == {"issue": expected, "session_key": "acct:session", "session_id": ""}
+        note = capsys.readouterr().err
+        assert COMPLETION_CHECK in note and f"AGENTDECK_DONE='{expected} " in note
+    assert shim.calls == []
+    monkeypatch.setenv("AGENTDECK_DONE", expected + " saved | checked three files")
+    shim.code = 1
+    assert main.main(command) == 1
+    monkeypatch.delenv("AGENTDECK_DONE")
+    assert main.main(command) == main.EXIT_COMPLETION_CHECK
+    assert shim.calls == [pinned]
+    monkeypatch.setenv("AGENTDECK_DONE", expected + " saved | checked three files")
+    shim.code = 0
+    assert main.main(command) == 0
+    assert shim.calls == [pinned, pinned]
+
+
+@pytest.mark.parametrize(
+    ("name", "default"),
+    [("origin", ""), ("upstream", ""), ("origin", "o/b"), ("upstream", "base")],
+)
+def test_close_uses_rewritten_fetch_url_for_credentials_and_evidence(
+    shim, tmp_path, monkeypatch, name, default
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AGENTDECK_URL", "http://deck")
+    subprocess.run(["git", "init", "-q"], check=True)
+    with (tmp_path / ".git/config").open("a") as config:
+        config.write(
+            f'[remote "{name}"]\n'
+            "    url = https://github.com/unmapped/a.git\n"
+            "    pushurl = https://github.com/unmapped/push.git\n"
+            '[url "https://github.com/o/b"]\n'
+            "    insteadOf = https://github.com/unmapped/a\n"
+        )
+    if default:
+        if default == "base":
+            subprocess.run(
+                ["git", "remote", "add", "origin", "git@github.com:unmapped/a"], check=True
+            )
+        else:
+            subprocess.run(
+                ["git", "remote", "set-url", name, "git@github.com:unmapped/a"], check=True
+            )
+        subprocess.run(["git", "config", f"remote.{name}.gh-resolved", default], check=True)
+    seen = []
+
+    def lookup(request, timeout):
+        seen.append(json.loads(request.data)["issue"])
+        return io.BytesIO(b'{"current":true}')
+
+    monkeypatch.setattr(main.urllib.request, "urlopen", lookup)
+    command = ["issue", "close", "7", "--comment", "done"]
+    monkeypatch.setenv("AGENTDECK_DONE", "unmapped/a#7 saved | checked three files")
+    assert main.main(command) == main.EXIT_COMPLETION_CHECK
+    assert seen == ["o/b#7"]
+    assert shim.calls == []
+    monkeypatch.setenv("AGENTDECK_DONE", "o/b#7 saved | checked three files")
+    assert main.main(command) == 0
+    assert shim.calls == [[*command[:2], "https://github.com/o/b/issues/7", *command[3:]]]
+
+
+@pytest.mark.parametrize("reply", [b'{"current":false}', b'{"current":null}', b"{}", b"bad", None])
+def test_close_other_or_unknown_worker_passes_through_once(shim, monkeypatch, capsys, reply):
+    monkeypatch.setenv("AGENTDECK_URL", "http://deck")
+    monkeypatch.delenv("AGENTDECK_SESSION_KEY")
+    monkeypatch.setenv("CODEX_THREAD_ID", "thread")
+    seen = []
+
+    def lookup(request, timeout):
+        seen.append(json.loads(request.data))
+        if reply is None:
+            raise TimeoutError
+        return io.BytesIO(reply)
+
+    monkeypatch.setattr(main.urllib.request, "urlopen", lookup)
+    command = ["issue", "close", "7", "--repo", "o/r", "--comment", "done"]
+    assert main.main(command) == 0
+    assert seen == [{"issue": "o/r#7", "session_key": "", "session_id": "thread"}]
+    assert shim.calls == [[*command[:2], "https://github.com/o/r/issues/7", *command[3:]]]
+    assert ("could not confirm" in capsys.readouterr().err) == (reply != b'{"current":false}')
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "https://github.com:bogus/o/right/issues/7",
+        "https://github.com:4:43/o/right/issues/7",
+        "https://github.com:+7/o/right/issues/7",
+        "https://github.com/o/right/issues/7%ZZ",
+        "https://github.com/o/right/issues/7%2",
+        "https://github.com/o/right/issues/7#%ZZ",
+        "https://bad%ZZ@github.com/o/right/issues/7",
+        "https://bad user@github.com/o/right/issues/7",
+        " https://github.com/o/right/issues/7",
+        "https://github.com/o/right/issues/7\t",
+    ],
+)
+def test_invalid_close_url_reaches_gh_unchanged(shim, monkeypatch, target):
+    monkeypatch.setenv("AGENTDECK_URL", "http://deck")
+    monkeypatch.setattr(main.urllib.request, "urlopen", lambda *a, **k: pytest.fail("lookup"))
+    command = ["issue", "close", target, "-R", "o/right", "--comment", "done"]
+    shim.code = 1  # gh rejects the original before its issue lookup.
+    for evidence in ("", "o/right#7 saved | checked three files"):
+        monkeypatch.setenv("AGENTDECK_DONE", evidence)
+        assert main.main(command) == 1
+        assert shim.calls == [command]
+        shim.calls.clear()
+
+
+def test_close_does_not_guess_or_check_non_completion_writes(shim, monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENTDECK_URL", "http://deck")
+    monkeypatch.setattr(main.urllib.request, "urlopen", lambda *a, **k: pytest.fail("lookup"))
+    monkeypatch.chdir(tmp_path)
+    subprocess.run(["git", "init", "-q"], check=True)
+    subprocess.run(["git", "remote", "add", "origin", "git@github.com:o/a.git"], check=True)
+    subprocess.run(["git", "remote", "add", "upstream", "git@github.com:o/b.git"], check=True)
+    close = ["issue", "close", "7"]
+    commands = [
+        [*close, "-R="],
+        [*close, "-Ro/a", "--help=false", "--help"],
+        [*close, "-Ro/a", "-h=0"],
+        [*close, "-Ro/a", "--help=fALse", "--help=false"],
+        [*close, "-Rexample.com/o/a", "--help=false"],
+        [*close, "--reason", "not planned"],
+        [*close, "-R", "o/a", "--reason", "not planned"],
+        [*close, "-R", "o/a", "--duplicate-of", "42"],
+        ["issue", "comment", "7"],
+    ]
+    for command in commands:
+        assert main.main(command) == 0
+    monkeypatch.setenv("GH_REPO", "invalid")
+    assert main.main(close) == 0
+    monkeypatch.delenv("AGENTDECK_SESSION_KEY")
+    human = [*close, "--repo", "o/a"]
+    assert main.main(human) == 0
+    assert shim.calls == [*commands, close, human]
+
+
+@pytest.mark.parametrize(
+    ("name", "host", "defaults", "expected"),
+    [
+        ("upstream", "github.com", [("origin", "o/c"), ("upstream", "o/b")], "b"),
+        ("other", "github.com", [("origin", "o/c"), ("other", "o/b")], "c"),
+        ("github", "github.com", [("github", "o/b"), ("origin", "o/c")], "b"),
+        ("upstream", "github.com", [], "b"),
+        ("team.upstream", "github.com", [("team.upstream", "o/c")], "b"),
+        ("origin", "github.com", [("origin", "o/c"), ("origin", "o/b")], "b"),
+        ("origin", "github.com", [("origin", "o/c"), ("origin", "")], "a"),
+        ("upstream", "api.github.com", [], "a"),
+        ("upstream", "api.github.com", [("upstream", "o/c")], "a"),
+        ("upstream", "www.github.com", [], "b"),
+        ("origin", "api.github.com", [], None),
+    ],
+)
+def test_close_pins_gh_default_before_either_write(
+    shim, tmp_path, monkeypatch, name, host, defaults, expected
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AGENTDECK_URL", "http://deck")
+    subprocess.run(["git", "init", "-q"], check=True)
+    with (tmp_path / ".git/config").open("a") as config:
+        if name not in ("team.upstream", "origin"):
+            config.write('[remote "origin"]\n url = https://github.com/o/a.git\n')
+        repo = "a" if name == "origin" else "b"
+        config.write(f'[remote "{name}"]\n url = https://{host}/o/{repo}.git\n')
+        for remote, value in defaults:
+            config.write(f'[remote "{remote}"]\n gh-resolved = {value}\n')
+
+    def lookup(request, timeout):
+        assert json.loads(request.data)["issue"] == f"o/{expected}#7"
+        return io.BytesIO(b'{"current":true}')
+
+    monkeypatch.setattr(main.urllib.request, "urlopen", lookup)
+    command = ["issue", "close", "7", "--comment", "done"]
+    if expected is None:
+        # No remote gh accepts: no pin, and real gh refuses the bare number itself.
+        monkeypatch.setattr(main.urllib.request, "urlopen", lambda *a, **k: pytest.fail("lookup"))
+        assert main.main(command) == 0
+        assert shim.calls == [command]
+        return
+    wrong = "b" if expected != "b" else "c"
+    monkeypatch.setenv("AGENTDECK_DONE", f"o/{wrong}#7 saved | three files")
+    assert main.main(command) == main.EXIT_COMPLETION_CHECK
+    assert shim.calls == []
+    monkeypatch.setenv("AGENTDECK_DONE", f"o/{expected}#7 saved | three files")
+    assert main.main(command) == 0
+    assert shim.calls == [
+        ["issue", "close", f"https://github.com/o/{expected}/issues/7", "--comment", "done"]
+    ]
+
+
+@pytest.mark.parametrize(
+    "comment", [["--comment", "--agentdeck-fresh"], ["--comment=--agentdeck-fresh"], ["-c", "7"]]
+)
+def test_close_preserves_option_values(shim, monkeypatch, comment):
+    monkeypatch.setenv("AGENTDECK_URL", "http://deck")
+    monkeypatch.setenv("AGENTDECK_DONE", "o/b#7 saved | three files")
+    monkeypatch.setattr(
+        main.urllib.request, "urlopen", lambda *a, **k: io.BytesIO(b'{"current":true}')
+    )
+    prefix = ["-Ro/b", "issue", "close", *comment, "--reason=completed", "--"]
+    assert main.main(["--agentdeck-fresh", *prefix, "7"]) == 0
+    assert shim.calls == [[*prefix, "https://github.com/o/b/issues/7"]]
+
+
+@pytest.mark.parametrize("timeout_error", [True, False])
+def test_close_keeps_original_destination_during_handover(
+    shim, monkeypatch, tmp_path, capsys, timeout_error
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AGENTDECK_URL", "http://deck")
+    subprocess.run(["git", "init", "-q"], check=True)
+    subprocess.run(["git", "remote", "add", "origin", "git@github.com:o/a.git"], check=True)
+
+    def lookup(request, timeout):
+        assert json.loads(request.data)["issue"] == "o/a#7"
+        subprocess.run(
+            ["git", "remote", "set-url", "origin", "git@github.com:unmapped/b.git"], check=True
+        )
+        if timeout_error:
+            raise TimeoutError
+        return io.BytesIO(b'{"current":null}')
+
+    monkeypatch.setattr(main.urllib.request, "urlopen", lookup)
+    shim.code = 1
+    assert main.main(["issue", "close", "7", "-cdone"]) == 1
+    assert "could not confirm" in capsys.readouterr().err
+    assert shim.calls == [["issue", "close", "https://github.com/o/a/issues/7", "-cdone"]]
+
+
+def test_parallel_close_checks_do_not_share_confirmation(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    barrier = Barrier(2)
+
+    def lookup(request, timeout):
+        # Both lookups must be in flight at once, which proves no shared lock. The timeout
+        # only bounds a regression; 1 s broke on a loaded host before the second thread ran
+        # (#5527), so it is generous.
+        barrier.wait(timeout=30)
+        return io.BytesIO(b'{"current":true}')
+
+    monkeypatch.setattr(main.urllib.request, "urlopen", lookup)
+    worker = {"AGENTDECK_URL": "http://deck", "CLAUDE_CODE_SESSION_ID": "one"}
+    done = dict(worker, AGENTDECK_DONE="o/r#7 recorded | three files")
+    with ThreadPoolExecutor(3) as executor:
+        calls = [
+            executor.submit(main._check_completion, issue, env)
+            for issue, env in (("o/r#7", worker), ("o/r#7", done), ("o/r#8", done))
+        ]
+        assert [f.result() for f in calls] == [True, False, True]
+
+
+def test_completion_check_cannot_use_another_owners_authority(shim, monkeypatch):
+    monkeypatch.setenv("AGENTDECK_URL", "http://deck")
+    monkeypatch.setattr(main, "repo_identity", lambda: "git@github.com:o/r.git")
+    monkeypatch.setenv("GH_REPO", "unmapped/r")
+    assert main.main(["issue", "close", "7"]) == main.EXIT_NO_AUTHORITY
+    url = "https://github.com/unmapped/r/issues/7"
+    assert main.main(["issue", "close", url, "-R", "o/a"]) == main.EXIT_NO_AUTHORITY
+    assert not shim.calls

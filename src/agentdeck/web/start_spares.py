@@ -175,6 +175,8 @@ class StartSpares:
             self._work_wanted = None
             return None
         repository = wanted[0]
+        if work_start.codex_policy(self._app, repository) is not False:
+            return None
         account = work_start.start_account(self._app, repository)
         if account is None:
             return None

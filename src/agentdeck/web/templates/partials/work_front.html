@@ -32,7 +32,7 @@
 {%- macro head(key, label, count, note="", link="", new=0, keep=false, finishable=0) -%}
 {#- Every header folds its group (#2283): `work_list.js` keeps the folded keys in localStorage,
     and a folded group still shows its count, NEW pill and note. #}
-<h3 class="fr-group fr-group-{{ key }}" data-front-group="{{ key }}"{% if keep %} data-front-keep{% endif %}><span class="fr-group-mark" aria-hidden="true"></span><span class="fr-group-label">{{ label }}</span> <span class="fr-group-count">{{ count }}</span>
+<h3 class="fr-group fr-group-{{ key }}" id="front-group-{{ key }}" data-front-group="{{ key }}"{% if keep %} data-front-keep{% endif %}><span class="fr-group-mark" aria-hidden="true"></span><span class="fr-group-label">{{ label }}</span> <span class="fr-group-count">{{ count }}</span>
   {%- if new %}<span class="fr-new" data-front-new="{{ new }}">{{ new }} new</span>{% endif %}
   {%- if link %}<a class="fr-group-note" href="{{ link }}"{% if note == "All Works" %} data-all-works{% endif %}>{{ note }}</a>{% elif note %}<span class="fr-group-note">{{ note }}</span>{% endif -%}
   {#- Finish all (#4623), Issue closed only; its form is outside the rows a push replaces. #}
@@ -81,13 +81,15 @@
     and every action is on its Work page. -#}
 {%- set idle = item.idle_days and not hidden and not older -%}
 {%- if older or idle or bare %}{% set side = [] %}
-{%- elif item.trying and not hidden and not paused %}{% set side = item.tried %}
+{%- elif (item.trying or item.testing) and not hidden and not paused %}{% set side = item.tried %}
 {%- elif hidden %}{% set side = [item.bring_back] %}
 {%- elif paused %}{% set side = [item.resume] %}
 {%- elif item.section == "finished" %}{% set side = [item.archive] %}
 {%- elif op and op.category == "unstarted" %}{% set side = [item.start] %}
 {%- elif (op and op.category == "issue_closed") or item.finish_unproven %}{% set side = [item.finish] %}
 {%- else %}{% set side = [] %}{% endif -%}
+{#- A Needs you row opens its Work page or chat, as before #5341: answering in place and Later
+    are the Inbox page's (#5349, `card` below). -#}
 <article class="fr fr-{{ item.section }} fr-tone-{{ item.status.tone }}{% if op %} fr-cat-{{ op.category }}{% endif %}{% if item.unseen and not hidden %} fr-unseen{% endif %}{% if item.continued and card.working_count %} fr-chatting{% endif %}{% if idle %} fr-idle{% endif %}"
          data-work-id="{{ card.work_id }}" data-work-rev="{{ item.revision }}"
          data-front-section="{{ item.section }}" data-wd-tone="{{ item.status.tone }}"
@@ -97,7 +99,8 @@
          {%- if item.stopped_at %} data-work-stopped="{{ item.stopped_at.isoformat() }}"{% endif %}
          {%- if not older %}{{ active(item, finished=item.section == "finished") }}{% endif %}
          {%- if item.unseen and not hidden %} data-work-unseen="{{ item.stopped_at.isoformat() if item.stopped_at else '' }}"{% endif %}
-         {%- if op %} data-op-category="{{ op.category }}" data-op-actions="{{ op.actions | join(' ') }}"{% endif %}>
+         {%- if op %} data-op-category="{{ op.category }}" data-op-actions="{{ op.actions | join(' ') }}"{% endif %}
+>
   <span class="fr-mark" aria-hidden="true">{{ item.glyph if op else "" }}</span>
   <a class="fr-body" href="{{ card.href }}" title="{{ card.source_label }}"
      {#- An older row opens its Work page on a phone too (#4289). #}
@@ -109,9 +112,12 @@
     <span class="fr-line"><span class="fr-what">{% if mixed %}<span class="fr-headline">Finished</span> · {% endif %}<span class="fr-source">{{ ref(item) }}</span>{% if older and card.work_id in older_open %} · <span data-older-open>issue open</span>{% elif item.reason and item.section == "finished" %} · merged{% endif %} ·
       {#- Size does not expire, and waking a finished Work's chat is what it warns about (#4168). #}
       {%- if item.continued %} {{ use_dot(card.use) }}chat <time class="fr-age" datetime="{{ item.continued.isoformat() }}" data-activity-age>{{ item.continued | reltime_ago }}</time>
-      {%- else %} {{ use_dot(card.use) }}{{ age(card, finished=true) }}{% endif %}</span>{{ room(side, item.trying) }}</span>
+      {%- else %} {{ use_dot(card.use) }}{{ age(card, finished=true) }}{% endif %}</span>{{ room(side, item.trying or item.testing) }}</span>
     {%- else %}
     <span class="fr-line"><span class="fr-what">
+      {#- A Work put off with Later says when it comes back by itself (#5341). -#}
+      {%- set back = item.back_at if hidden else none -%}
+      {%- if back %}<span class="fr-back" data-work-back="{{ back.isoformat() }}">Back {{ back | back_time }}</span> · {% endif -%}
       {%- if named %}<span class="fr-headline">{{ op.label }}</span>{% if item.line or card.staging %} · {% endif %}
       {%- elif not op %}<span class="fr-headline">{{ item.status.headline }}</span>{% if item.line or card.staging %} · {% endif %}{% endif -%}
       {#- Staging already runs every open pull request's head (#3180): said before the reason,
@@ -121,7 +127,7 @@
       {%- set asked = item.map.questions[0] if item.map and item.map.questions else none -%}
       {%- set said = item.line or asked or named or not op %}<span class="fr-reason{% if asked or (op and card.question and op.reason == card.question) %} fr-asks{% endif %}">{{ asked.line if asked else item.line }}</span>{{ size(card, lead=said) }}</span>
       {#- The buttons' place ends the age's float, so both always share the last line. -#}
-      {%- set tried = item.trying and not hidden and not paused -%}
+      {%- set tried = (item.trying or item.testing) and not hidden and not paused -%}
       {%- if not hidden and not (op and op.category == "issue_closed") and not item.finish_unproven %}<span class="fr-when">{{ use_dot(card.use) }}{{ age(card) }}<span class="fr-source fr-ref">{{ ref(item) }}</span>{{ room(side, tried) }}</span>
       {%- elif not hidden and card.use %}<span class="fr-when">{{ use_dot(card.use) }}{{ room(side, tried) }}</span>
       {%- else %}{{ room(side, tried) }}{% endif -%}
@@ -137,7 +143,7 @@
   {%- else %}<span class="fr-tree" data-work-tree>{{ item.progress }}</span>{% endif %}
   {%- endif %}
   {%- if older or idle or bare %}
-  {%- elif item.trying and not hidden and not paused %}
+  {%- elif (item.trying or item.testing) and not hidden and not paused %}
   <span class="fr-side fr-tried">{% for button in item.tried %}{{ control(item.actor, button) }}{% endfor %}</span>
   {%- elif side %}
   <span class="fr-side">
@@ -147,6 +153,51 @@
     {%- elif op.category == "unstarted" %}{{ control(item.actor, item.start) }}
     {%- else %}{{ control(item.actor, item.finish) }}{% endif %}
   </span>
+  {%- endif %}
+</article>
+{%- endmacro -%}
+{%- macro card(item) -%}
+{#- An Inbox card (#5349, `/inbox`): keyed like the front page's row, so the keyed swap and
+    `inbox_rows.js` keep an open card and what is typed in it. Tapping the head opens it in
+    place (`/works/<id>/inbox`). A folded parent's or a map's card does not: like its
+    front-page row, its head opens its own chat on a phone (or its Work page), and its
+    progress line opens the child or question it waits on. The title and line carry the
+    row's marks. The Work's own writes (Merge, Finish, Start agent, Close issue...) sit on the
+    card through the shared `control`; Answer, Open and Inspect are what opening the card
+    does, and Later stands for Hide. -#}
+{%- set card = item.card -%}
+{%- set op = item.attention -%}
+{%- set opens = not (item.map or item.lead) -%}
+{%- set name = item.map.title if item.map else card.title -%}
+{%- set asked = item.map.questions[0] if item.map and item.map.questions else none -%}
+<article class="fr ib-card fr-tone-{{ item.status.tone }}{% if op %} fr-cat-{{ op.category }}{% endif %}{% if item.unseen %} fr-unseen{% endif %}"
+         data-work-id="{{ card.work_id }}" data-work-rev="{{ item.revision }}"
+         {%- if card.project %} data-work-project="{{ card.project }}"{% endif %}
+         {%- if op %} data-op-category="{{ op.category }}"{% endif %}
+         {%- if opens %} data-inbox{% endif %}>
+  <a class="fr-body ib-head" href="{{ card.href }}" title="{{ card.source_label }}"{% if opens %} aria-expanded="false"{% else %}{{ row_chat(item) }}{% endif %}>
+    <span class="ib-title">
+      {%- if card.emoji %}<span class="fr-emoji" aria-hidden="true">{{ card.emoji }}</span>{% endif %}{{ diff_icon(card) }}
+      {%- if item.starred %}<span class="fr-star" role="img" aria-label="starred">★</span>{% endif %}
+      {%- if card.for_person %}<span class="fr-person" role="img" aria-label="{{ card.for_person }} for you" title="{{ card.for_person }} for you, in its chat">✋{{ card.for_person_count }}</span>{% endif %}
+      {{- name }}{% if item.unseen %}<span class="fr-dot" role="img" aria-label="new" title="New since you last opened it"></span>{% endif %}</span>
+    <span class="ib-age">{{ age(card) }}</span>
+    {#- The marks and size go before the reason, and the line may take two lines, so a long
+        reason never cuts them and a long size leaves the reason room. An open card hides only
+        the reason, which its panel mostly says, and keeps the size (#5349). #}
+    <span class="ib-line"><span class="fr-source">{{ ref(item) }}</span>
+      {%- if card.staging %} · <span class="fr-staging" data-work-staging>ready to test</span>{% endif %}{{ size(card, lead=true) }}
+      {%- if asked or item.line %}<span class="ib-reason"> · <span class="fr-reason{% if asked or (op and card.question and op.reason == card.question) %} fr-asks{% endif %}">{{ asked.line if asked else item.line }}</span></span>{% endif %}</span>
+  </a>
+  {%- if item.progress %}
+  {%- if asked %}<a class="fr-tree ib-tree" href="{{ asked.href }}" data-work-tree="{{ asked.work_id }}">{{ item.progress }} &rarr;</a>
+  {%- elif item.lead %}<a class="fr-tree ib-tree" href="{{ item.lead.card.href }}" data-work-tree="{{ item.lead.card.work_id }}">{{ item.progress }} &rarr;</a>
+  {%- else %}<span class="fr-tree ib-tree" data-work-tree>{{ item.progress }}</span>{% endif %}
+  {%- endif %}
+  {%- set shown = item.buttons | selectattr("action", "ne", "hide") | list %}
+  {%- set main = (shown | rejectattr("href") | list) + (shown | selectattr("action", "equalto", "review") | list) %}
+  {%- if main %}
+  <div class="ib-actions">{% for button in main %}{{ control(item.actor, button) }}{% endfor %}</div>
   {%- endif %}
 </article>
 {%- endmacro -%}
@@ -195,10 +246,13 @@
 {%- if part == "summary" %}
 {#- Each count carries its count per project, so a project the reader hides (#2311,
     `work_list.js`) leaves the counts too; a word that changes with the count carries both. #}
+{#- Each count is a link to what it counts (#5324, `front_filters.js`): the groups it adds up,
+    the first one shown taken, or for "new" the first new row; the href is the first group. #}
 {%- set by_project = front.summary_by_project %}
 {%- for key, count, words in front.summary %}
 {%- set plural = front.summary_plurals.get(key) %}
-<span class="fs-item fs-{{ key }}" data-front-summary="{{ key }}" data-by-project='{{ by_project.get(key, {}) | tojson }}'><span class="fs-mark" aria-hidden="true"></span><b>{{ count }}</b> <span class="fs-words"{% if plural %} data-one="{{ plural[0] }}" data-many="{{ plural[1] }}"{% endif %}>{{ words }}</span></span>
+{%- set jump = front_jumps.get(key, "") %}
+<a class="fs-item fs-{{ key }}" href="#{{ 'front-starred' if jump == 'new' else 'front-group-' ~ jump.split(' ')[0] }}" data-front-jump="{{ jump }}" data-front-summary="{{ key }}" data-by-project='{{ by_project.get(key, {}) | tojson }}'><span class="fs-mark" aria-hidden="true"></span><b>{{ count }}</b> <span class="fs-words"{% if plural %} data-one="{{ plural[0] }}" data-many="{{ plural[1] }}"{% endif %}>{{ words }}</span></a>
 {%- endfor %}
 
 {%- elif part == "starred" %}
@@ -231,6 +285,33 @@
 <p class="front-empty" data-front-empty>Nothing needs you</p>
 {%- endif %}
 
+{%- elif part == "inbox" %}
+{#- The Inbox page's list (#5349): every Needs you group, its heading a keyed item too, so a
+    push that changes no count keeps it, then its cards. -#}
+{%- for group in front.groups %}
+<h2 class="ib-group" data-key="group:{{ group.category }}" data-rev="{{ group.rows | length }}">{{ group.label }}<span class="ib-group-n"> · {{ group.rows | length }}</span></h2>
+{%- for item in group.rows %}
+{{ put(card, item) }}
+{%- endfor %}
+{%- else %}
+<p class="front-empty" data-key="empty" data-rev="1">Nothing needs you.</p>
+{%- endfor %}
+
+{%- elif part == "inbox_rest" %}
+{#- The rest of the deck under the Inbox (#5349): a count per front-page group, each a link
+    to that group. -#}
+{%- set rest = [
+  ("working", "working now", front.active), ("waiting", "waiting", front.waiting),
+  ("testing", "in testing", front.testing), ("live", "live checking", front.live),
+  ("try", "waiting for a try", front.trying), ("paused", "paused", front.paused),
+  ("parked", "parked", front.parked), ("finished", "finished this week", front.recent),
+] %}
+<span>Also on the deck:</span>
+{%- for key, words, items in rest if items %}
+<a class="chip ib-chip" href="/#front-group-{{ key }}" data-inbox-rest="{{ key }}">{{ items | length }} {{ words }}</a>
+{%- endfor %}
+<a class="chip ib-chip" href="/">Front page</a>
+
 {%- elif part == "live" %}
 {%- set items = front.live %}
 {%- if items %}
@@ -249,6 +330,16 @@
 {%- endif %}
 {%- for item in items %}
 {{ put(row, item, group="try") }}
+{%- endfor %}
+
+{%- elif part == "testing" %}
+{#- Ready, and a person tests it (#5109): outside Needs you, each row with Merge (#5225). -#}
+{%- set items = front.testing %}
+{%- if items %}
+{{ head("testing", "In testing", items | length, "a person tests these; merge when they are done") }}
+{%- endif %}
+{%- for item in items %}
+{{ put(row, item, group="testing") }}
 {%- endfor %}
 
 {%- elif part == "paused" %}

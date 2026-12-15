@@ -42,6 +42,12 @@ _VERBS = frozenset(
     # How speech recognition wrote "mergettää" (#5113). Not "merkitse"/"merkitä": "mark".
     " mergettää merkittää merkettää mergetää merkitää".split()
 )
+# The words for Release, the merge of an epic the deck releases (#5261): they count only for
+# such an epic, so "release 12" never merges an ordinary Work.
+_RELEASE_VERBS = frozenset(
+    "release releasee releasaa releasata julkaise julkaista julkaistaan julkaiskaa"
+    " releasenappi releasenappia releasenapin julkaisunappi julkaisunappia".split()
+)
 _FILLERS = frozenset(
     "ok okay yes yeah joo kyllä hei hey please now nyt go ahead and the it that this work issue"
     " pull request pr number numero työ työn työtä se sen tuo toi hit press push paina"
@@ -85,12 +91,18 @@ _REPO_ENDING = r"(?:i?n|i?a|i?ssa|i?sta)?"
 # A yes, not an "ok" or "selvä", which only say the reply was heard.
 _YES = frozenset("yes yeah yep joo juu kyllä".split())
 # Each list as its words are compared: with lost umlauts too ("kylla", "tyon").
-_VERBS, _FILLERS, _YES = (frozenset(map(_fold, each)) for each in (_VERBS, _FILLERS, _YES))
+_VERBS, _RELEASE_VERBS, _FILLERS, _YES = (
+    frozenset(map(_fold, each)) for each in (_VERBS, _RELEASE_VERBS, _FILLERS, _YES)
+)
 _STOPS = frozenset(map(_fold, _TITLE_STOP))
 # The one question a bare yes answers: "Yhdistänkö työn 12?", "Shall I merge agentdeck 12?".
 _ASKS_TO_MERGE = re.compile(
     r"\b(?:yhdistänkö|yhdistetäänkö|mergeänkö|mergetäänkö|painanko merge"
     r"|(?:shall|should) i (?:merge|press merge))\b"
+)
+_ASKS_TO_RELEASE = re.compile(
+    r"\b(?:julkaisenko|julkaistaanko|painanko release"
+    r"|(?:shall|should) i (?:release|press release))\b"
 )
 # A question offering another way too: "yhdistänkö vai odotanko testejä?"
 _EITHER = re.compile(r"\b(?:vai|or)\b")
@@ -134,6 +146,7 @@ def asks(
     projects: Iterable[str] = (),
     title: str = "",
     titles: Mapping[int, Iterable[str]] | None = None,
+    release: bool = False,
 ) -> bool:
     """Whether ``message`` is the owner's plain request to merge ``repository#number``.
 
@@ -155,6 +168,7 @@ def asks(
         projects=projects,
         title=title,
         titles=titles,
+        release=release,
     )
 
 
@@ -169,9 +183,13 @@ def refusal(
     projects: Iterable[str] = (),
     title: str = "",
     titles: Mapping[int, Iterable[str]] | None = None,
+    release: bool = False,
 ) -> str:
     """Why ``message`` is not a plain request to merge this Work, in plain words (#5113), or
-    "" when it is one (``asks`` takes the same arguments)."""
+    "" when it is one (``asks`` takes the same arguments). With ``release``, this Work is an
+    epic the deck releases, whose merge is its Release: "release" and "julkaise" ask for it
+    too (#5261)."""
+    verbs = _VERBS | _RELEASE_VERBS if release else _VERBS
     text = without_voice_line(message).strip().casefold()
     if _NOT_PLAIN.search(text):
         return "it has a question mark, a quote, code or a second line"
@@ -195,13 +213,15 @@ def refusal(
         if named is None or number not in named:
             return "it says no number, and the chat's reply just before it named no such Work"
         alone = named == {number}
-        if not alone and not _picks_by_title(words, stems, named - {number}, titles or {}):
+        if not alone and not _picks_by_title(words, stems, named - {number}, titles or {}, verbs):
             return (
                 "it says no number, and the chat's reply just before it named several Works,"
                 " and it says no word of this Work's title that fits none of the others'"
             )
         if words and all(_fold(word) in _YES for word in words):
-            if alone and _asked_to_merge(reply, repository, number, projects=projects):
+            if alone and _asked_to_merge(
+                reply, repository, number, projects=projects, release=release
+            ):
                 return ""
             return (
                 "a bare yes answers only a reply that named this Work alone and whose last"
@@ -211,7 +231,7 @@ def refusal(
         return "it does not say the project, and another project has a Work of this number"
     elif stray := sorted({each for each in numbers if int(each) != number}):
         return f"it names another number ({', '.join(stray)})"
-    verb = next((at for at, word in enumerate(words) if _fold(word) in _VERBS), None)
+    verb = next((at for at, word in enumerate(words) if _fold(word) in verbs), None)
     if verb is None:
         return "it has no word for merge"
     # Only fillers ("voit", "ok") besides the word for merge, and, when no number names the
@@ -221,7 +241,7 @@ def refusal(
     rest = [
         (at, word)
         for at, word in enumerate(words)
-        if _fold(word) not in _VERBS and _fold(word) not in _FILLERS
+        if _fold(word) not in verbs and _fold(word) not in _FILLERS
     ]
     named_by = (
         rest[0][1]
@@ -239,7 +259,11 @@ def refusal(
 
 
 def _picks_by_title(
-    words: list[str], stems: set[str], others: set[int], titles: Mapping[int, Iterable[str]]
+    words: list[str],
+    stems: set[str],
+    others: set[int],
+    titles: Mapping[int, Iterable[str]],
+    verbs: frozenset[str] = _VERBS,
 ) -> bool:
     """Whether a title word said picks this Work among the ``others`` the reply named: it
     fits this title and none of theirs (#5113). Their titles are every project's Work of each
@@ -248,7 +272,7 @@ def _picks_by_title(
     said = [
         word
         for word in words
-        if _fold(word) not in _FILLERS | _VERBS and not _stops(word) and _says_title(word, stems)
+        if _fold(word) not in _FILLERS | verbs and not _stops(word) and _says_title(word, stems)
     ]
     return bool(said) and not any(_says_title(word, stems_) for word in said for stems_ in theirs)
 
@@ -347,7 +371,12 @@ def _as_work_words(text: str, *repositories: str | Iterable[str]) -> str:
 
 
 def _asked_to_merge(
-    reply: str, repository: str, number: int, *, projects: Iterable[str] = ()
+    reply: str,
+    repository: str,
+    number: int,
+    *,
+    projects: Iterable[str] = (),
+    release: bool = False,
 ) -> bool:
     """Whether the reply's last question asks whether to merge this Work, and only that, so a
     bare yes answers it: it names this Work's number and no other number ("Yhdistänkö PR:n
@@ -360,6 +389,9 @@ def _asked_to_merge(
     numbers = {int(each) for each in re.findall(r"\d+", last)}
     return (
         numbers == {number}
-        and _ASKS_TO_MERGE.search(last) is not None
+        and (
+            _ASKS_TO_MERGE.search(last) is not None
+            or (release and _ASKS_TO_RELEASE.search(last) is not None)
+        )
         and _EITHER.search(last) is None
     )

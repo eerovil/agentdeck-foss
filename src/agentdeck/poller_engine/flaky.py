@@ -56,10 +56,12 @@ __all__ = [
     "DIRTY",
     "FLAKY",
     "MOVED",
+    "UNKNOWN_SCOPE",
     "MAX_RERUNS",
     "RERUN",
     "RESUBMIT",
     "FollowUp",
+    "could_not_start",
     "describe",
     "follow_up",
     "forgiveness",
@@ -79,11 +81,15 @@ BASE_BROKEN = "base_broken"
 # Why a failed verification's tree rules out a same-commit rerun (#2625).
 DIRTY = "dirty"
 MOVED = "moved"
+UNKNOWN_SCOPE = "unknown_scope"
 
 MAX_RERUNS = 2
 # Past this many failures the branch most likely broke something; rerunning them would only
 # spend a lane to learn it.
 MAX_FOLLOWED_FAILURES = 10
+# Exit code of a pytest that stopped before any test: a conftest that does not import, or a
+# test id it cannot find.
+_PYTEST_COULD_NOT_START = 4
 # Exit codes of a run that ended without a test result: no room on the cluster (75), the
 # connection to the pod dropped before pytest started (69, #2475), or killed (143 SIGTERM,
 # 137 SIGKILL, as a shell or as a signal).
@@ -120,6 +126,9 @@ def _result(job: dict) -> bool:
     return (
         str(job.get("result_class") or "") in {"success", "failure"}
         and bool(job.get("failures_complete"))
+        # Pinned follow-ups run at the Git root. The same pytest node id in
+        # a subdirectory may name another test. Never infer old paths from disk.
+        and job.get("cwd") == tested.root == after.root
         and tested.clean
         and after.clean
         and after.snapshot_id == tested.snapshot_id
@@ -175,8 +184,7 @@ def not_pytest(verification: object) -> bool:
 
 
 def unfollowable_tree(verification: object) -> str | None:
-    """``DIRTY`` or ``MOVED`` when only the tree it tested keeps this verification's failures
-    from a same-commit rerun, else None (#2625).
+    """Why the tree or execution directory rules out a pinned rerun (#2625, #5451).
 
     A rerun runs in a checkout of the verified head, which is only the tree that failed when
     that tree was clean and held still while the verification ran. Each reason is named only
@@ -195,6 +203,8 @@ def unfollowable_tree(verification: object) -> str | None:
     after = WorkspaceSnapshot.from_record(verification.get("verified_workspace"))
     if after.provable and after.snapshot_id != tested.snapshot_id:
         return MOVED
+    if after.clean and verification.get("cwd") != tested.root:
+        return UNKNOWN_SCOPE
     return None
 
 
@@ -226,6 +236,21 @@ def not_run(job: object) -> tuple[str, ...]:
         return ()
     ran = failures | {str(test) for test in job.get("passed") or ()}
     return tuple(test for test in requested if test not in ran)
+
+
+def could_not_start(job: object) -> bool:
+    """Whether this finished rerun or base check ended before pytest ran any test (#5312).
+
+    The same commit stops the same way again, so nothing more is run after one.
+    """
+    return (
+        isinstance(job, dict)
+        and job.get("follow_kind") in {RERUN, BASE}
+        and str(job.get("state") or "") == "failed"
+        and job.get("exit_code") == _PYTEST_COULD_NOT_START
+        and not job.get("failures")
+        and not job.get("passed")
+    )
 
 
 def _passed_on_rerun(verification: dict, reruns: Iterable[dict]) -> dict[str, str]:
@@ -362,9 +387,10 @@ def follow_up(finished: dict, jobs: Sequence[dict]) -> FollowUp | None:
 
     One follow-up at a time, bounded per verification: ``MAX_RERUNS`` reruns of the failures
     no rerun has passed yet, then one run of those on the merge base; and a verification that
-    ended with no test result is resubmitted once, never a resubmission again.
+    ended with no test result is resubmitted once, never a resubmission again. A follow-up
+    whose pytest could not start is the last one (``could_not_start``).
     """
-    if not isinstance(finished, dict):
+    if not isinstance(finished, dict) or could_not_start(finished):
         return None
     jobs = [job for job in jobs if isinstance(job, dict)]
     if finished.get("purpose") == "verification" and _incomplete(finished):

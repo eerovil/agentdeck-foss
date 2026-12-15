@@ -404,8 +404,8 @@ class PollerReviewVerdict:
     verdict is about a commit, and re-reviewing the same commit replaces this record rather
     than adding another. ``verdict`` is what the reviewer reported (``pass`` or
     ``changes-needed``); ``result`` is what the release progression then did with it
-    (``release`` or ``handback``, and ``none`` for a review nothing acted on — one
-    started from a session's commit chip, #1127). ``auto`` is read only from records written
+    (``release`` or ``handback``, and ``none`` for a review nothing acted on, such as one
+    recorded through ``/api/review-verdicts``). ``auto`` is read only from records written
     before #2502, where it marked a review the retired automerge label started.
     """
 
@@ -420,32 +420,6 @@ class PollerReviewVerdict:
     auto: bool = False
     generation: str = ""
     reviewed_at: datetime | None = None
-
-
-@dataclass(frozen=True)
-class HeadReviewLaunch:
-    """A review this deck started for one commit from a session's chip (#1127).
-
-    In-memory only, and deliberately so: it says "a review is running right now",
-    which a web restart cannot know is still true. Forgetting it makes the chip
-    pressable again, which is the safe direction — the verdict itself is the
-    durable half, and it is keyed by commit, so a second review of the same
-    commit replaces rather than duplicates the answer.
-
-    It holds the delegation id rather than a session key because the chat does not
-    exist yet when the button answers: the provider names it a moment later, and
-    the delegation's own status is where that name and its liveness both live.
-    """
-
-    repo: str
-    sha: str
-    delegation_id: str
-    started_at: datetime
-
-    @property
-    def key(self) -> tuple[str, str]:
-        """The commit this review is about, spelled the way the store keys it."""
-        return (self.repo.lower(), self.sha)
 
 
 # Mute lease sources and their lifetimes (#823). The boss pressing the button is
@@ -579,6 +553,10 @@ class Session:
     # is running and nothing will move again, so no timer can ever catch it —
     # a wedged agent looks exactly like a resting one until this says otherwise.
     turn_failed: bool = False
+    # The provider refused that failed turn for a reason only a person fixes, in its own
+    # words, else "" (#5358). Today a Codex model the account cannot use: every turn of the
+    # chat fails the same way, so asking it for a next step cannot help.
+    turn_refusal: str = ""
     # The chat's process died with its turn still open — a runtime restart or crash cut it
     # off — and nothing has run since (#3008). The runtime's revival answers it; until then,
     # or when the revival is refused, the turn neither ended nor failed on its own.
@@ -601,6 +579,8 @@ class Session:
     # Today only ``memory_cap``: the worker was killed for passing the memory
     # limit its own cgroup enforces.
     worker_exit_reason: str = ""
+    # When that death happened, as the runtime saw it; None when it does not say (#5204).
+    worker_exit_at: datetime | None = None
     # The role the deck started this owned chat with (``work`` for a Work's agent), as its
     # runtime recorded it; None when the provider does not say (#3362).
     owned_role: str | None = None
@@ -651,6 +631,7 @@ class Session:
     # Latest execution advancement (assistant/reasoning output, tool call/result,
     # or descendant work). Presentation metadata must not move this clock.
     last_progress: datetime | None = None
+    review_usage: list[tuple[str | None, TokenTotals | None]] | None = None
     tokens: TokenTotals | None = None  # summed from transcript usage blocks (v0.2)
     context_tokens: int | None = None  # context-window occupancy (input side of latest usage block)
     # Just compacted, no size known until the next message (#4168).
@@ -750,6 +731,17 @@ class Session:
             count=1,
             flags=re.IGNORECASE,
         ).lstrip()
+
+    @property
+    def asks_the_person(self) -> bool:
+        """A question waits on a person in this chat now (#5201): a question box or
+        permission prompt, or a question the latest reply ends on.
+
+        The provider sets INTERACT while a box or prompt is answerable, an owned Claude chat's
+        open questions past the turn that asked them included (#3451); ``is_waiting`` is the
+        reply's own question. Both are what ``worker_idle`` already reads as waiting on a
+        person. The release's "review waits on you" reminder holds while it is set."""
+        return self.is_waiting or Capability.INTERACT in self.capabilities
 
     @property
     def is_waiting(self) -> bool:
@@ -878,12 +870,17 @@ class InjectResult:
 
     def to_wire(self) -> dict:
         """The wire envelope a runtime endpoint sends back. ``transcript_expected``
-        is intentionally web-side only and never crosses the socket."""
-        return {
+        is intentionally web-side only and never crosses the socket. A write that may
+        have reached the agent says so as ``action: uncertain``, which ``from_wire``
+        reads back, so the web never takes it for a refusal that wrote nothing."""
+        wire = {
             "accepted": self.accepted,
             "reason": self.reason,
             "session_id": self.session_id,
         }
+        if self.write_uncertain:
+            wire["action"] = "uncertain"
+        return wire
 
 
 @dataclass(frozen=True)
@@ -1038,6 +1035,17 @@ def open_questions_id(question_ids: Iterable[str]) -> str:
     """
     digest = hashlib.sha256("\n".join(question_ids).encode()).hexdigest()[:16]
     return OPEN_QUESTIONS_PREFIX + digest
+
+
+def waits_on_person(interaction: PendingInteraction | None, *, active_turn: bool) -> bool:
+    """Whether this box makes the chat wait for the person rather than work (#5400).
+
+    Open questions block no turn: while one runs, the chat is working and the box stays
+    answerable beside it. Anything else, or open questions in an idle chat, waits.
+    """
+    if interaction is None:
+        return False
+    return not (active_turn and interaction.id.startswith(OPEN_QUESTIONS_PREFIX))
 
 
 # An open turn older than this is considered stalled (hung worker), not busy —

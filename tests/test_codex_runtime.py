@@ -28,6 +28,7 @@ from agentdeck.models import (
     PendingInteraction,
 )
 from agentdeck.providers.codex.runtime_client import CodexRuntimeClient
+from agentdeck.providers.delivery import SessionDeliveryFence
 from agentdeck.restart_nudge import RestartNudgeRegistry
 from agentdeck.runtime import (
     CodexRuntime,
@@ -148,7 +149,7 @@ async def test_runtime_activity_reports_codex_and_claude_active_turns():
     codex = MagicMock()
     codex.owned_threads.return_value = {"busy", "idle"}
     codex.active_turn.side_effect = lambda thread_id: "turn-1" if thread_id == "busy" else None
-    codex.interaction.return_value = None
+    codex.blocking_interaction.return_value = None
     app.state.runtime.clients["local"] = codex
     claude = MagicMock()
     claude.snapshot.return_value = {
@@ -236,7 +237,7 @@ async def test_runtime_reports_an_active_codex_thread_without_registering_it(tmp
     codex = MagicMock()
     codex.owned_threads.return_value = {"busy"}
     codex.active_turn.return_value = "turn-1"
-    codex.interaction.return_value = None
+    codex.blocking_interaction.return_value = None
     app.state.runtime.clients["local"] = codex
 
     async with httpx.AsyncClient(
@@ -489,6 +490,16 @@ async def test_runtime_queue_replays_action_receipt_and_refuses_conflict(tmp_pat
             "client_action_id": "browser-action-123",
         }
         first = await client.post("/accounts/local/queue", json=payload)
+        receipt = await client.get(
+            "/workers/accounts/codex/local/delivery-receipt",
+            params={
+                "key": "opaque",
+                "delivery_id": payload["client_action_id"],
+                "queue_thread": payload["thread_id"],
+            },
+        )
+        assert receipt.json()["receipt"]["action"] == "queued"
+        assert receipt.json()["queue_thread"] == "thread-1"
         replay = await client.post("/accounts/local/queue", json=payload)
         conflict = await client.post(
             "/accounts/local/queue",
@@ -1122,16 +1133,45 @@ async def test_runtime_defaults_to_stdio_codex_backend(tmp_path, monkeypatch):
 
     captured: dict = {}
 
+    calls: list[str] = []
+
     class FakeClient:
         def __init__(self, _account, **kwargs):
             captured["kwargs"] = kwargs
 
         async def start(self):
-            pass
+            calls.append("start")
+
+        def resume_answers(self):
+            calls.append("resume_answers")
+
+        async def cancel_answers(self):
+            calls.append("cancel_answers")
+
+        async def stop(self):
+            calls.append("stop")
 
     monkeypatch.setattr("agentdeck.runtime.CodexAppServer", FakeClient)
     await runtime.start()
     assert captured["kwargs"]["persistent_backend"] is False
+    # Box answers a stopped runtime left unsent go again once the client runs (#5400),
+    # through the runtime's own delivery fence, staged until the write may begin.
+    assert calls == ["start", "resume_answers"]
+    deliver = captured["kwargs"]["deliver_answer"]
+    # The config's own state path outlives one test run; this fence is the test's own.
+    runtime._session_deliveries = SessionDeliveryFence(tmp_path / "deliveries.json")
+    writes = []
+
+    async def send(arm):
+        arm()
+        writes.append("answer")
+        return InjectResult(True)
+
+    first = await deliver("thread-1", "answer", "question-answer:x", send)
+    again = await deliver("thread-1", "answer", "question-answer:x", send)
+    assert first.accepted and again.accepted and writes == ["answer"]
+    await runtime.stop()
+    assert calls[2:] == ["cancel_answers", "stop"]
 
 
 def test_runtime_honors_opt_in_persistent_backend(tmp_path):
@@ -1263,3 +1303,47 @@ async def test_a_runtime_without_the_web_only_route_starts_nothing(tmp_path):
     assert not result.accepted
     assert paths == ["/accounts/local/start-web-only"]
     await client.stop()
+
+
+async def test_mac_retry_reads_prepared_then_refused_under_the_same_session_lock(tmp_path):
+
+    from agentdeck.providers.delivery import SessionDeliveryFence
+
+    path = tmp_path / "receipt.json"
+    fence = SessionDeliveryFence(path)
+    entered, finish = asyncio.Event(), asyncio.Event()
+    writes = []
+
+    async def refuse():
+        entered.set()
+        await finish.wait()
+        return InjectResult(False, "turn refused")
+
+    async def send():
+        writes.append("one")
+        return InjectResult(True)
+
+    def attempt(sender):
+        return fence.deliver(
+            "local",
+            "thread-1",
+            "result",
+            images=[],
+            operation="queue",
+            delivery_id="mac-runner:run",
+            send=sender,
+        )
+
+    identity = ("local", "thread-1", "mac-runner:run")
+    first = asyncio.create_task(attempt(refuse))
+    await asyncio.wait_for(entered.wait(), 0.3)
+    assert fence.receipt(*identity) is not None
+    finish.set()
+    assert not (await first).accepted
+    assert fence.receipt(*identity) is None
+    await asyncio.gather(attempt(send), attempt(send))
+    assert writes == ["one"]
+    assert SessionDeliveryFence(path).receipt(*identity)["action"] == "queued"
+    path.write_text("{")
+    with pytest.raises(ValueError):
+        SessionDeliveryFence(path).receipt(*identity)

@@ -40,9 +40,27 @@ STORE_FILENAME = "work-endings.json"
 #: as its last message, is the Work still asked (#5000).
 NUDGE_PREFIX = "AgentDeck: your last turn on "
 
+COMPLETION_CHECK = (
+    "Look back past the latest subtask. What was the person trying to make work in real use?"
+    " Does the evidence you just collected still show that problem? If so, use the data you"
+    " have now to run a safe, reversible offline experiment on a possible improvement before"
+    " closing, within your authority. Compare against the current result. Completing a"
+    " diagnostic tool or posting measurements can leave the original problem open."
+    " Respect later decisions, explicit limits, research-only requests and stops."
+    " Do not ship or change scope without permission. If blocked, finish independent work"
+    " and recommend a choice and ask for the specific missing decision."
+)
+
 NUDGE_TEXT = (
     "AgentDeck: your last turn on {ref} ended without a next step, so the Work has nothing to"
-    " wait on. End every turn in one of these ways:\n"
+    " wait on. Reread the original issue and the person's follow-ups. Check what you delivered"
+    " against the full goal. Honor later decisions, including any request to narrow or stop"
+    " the work. A simple acknowledgment of a result leaves the scope and permissions unchanged."
+    " If the main task still stands after a side task, apply its findings to the main"
+    " task and continue within your authority. If you need a decision, give your recommendation"
+    " and ask.\n"
+    f"{COMPLETION_CHECK}\n"
+    "End every turn in one of these ways:\n"
     "- you need a person's decision: a pick between named options goes in the question box"
     " (your structured question tool); an open question goes as the last paragraph of your"
     " reply;\n"
@@ -50,12 +68,13 @@ NUDGE_TEXT = (
     "- you wait on long local work (a render, a long build): run it as an `agentdeck job`,"
     " which wakes you when it ends, or register a time wait (a wake-on with"
     ' `{{"at": "11:30", "waiting_for": "the render"}}` or `after_minutes`);\n'
-    "- your pull request is done: mark it ready (`gh pr ready`); the deck reviews it by itself;\n"
+    "- your pull request is done: mark it ready (`gh pr ready`) and complete its checklist;\n"
     "- the owner settled the review's findings without a code change: tell the deck"
     " (`POST $AGENTDECK_URL/api/sessions/<key>/review-accepted`), which counts that review as"
     " a pass;\n"
-    "- its review passed: run this Work's verification job on its head, as a test run the deck"
-    " can see, unless your first message says CI or the review alone proves that repository"
+    "- its review passed: use `job submit --verification --if-needed` with this Work's token"
+    " and selected command on its head to find or start verification, unless"
+    " your first message says CI or the review alone proves that repository"
     " (for CI, register a wake-on for its checks; for the review, nothing is left to run);"
     " the deck merges once it is green;\n"
     "- the deck told you your pull request merged: check it live as that message says, and"
@@ -72,7 +91,8 @@ NUDGE_TEXT = (
 REVIEW_PASSED_NUDGE_TEXT = (
     "AgentDeck: your last turn on {ref} ended without a next step, but its review passed and"
     " no verification job has proven its head green. Run this Work's verification job on that"
-    " head now, as a test run the deck can see; the deck merges once it is green."
+    " head using `job submit --verification --if-needed` with your session token and selected"
+    " command. This returns a matching job or starts one. The deck merges once it is green."
 )
 
 #: The request when a pull request's review waits on the agent's own ``pre-review-done``
@@ -101,8 +121,9 @@ DESIGN_LIMIT_NUDGE_TEXT = (
 )
 PRE_REVIEW_NUDGE_TEXT = (
     "AgentDeck: your last turn on {ref} ended, but the review of {pulls} has not started: it"
-    " waits on you. The deck sent its pre-review checklist and no review runs, and nothing"
-    " merges, until you go through it and call `POST"
+    " waits on you. Read its pre-review checklist under `{folder}/` if its file is there"
+    " (your `gh pr ready` saved what it printed), else in this chat. No review runs, and"
+    " nothing merges, until you go through it and call `POST"
     " $AGENTDECK_URL/api/sessions/<key>/pre-review-done` with {bodies} (one call per pull"
     " request). If an earlier review said minor-fixes or no-code, it does not cover this head:"
     " the deck's record says it needs its own review. Do it now."

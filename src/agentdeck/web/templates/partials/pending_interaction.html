@@ -1,4 +1,6 @@
-<section id="pending-interaction" class="pending-interaction">
+{#- ``scoped`` (#5341): drawn in an opened front-page row, which may sit beside another copy of
+    the box; no page-wide id, and an answer replaces only this box. -#}
+<section{% if not scoped %} id="pending-interaction"{% endif %} class="pending-interaction{% if scoped %} fr-panel-box{% endif %}">
 {%- if interaction %}
   <h2>{{ interaction.title }}</h2>
   {% if interaction.message %}<p>{{ interaction.message }}</p>{% endif %}
@@ -8,12 +10,20 @@
   <p><a href="{{ interaction.url }}" target="_blank" rel="noopener">Continue in browser ↗</a></p>
   {% endif %}
   <form hx-post="/sessions/{{ session_key }}/interaction"
-        hx-target="#pending-interaction" hx-swap="outerHTML"
+        hx-target="{{ 'closest section' if scoped else '#pending-interaction' }}" hx-swap="outerHTML"
         data-agentdeck-action="interaction" data-interaction-kind="{{ interaction.kind }}"
-        {%- if interaction.dismissible %} data-question-drafts="{{ session_key }}"{% endif %}>
+        {#- One store for half-given answers, on the chat page and in an opened front-page row
+            alike (#3451, #5341): per chat for the open questions, per box for any other. #}
+        {%- if interaction.questions %} data-question-drafts="{% if epic_target|default(()) %}step|{% endif %}{{ session_key }}{% if not interaction.dismissible %}|{{ interaction.id }}{% endif %}"{% endif %}>
     <input type="hidden" name="interaction_id" value="{{ interaction.id }}">
+    {%- if epic_target|default(()) %}
+    <input type="hidden" name="box_scope" value="epic">
+    {% if not interaction.dismissible %}<input type="hidden" name="box_content" value="{{ interaction.fingerprint() }}">{% endif %}
+    {% for part in epic_target %}<input type="hidden" name="epic_target" value="{{ part }}">{% endfor %}
+    {% for key,value in epic_keys.items() %}<input type="hidden" name="key__{{ key }}" value="{{ value }}">{% endfor %}
+    {%- elif scoped %}<input type="hidden" name="box_scope" value="row">{% endif %}
     {% for question in interaction.questions %}
-    <fieldset{% if question.secret %} data-secret{% endif %}>
+    <fieldset{% if epic_target|default(()) %} data-step-key="{{ epic_keys[question.id] }}"{% endif %}{% if question.secret %} data-secret{% endif %}>
       {# The question text sits outside the <legend> so the markdown pass in
          base.html can enhance it: a rendered question grows lists, code and
          links, and <legend> takes phrasing content only (#1579). #}
@@ -69,5 +79,7 @@
     </div>
     {% endif %}
   </form>
+{%- elif scoped %}
+  <p class="fr-panel-note" data-fr-answered>Answered. The row leaves the list once the Work moves on.</p>
 {% endif -%}
 </section>

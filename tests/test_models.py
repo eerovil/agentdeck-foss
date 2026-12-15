@@ -299,6 +299,10 @@ def test_inject_result_wire_round_trip_drops_web_only_field():
     assert result.to_wire() == {"accepted": True, "reason": None, "session_id": "s-1"}
     decoded = InjectResult.from_wire(result.to_wire())
     assert decoded == InjectResult(True, None, "s-1")  # transcript_expected back to default
+    # A write that may have landed crosses the socket as one (#5409 review): the web keeps
+    # an answer's claim on it instead of reading a plain refusal.
+    uncertain = InjectResult(False, "timed out", write_uncertain=True)
+    assert InjectResult.from_wire(uncertain.to_wire()) == uncertain
 
 
 def test_inject_result_from_wire_tolerates_malformed_replies():

@@ -358,7 +358,10 @@ async def test_the_agent_starts_before_github_answers_and_the_receipt_links_its_
     assert len(calls) == 2 and len(_creates(gh)) == 1
 
 
-async def test_with_no_early_start_the_work_starts_once_the_issue_exists(tmp_path, monkeypatch):
+@pytest.mark.parametrize("policy", [False, True, None])
+async def test_with_no_early_start_the_work_starts_once_the_issue_exists(
+    tmp_path, monkeypatch, policy
+):
     """No account or spare could start early: the usual start, as #3371 made it."""
     from agentdeck import work_start
     from agentdeck.web import routes_works
@@ -367,7 +370,11 @@ async def test_with_no_early_start_the_work_starts_once_the_issue_exists(tmp_pat
     filed: list = []
     app.state.work_router = _router(filed=filed)
 
+    monkeypatch.setattr(work_start, "codex_policy", lambda *args: policy)
+    calls = []
+
     async def start_before_issue(*_args, **_kwargs):
+        calls.append(True)
         return None
 
     monkeypatch.setattr(work_start, "start_before_issue", start_before_issue)
@@ -377,6 +384,7 @@ async def test_with_no_early_start_the_work_starts_once_the_issue_exists(tmp_pat
     response, _replay = await _post_and_settle(app)
 
     assert "its Work is starting" in response.text and "data-new-work-chat" in response.text
+    assert calls == ([True] if policy is False else [])
     assert filed == [("eerovil/agentdeck", 77, ["agent", "spec-only"], "me")]
 
 
@@ -398,6 +406,60 @@ def _startable(app, monkeypatch):
         "agent" if repository.lower() == "eerovil/agentdeck" and "agent" in labels else ""
     )
     app.state.work_router = router
+
+
+@pytest.mark.parametrize("mixed", [True, False])
+@pytest.mark.parametrize("outage", [True, False])
+async def test_mixed_start_waits_when_the_explicit_choice_cannot_be_saved(
+    tmp_path, monkeypatch, mixed, outage
+):
+    from agentdeck import work_start
+
+    app, _gh = _app(tmp_path, monkeypatch)
+    _startable(app, monkeypatch)
+    filed = []
+    app.state.work_router = _router(filed=filed)
+    stopped = []
+
+    async def early(*args, **kwargs):
+        return object()
+
+    async def stop(*args, filed):
+        stopped.append(filed)
+
+    monkeypatch.setattr(work_start, "start_before_issue", early)
+    monkeypatch.setattr(work_start, "stop_before_issue", stop)
+    monkeypatch.setattr(work_start, "codex_policy", lambda *args: mixed)
+    db = app.state.control_db
+    monkeypatch.setattr(db, "record_work_start_choice", lambda *args: False)
+    action = work_start.start_action_id("github_issue:eerovil/agentdeck#77")
+    original = db.reserve_work_action
+    if outage:
+        monkeypatch.setattr(
+            db,
+            "reserve_work_action",
+            lambda key, *args: None if key == action else original(key, *args),
+        )
+    response, _ = await _post_and_settle(app, effort="high")
+    assert "start blocked" in response.text
+    assert stopped == ([] if mixed else [True])
+    assert not filed
+    if outage:
+        from test_work_start import fake_app
+
+        from agentdeck.db import Db
+
+        recovered = Db(db.path)
+        backstop, _, injector = fake_app(tmp_path)
+        backstop.state.control_db = recovered
+        assert (
+            await work_start.start_work_agent(backstop, "eerovil/agentdeck", 77)
+            == "already started"
+        )
+        assert not injector.calls
+        assert recovered.work_action(action).outcome is None
+        recovered.close()
+    assert db.work_action(action).outcome is None
 
 
 async def test_a_picked_account_and_model_start_the_agent_and_stay_with_the_work(
@@ -683,8 +745,40 @@ def test_an_issue_the_shim_filed_starts_only_on_its_labels_read_back_from_github
 
 
 
-def test_an_agents_ready_press_rereads_only_its_registered_open_pull_requests(
+def test_a_wait_on_an_undeclared_repositorys_pull_request_asks_whose_work_it_is(
     tmp_path, monkeypatch
+):
+    """#5315: the merge and commit waits the release settles go by ``runs_pull``."""
+    from agentdeck import app as app_module
+    from agentdeck.models import PullRequestRef
+
+    app, _gh = _app(tmp_path, monkeypatch)
+    app.state.work_router = SimpleNamespace(
+        enabled=True, runs_pull=lambda repository, number: number == 4
+    )
+    monkeypatch.setattr(
+        app_module, "work_issue_owner_of_pull", lambda *_: ("chat-a", "eerovil/agentdeck#7")
+    )
+    monkeypatch.setattr(
+        app.state.issues,
+        "cached_pulls",
+        lambda refs: {ref: {"state": "OPEN", "headRefOid": "a" * 40} for ref in refs},
+    )
+    waits = app.state.wake_on
+    for number, held in ((4, True), (3, False)):
+        app.state.app_state.session_pull_requests["chat-a"] = (
+            PullRequestRef("eerovil/other", number),
+        )
+        wait = SimpleNamespace(
+            repository="eerovil/other", number=number, chat_id="chat-a",
+            session_key="chat-a", sha="a" * 40,
+        )  # fmt: skip
+        assert waits._owns_pull(wait) is held
+        assert waits._ready_head(wait) is held
+
+
+def test_an_agents_ready_press_rereads_only_its_registered_open_pull_requests(
+    tmp_path, monkeypatch, caplog
 ):
     """#3903: the shim's `gh pr ready` re-reads the row from GitHub, which wakes the Work
     router's backstop; only registered pull requests of a switched repository are read.
@@ -692,6 +786,7 @@ def test_an_agents_ready_press_rereads_only_its_registered_open_pull_requests(
     call names, registered by the calling chat; every other call only re-reads."""
     from agentdeck.models import PullRequestRef
 
+    caplog.set_level("INFO")
     app, _gh = _app(tmp_path, monkeypatch)
     pressed: list = []
     received: list = []
@@ -714,6 +809,8 @@ def test_an_agents_ready_press_rereads_only_its_registered_open_pull_requests(
 
     app.state.work_router = SimpleNamespace(
         switched=lambda repository: repository == "eerovil/agentdeck",
+        # #5315: one of a declared project's Work, in a repository no project declares.
+        runs_pull=lambda repository, number: (repository, number) == ("eerovil/other", 4),
         ready_press=ready_press,
         ready_received=ready_received,
     )
@@ -723,6 +820,7 @@ def test_an_agents_ready_press_rereads_only_its_registered_open_pull_requests(
         PullRequestRef("EEROVIL/agentdeck", 12),
         PullRequestRef("eerovil/agentdeck", 13),
         PullRequestRef("eerovil/other", 3),
+        PullRequestRef("eerovil/other", 4),
     )
     # More registered open ones than one press reads: the branch picks the oldest (#3904).
     state.session_pull_requests["chat-b"] = tuple(
@@ -788,6 +886,14 @@ def test_an_agents_ready_press_rereads_only_its_registered_open_pull_requests(
     assert post(repository="eerovil/other", number=3)["refreshed"] == 0
     assert len(read) == 8
     assert ("eerovil/agentdeck", 99) not in pressed and ("eerovil/other", 3) not in pressed
+    placed[4] = placed[9]
+    answer = post(repository="eerovil/other", number=4, session_token="token-a")
+    assert answer["refreshed"] == 1 and answer["checklist"].endswith("eerovil/other#4")
+    # Both of that repository's at once: the one left out is named in the log (#5316 review).
+    caplog.clear()
+    assert post(repository="eerovil/other", session_token="token-a")["refreshed"] == 1
+    assert read[-1] == [("eerovil/other", 4)]
+    assert "eerovil/other#3 left alone" in caplog.text and "other#4 left" not in caplog.text
 
     # The printed word names the heads, and the router matches them and the caller's chat
     # against the pending message; no token, or no heads, asks it nothing.
@@ -1138,6 +1244,11 @@ def test_the_front_page_offers_a_closed_new_work_form(tmp_path, monkeypatch):
 
     assert page.status_code == 200
     assert '<details class="new-chat new-work" id="new-work">' in page.text
+    # At the page's end, after every group, and the page's only one: in the pinned project
+    # line it crowded the tabs (#5324).
+    assert page.text.index('id="new-work"') > page.text.index('id="front-starred"')
+    assert page.text.count('id="new-work"') == 1
+    assert "<summary>＋ New work</summary>" in page.text
     assert 'data-agentdeck-action="new_work"' in page.text
     assert 'value="eerovil/agentdeck"' in page.text
     assert "the issue lists only their links and paths. Don't attach secrets." in page.text

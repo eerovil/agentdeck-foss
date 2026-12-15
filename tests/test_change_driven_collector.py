@@ -508,9 +508,15 @@ async def test_a_failed_job_queue_read_is_retried_on_the_fallback_cadence(monkey
     from agentdeck import runtime_feed
 
     reads = {"n": 0}
+    read_at: list[float] = []
+    retried = asyncio.Event()
+    default_interval_s = collector_module.JOBS_INTERVAL_S
 
     async def read(_client):
         reads["n"] += 1
+        read_at.append(time.monotonic())
+        if reads["n"] >= 3:
+            retried.set()
         return None  # unreachable runtime
 
     class FeedMode:
@@ -532,8 +538,17 @@ async def test_a_failed_job_queue_read_is_retried_on_the_fallback_cadence(monkey
     collector = Collector(AppConfig(), AppState())
     task = asyncio.create_task(collector._jobs_loop())
     try:
-        await asyncio.sleep(0.3)
-        assert reads["n"] >= 3  # retried with no feed change at all
+        # Waits for the third read rather than a fixed sleep: a loaded suite can starve
+        # the loop past a short sleep and leave only two reads in it (#5402).
+        waiter = asyncio.ensure_future(retried.wait())
+        await asyncio.wait({waiter, task}, timeout=_WAIT_S, return_when=asyncio.FIRST_COMPLETED)
+        waiter.cancel()
+        if task.done():
+            task.result()  # the loop died: show why, not a 30 s timeout
+        assert retried.is_set(), f"only {reads['n']} reads"  # retried with no feed change at all
+        # On the patched 0.05 s cadence: two waits on the 2 s default would take 4 s, and a
+        # loaded host stretches 0.1 s nowhere near that.
+        assert read_at[2] - read_at[0] < default_interval_s
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)

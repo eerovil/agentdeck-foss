@@ -83,6 +83,12 @@ WAKE = (
             "Eerovil commented on agentdeck#3186",
         ),
         (
+            "AgentDeck event: the ChatGPT reviewer's model changed from `gpt-5-2` to"
+            " `gpt-5-3`; the first press asking for `gpt-5-3` was at 4 Dec 07:10 EET.",
+            "work-event",
+            "ChatGPT model changed · gpt-5-2 → gpt-5-3",
+        ),
+        (
             "AgentDeck: your last turn on o/r#1 ended without a next step.",
             "work-ending",
             "Turn ended without a next step",
@@ -93,6 +99,12 @@ WAKE = (
             "Something new happened to o/r#1",
         ),
         (deck_notices.KEEP_WARM_TEXT, "keep-warm", "Cache kept warm"),
+        (
+            "AgentDeck: 3 deck messages arrived together. Name each one in your reply."
+            "\n\nMessage 1 of 3:\nAgentDeck wake-on: pull request o/r#1 was merged.",
+            "batch",
+            "3 deck messages together",
+        ),
     ],
 )
 def test_each_deck_message_gets_a_one_line_label(text, kind, expected):
@@ -244,3 +256,9 @@ def test_deck_messages_render_as_markers_and_a_persons_own_stay_messages(tmp_pat
     # No store, no records: the text prefix alone still marks the deck's message.
     plain = render_transcript_events(templates, events[1:3], session_key="k")
     assert plain.count("deck-notice-label") == 1
+    # One only queued behind a running turn says so, as a person's queued line does: it
+    # ends no turn for voice mode (#5228 review).
+    queued = [replace(events[1], queued=True), replace(events[3], queued=True)]
+    html = render_transcript_events(templates, queued, session_key="k")
+    deck, person = html.split('id="event-')[1:]
+    assert 'class="ev deck-notice" data-queued' in deck and "data-queued" in person

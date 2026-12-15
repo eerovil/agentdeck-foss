@@ -382,8 +382,14 @@ async def test_session_agent_registers_itself_for_a_restart_nudge(tmp_path):
             "message": None,
         }
 
+        from agentdeck.web.work_view import WORK_INPUTS_TOPIC
+
+        bus = app.state.app_state.bus
+        moved = bus.revision(WORK_INPUTS_TOPIC)
         registered = await client.put(path)
         assert registered.status_code == 200
+        # The Work cards read the registry (#5495): each change rebuilds them.
+        assert bus.revision(WORK_INPUTS_TOPIC) > moved
         body = registered.json()
         assert body["nudge_on_restart"] is True
         assert body["message"] == NUDGE_MESSAGE
@@ -397,8 +403,10 @@ async def test_session_agent_registers_itself_for_a_restart_nudge(tmp_path):
 
         assert (await client.get(path)).json()["nudge_on_restart"] is True
 
+        moved = bus.revision(WORK_INPUTS_TOPIC)
         cancelled = await client.delete(path)
         assert cancelled.json()["nudge_on_restart"] is False
+        assert bus.revision(WORK_INPUTS_TOPIC) > moved
         assert registry.entries() == []
 
         unknown = await client.put("/api/sessions/claude_code:test:missing/restart-nudge")

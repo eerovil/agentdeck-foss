@@ -104,7 +104,8 @@ class PressLog(private val keep: Int = 50) {
  * Android closes the call link and, as the page still holds the microphone, opens it
  * again 0.6-0.8 s later (the app hears of it 0.45 s apart). So a drop of the call link
  * that comes back within [windowMs] is a press when it is [ours] at both ends: the
- * phone in call mode and every Bluetooth media output (A2DP, BLE headset) earbuds.
+ * phone in call mode and every Bluetooth media output (A2DP, BLE headset) earbuds
+ * ([CallLinkOwner]).
  * The page takes it only while its own microphone is open. Which device holds the
  * call link (SCO) is not checked: without the Bluetooth permission Android gives the
  * app no address for it, so a car on hands-free only, beside earbuds playing media, is
@@ -131,6 +132,61 @@ class CallLinkDrop(private val windowMs: Long = 2500) {
     fun reset() {
         downAt = null
     }
+}
+
+/**
+ * Whether a drop of the call link can be the owner's press (#5276): the phone in call
+ * mode and the Bluetooth media output earbuds. Going only by what Android answers at
+ * the moment of the drop threw presses away, measured on the owner's phone:
+ * `getMode()` can read normal for the drop itself, with no mode change ever announced
+ * (10 Dec, 09:33), and the earbuds' media output can be gone for minutes while their
+ * call link goes on (8 Dec, 15:20-15:26, eight presses). The page closing its
+ * microphone does announce the change. So call mode lasts until its end is announced,
+ * and with no Bluetooth media output left the last one seen counts; a car or speaker
+ * playing media still says no. The last one seen is kept only while the same call link
+ * goes on: a link that comes up without having gone down within [windowMs] may be
+ * another device's, and voice mode starting again starts afresh.
+ */
+class CallLinkOwner(private val windowMs: Long = 2500) {
+    var callMode = false
+        private set
+    private var earbudsLast = false
+    private var linkDownAt: Long? = null
+
+    /** Voice mode starts: nothing seen before it counts. */
+    fun start() {
+        earbudsLast = false
+        linkDownAt = null
+    }
+
+    /** The call link went down at [atMs] (a monotonic clock). */
+    fun linkDown(atMs: Long) {
+        linkDownAt = atMs
+    }
+
+    /** The call link came up at [atMs]; call before [media], which sees what is there now. */
+    fun linkUp(atMs: Long) {
+        val at = linkDownAt
+        linkDownAt = null
+        if (at == null || atMs - at !in 0..windowMs) earbudsLast = false
+    }
+
+    /** Android announced the audio mode: call mode or not. */
+    fun announced(call: Boolean) {
+        callMode = call
+    }
+
+    /** The mode as it reads now: only call mode counts, a normal one may be momentary. */
+    fun reads(call: Boolean) {
+        if (call) callMode = true
+    }
+
+    /** The Bluetooth media outputs (A2DP, BLE headset) connected now. */
+    fun media(outputs: List<Pair<Int, CharSequence?>>) {
+        if (outputs.isNotEmpty()) earbudsLast = earbudsPlay(outputs)
+    }
+
+    val ours: Boolean get() = callMode && earbudsLast
 }
 
 /** Android's audio mode by name: `in communication` is what a call-style microphone sets. */
@@ -163,8 +219,12 @@ class AirPodsPress(private val context: Context, private val onPress: (Int, Bool
         override fun onReceive(context: Context, intent: Intent) {
             if (isInitialStickyBroadcast) return
             val state = intent.getIntExtra(AudioManager.EXTRA_SCO_AUDIO_STATE, -1)
-            val ours = callLinkOurs()
             val now = SystemClock.elapsedRealtime()
+            when (state) {
+                AudioManager.SCO_AUDIO_STATE_DISCONNECTED -> owner.linkDown(now)
+                AudioManager.SCO_AUDIO_STATE_CONNECTED -> owner.linkUp(now)
+            }
+            val ours = callLinkOurs()
             when (state) {
                 AudioManager.SCO_AUDIO_STATE_DISCONNECTED -> {
                     note("call link down${if (ours) "" else ": not ours"}")
@@ -178,23 +238,30 @@ class AirPodsPress(private val context: Context, private val onPress: (Int, Bool
         }
     }
 
+    private val owner = CallLinkOwner()
+
     /**
-     * Call mode, and every Bluetooth media output (A2DP, BLE headset) is earbuds, so a
-     * car or speaker playing media is no press. The call-link (SCO) device itself is
-     * not checked: Android gives the app no address to tie it to the earbuds.
+     * [CallLinkOwner] with the mode and media outputs as they read now. The call-link (SCO)
+     * device itself is not checked: Android gives the app no address to tie it to the
+     * earbuds.
      */
-    private fun callLinkOurs(): Boolean =
-        audio.mode == AudioManager.MODE_IN_COMMUNICATION &&
-            earbudsPlay(
-                audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-                    .filter { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || it.type == AudioDeviceInfo.TYPE_BLE_HEADSET }
-                    .map { it.type to it.productName },
-            )
+    private fun callLinkOurs(): Boolean {
+        owner.reads(audio.mode == AudioManager.MODE_IN_COMMUNICATION)
+        seeMedia()
+        return owner.ours
+    }
+
+    private fun seeMedia() = owner.media(
+        audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            .filter { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || it.type == AudioDeviceInfo.TYPE_BLE_HEADSET }
+            .map { it.type to it.productName },
+    )
 
     /** Call mode going on or off (Android 12+). */
     private val modes: Any? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         AudioManager.OnModeChangedListener { mode ->
-            if (mode != AudioManager.MODE_IN_COMMUNICATION) drop.reset()
+            owner.announced(mode == AudioManager.MODE_IN_COMMUNICATION)
+            if (!owner.callMode) drop.reset()
             note("audio mode now ${audioModeName(mode)}")
         }
     } else {
@@ -212,6 +279,7 @@ class AirPodsPress(private val context: Context, private val onPress: (Int, Bool
         // ends, so it is Android 12+ only.
         val callPress = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
         if (wanted) {
+            owner.start()
             audio.registerAudioDeviceCallback(devices, main)
             if (callPress) {
                 val filter = IntentFilter(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED)
@@ -222,6 +290,8 @@ class AirPodsPress(private val context: Context, private val onPress: (Int, Bool
                     context.registerReceiver(callLink, filter, null, main)
                 }
                 audio.addOnModeChangedListener(context.mainExecutor, modes as AudioManager.OnModeChangedListener)
+                // Only changes are announced, so this is where it starts from.
+                owner.announced(audio.mode == AudioManager.MODE_IN_COMMUNICATION)
             }
         } else {
             audio.unregisterAudioDeviceCallback(devices)
@@ -264,6 +334,7 @@ class AirPodsPress(private val context: Context, private val onPress: (Int, Bool
     }
 
     private fun update() {
+        seeMedia()
         val earbuds = earbudsPlay(outputs())
         val live = wanted && earbuds
         if (live == (session != null)) return

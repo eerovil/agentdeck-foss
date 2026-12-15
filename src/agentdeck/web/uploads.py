@@ -17,7 +17,7 @@ from starlette.datastructures import FormData, UploadFile
 
 from ..attachments import cleanup_uploaded_files
 from ..config import InjectConfig
-from ..images import sniff_suffix, suffix_for_media_type
+from ..images import shrink_would_ruin, sniff_suffix, suffix_for_media_type
 
 GENERIC_UPLOAD_ROOT = Path(tempfile.gettempdir()) / f"agentdeck-file-uploads-{os.getuid()}"
 GENERIC_UPLOAD_TTL_S = 24 * 60 * 60
@@ -71,7 +71,11 @@ def _safe_file_name(name: str) -> str:
 
 
 def sweep_abandoned_uploads(now: float | None = None) -> None:
-    """Remove generic upload leases left behind by a dead web process."""
+    """Remove generic uploads a day after they were saved.
+
+    This is the normal end of a file an agent was given, not only a net under a
+    dead web process: no turn's end says the agent is done with it (#5308).
+    """
     try:
         children = tuple(GENERIC_UPLOAD_ROOT.iterdir())
     except OSError:
@@ -105,7 +109,7 @@ def _same_file_digest(path: Path, digest: str) -> bool:
 
 
 def _save_generic_file(
-    source: BinaryIO, action_id: str, index: int, max_bytes: int
+    source: BinaryIO, action_id: str, index: int, max_bytes: int, suffix: str
 ) -> tuple[Path, int]:
     """Stream one retry-stable, opaque, private generic attachment to disk.
 
@@ -129,7 +133,7 @@ def _save_generic_file(
                 hasher.update(chunk)
                 handle.write(chunk)
         digest = hasher.hexdigest()
-        path = lease / f"{index + 1}-{digest[:24]}.upload"
+        path = lease / f"{index + 1}-{digest[:24]}{suffix}"
         try:
             os.link(partial, path)
         except FileExistsError:
@@ -185,15 +189,35 @@ async def save_uploaded_files(
     try:
         for index, upload in enumerate(uploads):
             expected = suffix_for_media_type(upload.content_type or "")
+            file_suffix = ".upload"
+            data = b""
+            if expected is not None:
+                try:
+                    data = await upload.read(config.max_image_bytes + 1)
+                    extension = sniff_suffix(data)
+                    if extension is None or extension != expected:
+                        raise UploadError("uploaded file is not the declared image type")
+                    # Too big to send inline, or so long that the shrink on the way out
+                    # would leave its text unreadable: the agent gets it as a full-size
+                    # file to cut up itself (#5308).
+                    if len(data) > config.max_image_bytes or await asyncio.to_thread(
+                        shrink_would_ruin, data
+                    ):
+                        file_suffix, expected = expected, None
+                        await upload.seek(0)
+                except BaseException:
+                    await upload.close()
+                    raise
             if expected is None:
                 try:
-                    sweep_abandoned_uploads()
+                    await asyncio.to_thread(sweep_abandoned_uploads)
                     path, size = await asyncio.to_thread(
                         _save_generic_file,
                         upload.file,
                         action_id,
                         index,
                         config.max_file_bytes,
+                        file_suffix,
                     )
                 finally:
                     await upload.close()
@@ -204,22 +228,14 @@ async def save_uploaded_files(
                 if total > config.max_file_total_bytes:
                     raise UploadError("files are too large in total")
                 continue
-            try:
-                data = await upload.read(config.max_image_bytes + 1)
-            finally:
-                await upload.close()
-            if len(data) > config.max_image_bytes:
-                raise UploadError("file is too large")
+            await upload.close()
             total += len(data)
             image_total += len(data)
             if image_total > config.max_image_total_bytes or total > config.max_file_total_bytes:
                 raise UploadError("files are too large in total")
             if directory is None:
                 directory = Path(tempfile.mkdtemp(prefix="agentdeck-images-"))
-            extension = sniff_suffix(data)
-            if extension is None or extension != expected:
-                raise UploadError("uploaded file is not the declared image type")
-            path = directory / f"{secrets.token_hex(16)}{extension}"
+            path = directory / f"{secrets.token_hex(16)}{expected}"
             images.append(path)
             path.write_bytes(data)
     except BaseException:

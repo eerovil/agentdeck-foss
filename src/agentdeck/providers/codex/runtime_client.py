@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
@@ -15,10 +16,29 @@ from ...models import (
     ForkFrom,
     InjectResult,
     PendingInteraction,
+    open_questions_id,
 )
 from ..runtime_socket_client import RuntimeSocketClient, runtime_socket_path
 
 __all__ = ["CodexRuntimeClient", "runtime_socket_path"]
+
+
+def _without_questions(
+    interaction: PendingInteraction | None, closed: set[str]
+) -> dict[str, Any] | None:
+    """A dismissible box without ``closed``, as the runtime publishes it; else None."""
+    if interaction is None or not interaction.dismissible:
+        return None
+    kept = tuple(question for question in interaction.questions if question.id not in closed)
+    if not kept or not closed:
+        return None
+    return asdict(
+        replace(
+            interaction,
+            id=open_questions_id(question.id for question in kept),
+            questions=kept,
+        )
+    )
 
 
 def _interaction(raw: object) -> PendingInteraction | None:
@@ -115,16 +135,20 @@ class CodexRuntimeClient(RuntimeSocketClient):
     def interaction(self, thread_id: str) -> PendingInteraction | None:
         return _interaction(self._state.get(thread_id, {}).get("interaction"))
 
-    def forget_interaction(self, thread_id: str) -> None:
+    def forget_interaction(self, thread_id: str, question_ids: Iterable[str] = ()) -> None:
         """Take an answer held for the runtime out of the copy kept here (#4106).
 
+        A box of open async questions (#5400) loses only the questions the answer
+        closed, under the id the runtime would give the rest; any other box goes whole.
         The snapshot bytes go too, so the runtime's next read replaces this copy even
         if it says exactly what the last one said.
         """
         thread = self._state.get(thread_id)
         if thread is None:
             return
-        thread["interaction"] = None
+        thread["interaction"] = _without_questions(
+            _interaction(thread.get("interaction")), set(question_ids)
+        )
         self._snapshot = None
         self._on_change(thread_id)
 

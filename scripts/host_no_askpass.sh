@@ -35,8 +35,8 @@
 #      once when the set changes, and says when the host is clean.
 #
 # It prints one line per change or new warning and nothing when the host is already
-# right, so deploy-live.sh can log its output on every tick without noise. It never
-# fails: a host it cannot fix is reported, not a deploy refused.
+# right, so deploy-live.sh can log its output on every tick without noise. Only failure
+# to record a deploy-owned restart is fatal (exit 74).
 #
 # Overrides (tests): AGENTDECK_DEPLOY_STATE, AGENTDECK_PROC, AGENTDECK_CGROUP_ROOT,
 # AGENTDECK_SELF_CGROUP, XDG_CONFIG_HOME.
@@ -210,6 +210,26 @@ raise SystemExit(1 if busy else 0)
 PY
 }
 
+# Only deploy-live, holding deploy.lock, supplies these. Record intent before
+# systemd can replace the process, even if the deploy dies during the call.
+handoff="${AGENTDECK_GUARD_HANDOFF:-}"
+record_restart() {
+  printf '%s %s %s %s %s\n' "$1" "$unit" "$before" "$2" "$3" >"$handoff.tmp" &&
+    mv -T "$handoff.tmp" "$handoff" || exit 74
+}
+
+clean_revision() {
+  local dirty
+  dirty="$(git -C "$AGENTDECK_GUARD_REPO" status --porcelain --untracked-files=no)" &&
+    [[ -z "$dirty" ]] && git -C "$AGENTDECK_GUARD_REPO" rev-parse --verify HEAD
+}
+
+main_pid() {
+  local pid
+  pid="$(systemctl --user show "$unit" --property MainPID --value)" &&
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] && echo "$pid" || echo 0
+}
+
 warnings=()
 scopes=()
 while read -r unit _ _ sub _; do
@@ -250,9 +270,28 @@ while read -r unit _ _ sub _; do
     warnings+=("$unit still has $found: restarts once no chat or job would be cut")
     continue
   fi
+  managed=0
+  if [[ -n "$handoff" && "$unit" == "$AGENTDECK_GUARD_UNIT" ]]; then
+    if [[ -e "$handoff" ]]; then
+      warnings+=("$unit still has $found: deploy is checking an earlier restart")
+      continue
+    fi
+    managed=1
+    before="$(main_pid)"
+    revision="$(clean_revision || echo -)"
+    record_restart intent 0 -
+    rm -f "$STATE_DIR/runtime_sha" "$STATE_DIR/runtime_restarting_sha" \
+      "$STATE_DIR/runtime_restarting_pid" || exit 74
+  fi
   if ! systemctl --user restart "$unit"; then
     warnings+=("$unit still has $found: its restart failed")
     continue
+  fi
+  if (( managed )); then
+    after="$(main_pid)"
+    if [[ "$before" == 0 || "$after" == 0 || "$before" == "$after" ||
+          "$revision" != "$(clean_revision)" ]]; then revision=-; fi
+    record_restart started "$after" "$revision"
   fi
   echo "restarted $unit, which had $found"
   found="$(askpass_in "$unit")"

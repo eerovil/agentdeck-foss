@@ -31,13 +31,19 @@ from typing import Any
 from . import (
     agent_review,
     design_review,
+    epic_release,
+    epic_release_press,
+    review_findings,
     review_paperwork,
     review_refs,
+    round_checks,
     work_keeper,
     work_published,
     work_release,
     work_rounds,
 )
+from .epic_branch import epic_reader, part_checker, stack_reader
+from .epic_waits import StoredPart
 from .poller_ops import work_hold_labels, work_start_labels, work_unassigned_elsewhere
 from .scheduled_messages import ScheduledMessage
 from .wake_on import (
@@ -59,6 +65,7 @@ from .work_router import (
     ShipRuns,
     SwitchedRepositories,
     WorkRouterService,
+    base_merge_of,
     base_only_between,
     behind_base,
     design_asked,
@@ -71,6 +78,7 @@ from .work_router import (
     pulls_lookup,
     same_files_merge,
     ship_merge_between,
+    work_asking,
     work_busy,
     work_pulls,
 )
@@ -130,6 +138,7 @@ class Hooks:
     #: Register a pull request with a chat leg, done where the chats live (#4212): the
     #: services process holds only a copy of them, which cannot republish a chat.
     register_pull: Callable[[str, Any], Awaitable[bool]]
+    complete: Callable[[], bool] = lambda: True
 
 
 def make_deck_claims(config) -> Callable[[str, str], bool]:
@@ -170,6 +179,8 @@ async def tell_design_dropped(
     running: list[dict],
     newest_stopped: str = "",
     closed: Callable[[str], Awaitable[bool]] | None = None,
+    *,
+    unconfirmed: bool = False,
 ) -> bool | None:
     """Tell the Work its design reviewer of ``line`` stopped without a verdict (#4458).
 
@@ -185,11 +196,14 @@ async def tell_design_dropped(
     ref = IssueRef.parse(issue)
     if not key.startswith("design:") or ref is None or not comment or not token:
         return None
-    if not _still_actionable(issue, comment, verdicts, running, newest_stopped):
+    if not _still_actionable(issue, comment, verdicts.of(issue), running, newest_stopped):
         return None
     if closed is not None and await closed(issue):
         return None
-    return await release.on_design_dropped(WorkRef.from_issue(ref).work_id, comment, token)
+    options = {"unconfirmed": True} if unconfirmed else {}
+    return await release.on_design_dropped(
+        WorkRef.from_issue(ref).work_id, comment, token, **options
+    )
 
 
 def _still_actionable(
@@ -202,7 +216,7 @@ def _still_actionable(
     nothing: each start is told."""
     key = f"design:{issue}"
     mine = {_comment_of(other) for other in running if other.get("pull") == key}
-    known = set(verdicts.of(issue)) | mine
+    known = set(verdicts) | mine
     if comment in known:
         return False
     return not any(_newer(other, comment) for other in known | {newest_stopped})
@@ -292,6 +306,18 @@ class DesignDropped:
     async def retell(self, running: list[dict]) -> None:
         async with self._lock:
             data = self._read()
+            for line in running:
+                if line.get("unconfirmed"):
+                    issue = line["pull"].removeprefix("design:")
+                    await tell_design_dropped(
+                        self.release,
+                        self._verdicts,
+                        line,
+                        [other for other in running if other is not line],
+                        data["newest"].get(issue, ""),
+                        self._closed,
+                        unconfirmed=True,
+                    )
             for held in list(data["unheard"].values()):
                 if isinstance(held, dict) and isinstance(held.get("line"), dict):
                     await self._tell(data, held["line"], running, float(held.get("since") or 0))
@@ -314,6 +340,11 @@ class DesignDropped:
         self._write(data)
 
 
+def failed_start(db, token: str) -> bool:
+    action = db.work_action(f"review-start:{token}") if db is not None else None
+    return action is not None and action.outcome == "failed"
+
+
 def work_reviewer(config) -> str:
     """Who reviews a Work's new ready head (#3640): chatgpt, claude, codex or off."""
     return agent_review.effective(
@@ -321,7 +352,47 @@ def work_reviewer(config) -> str:
     )
 
 
-def design_chat_route(config) -> design_review.ChatRoute:
+def _validated_review_pool(config, reviewer):
+    managed = reviews_managed(config, reviewer)
+    if managed and reviewer != agent_review.CODEX:
+        raise ValueError("review.pool_account requires the codex reviewer")
+    return managed
+
+
+def _review_pulls(state, db, work_id):
+    # Progress and issue aliases must never borrow a previous round on a failed read.
+    current = db.load_work_rounds([work_id]).get(work_id)
+    return work_rounds.current(work_pulls(state, work_id), current)
+
+
+def _answer_reviews(registry, state, db, chat, pulls, work_id):
+    if pulls is not None:
+        pulls = {pull.lower() for pull in pulls}
+        try:
+            current = _review_pulls(state, db, work_id)
+        except Exception:
+            log.warning("Cannot resolve review waits for %s", work_id, exc_info=True)
+        else:
+            if len(current) == 1 and current[0] in pulls:
+                pulls.add(work_id.removeprefix("github_issue:"))
+    return registry.answer_reviews(chat, pulls)
+
+
+def review_progress(config, db, issues, state, request):
+    if not _validated_review_pool(config, work_reviewer(config)):
+        return None
+    from .review_pool import timeout_progress
+
+    return timeout_progress(
+        db.path,
+        issues,
+        request.repository,
+        request.number,
+        lambda work_id: _review_pulls(state, db, work_id),
+    )
+
+
+def design_chat_route(config, complete=lambda: True) -> design_review.ChatRoute:
     """ChatGPT as the design reviewer (#4722), over the code review's chat route: the chat
     repository's issues, and one worker started per chat."""
     from . import chat_review, review_fallback
@@ -340,7 +411,13 @@ def design_chat_route(config) -> design_review.ChatRoute:
         repository, _, number = chat.partition("#")
         return number.isdigit() and await chat_review.close_issue(repository, int(number), comment)
 
-    return design_review.ChatRoute(wanted, open_chat, close_chat)
+    return design_review.ChatRoute(
+        wanted,
+        open_chat,
+        close_chat,
+        lambda repo: agent_review.astra_choice(config, repo),
+        complete,
+    )
 
 
 class MergedRereads:
@@ -369,6 +446,14 @@ class MergedRereads:
                 self.running.pop(key, None)
 
         self.running[key] = asyncio.create_task(run(), name=f"reread-pull:{key}")
+
+
+def reviews_managed(config, reviewer=None) -> bool:
+    """Whether the review pool runs, so review histories are read through
+    ``review_authority.resolve`` (#5519: the release look and its reminder's delivery agree)."""
+    if reviewer is None:
+        reviewer = work_reviewer(config)
+    return bool(getattr(config.review, "pool_account", "")) and reviewer != agent_review.OFF
 
 
 def services_enabled(config) -> bool:
@@ -455,6 +540,7 @@ class WorkServices:
     reviewer: Any = None
     #: Its ``on_stopped`` (``DesignDropped``), whose unheard notices each tick tries again.
     design_dropped: Any = None
+    recovery: Any = None
     _sweeping: asyncio.Task | None = None
 
     def start(self) -> None:
@@ -478,6 +564,8 @@ class WorkServices:
         while True:
             try:
                 running = await self.reviewer.sweep_now()
+                if self.recovery:
+                    await self.recovery.tick()
                 if self.design_dropped is not None:
                     await self.design_dropped.retell(running)
             except asyncio.CancelledError:
@@ -511,7 +599,9 @@ class WorkServices:
             fn = getattr(self, f"_{method}")
         else:
             fn = getattr(self.router if target == "router" else self.release, method)
-        if target == "router" and self.before_router_call is not None:
+        if (
+            target == "router" or (target == "release" and method in RELOADS_FIRST)
+        ) and self.before_router_call is not None:
             self.before_router_call()
         result = fn(*args, **kwargs)
         if inspect.isawaitable(result):
@@ -542,6 +632,11 @@ class WorkServices:
         self.router.wake_sweep()
 
 
+#: Release calls that read the Work's registered pull requests right after the web wrote
+#: them (an epic's Release, #5261): the registrations are read again first, as for every
+#: router call, since the note of a new registration reaches this process later.
+RELOADS_FIRST = frozenset({"release_press", "prepare_release", "request_merge"})
+
 #: Every call the web may make, by target. Anything else is refused, so the socket runs
 #: nothing a page did not mean to.
 CALLS: dict[str, tuple[str, ...]] = {
@@ -555,6 +650,9 @@ CALLS: dict[str, tuple[str, ...]] = {
         "stale_findings",
         "star",
         "reorder_and_wake",
+        "release_press",
+        "prepare_release",
+        "live_recorded",
     ),
     "router": (
         "design_review",
@@ -564,6 +662,7 @@ CALLS: dict[str, tuple[str, ...]] = {
         "note_registered",
         "note_published",
         "note_deployed",
+        "managed_request",
         "ask_again",
         "recover_review",
         "accept",
@@ -602,12 +701,37 @@ def build(
     """The router, the release and the backstop over ``state``, ``db`` and ``hooks``."""
     enabled = services_enabled(config)
     reviewer = work_reviewer(config)
+    managed = _validated_review_pool(config, reviewer)
     verdicts = design_review.Verdicts.beside(config.review.ledger_path)
 
     # Late-bound: the release is made below, and a sweep runs only once the services start.
     design_stopped = DesignDropped.beside(
         None, verdicts, config.review.ledger_path, design_review.read_closed
     )
+
+    # The epic a part's pull request into ``base`` is a step of, placed by the projects'
+    # code repositories as a Work start places it (#5250); the review chat reads the same.
+    read_epic = epic_reader(config.poller.root)
+    # How strict a Work's review is (#5344), as the review chat reads it from the release.
+    review_policies = work_release.Policies(config.poller.root)
+
+    async def strictness(work_id: str) -> str:
+        return await work_release.review_strictness(
+            work_id, review_policies, work_release.issue_labels
+        )
+
+    def packaged(repository: str) -> bool | None:
+        """``[[repos]] review_package = true`` (#5553); None when the manifest cannot be read,
+        so the review waits instead of guessing a route (design 7708820886 item 1)."""
+        try:
+            return repository.lower() in review_policies.read(repository).review_package
+        except Exception:  # noqa: BLE001 - unknown, never off
+            log.exception("could not read the review route of %s", repository)
+            return None
+
+    def round_pulls_of(issue: str) -> tuple[str, ...]:
+        """The pull requests of ``issue``'s Work this round, as the release counts them."""
+        return _review_pulls(state, db, "github_issue:" + issue)
 
     def make_reviewer(kind: str) -> agent_review.AgentReviewer:
         return agent_review.AgentReviewer(
@@ -616,13 +740,26 @@ def build(
             ledger=config.review.ledger_path,
             digest=review_refs.target_digest,
             on_stopped=design_stopped,
+            failed_start=lambda token: failed_start(db, token),
+            complete=hooks.complete,
             read_issue=agent_review.read_issue,
+            read_epic=read_epic,
+            strictness=strictness,
+            packaged=packaged,
+            work_pulls=round_pulls_of,
             **hooks.reviewer(),
         )
 
     agent_reviewer = make_reviewer(reviewer) if reviewer in agent_review.PROVIDERS else None
+    if managed:
+        from . import review_cutover
+        from .review_pool import Pool
+
+        review_cutover.begin(config.chat_board)
+        agent_reviewer.pool = Pool(db.path, config.review.pool_account)
+        agent_reviewer.policy = config
     # The design review (#4332) runs on the code reviewer, sharing its places and ledger. When
-    # ChatGPT reviews code, one Claude reviewer on that ledger is the only one writing it. It is
+    # ChatGPT reviews code, one manager owns both Claude and Astra starts. It is
     # made at start (#4458), so the sweep tick finds a ledger an earlier run left.
     design_reviewer = (
         agent_reviewer
@@ -633,43 +770,79 @@ def build(
     )
 
     async def start_design(
-        issue: str, design_url: str, *, checkout: str = "", earlier: str = ""
+        issue: str, design_url: str, *, checkout: str = "", earlier: str = "", **options
     ) -> object:
         if design_reviewer is None:
             raise review_refs.ReviewOff(review_refs.REVIEWER_OFF_TEXT)
         return await design_reviewer.start_design(
-            issue, design_url, checkout=checkout, earlier=earlier
+            issue, design_url, checkout=checkout, earlier=earlier, **options
         )
 
     design = (
         design_review.DesignRound(
             start_design,
             verdicts,
-            reviews=lambda token, issue, comment: agent_review.reviews_design(
-                config.review.ledger_path, token, issue, comment
+            reviews=lambda token, issue, comment: (
+                (managed and agent_reviewer.pool.authorized(token, issue, comment))
+                or agent_review.reviews_design(config.review.ledger_path, token, issue, comment)
             ),
-            closed=design_review.read_closed,
+            closed=design_review.managed_closed if managed else design_review.read_closed,
             reviewing=lambda issue, comment: (
-                agent_review.design_reviewer(config.review.ledger_path, issue, comment) is not None
+                agent_review.design_reviewer(config.review.ledger_path, issue, comment, strict=True)
+                is not None
             ),
         )
         if reviewer != agent_review.OFF
         else None
     )
 
+    def review_rows(pull: str) -> list:
+        # A merged part's rows move to the kept table (#5049); both are its history.
+        return review_findings.merged(state.kept_review_events(pull), state.review_events(pull))
+
+    async def epic_note(pull: str):
+        """An epic release's review note (#5239), or None: no release, or a full review."""
+        checkouts = agent_reviewer or design_reviewer
+        if checkouts is None:
+            return None
+        return await epic_release.note_for(
+            pull, root_of=checkouts.root_of, git=agent_review.git, history=review_rows
+        )
+
     async def start_work_review(
-        pull: str, work: str, *, note: str = "", again: bool = False
+        pull: str,
+        work: str,
+        *,
+        note: str = "",
+        again: bool = False,
+        generation="",
+        expected_head="",
+        review_digest="",
+        intent="",
     ) -> object:
-        if agent_reviewer is not None:
-            return await agent_reviewer.start(pull, work, note=note, again=again)
         if reviewer == agent_review.OFF:
             raise review_refs.ReviewOff(review_refs.REVIEWER_OFF_TEXT)
-        return await hooks.review_chat(pull, work, note=note, again=again)
+        # Read before the reviewer reads its head: a push in between moves the head, and the
+        # reviewer then drops the note as read for another head.
+        epic = await epic_note(pull)
+        extra = {"epic": epic} if epic is not None else {}
+        if managed:
+            extra.update(
+                generation=generation,
+                expected_head=expected_head,
+                review_digest=review_digest,
+                intent=intent,
+            )
+        if agent_reviewer is not None:
+            return await agent_reviewer.start(pull, work, note=note, again=again, **extra)
+        return await hooks.review_chat(pull, work, note=note, again=again, **extra)
 
     async def ready_pull_head(repository: str, number: int) -> str:
         from .review_refs import pull_facts
 
         facts = await pull_facts(repository, number) or {}
+        if managed and not facts:
+            raise review_refs.ReviewBusy("Pull request unreadable")
         if str(facts.get("state") or "").upper() != "OPEN" or facts.get("isDraft"):
             return ""
         return str(facts.get("headRefOid") or "")
@@ -816,6 +989,10 @@ def build(
         repository, _, number = ref.partition("#")
         return await same_files_merge(repository, int(number), old, new)
 
+    async def release_base_merge(ref: str, old: str, new: str) -> bool | None:
+        repository, _, _number = ref.partition("#")
+        return await base_merge_of(repository, old, new)
+
     async def release_doc_base_merge(ref: str, old: str, new: str) -> bool | None:
         repository, _, number = ref.partition("#")
         return await doc_only_base_merge(repository, int(number), old, new)
@@ -836,9 +1013,10 @@ def build(
         return _Runtime
 
     async def heads_of(work_id: str, pick) -> set[str]:
-        from .web.work_view import runtime_jobs
-
-        rows = await runtime_jobs(runtime_app(), [work_id])
+        try:
+            rows = await work_verification_rows(work_id)
+        except Exception as exc:
+            raise work_release.ProofUnreadable from exc
         heads = {pick(row, rows) for row in rows}
         return {head for head in heads if head}
 
@@ -1028,7 +1206,7 @@ def build(
     def earlier_pulls(work_id: str) -> frozenset[str]:
         return getattr(round_of(work_id), "earlier", None) or frozenset()
 
-    def release_design_waits(work_id: str) -> bool:
+    def release_design_waits(work_id: str) -> bool | None:
         # A design review asked for and not answered (#4781): the deck's own reviewer in the
         # ledger, or the router's waiting entry (a reviewer place, or ChatGPT's chat).
         issue = work_id.removeprefix("github_issue:")
@@ -1036,9 +1214,46 @@ def build(
             return False
         # Or the series limit stopped it until the owner answers (#4800): the gate refuses
         # ``pre-review-done`` then too.
-        return design_asked(
-            config.github_webhook.path, config.review.ledger_path, issue, time.time()
-        ) or design_limited(config.review.ledger_path, issue)
+        waiting = design_asked(
+            config.github_webhook.path,
+            config.review.ledger_path,
+            issue,
+            time.time(),
+            db.path if managed else None,
+        )
+        return (
+            waiting
+            if waiting is None
+            else waiting or design_limited(config.review.ledger_path, issue)
+        )
+
+    def release_live_answer(work_id: str) -> tuple[str, float] | None:
+        check = db.work_live_check(work_id)
+        if check is None or check.checked_at is None:
+            return None
+        return check.result, check.checked_at.timestamp()
+
+    def release_stored_part(work_id: str) -> StoredPart:
+        # Read past the chats, which leave the deck's view after a week (#5304), and from the
+        # database: the web's copy can be behind, or empty after a failed reload.
+        round_, check = db.work_round_facts(work_id)
+        times = [round_.started_at.timestamp()] if round_ is not None else []
+        if check is not None and check[0] in work_rounds.ENDING_RESULTS:
+            times.append(check[1].timestamp())
+        return StoredPart(
+            frozenset(
+                f"{ref.repository}#{ref.number}".lower()
+                for refs in db.load_session_pull_requests_or_raise().values()
+                for ref in refs
+                if ref.work_id.lower() == work_id.lower()
+            ),
+            round_.earlier if round_ is not None else frozenset(),
+            max(times, default=0.0),
+        )
+
+    def release_finished_at(work_id: str) -> float | None:
+        _closed, finished = db.work_signoffs().get(work_id) or (None, None)
+        return finished.timestamp() if finished is not None else None
 
     release_reread_pull = MergedRereads(issues)
 
@@ -1065,15 +1280,27 @@ def build(
             round_of=round_of,
             chat=release_chat,
             read_pull=work_release.read_pull,
+            # The base's required checks, live, so one that never reported is not green (#5536).
+            required_checks=work_release.required_checks,
             digest=release_digest,
             green_heads=release_green_heads,
             failed_heads=release_failed_heads,
             replaced_checks=work_release.replaced_checks,
             same_files=release_same_files,
             doc_base_merge=release_doc_base_merge,
+            base_merge=release_base_merge,
             moved_heads=release_moved_heads,
             unclean_heads=release_unclean_heads,
             merge=work_release.merge,
+            release_github=epic_release_press.ReleaseGitHub(),
+            # An epic part merges into its branch with no press (#5260), checked live.
+            epic_part=part_checker(config.poller.root),
+            # A part waits for its epic's release before its live check (#5269).
+            epic_of=stack_reader(config.poller.root),
+            live_answer=release_live_answer,
+            stored_part=release_stored_part,
+            told_at=lambda message_id: db.scheduled_message_created(message_id),
+            finished_at=release_finished_at,
             update_branch=work_release.update_branch,
             reread_pull=release_reread_pull,
             tell=release_tell,
@@ -1082,12 +1309,15 @@ def build(
             note=release_note,
             # A chat of the Work mid-turn may still push (#2481): read from the live sessions.
             busy=lambda work_id: work_busy(state, work_id),
+            # A question box open holds the "review waits on you" reminder (#5201).
+            asking=lambda work_id: work_asking(state, work_id),
             issue_labels=work_release.issue_labels,
             permission=work_release.permission,
             verifying=release_verifying,
             refusal=work_event_refusal,
             review_event=state.record_review_event,
             reviews=state.review_events,
+            strict_reviews=state.review_events_or_raise,
             forget_reviews=state.forget_review_events,
             pull_files=release_pull_files,
             loading_processes=release_loading,
@@ -1106,8 +1336,12 @@ def build(
     from .web.work_view import WORK_INPUTS_TOPIC
 
     release.store.on_change = lambda: state.bus.publish(WORK_INPUTS_TOPIC)
+
     # A verdict the release takes ends its chat's review waits without a second message (#3183).
-    release.on_review_answer = hooks.wake_registry.answer_reviews
+    def answer_reviews(chat, pulls, work_id):
+        return _answer_reviews(hooks.wake_registry, state, db, chat, pulls, work_id)
+
+    release.on_review_answer = answer_reviews
 
     def router_review_chat(pull: str, head: str):
         # The newest review chat about this head and its board row (#3584): whether a ready
@@ -1119,14 +1353,13 @@ def build(
         return chat, hooks.board_row(int(number)) if number.isdigit() else None
 
     def router_ready_pulls() -> list[tuple[str, int, str]]:
-        # The backstop's candidates (#3903): every pull request a chat registered in a
-        # switched repository whose cached row is open and not a draft. One local cache read;
+        # The backstop's candidates (#3903): every pull request a chat registered whose cached
+        # row is open and not a draft; the router drops those it does not run (``runs_pull``,
+        # #5315). One local cache read;
         # a pull request the deck never resolved has no row and waits for its first one.
         refs = {
             ref.identity for refs in tuple(state.session_pull_requests.values()) for ref in refs
         }
-        switched = {repository for repository, _ in refs if switched_repositories(repository)}
-        refs = {ref for ref in refs if ref[0] in switched}
         found = []
         for (repository, number), row in issues.cached_pulls(refs).items():
             if (
@@ -1292,6 +1525,12 @@ def build(
     router = WorkRouterService(
         config.github_webhook.path,
         published=published,
+        # A pull request of an earlier round that is open again (#5300).
+        round_checks=None
+        if db is None
+        else round_checks.RoundChecks(
+            db, work_published.gh_pull_state, release.evaluate, time.time
+        ),
         works_of_pull=registrations.works_of_pull,
         chat_repository=config.chat_board.repository,
         newest_comment=newest_comment,
@@ -1328,7 +1567,7 @@ def build(
             helpers=first,
         ),
         design=design,
-        design_chat=design_chat_route(config) if design is not None else None,
+        design_chat=design_chat_route(config, hooks.complete) if design is not None else None,
         verification_rows=work_verification_rows,
         tests_checked=tests_checked,
         light=light,
@@ -1363,7 +1602,7 @@ def build(
         read_comments=read_comments,
         busy=lambda work_id: work_busy(state, work_id),
         # The reviewer's verdict handed to a chat ends its review waits quietly (#3183).
-        on_verdict=hooks.wake_registry.answer_reviews,
+        on_verdict=answer_reviews,
         # A pass carried over a base merge is a pending note for the chat (#4306).
         pending_note=release_note,
         # A head whose diff an earlier review read is not reviewed again (#3314).
@@ -1394,7 +1633,8 @@ def build(
                 issues, repository, number, named
             ),
             lambda work_id: work_keeper.epic_owner(state, work_id),
-            lambda ref: work_keeper.held_sub_issues(issues, ref),
+            # A stale parts list is read again before it is counted (#5354).
+            lambda ref: work_keeper.current_sub_issues(issues, ref),
         ),
         # ... or once it is deployed and waits only for a person's try (#4384).
         deployed=deployed,
@@ -1469,6 +1709,19 @@ def build(
         reviewer=design_reviewer if enabled else None,
         design_dropped=design_stopped,
     )
+    router.managed_reviews = managed
+    if managed:
+        from .review_recovery import Recovery
+
+        router.review_pool = agent_reviewer.pool
+        router.legacy_reviews = agent_reviewer._read
+        services.recovery = Recovery(agent_reviewer, router, state, db, hooks, release)
+        if release:
+            release.review_pool = agent_reviewer.pool
+            release.validate_review = services.recovery.validate_pass
+        if check:
+            check.review_pool = agent_reviewer.pool
+            check.validate_review = services.recovery.validate_pass
     router.filing_holds = services._filing_now
     return services
 

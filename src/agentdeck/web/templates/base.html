@@ -107,7 +107,8 @@
         // succeeds or its text is put back, that text lives only in the request
         // a reload would abort — including an automatic retry still waiting.
         var form = drafts[i].form;
-        if (form && (form.hasAttribute('data-sending') || form._agentdeckAutoRetryRecord)) {
+        if (form && (form.hasAttribute('data-sending') || form._agentdeckAutoRetryRecord ||
+                     form._agentdeckUncertain)) {
           return true;
         }
       }
@@ -303,6 +304,7 @@
   <script src="/static/side_chat_panel.js?v={{ asset_ver }}" defer></script>
   <script src="/static/rollback.js?v={{ asset_ver }}" defer></script>
   <script src="/static/session_navigation.js?v={{ asset_ver }}" defer></script>
+  <script src="/static/inbox_rows.js?v={{ asset_ver }}" defer></script>
   <script src="/static/session_panels.js?v={{ asset_ver }}" defer></script>
   <script src="/static/activity_elapsed.js?v={{ asset_ver }}" defer></script>
   <script src="/static/message_age.js?v={{ asset_ver }}" defer></script>
@@ -370,23 +372,21 @@
           </svg>
         </a>
         {# The chat board is the only page a phone cannot reach from anywhere else, and
-           the one somebody opens to start a chat (#1820). Icon-only, like its
-           neighbours, so the row does not grow. #}
+           the one somebody opens to start a chat (#1820). Named by a short word (#5324):
+           its speech bubble read as the deck's own chats; the row does not grow. #}
         {% if chat_board_shown %}
         <a class="chat-board-nav-link" href="/chat-board"
            aria-label="ChatGPT chats" title="ChatGPT chats"{% if request.url.path.startswith('/chat-board') %} aria-current="page"{% endif %}>
-          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
-            <path fill="currentColor" d="M8 2c-3.31 0-6 2.02-6 4.5 0 1.4.86 2.65 2.2 3.47l-.6 2.53 2.73-1.5c.53.12 1.09.18 1.67.18 3.31 0 6-2.02 6-4.68C14 4.02 11.31 2 8 2Zm0 1.4c2.65 0 4.6 1.5 4.6 3.1S10.65 9.78 8 9.78c-.55 0-1.08-.07-1.57-.2l-.36-.09-1.2.66.26-1.1-.4-.24C3.75 8.29 3.4 7.42 3.4 6.5c0-1.6 1.95-3.1 4.6-3.1Z"/>
-          </svg>
+          <span class="nav-word" aria-hidden="true">GPT</span>
         </a>
         {% endif %}
         {# The deck chat (#3403): one always-on chat for steering the deck, a tap away
-           from every page. Icon-only, like its neighbours. #}
+           from every page. A speech bubble, since it opens a chat (#5324): its microphone
+           read as dictation. #}
         <a class="meta-chat-nav-link" href="/meta"
            aria-label="Deck chat" title="Deck chat"{% if is_deck_chat is defined and is_deck_chat %} aria-current="page"{% endif %}>
           <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
-            <path fill="currentColor" d="M8 1.5A2.5 2.5 0 0 0 5.5 4v4a2.5 2.5 0 0 0 5 0V4A2.5 2.5 0 0 0 8 1.5ZM7 4a1 1 0 0 1 2 0v4a1 1 0 0 1-2 0V4Z"/>
-            <path fill="currentColor" d="M3.75 7.25a.75.75 0 0 1 .75.75 3.5 3.5 0 0 0 7 0 .75.75 0 0 1 1.5 0 5 5 0 0 1-4.25 4.94V14.5h-1.5v-1.56A5 5 0 0 1 3 8a.75.75 0 0 1 .75-.75Z"/>
+            <path fill="currentColor" d="M8 2c-3.31 0-6 2.02-6 4.5 0 1.4.86 2.65 2.2 3.47l-.6 2.53 2.73-1.5c.53.12 1.09.18 1.67.18 3.31 0 6-2.02 6-4.68C14 4.02 11.31 2 8 2Zm0 1.4c2.65 0 4.6 1.5 4.6 3.1S10.65 9.78 8 9.78c-.55 0-1.08-.07-1.57-.2l-.36-.09-1.2.66.26-1.1-.4-.24C3.75 8.29 3.4 7.42 3.4 6.5c0-1.6 1.95-3.1 4.6-3.1Z"/>
           </svg>
         </a>
         {# A page with no stream of its own connects this wrapper to /events/topbar,
@@ -1352,7 +1352,10 @@
         // 502; while one is pending the replay still carries this text, and the
         // reload guard above still counts it as unsent work.
         setTimeout(function () {
-          if (!form._agentdeckAutoRetryRecord) restoreUnsent(form, submitted);
+          // Nor while it may have landed (#5362): its row keeps the text and a Retry.
+          var record = form._agentdeckActionTiming;
+          if (!form._agentdeckAutoRetryRecord && !form._agentdeckUncertain &&
+              !(record && record.confirmed)) restoreUnsent(form, submitted);
           form.removeAttribute('data-sending');
         }, 0);
         return;

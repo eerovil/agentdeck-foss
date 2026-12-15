@@ -7,13 +7,13 @@ not break:
   or one whose refresh was throttled, serves the last trusted answer and says
   on stderr that it did.  With nothing cached it fails loudly.  Returning an
   empty list would be worse than failing, because the caller would believe it.
-* **A write is never blocked**, with one exception.  A worker that cannot
+* **Quota never blocks a write.**  A worker that cannot
   comment, push or report its result is a worse failure than one reading stale
-  data, and writes are not what exhausts a rate limit.  The exception is linking
+  data, and writes are not what exhausts a rate limit.  One blocked write is linking
   a sub-issue under an issue that is itself a sub-issue (#5124): an epic's parts
   are its direct sub-issues only, so the deck can tell each part's questions to
   the chat that owns it.  Only when the parent's own record says so; an unread
-  one lets the link through.
+  one lets the link through. A Work owner also gets a completion check before closing.
 """
 
 from __future__ import annotations
@@ -33,12 +33,13 @@ import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .. import github_identity
-from ..github_cache import GitHubMetadata, GitHubMetadataCache
+from .. import github_identity, pre_review_copy, sqlite_open
+from ..github_cache import NOT_FETCHED, GitHubMetadata, GitHubMetadataCache
 from ..poller_engine import github_authority
 from ..poller_engine import rate_limits as shared_limits
 from . import limits
 from .classify import (
+    FRESH_FLAG,
     Invocation,
     classify,
     credential_identity,
@@ -47,6 +48,7 @@ from .classify import (
     misplaced_start_label,
     names_assignee,
     ownership_label_to_add,
+    prepare_close,
     repo_identity,
     sub_issue_parent,
     target_owner,
@@ -78,15 +80,22 @@ EXIT_NO_AUTHORITY = 77
 # call, while getting it wrong the other way teaches workers to route around
 # the shim entirely.
 FRESH_ENV = "AGENTDECK_GH_FRESH"
-FRESH_FLAG = "--agentdeck-fresh"
 
 _TIMEOUT_S = 120.0
+#: All the time one shim call may wait on the GitHub cache file's write lock (#5198). Far
+#: under the shortest wait a caller gives `gh` (20 s seen), so a long lock held by another
+#: process costs a call this much and then the read goes to GitHub uncached.
+CACHE_LOCK_WAIT_S = 3.0
+
+#: Rate-limit readings from the response headers of this process's own calls, by
+#: credential (#5198). The shared store keeps them too, but it cannot be written while
+#: another process holds the file's lock, and the floor must not go unknown for that.
+_LIVE_READINGS: dict[str, dict[str, shared_limits.Reading]] = {}
 # Telling the deck about a filed issue must not hold the caller up (#3371).
 _DECK_TIMEOUT_S = 3.0
 #: ``gh pr ready``'s wait for the deck, which answers with the checklist it starts (#4253):
 #: the router's own wait for it, a services restart and the re-read all fit inside.
 _READY_TIMEOUT_S = 20.0
-
 # Filing an issue without the poller's ownership label, which `gh issue create` otherwise
 # gains in a repository a poller manages (#2505). An environment variable rather than a
 # flag: it is harmless where this shim is not on PATH, and the real `gh` never sees it.
@@ -97,6 +106,7 @@ NO_OWNER_LABEL_ENV = "AGENTDECK_NO_OWNER_LABEL"
 _LABEL_REFUSED = re.compile(r"could not add label", re.IGNORECASE)
 #: ``gh``'s answer when an assignee cannot be resolved, before anything is created.
 _ASSIGNEE_REFUSED = re.compile(r"could not assign user", re.IGNORECASE)
+
 
 def _await(coro):
     """Drive one coroutine from this synchronous entry point.
@@ -207,12 +217,12 @@ def _run_real(
     quiet: bool = False,
 ) -> tuple[int, str]:
     """Run the actual ``gh``, capturing stdout and leaving stderr to the user.
-
     ``stderr_seen`` collects a copy of what was written to stderr, for the one caller
     that has to tell a refusal apart from any other failure. ``kind`` names the call in
     the failure log. ``quiet`` is for the shim's own quota probes (#3344): the caller
     never ran them, so their stderr is not shown and a failure is only logged.
     """
+
     def gave_up(code: int, why: str) -> tuple[int, str]:
         if quiet:
             _log_quiet_failure(argv, environment, "", code, kind, why=why)
@@ -225,14 +235,16 @@ def _run_real(
         return gave_up(EXIT_NO_GH, "no real `gh` found on PATH")
     child = {**environment, RECURSION_GUARD: str(nesting(environment) + 1), "GH_DEBUG": "api"}
     try:
-        done = subprocess.run(  # noqa: S603 — argv comes from our own caller
-            [binary, *argv],
-            capture_output=True,
-            text=True,
-            timeout=_TIMEOUT_S,
-            check=False,
-            env=child,
-        )
+        # The real call's own time is not a wait on the cache file (#5198).
+        with sqlite_open.paused():
+            done = subprocess.run(  # noqa: S603 — argv comes from our own caller
+                [binary, *argv],
+                capture_output=True,
+                text=True,
+                timeout=_TIMEOUT_S,
+                check=False,
+                env=child,
+            )
     except subprocess.TimeoutExpired:
         return gave_up(124, "`gh` timed out")
     except OSError as exc:
@@ -240,6 +252,11 @@ def _run_real(
     clean_stderr, readings = shared_limits.strip_api_trace(done.stderr or "")
     store = shared_limits.RateLimitStore()
     credential = credential_identity(environment)
+    live = _LIVE_READINGS.setdefault(credential, {})
+    for reading in readings:
+        held = live.get(reading.resource)
+        if held is None or reading.observed_at >= held.observed_at:
+            live[reading.resource] = reading
     if argv[:2] == ["api", "user"] and done.returncode == 0:
         store.bind(credential, shared_limits.user_id(done.stdout or ""))
     store.record_headers(credential, readings)
@@ -458,6 +475,49 @@ def _tell_deck_filed(stdout: str, environment: dict[str, str]) -> None:
         _note(f"the deck is starting the Work for {found[-1]}")
 
 
+EXIT_COMPLETION_CHECK = 3
+
+
+def _check_completion(issue: str, env: dict[str, str]) -> bool:
+    """Return True only for a preflight. The real gh has not been called yet."""
+    from ..work_endings import COMPLETION_CHECK
+
+    base = env.get("AGENTDECK_URL", "").strip().rstrip("/")
+    key = env.get("AGENTDECK_SESSION_KEY", "").strip()
+    sid = env.get("CODEX_THREAD_ID") or env.get("CLAUDE_CODE_SESSION_ID")
+    if not base or not (key or sid):
+        return False
+    target, _, statement = env.get("AGENTDECK_DONE", "").strip().partition(" ")
+    result, _, evidence = statement.partition("|")
+    if (
+        target.lower() == issue
+        and result.strip().lower() not in ("", "result")
+        and evidence.strip().lower() not in ("", "evidence")
+    ):
+        return False
+    body = {"issue": issue, "session_key": key, "session_id": sid or ""}
+    try:
+        request = urllib.request.Request(
+            f"{base}/api/works/close-check",
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=_DECK_TIMEOUT_S) as response:  # noqa: S310
+            current = json.load(response)["current"]
+    except Exception:  # noqa: BLE001 — a failed advisory lookup never blocks a write
+        current = None
+    if current is not True:
+        if current is not False:
+            _note(f"could not confirm the current worker for {issue}, continuing with gh")
+        return False
+    _note(
+        f"No comment or close sent by this command. {COMPLETION_CHECK}"
+        f" If complete, prefix this close command with AGENTDECK_DONE='{issue} result | evidence'"
+        " replacing both fields with specifics."
+    )
+    return True
+
+
 def _tell_deck_ready(argv: list[str], environment: dict[str, str], remote: str | None) -> None:
     """Tell the deck a pull request was just marked ready, so its cached row is read again
     and the Work router's backstop sees it even if GitHub's ready event is dropped (#3903).
@@ -515,20 +575,33 @@ def _tell_deck_ready(argv: list[str], environment: dict[str, str], remote: str |
     printed = answer.get("number") if isinstance(answer, dict) else None
     if not (isinstance(checklist, str) and checklist.strip()) or not isinstance(printed, int):
         return
+    heads = [str(head) for head in answer.get("heads") or () if head]
+    pull = f"{repository}#{printed}"
     try:
         sys.stdout.write("\n" + checklist.strip() + "\n")
         sys.stdout.flush()
     except OSError:
         return  # not printed: the deck sends it to the chat in a minute
-    # Printed: the deck's pending message for it is taken back (#4253 review). Unsaid, it is
-    # sent anyway, so a lost answer or a failed word here never loses the checklist.
+    # A copy, and a last line naming it, so an output cut to its end (``| tail -1``) still
+    # says where the checklist went (#5360). With no copy the deck is not told it was
+    # printed, so it still sends it to the chat: a cut output never loses it.
+    saved = [(head, where) for head in heads if (where := _save_checklist(pull, head, checklist))]
+    if not saved:
+        _last_line(
+            f"AgentDeck: that was the pre-review checklist for {pull}; it also comes to"
+            " this chat in a minute."
+        )
+        return
+    head, where = saved[0]
+    # Printed and saved: the deck's pending message for it is taken back (#4253 review).
+    # Unsaid, it is sent anyway, so a lost answer or a failed word here never loses it.
     received = urllib.request.Request(
         f"{base}/api/works/pr-ready/received",
         data=json.dumps(
             {
                 "repository": repository,
                 "number": printed,
-                "heads": answer.get("heads") or [],
+                "heads": [saved_head for saved_head, _ in saved],
                 "session_token": token,
             }
         ).encode("utf-8"),
@@ -539,7 +612,40 @@ def _tell_deck_ready(argv: list[str], environment: dict[str, str], remote: str |
         with urllib.request.urlopen(received, timeout=_READY_TIMEOUT_S) as response:  # noqa: S310
             response.read()
     except Exception as exc:  # noqa: BLE001 — the deck sends the checklist again instead
-        _note(f"could not tell the deck the checklist was printed ({exc}); it will send it")
+        # Neutral about the chat: a lost answer may follow a take-back (#5363 review).
+        _note(f"could not confirm to the deck the checklist was printed ({exc})")
+    # Last, after every note, so ``2>&1 | tail -1`` keeps it; it names only the copy,
+    # which is certain, never whether the chat gets the checklist too (#5363 review).
+    _last_line(
+        f"AgentDeck: that was the pre-review checklist for {pull} at {head[:12]}."
+        f" A copy is at {where}."
+    )
+
+
+def _last_line(text: str) -> None:
+    """The line after a printed checklist, last so ``| tail -1`` keeps it (#5360)."""
+    with contextlib.suppress(OSError):
+        sys.stdout.write(text + "\n")
+        sys.stdout.flush()
+
+
+def _save_checklist(pull: str, head: str, checklist: str) -> str:
+    """Save the printed checklist where the deck's reminders say it is (#5360); the path as
+    shown, or ``""`` when it could not be written."""
+    temporary = None
+    try:
+        target = pre_review_copy.path(pull, head)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_name(f".{target.name}.{os.getpid()}")
+        temporary.write_text(checklist.strip() + "\n", encoding="utf-8")
+        temporary.replace(target)
+    except (OSError, RuntimeError) as exc:  # RuntimeError: no home to expand ``~`` to
+        if temporary is not None:  # a failed move leaves no stray copy behind (#5463)
+            with contextlib.suppress(OSError):
+                temporary.unlink(missing_ok=True)
+        _note(f"could not save a copy of the checklist ({exc})")
+        return ""
+    return pre_review_copy.shown(pull, head)
 
 
 def _current_branch() -> str:
@@ -559,12 +665,27 @@ def _current_branch() -> str:
     return "" if branch == "HEAD" else branch
 
 
+def _fresh_readings(
+    store: shared_limits.RateLimitStore, credential: str
+) -> dict[str, shared_limits.Reading]:
+    """The store's fresh readings, each replaced by a newer one this process saw itself."""
+    readings = store.read(credential, max_age=limits.LIMITS_TTL_S)
+    oldest = time.time() - limits.LIMITS_TTL_S
+    for resource, reading in _LIVE_READINGS.get(credential, {}).items():
+        held = readings.get(resource)
+        if reading.observed_at >= oldest and (
+            held is None or reading.observed_at >= held.observed_at
+        ):
+            readings[resource] = reading
+    return readings
+
+
 def _quota(cache: GitHubMetadataCache, environment: dict[str, str]) -> limits.RateLimits:
     """Read real-call headers, using ``/rate_limit`` only to fill cold-start gaps."""
     store = shared_limits.RateLimitStore(cache.path)
     credential = credential_identity(environment)
     shared_limits.bind_authority(store, environment, credential)
-    readings = store.read(credential, max_age=limits.LIMITS_TTL_S)
+    readings = _fresh_readings(store, credential)
 
     # Binding token fingerprints to the authenticated user makes two tokens
     # share one budget. The probe is skipped while any real core reading is
@@ -577,7 +698,7 @@ def _quota(cache: GitHubMetadataCache, environment: dict[str, str]) -> limits.Ra
         app = environment.get(github_authority.AUTHORITY_ENV, "").startswith("app:")
         probe = ["api", "installation/repositories?per_page=1"] if app else ["api", "user"]
         _run_real(probe, environment, kind="quota-probe", quiet=True)
-        readings = store.read(credential, max_age=limits.LIMITS_TTL_S)
+        readings = _fresh_readings(store, credential)
 
     # GraphQL may not have been used since startup. Its /rate_limit payload is
     # retained only as an explicitly untrusted estimate until a real GraphQL
@@ -593,7 +714,7 @@ def _quota(cache: GitHubMetadataCache, environment: dict[str, str]) -> limits.Ra
                 store.record_estimate(credential, payload)
             except ValueError:
                 pass
-        readings = store.read(credential, max_age=limits.LIMITS_TTL_S)
+        readings = _fresh_readings(store, credential)
     shared = limits.from_shared(readings)
     return limits.RateLimits(
         core=shared.core if shared.core is not None else estimate.core,
@@ -672,32 +793,42 @@ def _read(
     *,
     fresh: bool,
 ) -> int:
-    # Both gates are checked out here rather than inside the fetch, and only
-    # when a live call is actually coming.  A gate refused inside the fetch
-    # would look to the cache like GitHub failing, backing the shared key off
-    # for every other worker — so one session's exhausted bucket would fence
-    # the host.  Out here a cache hit stays free, uncounted and ungated.
-    if fresh or not cache.is_fresh(decision.key):
+    # Both gates run only when a live call is actually coming, so a cache hit
+    # stays free, uncounted and ungated.  A gate refused inside the fetch says
+    # so with NOT_FETCHED, never as GitHub failing: that would back the shared
+    # key off for every other worker, and one session's exhausted bucket would
+    # fence the host.
+    gated: list[bool] = []
+
+    def admit() -> tuple[str, str] | None:
+        """Both gates, once: why and the cause when a live call may not be made."""
+        gated.append(True)
         quota = _quota(cache, environment)
         blocked = quota.below_floor()
         if blocked:
-            return _refuse(
-                cache, decision, f"{blocked}, below the worker floor", environment=environment
-            )
+            return (f"{blocked}, below the worker floor", QUOTA)
         budget = limits.FetchBudget(cache.path)
-        allowed, spent = budget.spend(limits.session_identity(environment), cap=budget.cap(quota))
+        allowed, spent = budget.spend(limits.budget_identity(environment), cap=budget.cap(quota))
         if not allowed:
-            return _refuse(
-                cache,
-                decision,
-                f"this session has already made {spent} live GitHub reads this hour",
-                environment=environment,
-                cause=BUDGET,
-            )
+            return (f"this session has already made {spent} live GitHub reads this hour", BUDGET)
+        return None
+
+    if fresh or not cache.is_fresh(decision.key):
+        refused = admit()
+        if refused:
+            return _refuse(cache, decision, refused[0], environment=environment, cause=refused[1])
 
     served: dict[str, object] = {}
 
     async def fetch() -> GitHubMetadata | None:
+        # Every path that asks GitHub passes the gates first (#5198). A read that looked
+        # fresh skipped them, and its row can go stale, or the file be locked, before
+        # the fetch: gate it here, and say a refusal is not GitHub failing.
+        if not gated:
+            refused = admit()
+            if refused:
+                served["refused"] = refused
+                return NOT_FETCHED
         _record(cache, environment, "read")
         code, stdout = _run_real(argv, environment, kind="read")
         if code != 0 and not stdout.strip():
@@ -733,6 +864,9 @@ def _read(
         )
 
     lookup = resolve()
+    refused = served.get("refused")
+    if isinstance(refused, tuple):
+        return _refuse(cache, decision, refused[0], environment=environment, cause=refused[1])
     # Nothing came back without this process asking GitHub (#3344): another process is
     # fetching the same read, or its fetch failed within the back-off. Wait for the first
     # rather than refusing, and make our own one call for the second — the quota and
@@ -746,6 +880,9 @@ def _read(
         and (lookup.reason == "backoff" or (waited and not lookup.reason))
     ):
         lookup = resolve(ignore_backoff=True)
+        refused = served.get("refused")
+        if isinstance(refused, tuple):
+            return _refuse(cache, decision, refused[0], environment=environment, cause=refused[1])
     failed = served.get("failed")
     if isinstance(failed, dict):
         return _emit(failed)
@@ -762,8 +899,47 @@ def _read(
     return _emit(lookup.value)
 
 
+_WORD = re.compile(r"[a-z][a-z-]{0,39}")
+
+
+def _command_label(decision: Invocation) -> str:
+    """The command's name alone, for a log: ``issue view``, ``api``, ``api graphql``.
+
+    Never an endpoint, query or flag value: those can carry a search or a body (#5202
+    review), so `gh api` keeps only ``graphql`` and anything not a plain word is dropped.
+    """
+    group = decision.group if _WORD.fullmatch(decision.group or "") else "?"
+    if group == "api":
+        return "api graphql" if decision.verb == "graphql" else "api"
+    verb = decision.verb if _WORD.fullmatch(decision.verb or "") else ""
+    return f"{group} {verb}".strip()
+
+
 def main(argv: list[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
+    call: dict[str, str] = {}
+    with sqlite_open.wait_allowance(CACHE_LOCK_WAIT_S) as allowance:
+        code = _main(arguments, call)
+    if allowance.busy or "stale" in call:
+        # One note and one log line per call, however many writes met the lock (#5198).
+        if allowance.busy:
+            _note(
+                "the GitHub cache file is busy (another process holds its lock), so this "
+                "call did not wait for it: what it fetched may not be cached, and the call "
+                "may not be counted"
+            )
+        entry = {
+            "at": datetime.now(UTC).isoformat(timespec="seconds"),
+            "kind": "cache-busy",
+            "command": call.get("command", "?"),
+        }
+        if "stale" in call:
+            entry["stale"] = call["stale"]
+        _log_failure(entry)
+    return code
+
+
+def _main(arguments: list[str], call: dict[str, str]) -> int:
     environment = dict(os.environ)
 
     # A shim inside a shim inside a shim: the `gh` this shim runs calls back into it
@@ -780,7 +956,13 @@ def main(argv: list[str] | None = None) -> int:
         return _passthrough(arguments, environment, cache, kind="recursive")
 
     fresh = environment.get(FRESH_ENV, "").strip() not in ("", "0", "false", "no")
-    if FRESH_FLAG in arguments:
+    issue = ""
+    close = prepare_close(arguments, environment)
+    if close is not None:
+        cleaned, issue = close
+        fresh = fresh or len(cleaned) != len(arguments)
+        arguments = cleaned
+    elif FRESH_FLAG in arguments:
         arguments = [part for part in arguments if part != FRESH_FLAG]
         fresh = True
 
@@ -794,10 +976,9 @@ def main(argv: list[str] | None = None) -> int:
     # otherwise spawn the same `git config` read a second time. A `--repo` flag
     # makes even that unnecessary.
     remote = None if classify_repo_flag(arguments) else repo_identity()
+    owner = issue.split("/", 1)[0] if issue else target_owner(arguments, remote=remote)
     try:
-        environment = github_identity.environment_for(
-            None, environment, owner=target_owner(arguments, remote=remote)
-        )
+        environment = github_identity.environment_for(None, environment, owner=owner)
     except github_identity.Refusal as refusal:
         reason = str(refusal)
         if reason.startswith("no target owner"):
@@ -809,6 +990,7 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_NO_AUTHORITY
 
     decision = classify(arguments, environment=environment, remote=remote)
+    call["command"] = _command_label(decision)
     if decision.kind == "refuse":
         _note(
             f"{decision.reason}. Watching is polling: ask once, act, and let the "
@@ -823,14 +1005,21 @@ def main(argv: list[str] | None = None) -> int:
         if nested:
             _note(nested)
             return EXIT_REFUSED
+        if issue and _check_completion(issue, environment):
+            return EXIT_COMPLETION_CHECK
         if (decision.group, decision.verb) == ("issue", "create"):
             code = _issue_create(arguments, environment, cache, remote)
         else:
             code = _passthrough(arguments, environment, cache, kind="write")
             if (decision.group, decision.verb) == ("issue", "edit") and code == 0:
                 _warn_misplaced_label(arguments, remote)
-        if decision.invalidates and code == 0:
-            cache.invalidate(decision.invalidates)
+        if decision.invalidates and code == 0 and not cache.try_invalidate(decision.invalidates):
+            # Tried with its own wait, never skipped for an earlier lock (#5198).
+            _note(
+                "the write went through, but the GitHub cache file was locked, so cached "
+                "reads of what it changed may be stale until they expire"
+            )
+            call["stale"] = decision.invalidates
         if (decision.group, decision.verb) == ("pr", "ready") and code == 0:
             _tell_deck_ready(arguments, environment, remote)
         return code

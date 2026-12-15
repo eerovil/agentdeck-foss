@@ -171,6 +171,27 @@ class RuntimeSocketClient:
                     raise
                 await asyncio.sleep(self._RESTART_POLL_S)
 
+    async def delivery_absent(self, session_id: str, key: str, delivery_id: str) -> bool:
+        """Only a successful read of the original store can authorize a fenced replay."""
+        provider = self.account.provider_id
+        params = {"key": key, "delivery_id": delivery_id}
+        if provider == "codex":
+            params["queue_thread"] = session_id
+        response = await self._client().get(
+            f"/workers/accounts/{provider}/{self.account.label}/delivery-receipt", params=params
+        )
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, dict) or "receipt" not in data:
+            raise ValueError("invalid delivery receipt response")
+        if provider == "codex":
+            # An older runtime ignores queue_thread and answers from the wrong store.
+            same = data.get("queue_thread") == session_id
+        else:
+            worker = data.get("worker")
+            same = isinstance(worker, dict) and worker.get("session_id") == session_id
+        return same and data["receipt"] is None
+
     async def delivery_spent(self, provider: str, session_id: str, delivery_id: str) -> bool:
         """Whether the runtime already holds a durable receipt for this delivery.
 

@@ -48,6 +48,11 @@ RERUN_REFUSED = "rerun-refused"
 #: comment), and ``resumed`` when the label came off again. Only the check reads them (#4422).
 STOPPED = "stopped"
 RESUMED = "resumed"
+#: A head pushed while an older head's review ran, whose diff the router proved only a base
+#: merge away from it (#5190; ``data``: ``on``, the head whose review it waits on, ``chat``,
+#: that review's chat, ``digest``, ``via``, the head it was compared with). No ask: that
+#: review's answer counts for it (``waiting_on``) until a review is asked at it.
+WAITS = "waits"
 #: The deck asked the owner, through the Work's agent, whether a mechanism that drew findings
 #: for a third round stays (#4498; ``data``: ``path``, ``heads``, ``delivery``). One per pull
 #: request, keyed ``mechanism:<pull>``; nothing that reads a review's state reads it.
@@ -68,6 +73,7 @@ KINDS = frozenset(
         ESCALATED,
         ACCEPTED,
         UNSTARTED,
+        WAITS,
     }
 )
 #: The events that answer a review, newest first wins.
@@ -319,6 +325,32 @@ def at_head(events: Iterable[ReviewEvent], head: str) -> list[ReviewEvent]:
     return [event for event in events if event.head.startswith(head)]
 
 
+def waiting_on(events: Iterable[ReviewEvent], head: str) -> str:
+    """The head whose running review ``head`` waits on (#5190), or "": its newest ``waits``
+    row's, while no review was asked and no review chat opened at ``head`` after that row. Any
+    real ask there (the agent's own, a Re-run, a no-verdict ask) ends the wait for good, so a
+    late answer from the old round no longer counts for it."""
+    here = at_head(events, head)
+    waits = [event for event in here if event.kind == WAITS]
+    newest = max(waits, key=lambda event: (event.at, event.seq), default=None)
+    if newest is None or any(
+        event.kind in (ASKED, CHAT, "dispatch", "diff_changed")
+        and (event.at, event.seq) > (newest.at, newest.seq)
+        for event in here
+    ):
+        return ""
+    on = str((newest.data or {}).get("on") or "").lower()
+    return on if len(on) >= 7 else ""
+
+
+def stopped_round(events: Iterable[ReviewEvent]) -> bool:
+    """Whether the review out on one head's ``events`` stopped short (#4422): its newest ask,
+    chat, stop or resume is a stop."""
+    turns = [e for e in events if e.kind in (ASKED, CHAT, STOPPED, RESUMED)]
+    newest = max(turns, key=lambda event: (event.at, event.seq), default=None)
+    return newest is not None and newest.kind == STOPPED
+
+
 def full_head(events: Iterable[ReviewEvent], sha: str) -> str:
     """The full head among ``events`` that ``sha`` (at least 7 characters) abbreviates; "" when
     none does, or when two different heads do."""
@@ -365,19 +397,72 @@ def newest_verdict(events: Iterable[ReviewEvent]) -> ReviewEvent | None:
     return max(verdicts, key=lambda event: (event.at, event.seq), default=None)
 
 
+def result_key(events: Iterable[ReviewEvent], verdict: ReviewEvent) -> str:
+    """Findings and the final verdict belong to the same original review round."""
+    if verdict.data.get("proof") == "copy":
+        return verdict.data.get("source_ask") or verdict.data["source_key"]
+    asks = (e for e in events if e.kind == ASKED and e.head == verdict.head)
+    latest = max(asks, key=lambda e: (e.at, e.seq), default=None)
+    return latest.key if latest else verdict.key
+
+
 def standing_verdict(events: Iterable[ReviewEvent]) -> ReviewEvent | None:
     """The newest verdict among one head's ``events``, or ``None`` once a review was asked for
     after it: that review's own verdict is awaited, so its pass does not stand (#3956 review).
     The one rule the release and the Work card both read. A chat alone is not an ask: one that
     lists an already passed pull request beside others posts no verdict on it (#3341)."""
     events = list(events)
+    if any(event.kind in ("dispatch", "diff_changed") for event in events):
+        return None
     verdict = newest_verdict(events)
+    if verdict and any(
+        e.kind in ("held_link", "invalid_link")
+        and e.seq > verdict.seq
+        and e.data.get("original") in VERDICTS
+        for e in events
+    ):
+        return None
     if verdict is not None and any(
         event.kind == ASKED and (event.at, event.seq) > (verdict.at, verdict.seq)
         for event in events
     ):
         return None
     return verdict
+
+
+def pending_direct_finding(events: Iterable[ReviewEvent], head: str) -> ReviewEvent | None:
+    """One finding from the current request on this exact commit, never a carried answer."""
+    here = sorted((e for e in events if e.head == head), key=lambda e: (e.at, e.seq))
+    verdict = standing_verdict(here)
+    if verdict is None or verdict.kind not in (FINDINGS, CHANGES, NO_CODE):
+        return None
+
+    # A changes verdict can follow a separate findings comment. Walk back only to
+    # this request, without borrowing text or a URL from a previous round.
+    finding = None
+    chats = set()
+    for event in reversed(here):
+        if "carried_from" in event.data:
+            return None
+        if event.kind == ASKED:
+            # A Work page press writes ASKED before CHAT, the router writes it
+            # after. Only the request's own chat may intervene.
+            if chats and chats != {event.data.get("chat")}:
+                return None
+            return finding
+        if event.kind == CHAT:
+            chat = event.data.get("chat")
+            if not chat:
+                return None
+            chats.add(chat)
+        elif event.kind == FINDINGS:
+            if finding is None:
+                finding = event
+        elif event.kind in (CHANGES, NO_CODE):
+            continue
+        elif event.kind in KINDS or event.kind in (STOPPED, RESUMED):
+            return None
+    return None
 
 
 def settled_round(events: Iterable[ReviewEvent], reviewed: str, live: str = "") -> str:
@@ -501,7 +586,9 @@ def last_digest(events: Iterable[ReviewEvent]) -> tuple[str, str]:
 
 def same_change(events: Iterable[ReviewEvent], head: str, older: str) -> bool:
     """Whether ``head`` keeps ``older``'s verdict: the same head, or carried from it through
-    base merges (``data.carried_from``); ``older`` may be a verdict's short sha (#3314)."""
+    base merges (``data.carried_from``), or waiting on ``older``'s running review while no
+    review was asked at it (``waiting_on``, #5190); ``older`` may be a verdict's short sha
+    (#3314)."""
     events = list(events)
     older, current = (older or "").lower(), (head or "").lower()
     if len(older) < 7:
@@ -509,17 +596,25 @@ def same_change(events: Iterable[ReviewEvent], head: str, older: str) -> bool:
     for _ in range(len(events) + 1):
         if current.startswith(older):
             return True
-        current = next(
-            (
-                str(e.data["carried_from"]).lower()
-                for e in at_head(events, current)
-                if (e.data or {}).get("carried_from")
-            ),
-            "",
-        )
+        current = _carried_from(events, current) or waiting_on(events, current)
         if not current:
             return False
     return False
+
+
+def _carried_from(events: list[ReviewEvent], head: str) -> str:
+    """The head ``head``'s verdict was carried from, or "": only while no review was asked at
+    ``head`` after that carry (#5193 review). A review asked there is a round of its own,
+    which no older head's answer settles, as a ``waits`` row ends at one."""
+    here = at_head(events, head)
+    carried = [e for e in here if (e.data or {}).get("carried_from")]
+    newest = max(carried, key=lambda e: (e.at, e.seq), default=None)
+    if newest is None or any(
+        e.kind in (ASKED, "dispatch", "diff_changed") and (e.at, e.seq) > (newest.at, newest.seq)
+        for e in here
+    ):
+        return ""
+    return str(newest.data["carried_from"]).lower()
 
 
 def passed(event: ReviewEvent | None) -> bool:
@@ -595,7 +690,7 @@ def head_review(events: Iterable[ReviewEvent]) -> HeadReview:
     events = list(events)
     checklist = review = verdict_at = findings = None
     review_chat = verdict = chat = by = url = note = background = ""
-    accepted = unstarted = told = False
+    accepted = unstarted = told = borrowed = False
     for event in _unaccepted(events):
         data = event.data or {}
         unstarted = event.kind == UNSTARTED or (unstarted and event.kind not in KINDS)
@@ -610,9 +705,18 @@ def head_review(events: Iterable[ReviewEvent]) -> HeadReview:
             # writes its chat a moment before its ask (#3956 review).
             background = str(data.get("chat") or "")
             continue
+        elif event.kind == WAITS:
+            # Waits on an older head's running review (#5190): that review is this head's.
+            checklist = None
+            review = event.at
+            review_chat = str(data.get("chat") or "")
+            borrowed = True
         elif event.kind in (ASKED, CHAT):
             checklist = None
             review = event.at
+            if borrowed:
+                # A review of this head itself: the older head's chat is no longer its own.
+                review_chat, borrowed = "", False
             if event.kind == CHAT:
                 review_chat = str(data.get("chat") or "")
             elif background and not review_chat:

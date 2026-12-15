@@ -6,7 +6,7 @@ selection itself stays, because starting a Work (``work_start``) and moving a ch
 account (``usage_move``) still choose with it:
 
 * a hard-quota circuit takes an account out of the running;
-* new work starts where the most budget is left per hour (#2757);
+* new work starts where the most budget is left per hour, Claude and Codex alike (#2757, #5411);
 * an account about to lose unspent subscription budget moves to the front (#1965);
 * a new card skips an account with a nearly full window, five-hour or weekly (#3580, #3977);
 * otherwise the operator's order;
@@ -27,15 +27,6 @@ from .providers import account_health
 # How long a busy worker's activity clock pins it without a fresh tick (#2059). The same two
 # hours the Poller once gave a stop before calling it stalled, which is where it was defined.
 STALE_SECONDS = 2 * 3600
-
-# The provider a bare account label means. The Poller has always read `main` as Claude's.
-DEFAULT_PROVIDER = "claude_code"
-
-
-def target_of(account: str) -> tuple[str, str]:
-    """``provider:label`` → both halves; a bare label is Claude's, as it always was."""
-    provider, sep, label = account.partition(":")
-    return (provider, label) if sep else (DEFAULT_PROVIDER, account)
 
 
 def _expiring_budget_first(
@@ -79,28 +70,28 @@ def _budget_pace_first(
 ) -> list[str]:
     """A new card starts on the account with the most budget left per hour (#2757).
 
-    Only accounts of the leading account's provider are ranked, each keeping one of the slots
-    those accounts held, so another provider's fallback never moves: Codex's meter reads 0%
-    whatever it has spent. Any ranked account without a fresh reading leaves the order alone,
-    because ignorance must not move work. Paces within ``PACE_TIE`` keep the operator's order.
+    Claude and Codex accounts are ranked together (#5411): a project lists Codex for its
+    automatic starts only on its ``codex_work`` opt-in, and Codex's weekly meter now reads what
+    it spends, so a Codex account gets new Works whenever it has more budget left per hour than
+    the Claude ones. An account without a fresh reading keeps its place, because ignorance
+    must not move work, and the accounts that do read are ranked in the other places: a
+    Codex meter that fails must not stop Claude's ranking (#5415 helper checks). Paces within
+    ``PACE_TIE`` keep the operator's order.
     """
-    provider = target_of(order[0])[0]
-    slots = [index for index, name in enumerate(order) if target_of(name)[0] == provider]
-    if len(slots) < 2:
-        return order
     paces: dict[str, float] = {}
-    for index in slots:
-        name = order[index]
+    for name in order:
         pace = usage.account_budget_pace(
             usage_cache,
             name,
             planned_reset=plan_for(planned_resets, name),
         )
-        if pace is None:
-            return order
-        paces[name] = pace
+        if pace is not None:
+            paces[name] = pace
+    slots = [index for index, name in enumerate(order) if name in paces]
+    if len(slots) < 2:
+        return order
     ranked = sorted((order[index] for index in slots), key=lambda name: -paces[name])
-    if paces[ranked[0]] - paces[order[0]] <= PACE_TIE:
+    if paces[ranked[0]] - paces[order[slots[0]]] <= PACE_TIE:
         return order  # readings taken moments apart differ by a hair; that is not a reason
     promoted = list(order)
     for index, name in zip(slots, ranked, strict=True):
@@ -131,12 +122,11 @@ def _room_first(
     The budget rankings ignore the five-hour window, and the expiring-budget rule promotes an
     account a few points short of its target however little it has left, so on their own they
     pile every new card onto one account until a window runs out and stops its chats mid-turn.
-    Accounts of the leading account's provider with any window at ``NEAR_FULL_PCT`` or more
+    Accounts, Claude and Codex alike (#5411), with any window at ``NEAR_FULL_PCT`` or more
     move behind those with room, each keeping their order. When none has room, or nothing
     reads, the order stands.
     """
-    provider = target_of(order[0])[0]
-    slots = [index for index, name in enumerate(order) if target_of(name)[0] == provider]
+    slots = list(range(len(order)))
     if len(slots) < 2:
         return order
     now = datetime.now(UTC)

@@ -13,6 +13,7 @@ from datetime import datetime
 PUBLIC_STUB = True
 TOPIC = "chat_board"
 ESCALATED = "escalated"
+WORKING_LABEL = "in-progress"
 NEEDS_YOU_LABELS = ("needs-more-info", "blocked")
 
 

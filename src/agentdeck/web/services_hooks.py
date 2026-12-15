@@ -11,7 +11,7 @@ the services process; the in-process stand-in (``in_process_hooks``) calls them 
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -42,12 +42,19 @@ async def start_work(
     )
 
 
-async def review_chat(app: Any, pull: str, work: str, *, note: str = "", again: bool = False):
-    """Open (or reuse) the ChatGPT review chat for ``pull`` and note the heads it covers."""
+async def review_chat(
+    app: Any, pull: str, work: str, *, note: str = "", again: bool = False, epic=None
+):
+    """Open (or reuse) the ChatGPT review chat for ``pull`` and note the heads it covers.
+    ``epic`` is an epic release's review note (``epic_release.Note``, #5239)."""
     from .routes_chat_board import note_review_head, request_review
 
     outcome = await request_review(
-        app, pull, work=work, **({"note": note, "again": True} if again else {})
+        app,
+        pull,
+        work=work,
+        **({"note": note, "again": True} if again else {}),
+        **({"epic": epic} if epic is not None else {}),
     )
     note_review_head(app, outcome)
     return outcome
@@ -64,13 +71,26 @@ def reviewer_hooks(app: Any) -> dict:
     )
 
 
-async def start_reviewer(app: Any, kind: str, cwd: str, text: str, token: str) -> tuple[bool, str]:
+async def start_reviewer(
+    app: Any, kind: str, cwd: str, text: str, token: str, *, astra=None
+) -> tuple[bool, str]:
     """Start one deck reviewer for the services process, once per ``token`` (#4013).
 
     The row is reserved before the start, so a resent call, after an answer that never
     arrived, answers "already started" rather than starting a second reviewer.
     """
     db = app.state.control_db
+    if (astra and astra.get("managed")) or getattr(app.state.config.review, "pool_account", ""):
+        from ..review_pool import launch
+
+        if kind != "managed" or not astra or not astra.get("managed"):
+            return False, "Managed review required"
+        from .. import shutdown
+
+        return await shutdown.protect(
+            f"review-start:{token}",
+            launch(app, cwd, text, token, astra, reviewer_hooks(app)["start"]),
+        )
     action_id = f"{REVIEW_START}:{token}"
     reserved = db.reserve_work_action(action_id, "", work_actions.NEW_CHAT)
     if reserved is None:
@@ -80,7 +100,11 @@ async def start_reviewer(app: Any, kind: str, cwd: str, text: str, token: str) -
         if earlier is not None and earlier.outcome == "failed":
             return False, earlier.result or "refused"
         return True, "already started"
-    started, why = await reviewer_hooks(app)["start"](kind, Path(cwd), text, token)
+    start = reviewer_hooks(app)["start"]
+    if kind == "astra" and astra:
+        started, why = await start(agent_review.CODEX, Path(cwd), text, token, astra=astra)
+    else:
+        started, why = await start(kind, Path(cwd), text, token)
     db.settle_work_action(action_id, "done" if started else "failed", why)
     return started, why
 
@@ -121,33 +145,41 @@ async def refresh_overview(app: Any) -> None:
 
 
 async def register_pull(app: Any, leg: str, ref: Any) -> bool:
-    """Register a pull request with a chat for its Work (#4212): one transaction puts it on
-    the working leg alone, takes it off the chat's older legs and leaves every other
-    registration alone, answered yes only once the database reads it back that way. A
-    failed write changes nothing, in the database or in memory, so the next press writes it
-    again; the web's memory then takes, for every leg of the chat, what was committed."""
+    return register_pulls(app, leg, (ref,))
+
+
+def register_pulls(app: Any, leg: str, refs: Iterable[Any]) -> bool:
+    """Register pull requests with a chat for their Work (#4212), all of them or none (#5269,
+    an epic's release): one transaction puts each on the working leg alone, takes it off the
+    chat's older legs and leaves every other registration alone, answered yes only once the
+    database reads it back that way. A failed write changes nothing, in the database or in
+    memory, so the next press writes it again; the web's memory then takes, for every leg of
+    the chat, what was committed."""
     state = app.state.app_state
+    refs = tuple(refs)
     if state.db is None:
-        state.add_pull_request(leg, ref)
+        for ref in refs:
+            state.add_pull_request(leg, ref)
         return True
     current = state.chat_current_session_key(leg)
     keys = (*dict.fromkeys((*state.chat_session_keys(leg), leg, current)),)
-    # The Works this pull request was registered for before, and the one it is for now.
+    # The Works these pull requests were registered for before, and the one they are for now.
+    identities = {ref.identity for ref in refs}
     works = {
         item.work_id
-        for refs in tuple(state.session_pull_requests.values())
-        for item in refs
-        if item.identity == ref.identity
-    } | {ref.work_id}
-    if not state.db.register_chat_pull_request(current, keys, ref):
-        log.warning("services: %s was not stored for %s", ref.identity, leg)
+        for held_refs in tuple(state.session_pull_requests.values())
+        for item in held_refs
+        if item.identity in identities
+    } | {ref.work_id for ref in refs}
+    if not state.db.register_chat_pull_requests(current, keys, refs):
+        log.warning("services: %s was not stored for %s", sorted(identities), leg)
         return False
     from .. import work_published
 
     # Committed: their published labels are synced again (#4794), whatever the read-back.
     work_published.request(works)
     stored = state.db.load_session_pull_requests()
-    if not held(stored, keys, ref):
+    if not all(held(stored, keys, ref) for ref in refs):
         return False
     for key in keys:
         if stored.get(key):
@@ -156,6 +188,14 @@ async def register_pull(app: Any, leg: str, ref: Any) -> bool:
             state.session_pull_requests.pop(key, None)
     state._republish_chat(leg)
     return True
+
+
+def live_recorded(app: Any, work_id: str) -> None:
+    """Tell the release that ``work_id``'s live check was recorded: one it held back until then
+    may be asked now (#5269). The release's own timer finds one this could not tell."""
+    told = getattr(getattr(app.state, "work_release", None), "live_recorded", None)
+    if told is not None:
+        told(work_id)
 
 
 def in_process_hooks(app: Any, *, scheduled_messages, chat_board, collector) -> Hooks:
@@ -168,6 +208,24 @@ def in_process_hooks(app: Any, *, scheduled_messages, chat_board, collector) -> 
         refused = (lambda: app.state.work_services._start_refused(work_id)) if on_refused else None
         return await start_work(app, repository, number, on_refused=refused, **kwargs)
 
+    def reviewer():
+        hooks = reviewer_hooks(app)
+        local = hooks["start"]
+
+        async def launch(kind, cwd, text, token, *, astra=None):
+            if astra:
+                return await start_reviewer(
+                    app,
+                    "managed" if astra.get("managed") else "astra",
+                    str(cwd),
+                    text,
+                    token,
+                    astra=astra,
+                )
+            return await local(kind, cwd, text, token)
+
+        return {**hooks, "start": launch}
+
     def board_row(number: int):
         board = chat_board.board if chat_board.enabled else None
         return board.rows.get(number) if board is not None else None
@@ -175,7 +233,7 @@ def in_process_hooks(app: Any, *, scheduled_messages, chat_board, collector) -> 
     return Hooks(
         start_work=start,
         review_chat=lambda pull, work, **kwargs: review_chat(app, pull, work, **kwargs),
-        reviewer=lambda: reviewer_hooks(app),
+        reviewer=reviewer,
         interrupt=lambda chat_id: interrupt(app, chat_id),
         load_work=lambda repository, number: load_work(app, repository, number),
         refresh_overview=lambda: refresh_overview(app),

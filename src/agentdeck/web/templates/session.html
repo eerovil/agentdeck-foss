@@ -284,9 +284,7 @@
 {# A worker killed by its own memory cap must say so here rather than leave the
    chat looking mysteriously stalled (#1546). It sits above the composer because
    the answer is to send another message, which revives the chat and clears it. #}
-{% if worker_exit_message %}
-<div class="worker-exit-notice" role="status">{{ worker_exit_message }}</div>
-{% endif %}
+<div id="worker-exit-slot" sse-swap="worker-exit" hx-swap="innerHTML">{{ session_fragments["worker-exit"] | safe }}</div>
 
 
 {#- A wayfinder ticket's chat (#3696): its map above the question form, drawn once on load

@@ -29,13 +29,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .models import Session, SessionStatus
+from .models import Session, SessionStatus, TokenTotals
 
 log = logging.getLogger(__name__)
 
 #: What the moved code reads of a chat (``work_router``'s ``_latest_chat``, ``owner_of_*``,
-#: ``work_busy``; ``work_overview._leg_working``; ``AppState.work_projection`` and
-#: ``current_session_for_chat``; ``agent_review.deck_hooks``' ``checkout_of``).
+#: ``work_busy``, ``work_asking``; ``work_overview._leg_working``; ``AppState.work_projection``
+#: and ``current_session_for_chat``; ``agent_review.deck_hooks``' ``checkout_of``).
 FIELDS = (
     "key",
     "account_key",
@@ -47,6 +47,7 @@ FIELDS = (
     "activity",
     "stalled",
     "turn_failed",
+    "asks_the_person",
     "issue_url",
     "cwd",
 )
@@ -73,7 +74,7 @@ class CopyFieldError(RuntimeError):
 class CopySession:
     """One copied chat: the :data:`FIELDS` of the web's ``Session``, and nothing else."""
 
-    __slots__ = (*FIELDS, SHOWN_THINKING)
+    __slots__ = (*FIELDS, SHOWN_THINKING, "tokens", "last_text", "review_usage")
 
     def __init__(self, **fields: Any) -> None:
         for name in self.__slots__:
@@ -101,6 +102,16 @@ def entry(session: Session, shown: bool | None) -> dict:
         elif isinstance(value, Path):
             value = str(value)
         out[name] = value
+    # Services settle stopped reviewers by token. Keep ordinary chats out of the copy.
+    if shown is False and Path(str(out["cwd"] or "")).name.startswith(("review-", "design-")):
+        if getattr(session, "review_usage", None):
+            out["review_usage"] = [
+                [model, dataclasses.asdict(totals) if totals else None]
+                for model, totals in session.review_usage
+            ]
+        if session.tokens:
+            out["tokens"] = dataclasses.asdict(session.tokens)
+        out["last_text"] = (session.last_text or "")[-4096:]
     out[SHOWN_THINKING] = shown
     return out
 
@@ -115,6 +126,13 @@ def session_from(raw: dict) -> CopySession:
         fields["status"] = SessionStatus(fields["status"])
     if fields.get("cwd"):
         fields["cwd"] = Path(fields["cwd"])
+    if fields.get("review_usage"):
+        fields["review_usage"] = [
+            (model, TokenTotals(**totals) if totals else None)
+            for model, totals in fields["review_usage"]
+        ]
+    if fields.get("tokens"):
+        fields["tokens"] = TokenTotals(**fields["tokens"])
     return CopySession(**fields)
 
 

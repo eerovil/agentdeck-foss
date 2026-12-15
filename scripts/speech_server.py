@@ -24,6 +24,10 @@ loads its speech-to-text model at once, behind the socket, and keeps it loaded:
 by the owner's decision on #3766, a phrase after an hour's break must be heard at
 once, so the model stays on the card (about 1.1 GB). ``/warm``, which the deck
 posts as voice mode turns on, loads it again should a start have failed to.
+A stop (SIGTERM, as the deploy's restart sends, #5323) accepts nothing more, lets the
+requests being answered finish, then exits; new ones wait in the socket systemd holds
+for the next process. ``/status`` also says how many requests are being answered and
+how long since the last voice request, which the deploy waits on before a restart.
 ``--idle-exit`` (0, never, by default) still exits after that many idle seconds,
 which frees every byte of graphics memory the model and the CUDA context held.
 After the warm-up, and once it has been quiet a few seconds after a request, it
@@ -78,6 +82,7 @@ import logging
 import math
 import os
 import re
+import signal
 import socket
 import socketserver
 import subprocess
@@ -220,6 +225,12 @@ KEEP_WARM_RETRY_S = 10
 # of it in four days (#4885). Once the service has been quiet this long after a
 # request, it hands that memory back.
 GIVE_BACK_AFTER_S = 5
+# A stop (the deploy's restart, #5323) waits at most this long for the requests being
+# answered to finish; new ones wait in the socket systemd holds for the next process.
+DRAIN_S = 60
+# The requests a voice spell makes, reading aloud included: the deploy restarts the
+# service only once none has run for a while (``voice_quiet_s``, #5323).
+VOICE_PATHS = ("/transcribe", "/talk", "/warm", "/say")
 # The C library's heaps are limited to two by the unit's MALLOC_ARENA_MAX (#4885).
 
 
@@ -1386,15 +1397,15 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 - stdlib name
         self.server.touch()
         if self.path == "/status":
-            self._json(200, self.server.speech.status())
+            self._json(200, {**self.server.speech.status(), **self.server.activity()})
         else:
             self._json(404, {"error": "not found"})
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib name
         self.server.touch()
+        path, _, query = self.path.partition("?")
         try:
             body = self._body()
-            path, _, query = self.path.partition("?")
             if path in ("/transcribe", "/talk", "/warm"):
                 # Voice mode, dictation and the mic check post these; each can fall
                 # back to Parakeet, so each opens a keep-warm spell. `/status` is
@@ -1443,6 +1454,8 @@ class Handler(BaseHTTPRequestHandler):
             log.exception("speech request failed")
             self._json(500, {"error": str(exc)})
         finally:
+            if path in VOICE_PATHS:
+                self.server.voice_done()
             self.server.touch()
 
 
@@ -1460,6 +1473,8 @@ class SpeechServer(socketserver.ThreadingMixIn, HTTPServer):
         self.given_back = self.last_used
         self.in_flight = 0
         self.in_flight_lock = threading.Lock()
+        # When the last voice request ended, or None since start (#5323).
+        self.voice_done_at: float | None = None
 
     def process_request(self, request, client_address) -> None:
         # Counted here, on the loop's own thread, before the request's thread starts:
@@ -1487,6 +1502,31 @@ class SpeechServer(socketserver.ThreadingMixIn, HTTPServer):
         self.given_back = used
         give_back_memory()
         return True
+
+    def activity(self) -> dict:
+        """What the deploy reads before a restart (#5323): the requests being
+        answered besides the one asking, and how long since a voice request ended."""
+        # One reading of both, under the lock their writers take: a voice request that
+        # ends in between can never show as gone and long done at once.
+        with self.in_flight_lock:
+            done, in_flight = self.voice_done_at, self.in_flight
+        return {
+            "in_flight": max(0, in_flight - 1),
+            "voice_quiet_s": None if done is None else int(time.monotonic() - done),
+        }
+
+    def voice_done(self) -> None:
+        """A voice request ended; set before its in-flight count drops (#5323)."""
+        with self.in_flight_lock:
+            self.voice_done_at = time.monotonic()
+
+    def drain(self, limit_s: float = DRAIN_S) -> bool:
+        """Wait for the requests being answered to finish, up to ``limit_s``; say
+        whether they all did. Called once the loop stopped accepting (#5323)."""
+        deadline = time.monotonic() + limit_s
+        while self.in_flight and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return not self.in_flight
 
     def server_bind(self) -> None:  # the socket arrives bound
         pass
@@ -1553,7 +1593,11 @@ def main(argv: list[str] | None = None) -> int:
     # Loaded now, not on the first phrase, so that phrase never waits for it (#3766).
     server.speech.warm()
     threading.Thread(target=server.speech.keep_warm_loop, daemon=True).start()
-    while True:
+    # A stop drains (#5323): accept nothing more, finish what is being answered, then
+    # exit. What arrives meanwhile waits in systemd's socket for the next process.
+    stopping = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stopping.set())
+    while not stopping.is_set():
         server.handle_request()
         server.give_back_when_quiet(time.monotonic())
         idle = time.monotonic() - server.last_used
@@ -1563,6 +1607,10 @@ def main(argv: list[str] | None = None) -> int:
             # Skip interpreter teardown: CTranslate2 3.24 crashes freeing a CUDA model
             # at exit, which systemd would log as a failed unit.
             os._exit(0)
+    drained = server.drain()
+    log.info("stopping: %s", "requests drained" if drained else "requests cut at the drain limit")
+    logging.shutdown()
+    os._exit(0)
 
 
 if __name__ == "__main__":

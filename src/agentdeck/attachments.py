@@ -6,13 +6,27 @@ import json
 import re
 from pathlib import Path
 
+from .images import IMAGE_FORMATS
+
 ATTACHMENT_MARKER = "\n\n<agentdeck-attachments>"
 ATTACHMENT_END = "</agentdeck-attachments>"
 ATTACHMENT_HEADER = (
-    "Temporary files attached by the user. Read them from these local paths "
-    "during this turn; save a copy elsewhere if they should persist."
+    "Temporary files attached by the user. Read them from these local paths; "
+    "they are removed a day after they were sent, so save a copy elsewhere if "
+    "they should persist."
 )
-_OPAQUE_UPLOAD_NAME = re.compile(r"^[1-9][0-9]*-[0-9a-f]{24}\.upload$")
+# Every header a sent message may carry: transcripts from before #5308 hold the first.
+_ATTACHMENT_HEADERS = (
+    "Temporary files attached by the user. Read them from these local paths "
+    "during this turn; save a copy elsewhere if they should persist.",
+    ATTACHMENT_HEADER,
+)
+# A picture handed over as a file keeps its suffix, so a tool can open it as one (#5308).
+_OPAQUE_UPLOAD_NAME = re.compile(
+    r"^[1-9][0-9]*-[0-9a-f]{24}\.(?:upload|"
+    + "|".join(re.escape(entry.suffix.lstrip(".")) for entry in IMAGE_FORMATS)
+    + ")$"
+)
 
 
 def cleanup_uploaded_files(paths: list[Path] | tuple[Path, ...]) -> None:
@@ -38,7 +52,7 @@ def display_message(message: str | None) -> str:
     if not envelope.startswith("\n") or not envelope.endswith(end):
         return text
     lines = envelope[1 : -len(end)].splitlines()
-    if len(lines) < 2 or lines[0] != ATTACHMENT_HEADER:
+    if len(lines) < 2 or lines[0] not in _ATTACHMENT_HEADERS:
         return text
     for line in lines[1:]:
         if not line.startswith("- "):

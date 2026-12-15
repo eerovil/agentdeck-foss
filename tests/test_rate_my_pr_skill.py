@@ -43,6 +43,31 @@ def test_the_architecture_pass_still_has_exactly_its_six_tracked_dimensions():
     assert "\n7. **" not in dimensions
 
 
+def test_the_solo_shape_keeps_both_passes_in_one_chat():
+    """#5510: a solo review spawns nothing, and still rates correctness and every dimension,
+    under the single-judgment gate."""
+    review = REVIEW.read_text()
+    solo = review[review.index("### Solo shape") : review.index("## Step 1")]
+
+    assert "`solo | low | medium | high | max`" in review
+    assert "Spawn no sub-reviewer and no helper agent of any kind" in solo
+    assert "each to its own rating line" in solo and "single-judgment gate" in solo
+    assert "the **Solo shape**, or a run" in review
+    for flavour in ("claude", "codex", "cursor"):
+        assert "rate-my-pr solo`" in (REVIEW.parent / flavour / "SKILL.md").read_text()
+    # A review nobody sized is one chat too, review-fix-pr's included (#5510).
+    assert "Default `solo`" in review
+    fix = (REVIEW.parent.parent / "review-fix-pr" / "PROCEDURE.md").read_text()
+    assert "Default `solo`" in fix and "re-check yourself, in this chat, whatever the effort" in fix
+    # A named effort (`high`, `max`) is one chat too: no step maps an effort to a lane count
+    # or spawns one (#5510 review).
+    assert "**Every effort runs as one chat" in review
+    assert "No step calls `SPAWN_SUBREVIEWER`" in review
+    assert "`high`→3" not in review and 'with `SPAWN_SUBREVIEWER(prompt, "strong")`' not in review
+    assert 'with `SPAWN_SUBREVIEWER(prompt, "cheap")`' not in review
+    assert "Realize `SPAWN_SUBREVIEWER" not in fix and "spawns the step-1 lanes" not in fix
+
+
 def _dimension_six(review: str) -> str:
     start = review.index("6. **Over-engineering**")
     return review[start : review.index("Each dimension sub-reviewer returns")]

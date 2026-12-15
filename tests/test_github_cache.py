@@ -2,12 +2,21 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from agentdeck.github_cache import Drop, GitHubMetadata, GitHubMetadataCache, Offer, Revise
+from agentdeck.github_cache import (
+    NOT_FETCHED,
+    Drop,
+    GitHubMetadata,
+    GitHubMetadataCache,
+    Offer,
+    Revise,
+)
+from agentdeck.sqlite_open import wait_allowance
 
 
 async def test_open_value_is_shared_for_five_minutes_and_force_bypasses_ttl(tmp_path):
@@ -778,3 +787,55 @@ def test_a_write_that_says_github_changed_reaches_the_disk_and_a_fetch_does_not_
         assert [s for s in statements if s.startswith("PRAGMA synchronous")] == synced
     assert cache.peek(key).value == {"n": 4}
     assert cache._connect().execute("PRAGMA synchronous").fetchone() == (1,)
+
+
+def test_a_fetch_that_declines_leaves_no_back_off_and_a_locked_claim_serves_a_fresh_row(
+    tmp_path,
+):
+    """#5198: a gate refusing inside the fetch is not GitHub failing, and a file locked by
+    another writer still serves what it holds fresh instead of asking GitHub."""
+    path = tmp_path / "github.sqlite3"
+    cache = GitHubMetadataCache(path)
+    key = "issue:v1:o/r#1"
+
+    async def declined():
+        # Another writer takes the file for a moment while the gate decides, after one
+        # lock error already left this call no wait: the release still gets its own.
+        briefly = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+        briefly.execute("BEGIN IMMEDIATE")
+        threading.Timer(0.1, briefly.execute, ("ROLLBACK",)).start()
+        return NOT_FETCHED
+
+    with wait_allowance(1.0) as allowance:
+        allowance.saw(sqlite3.OperationalError("database is locked"))
+        assert asyncio.run(cache.resolve(key, declined)).value is None
+
+    async def fetched():
+        return GitHubMetadata({"n": 1})
+
+    # A back-off would have answered this without fetching.
+    assert asyncio.run(cache.resolve(key, fetched)).value == {"n": 1}
+    holder = sqlite3.connect(path, isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+
+        async def never():
+            raise AssertionError("a fresh row is served, not fetched")
+
+        with wait_allowance(0.1) as allowance:
+            lookup = asyncio.run(cache.resolve(key, never, force=True, fresh_after=0.0))
+        assert lookup.value == {"n": 1} and allowance.busy
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+
+
+
+def test_an_invalidation_outside_the_shim_keeps_its_whole_wait_after_the_queue(tmp_path):
+    """#5202 review: the deck's own invalidations wait out this process's write queue and
+    then still give SQLite their whole wait, as before the shim's allowance."""
+    cache = GitHubMetadataCache(tmp_path / "github.sqlite3")
+    cache._write_lock.acquire()
+    threading.Timer(0.05, cache._write_lock.release).start()
+    with cache._writing(budgeted=False) as wait:
+        assert wait == cache.LOOP_WAIT_S

@@ -46,6 +46,8 @@ FIELDS = (
     "submitted_at",
     "finished_at",
     "command",
+    "cwd",
+    "workspaces",
     "lane",
     "tested_workspace",
     "verified_workspace",
@@ -106,6 +108,9 @@ class RunEvidenceLedger:
             return False
         return True
 
+    def checked_rows(self, work_id: str) -> list[dict]:
+        return self._read(self.path(work_id), strict=True)
+
     def rows(self, *, work_id: str = "") -> list[dict]:
         """One Work's recorded lines, oldest first; every Work's when none is named."""
         if work_id:
@@ -117,12 +122,14 @@ class RunEvidenceLedger:
         return [entry for path in paths for entry in self._read(path)]
 
     @staticmethod
-    def _read(path: Path) -> list[dict]:
+    def _read(path: Path, *, strict: bool = False) -> list[dict]:
         try:
             text = path.read_text(encoding="utf-8")
         except FileNotFoundError:
             return []
         except OSError:
+            if strict:
+                raise
             log.warning("run evidence: could not read %s", path)
             return []
         found: list[dict] = []
@@ -130,7 +137,13 @@ class RunEvidenceLedger:
             try:
                 entry = json.loads(line)
             except json.JSONDecodeError:
+                if strict:
+                    raise
                 continue  # a torn last line from a crash mid-append
+            if strict and (
+                not isinstance(entry, dict) or not entry.get("id") or not entry.get("state")
+            ):
+                raise ValueError("invalid verification evidence")
             if isinstance(entry, dict):
                 found.append(entry)
         return found

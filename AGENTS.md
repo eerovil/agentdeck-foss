@@ -52,7 +52,10 @@ Browser tests (`-m browser`) need Playwright's Chromium (`uv run playwright inst
 A whole suite takes every core for a few minutes, so queue it rather than run it beside
 another: `~/agentdeck/.venv/bin/agentdeck job submit --cwd <dir> -- pytest -q` answers at once
 with a job id, `~/agentdeck/.venv/bin/agentdeck job list|status|logs|cancel` read the queue, and
-`~/agentdeck/.venv/bin/agentdeck job list` shows what runs now. Spell the CLI by its path every
+`~/agentdeck/.venv/bin/agentdeck job list` shows what runs now. In a Work, the run that proves
+a commit is `~/agentdeck/.venv/bin/agentdeck job submit --verification --if-needed
+--session-token <token> --cwd <absolute-dir> -- <whole selected command>`; a plain job does not
+count. Spell the CLI by its path every
 time: an agent's shell must not assume a bare `agentdeck` is on PATH, and an unknown subcommand
 starts the web server. Test data is made up: never copy a real transcript, token or account
 file into `tests/`.

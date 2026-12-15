@@ -372,6 +372,33 @@ def _closed_works(tmp_path, monkeypatch, count):
 
 
 @pytest.mark.asyncio
+async def test_a_part_waiting_for_its_epics_release_is_not_finished(tmp_path, monkeypatch):
+    """#5269: no Finish is offered, and a press from a page drawn earlier is refused."""
+    from types import SimpleNamespace
+
+    app, _records, (work,) = _closed_works(tmp_path, monkeypatch, 1)
+    wait = {"epic_wait": {"at": 1.0, "pulls": {"o/r#9": {"branch": "epic/7"}}}}
+    entries = {work.work_id: wait}
+    app.state.work_release = SimpleNamespace(
+        handles=lambda work_id: True,
+        approval=lambda *a, **k: "",
+        store=SimpleNamespace(works=entries, get=lambda work_id: entries.get(work_id) or {}),
+    )
+    await app.state.work_overview.refresh()
+    client = _client(app)
+    page = client.get(work_href(work.work_id)).text
+    assert 'value="finish"' not in page
+    refused = _visibility(client, "finish")
+    assert refused.status_code == 409 and "waits for the release of epic/7" in refused.text
+    assert client.post("/works/finish-all", data={"work": [work.work_id]}).status_code in (200, 409)
+    assert all(at is None for _, at in app.state.control_db.work_signoffs().values())
+    entries.clear()
+    await app.state.work_overview.refresh()
+    assert 'value="finish"' in client.get(work_href(work.work_id)).text
+    assert _visibility(client, "finish").status_code == 200
+
+
+@pytest.mark.asyncio
 async def test_finish_all_finishes_the_named_works_that_only_wait_for_it(tmp_path, monkeypatch):
     """#4623: each named Work is checked again; the rest are skipped and said so."""
     import re
@@ -470,8 +497,10 @@ def test_finish_all_refuses_what_it_cannot_check(tmp_path, monkeypatch):
 def test_finish_all_takes_only_issue_closed_rows_and_the_leading_child():
     from agentdeck.work_story import FrontRow
 
-    def row(category, *, waits=True, lead=None, outputs=(), work="github_issue:o/r#1"):
-        card = SimpleNamespace(work_id=work, awaiting_finish=waits, outputs=outputs)
+    def row(category, *, waits=True, lead=None, outputs=(), work="github_issue:o/r#1", held=""):
+        card = SimpleNamespace(
+            work_id=work, awaiting_finish=waits, outputs=outputs, finish_held=held
+        )
         return FrontRow(card, None, "needs_you", "", attention=SimpleNamespace(category=category),
                         lead=lead)
 
@@ -482,6 +511,8 @@ def test_finish_all_takes_only_issue_closed_rows_and_the_leading_child():
     assert row("needs_answer").finish_all_id == ""  # live_failed and not_live rows
     pull = SimpleNamespace(is_open=True, label="o/r#9")
     assert row(ISSUE_CLOSED, outputs=(pull,)).finish_all_id == ""
+    # A part of an epic that waits for the epic's release (#5269).
+    assert row(ISSUE_CLOSED, held="waits for the release of epic/7").finish_all_id == ""
 
 
 @pytest.mark.browser
@@ -640,7 +671,9 @@ async def test_finish_takes_the_row_away_on_the_press_and_a_refusal_puts_it_back
         async def hold(route):
             await held.wait()
             if answer["status"] == 409:
-                await route.fulfill(status=409, body="<p>refused</p>")
+                # In words, as the deck refuses: htmx swaps it and calls it successful (#5349).
+                await route.fulfill(status=409, content_type="text/html",
+                                    body='<p class="wd-receipt" data-wd-receipt="refused">No</p>')
             else:
                 await route.continue_()
 

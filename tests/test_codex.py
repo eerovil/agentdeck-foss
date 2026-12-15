@@ -67,9 +67,10 @@ def test_gpt6_family_is_selectable_without_becoming_the_fallback_model(tmp_path)
         ("gpt-6-astra", "medium"),
         ("gpt-6.1-terra", "medium"),
         ("gpt-6.1-sol", "medium"),
-        # GPT-6.2 takes Codex's own bundled default effort (#5089).
+        # GPT-6.2 and 6.3 take Codex's own bundled default effort (#5089, #5351).
         ("gpt-6.2-sol", "low"),
         ("gpt-6.2-astra", "low"),
+        ("gpt-6.3-astra", "low"),
     ):
         assert provider.is_valid_model(model)
         assert provider.new_session_defaults(account, model_override=model) == (
@@ -743,25 +744,36 @@ async def test_subagent_rollout_cannot_replace_parent_session(tmp_path):
     assert provider._transcript_path(_account(tmp_path), session) == parent
 
 
+def _subagent_rollout(
+    tmp_path: Path, parent_sid: str, sid: str, source: dict, boundaries: list[str]
+) -> Path:
+    """A helper agent's rollout in the shape Codex writes it under its parent."""
+    path = _rollout(tmp_path, sid)
+    lines = [json.loads(line) for line in path.read_text().splitlines()]
+    lines[0]["payload"].update(
+        {
+            "session_id": parent_sid,
+            "source": {"subagent": source},
+            "thread_source": "subagent",
+            "agent_nickname": "Faraday" if "thread_spawn" in source else None,
+            "agent_role": "scout" if "thread_spawn" in source else None,
+        }
+    )
+    lines.extend(_line("event_msg", {"type": boundary}) for boundary in boundaries)
+    path.write_text("".join(json.dumps(item) + "\n" for item in lines))
+    return path
+
+
 async def test_running_spawned_agents_are_counted_on_parent_session(tmp_path):
     parent_sid = "019f6073-17bd-7251-9db1-383bfe24c143"
-    _rollout(tmp_path, parent_sid, old=True)
+    parent = _rollout(tmp_path, parent_sid, old=True)
+    modified = parent.stat().st_mtime
+    raw = parent.read_text().replace("/tmp/codex-project", "/tmp/review-7-head")
+    parent.write_text(raw)
+    os.utime(parent, (modified, modified))
 
     def helper(sid: str, source: dict, boundaries: list[str]) -> Path:
-        path = _rollout(tmp_path, sid)
-        lines = [json.loads(line) for line in path.read_text().splitlines()]
-        lines[0]["payload"].update(
-            {
-                "session_id": parent_sid,
-                "source": {"subagent": source},
-                "thread_source": "subagent",
-                "agent_nickname": "Faraday" if "thread_spawn" in source else None,
-                "agent_role": "scout" if "thread_spawn" in source else None,
-            }
-        )
-        lines.extend(_line("event_msg", {"type": boundary}) for boundary in boundaries)
-        path.write_text("".join(json.dumps(item) + "\n" for item in lines))
-        return path
+        return _subagent_rollout(tmp_path, parent_sid, sid, source, boundaries)
 
     active = helper(
         "019f6085-5dbc-7f41-80b1-d32de9d80c14",
@@ -806,6 +818,10 @@ async def test_running_spawned_agents_are_counted_on_parent_session(tmp_path):
     assert session.thinking is False
     assert session.activity is None
     assert session.subagent_count == 1
+    # The billing tree includes the expired child and the guardian too. A
+    # running helper leaves a gap so a parent-only reading cannot settle it.
+    assert len(session.review_usage) == 5
+    assert sum(tokens is None for _, tokens in session.review_usage) == 2
     assert len(session.subagents) == 2
     assert session.subagents[0].nickname == "Faraday"
     assert session.subagents[0].role == "scout"
@@ -1228,8 +1244,9 @@ def test_codex_parses_json_quoted_exec_wrapper_fields(tmp_path):
     )
 
 
-def test_codex_filters_only_internal_system_preamble(tmp_path):
+def test_codex_filters_only_internal_system_messages(tmp_path):
     path = tmp_path / "rollout.jsonl"
+    status = "<command_sessions>running 10546 (in use)</command_sessions>"
     messages = [
         _message("developer", "<permissions instructions>internal sandbox policy"),
         _message(
@@ -1237,8 +1254,14 @@ def test_codex_filters_only_internal_system_preamble(tmp_path):
             "You are /root, the primary agent in a team of agents collaborating here",
         ),
         _message("developer", "<multi_agent_mode>Do not delegate</multi_agent_mode>"),
+        _message("developer", "<command_sessions>running 10546</command_sessions>"),
         _message("system", "A genuine system-visible conversation message"),
         _message("user", "<permissions instructions>please explain this tag"),
+        _message("user", status),
+        _message("system", status + " is an example"),
+        _message("assistant", "Checking results"),
+        _message("developer", status),
+        _message("developer", "<command_sessions>none</command_sessions>"),
     ]
     path.write_text("".join(json.dumps(message) + "\n" for message in messages))
 
@@ -1247,7 +1270,11 @@ def test_codex_filters_only_internal_system_preamble(tmp_path):
     assert [(event.role, event.text) for event in visible] == [
         ("system", "A genuine system-visible conversation message"),
         ("user", "<permissions instructions>please explain this tag"),
+        ("user", status),
+        ("system", status + " is an example"),
+        ("assistant", "Checking results"),
     ]
+    assert transcripts.last_event(path).text == "Checking results"
 
 
 def test_codex_strips_internal_memory_citations_from_assistant_text(tmp_path):
@@ -1318,6 +1345,47 @@ def test_an_accepted_async_question_is_the_turns_last_question(tmp_path):
     bad[0]["payload"]["arguments"] = "not json"
     assert write([*bad, closing]) == said
 
+    # #5391: every question and its choices, in #5389's real shape. The Work quotes the
+    # first question's first sentence and says how many more the chat shows.
+    two = json.dumps({"questions": [
+        {"title": "How much should the deck do automatically? I recommend one project. "
+                  "Sizes are estimates.", "options": ["Try one project", "Add an option"]},
+        {"title": "Which  decisions cost you the most time? An example would help.",
+         "options": [{"label": "Scope", "description": "before coding"}, 7, "None of these"]},
+    ]})
+    call = ask("c4", "x")
+    call[0]["payload"]["arguments"] = two
+    last = write([*call, closing])
+    assert last == f"{said}\n\nHow much should the deck do automatically? (and 1 more in the chat)"
+    assert asked_in_last_paragraph(last) == "How much should the deck do automatically?"
+    # The chat shows the call as the agent's message, not a collapsed tool row.
+    events = transcripts.read_events(path).events
+    asked = next(event for event in events if event.text and "Questions for you" in event.text)
+    assert (asked.role, asked.tool_name) == ("assistant", None)
+    assert asked.text == (
+        "Questions for you:\n\n"
+        "**1. How much should the deck do automatically? I recommend one project. "
+        "Sizes are estimates.**\n- Try one project\n- Add an option\n\n"
+        "**2. Which decisions cost you the most time? An example would help.**\n"
+        "- Scope — before coding\n- None of these"
+    )
+    assert write([*ask("c5", "Pick the scope."), closing]) == f"{said}\n\nPick the scope?"
+    assert write([*ask("c7", "**Which one?** Say."), closing]) == f"{said}\n\n**Which one?**"
+    # Helper finds: a choice with only a description shows it alone; nothing is cut.
+    blank = ask("c8", "x")
+    blank[0]["payload"]["arguments"] = json.dumps({"questions": [
+        {"title": "Long?", "options": [{"label": "", "description": "only desc"}, "a" * 9000]},
+        {"title": "Next?", "options": []},
+    ]})
+    path.write_text("".join(json.dumps(line) + "\n" for line in [*blank, closing]))
+    long_text = transcripts.read_events(path).events[0].text
+    assert "- only desc\n" in long_text and long_text.endswith("**2. Next?**")
+    path.write_text("".join(json.dumps(line) + "\n" for line in [*ask("c6", "Scope?"), closing]))
+    one = transcripts.read_events(path).events[0].text
+    assert one == "A question for you:\n\n**Scope?**\n- A\n- B"
+    path.write_text("".join(json.dumps(line) + "\n" for line in [*bad, closing]))
+    assert transcripts.read_events(path).events[0].tool_name == "request_user_input_async"
+
 
 def test_codex_drops_truncated_internal_memory_citation(tmp_path):
     path = tmp_path / "rollout.jsonl"
@@ -1350,7 +1418,23 @@ def test_codex_skips_repository_instruction_preambles_for_title(tmp_path):
 
 def test_codex_hides_new_chat_orchestration_preamble_and_titles_from_prompt(tmp_path):
     path = tmp_path / "rollout.jsonl"
+    codex = "You are Codex, an agent based on GPT-6. You and the user share a workspace."
+    guide = (
+        "You are running in an AgentDeck-owned session.\n\n"
+        "Complete the user's whole requested workflow before ending the turn."
+    )
+    wrapped = (
+        "<multi_agent_role>You are `/root`, the primary agent in a team of agents "
+        "collaborating to fulfill the user's goals.</multi_agent_role>"
+    )
+    owned = _message("developer", guide)
+    owned["payload"]["content"].append(
+        {"type": "input_text", "text": "<skills_instructions>Skills</skills_instructions>"}
+    )
     messages = [
+        _message("developer", codex),
+        owned,
+        _message("developer", wrapped),
         _message("developer", "<permissions instructions>\ninternal sandbox policy"),
         _message(
             "developer",
@@ -1378,6 +1462,23 @@ def test_codex_hides_new_chat_orchestration_preamble_and_titles_from_prompt(tmp_
     assert meta.last_prompt == "Build an assistant inside AgentDeck"
     assert [(event.role, event.text) for event in visible] == [
         ("user", "Build an assistant inside AgentDeck")
+    ]
+
+
+def test_codex_keeps_startup_quotes_and_near_matches(tmp_path):
+    path = tmp_path / "rollout.jsonl"
+    visible = [
+        ("system", "You are Codex, an agent based on GPT-6. You and the user share a workspace."),
+        ("developer", "You are running in an AgentDeck-owned session. Access changed."),
+        ("developer", "You are Codex, an agent based on GPT-6. Connection restored."),
+        ("developer", "<multi_agent_role>Role changed.</multi_agent_role>"),
+        ("user", "You are Codex, an agent based on GPT-6. You and the user share a workspace."),
+        ("assistant", "You are running in an AgentDeck-owned session.\n\nHere is why."),
+    ]
+    path.write_text("".join(json.dumps(_message(role, text)) + "\n" for role, text in visible))
+
+    assert [(event.role, event.text) for event in transcripts.read_events(path).events] == [
+        ("system" if role == "developer" else role, text) for role, text in visible
     ]
 
 
@@ -1674,6 +1775,133 @@ def test_watch_health_edges_reproject_stored_runtime_sessions(tmp_path):
     assert Capability.INTERACT in session.capabilities
     assert Capability.PERMISSION_PROMPTS in session.capabilities
     assert provider.pending_interaction(account, session) == interaction
+
+
+def _busy_owned_client(owns=True):
+    client = MagicMock()
+    client.refresh = AsyncMock()
+    client.owns.return_value = owns
+    client.active_turn.return_value = "turn-1"
+    client.interaction.return_value = None
+    client.permission_prompts_available.return_value = True
+    return client
+
+
+@pytest.mark.parametrize("path", ["full", "changed", "targeted"])
+@pytest.mark.parametrize("change", ["fail", "recover", "let_go", "turn_ends"])
+@pytest.mark.parametrize("children", [0, 2])
+async def test_a_scan_publishes_controls_from_the_runtime_state_after_its_last_await(
+    tmp_path, monkeypatch, path, change, children
+):
+    """The runtime moves while a scan waits: the published parent follows it (#5362)."""
+    from agentdeck.collector import Collector
+    from agentdeck.config import AppConfig, PollingConfig
+
+    sid = "019f5b2b-c830-7922-a1ce-8c9c69526c06"
+    _rollout(tmp_path, sid)
+    collector = Collector(
+        AppConfig(
+            polling=PollingConfig(scan_interval_s=999),
+            accounts=[AccountConfig(provider="codex", label="local", config_dir=str(tmp_path))],
+        ),
+        AppState(),
+    )
+    account = collector.accounts[0]
+    provider = CodexProvider()
+    client = _busy_owned_client()
+    provider._clients[account.key] = client
+    provider._states[account.key] = collector.state
+    if change == "recover":
+        client.refresh = AsyncMock(side_effect=OSError("down"))
+    collector._provider = lambda _account: provider
+    # Real spawned helpers the scan reads itself; the client claims them too, so only the
+    # parent-only rule keeps the parent's controls off them.
+    child_sids = [
+        "019f6085-5dbc-7f41-80b1-d32de9d80c14",
+        "019f6085-6cb1-7920-891f-9403d202a6f0",
+    ][:children]
+    for child_sid in child_sids:
+        _subagent_rollout(
+            tmp_path,
+            sid,
+            child_sid,
+            {"thread_spawn": {"parent_thread_id": sid, "depth": 1}},
+            ["task_started"],
+        )
+
+    async def watcher_moves(_provider, _account, sessions):
+        # The scan's last await: the watcher reports before the scan publishes.
+        assert {s.session_id for s in sessions} == {sid, *child_sids}
+        if change == "fail":
+            provider._refresh_result(account, client, OSError("down"))
+        elif change == "recover":
+            provider._refresh_result(account, client, None)
+        elif change == "turn_ends":
+            client.active_turn.return_value = None
+        else:
+            client.owns.return_value = False
+
+    if path == "changed":  # an incremental scan only refreshes chats already known
+        collector.state.replace_account_sessions(account.key, await provider.scan_sessions(account))
+    monkeypatch.setattr(collector, "_reconcile_open_questions", watcher_moves)
+    if path == "full":
+        await collector._full_scan(provider, account)
+    elif path == "targeted":
+        assert await collector.load_sessions(account.key, frozenset({sid, *child_sids}))
+    else:
+        await collector._merge_changed(provider, account, await provider.scan_sessions(account))
+
+    published = collector.state.sessions[f"{account.key}:{sid}"]
+    if change == "recover":
+        assert Capability.INJECT in published.capabilities
+        assert Capability.STEER in published.capabilities
+    elif change == "turn_ends":
+        # The turn state and the controls come from the same moment.
+        assert published.status == SessionStatus.IDLE and not published.thinking
+        assert Capability.INJECT in published.capabilities
+        assert Capability.STEER not in published.capabilities
+    else:
+        assert not {Capability.STEER, Capability.INTERRUPT} & published.capabilities
+        assert published.kind != "appServer" or change == "fail"
+        if change == "fail":
+            assert Capability.INJECT not in published.capabilities
+    kids = [s for s in collector.state.sessions.values() if s.parent_session_key == published.key]
+    assert {s.session_id for s in kids} == set(child_sids)
+    for kid in kids:
+        assert not {Capability.INJECT, Capability.STEER, Capability.INTERRUPT} & kid.capabilities
+
+
+@pytest.mark.parametrize("first", ["scan", "watcher"])
+async def test_whichever_reader_sees_a_runtime_edge_first_moves_stored_controls(tmp_path, first):
+    """A scan that fails first must withdraw controls too, not leave the watcher a no-op (#5362)."""
+    sid = "019f5b2b-c830-7922-a1ce-8c9c69526c06"
+    _rollout(tmp_path, sid)
+    provider = CodexProvider()
+    account = _account(tmp_path)
+    client = _busy_owned_client()
+    provider._clients[account.key] = client
+    state = AppState()
+    provider._states[account.key] = state
+    state.replace_account_sessions(account.key, await provider.scan_sessions(account))
+    stored = state.sessions[f"{account.key}:{sid}"]
+    assert Capability.INJECT in stored.capabilities
+
+    async def report(exc):
+        if first == "scan":
+            client.refresh = AsyncMock(side_effect=exc) if exc else AsyncMock()
+            await provider.scan_sessions(account)  # built objects are not published
+        else:
+            provider._refresh_result(account, client, exc)
+
+    await report(OSError("down"))
+    assert stored.capabilities == frozenset({Capability.TRANSCRIPT})
+    provider._refresh_result(account, client, OSError("still down"))  # the other reader
+    assert stored.capabilities == frozenset({Capability.TRANSCRIPT})
+    await report(None)
+    assert Capability.INJECT in stored.capabilities
+    # A later failure still withdraws.
+    provider._refresh_result(account, client, OSError("down again"))
+    assert Capability.INJECT not in stored.capabilities
 
 
 async def test_runtime_projection_is_withdrawn_when_ownership_disappears(tmp_path):
@@ -2305,7 +2533,7 @@ def test_a_runtime_404_on_refresh_warns_once_with_the_runtimes_explanation(
     client = MagicMock()
     client.owns.return_value = False
     provider._clients[account.key] = client
-    state = AppState()
+    provider._states[account.key] = AppState()
     response = httpx.Response(
         404,
         text="unknown Codex account 'main'; this runtime knows ['cursor']",
@@ -2314,8 +2542,8 @@ def test_a_runtime_404_on_refresh_warns_once_with_the_runtimes_explanation(
     exc = httpx.HTTPStatusError("404", request=response.request, response=response)
 
     with caplog.at_level(logging.WARNING, logger="agentdeck.providers.codex.provider"):
-        provider._refresh_failed(account, state, client, exc)
-        provider._refresh_failed(account, state, client, exc)
+        provider._refresh_result(account, client, exc)
+        provider._refresh_result(account, client, exc)
 
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1  # edge-triggered, not once per 1 Hz poll
@@ -2325,7 +2553,7 @@ def test_a_runtime_404_on_refresh_warns_once_with_the_runtimes_explanation(
     caplog.clear()
     provider._refresh_ok[account.key] = True
     with caplog.at_level(logging.WARNING, logger="agentdeck.providers.codex.provider"):
-        provider._refresh_failed(account, state, client, OSError("down"))
+        provider._refresh_result(account, client, OSError("down"))
     assert not [r for r in caplog.records if r.levelno == logging.WARNING]
 
 
@@ -2533,6 +2761,7 @@ async def test_owned_chat_the_usage_limit_refused_reads_failed_with_its_retry(
         "retried": "019f5b2b-c830-7922-a1ce-8c9c69526c15",
         "stopped_after": "019f5b2b-c830-7922-a1ce-8c9c69526c16",
         "running_again": "019f5b2b-c830-7922-a1ce-8c9c69526c17",
+        "model_refused": "019f5b2b-c830-7922-a1ce-8c9c69526c18",
     }
     refusal = _refused(REFUSAL.format(when=when), stamp)
     _limit_stop_rollout(root, sids["refused"], refusal)
@@ -2558,6 +2787,16 @@ async def test_owned_chat_the_usage_limit_refused_reads_failed_with_its_retry(
     _limit_stop_rollout(
         root, sids["running_again"], refusal, _line("event_msg", {"type": "task_started"})
     )
+    # The real shape of a turn Codex refused the chat's model for (#5358).
+    model = "The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account."
+    unsupported = {"message": model, "codex_error_info": "model_not_found"}
+    _limit_stop_rollout(
+        root,
+        sids["model_refused"],
+        _line(
+            "event_msg", {"type": "task_complete", "last_agent_message": None, "error": unsupported}
+        ),
+    )
     account = _account(root)
     provider = CodexProvider()
     owned = {sid for name, sid in sids.items() if name != "unowned"}
@@ -2577,6 +2816,9 @@ async def test_owned_chat_the_usage_limit_refused_reads_failed_with_its_retry(
     assert read["retried"] == (False, None)
     assert read["stopped_after"] == (False, None)
     assert read["running_again"] == (False, None)
+    assert read["model_refused"] == (True, None)
+    assert found[sids["model_refused"]].turn_refusal == model
+    assert found[sids["refused"]].turn_refusal == ""
 
 
 async def test_owned_rescue_keeps_old_helpers_out_of_the_full_record_cache(tmp_path, monkeypatch):
@@ -2959,3 +3201,44 @@ async def test_a_targeted_codex_scan_reads_only_the_named_chat(tmp_path):
     assert [s.session_id for s in sessions] == [wanted]
     assert provider._billable_paths[account.key] == billable
     assert (str(account.root), other) in provider._paths, "the full scan's paths stay"
+
+
+async def test_open_codex_questions_during_a_turn_leave_it_working(tmp_path):
+    """#5409 review: the box stays answerable while Codex works, and the chat reads as
+    working, not waiting; once the turn ends the same box makes it wait for you."""
+    from agentdeck.models import InteractionQuestion, PendingInteraction, open_questions_id
+
+    sid = "019f5b2b-c830-7922-a1ce-8c9c69526c06"
+    path = _rollout(tmp_path, sid)
+    fresh = _message("user", "Pick one")
+    fresh["timestamp"] = datetime.now(UTC).isoformat()
+    with path.open("a") as handle:
+        handle.write(json.dumps(fresh) + "\n")
+    provider = CodexProvider()
+    account = _account(tmp_path)
+    box = PendingInteraction(
+        id=open_questions_id(["m1:0"]),
+        kind="question",
+        thread_id=sid,
+        turn_id=None,
+        title="Codex is asking",
+        questions=(InteractionQuestion(id="m1:0", header="Question", prompt="Which?"),),
+        dismissible=True,
+    )
+    client = MagicMock()
+    client.refresh = AsyncMock()
+    client.owned_thread_ids.return_value = frozenset({sid})
+    client.owns.return_value = True
+    client.active_turn.return_value = "turn-1"
+    client.interaction.return_value = box
+    client.permission_prompts_available.return_value = False
+    provider._clients[account.key] = client
+
+    (session,) = await provider.scan_sessions(account)
+    assert session.thinking is True and session.activity != "Waiting for you"
+    assert provider.pending_interaction(account, session) == box
+
+    client.active_turn.return_value = None
+    (session,) = await provider.scan_sessions(account)
+    assert session.thinking is False and session.activity == "Waiting for you"
+    assert provider.pending_interaction(account, session) == box

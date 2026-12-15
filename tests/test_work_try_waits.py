@@ -4,6 +4,8 @@ the note the web sends the router once per live-check record."""
 from __future__ import annotations
 
 import asyncio
+import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -263,3 +265,86 @@ async def test_a_quiet_start_owes_one_complete_pass_with_nobody_watching(db, mon
         assert len(passes) == 2  # swept: nothing more is owed with nobody watching
     finally:
         await service.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("chat", "merged_pr", "kept_since_days", "reopened"),
+    [
+        (True, True, 31, False),
+        (False, True, 31, False),
+        (True, False, 31, False),
+        (True, True, 29, False),
+        (True, True, 31, True),
+    ],
+)
+async def test_a_try_wait_stays_on_the_front_page_however_long_its_chats_are_quiet(
+    tmp_path, monkeypatch, chat, merged_pr, kept_since_days, reopened
+):
+    """#5325: Waiting for a try has no time limit (#4210), so a Work whose chats last moved a
+    month ago, or that the live window let go, is still built and shown there. Its try's
+    answer finishes it: once its issue closes it waits for Finish as before. One whose status
+    no longer reads Waiting for a try (here: nothing merged in its round) stays archived
+    rather than turning up in another group a month later. A request recorded before
+    ``TRY_WAITS_KEPT_SINCE`` stays off, as the owner chose for those already dropped. So does
+    a reopened issue with no round: the pass cannot tell whether its check is the new try."""
+    from test_work_ui import WORK, _add, _app
+
+    month_ago = datetime.now(UTC) - timedelta(days=30)
+    from agentdeck.web import work_view
+
+    monkeypatch.setattr(
+        work_view, "TRY_WAITS_KEPT_SINCE", datetime.now(UTC) - timedelta(days=kept_since_days)
+    )
+    app = _app(tmp_path)
+    # A repository a poller manifest declares: the deck derives its Works' status.
+    monkeypatch.setattr(app.state.work_router, "switched", lambda repository: True)
+    if chat:
+        _add(app, "claude_code:main:worker-5325", WORK, last_activity=month_ago)
+    from agentdeck.work_facts import OutputFact
+
+    merged = OutputFact(
+        "https://github.com/eerovil/agentdeck/pull/9",
+        "eerovil/agentdeck",
+        9,
+        "registered",
+        "merged",
+        merged_at=month_ago,
+    )
+    real = work_view.work_facts
+    monkeypatch.setattr(
+        work_view,
+        "work_facts",
+        lambda *a, **k: replace(real(*a, **k), outputs=(merged,) if merged_pr else ()),
+    )
+    record = {"title": "Try it", "state": "open", "is_pr": False, "comments": 1}
+    if reopened:
+        record["state_reason"] = "reopened"
+    app.state.issues.cached_issues = lambda refs: {(WORK.repository, WORK.number): record}
+    db = app.state.control_db
+    db.set_work_live_check(WORK.work_id, "needs_person", "open the cart", "s1")
+    assert db._write(
+        "UPDATE work_metadata SET live_check_at = ? WHERE work_id = ?",
+        (month_ago.isoformat(), WORK.work_id),
+    )
+
+    overview = await app.state.work_overview.current()
+    if not merged_pr or kept_since_days < 30 or reopened:
+        assert WORK.work_id not in [row.card.work_id for row in overview.front.rows]
+        return
+    assert [row.card.work_id for row in overview.front.trying] == [WORK.work_id]
+
+    # The deck's sign-off cutoff is before the close, so the closed Work waits for Finish.
+    from agentdeck.web.work_view import SIGNOFF_CUTOFF
+
+    assert db._write(
+        "UPDATE work_backfills SET summary = ? WHERE name = ?",
+        (json.dumps({"cutoff": month_ago.isoformat()}), SIGNOFF_CUTOFF),
+    )
+    record.update(state="closed", closedAt=datetime.now(UTC).isoformat())
+    await app.state.work_overview.refresh()
+    front = app.state.work_overview.overview.front
+    assert WORK.work_id not in [row.card.work_id for row in front.trying]
+    # It waits for Finish in Needs you rather than leaving the page (#5325 review).
+    assert [row.card.work_id for row in front.needs_you] == [WORK.work_id]
+    assert front.needs_you[0].card.awaiting_finish

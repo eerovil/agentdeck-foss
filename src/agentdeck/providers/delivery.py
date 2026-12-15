@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -30,6 +31,8 @@ from typing import Any, Protocol, runtime_checkable
 
 from ..models import InjectResult
 from .instructions import SessionRole
+
+log = logging.getLogger(__name__)
 
 # A caller may retry the same delivery ID for this long after a confirmed
 # outcome. Every settled receipt must remain replayable for the whole horizon:
@@ -668,26 +671,42 @@ class SessionDeliveryFence:
         self._path = path
         self._accounts: dict[str, dict[str, dict[str, dict[str, Any]]]] = {}
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._readable = False
         self._load()
 
     def _load(self) -> None:
         try:
             raw = json.loads(self._path.read_text())
+        except FileNotFoundError:
+            self._readable = True
+            return
         except (OSError, ValueError):
             return
         accounts = raw.get("accounts") if isinstance(raw, dict) else None
         if not isinstance(accounts, dict):
             return
+        self._readable = True
         for label, sessions in accounts.items():
             if not isinstance(label, str) or not isinstance(sessions, dict):
+                self._readable = False
                 continue
             valid = {
                 session_id: receipts
                 for session_id, receipts in sessions.items()
                 if isinstance(session_id, str) and isinstance(receipts, dict)
             }
+            if len(valid) != len(sessions):
+                self._readable = False
             if valid:
                 self._accounts[label] = valid
+
+    def receipt(self, label: str, session_id: str, delivery_id: str) -> dict | None:
+        store = self._accounts.get(label, {}).get(session_id, {})
+        if not self._readable or (
+            delivery_id in store and not isinstance(store[delivery_id], dict)
+        ):
+            raise ValueError("unreadable session receipt")
+        return store.get(delivery_id)
 
     def _save(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -755,6 +774,88 @@ class SessionDeliveryFence:
                 )
 
             delivered = DeliverResult(True, action, session_id=session_id)
+            receipts.finalize(delivery_id, fingerprint, delivered)
+            self._save()
+            return delivered
+
+    def _forget_unsent(self, receipts: DeliveryReceipts, delivery_id: str) -> None:
+        """Free an id that wrote nothing. Unsaved, the file keeps it begun at worst: a
+        restart then never sends it, and this process may still retry it."""
+        receipts.forget(delivery_id, write_started=False)
+        try:
+            self._save()
+        except OSError as exc:
+            log.warning("could not save a freed delivery id: %s", exc)
+
+    async def deliver_staged(
+        self,
+        label: str,
+        session_id: str,
+        message: str,
+        *,
+        delivery_id: str,
+        send: Callable[[Callable[[], None]], Awaitable[InjectResult]],
+    ) -> DeliverResult:
+        """Fence one queued write that may wait long before it is written (#5400).
+
+        The receipt stays ``prepared_before_write`` while ``send`` waits, so a restart
+        then leaves the same id free to send. ``send`` calls the arm it is given just
+        before its write may begin; from then on a crash or an exception reads as
+        ``uncertain`` and is never sent again. An exception before the arm wrote
+        nothing, so it is a refusal and the id stays free.
+        """
+        fingerprint = DeliveryReceipts.fingerprint(
+            message,
+            cwd=None,
+            fresh=False,
+            images=[],
+            model=None,
+            effort=None,
+            permission_mode=None,
+            target=session_id,
+            operation="queue",
+        )
+        lock = self._locks.setdefault((label, session_id), asyncio.Lock())
+        async with lock:
+            store = self._accounts.setdefault(label, {}).setdefault(session_id, {})
+            receipts = DeliveryReceipts(store)
+            cached = receipts.lookup(delivery_id, fingerprint, live_session_id=session_id)
+            if cached is not None:
+                return cached
+            receipts.prepare(delivery_id, fingerprint, session_id=session_id)
+            store[delivery_id]["delivery_stage"] = "prepared_before_write"
+            try:
+                self._save()
+            except OSError as exc:
+                # Nothing was sent: free the id here, so the caller can try again.
+                store.pop(delivery_id, None)
+                return DeliverResult(False, "rejected", reason=f"not recorded: {exc}")
+            armed = False
+
+            def arm() -> None:
+                # Armed only once that is on disk; a failed save raises before any write
+                # and leaves the receipt staged, as it is on disk (#5409 review).
+                nonlocal armed
+                receipts.begin_write(delivery_id, fingerprint, session_id=session_id)
+                try:
+                    self._save()
+                except OSError:
+                    store[delivery_id]["delivery_stage"] = "prepared_before_write"
+                    raise
+                armed = True
+
+            try:
+                result = await send(arm)
+            except Exception as exc:
+                if armed:  # the child may have accepted before transport failed
+                    return DeliverResult(True, "uncertain", session_id=session_id)
+                self._forget_unsent(receipts, delivery_id)
+                return DeliverResult(False, "rejected", reason=str(exc))
+            if not result.accepted:
+                # ``send`` returns a refusal only when nothing was taken.
+                self._forget_unsent(receipts, delivery_id)
+                return DeliverResult(False, "rejected", reason=result.reason)
+            delivered = DeliverResult(True, "queued", session_id=session_id)
             receipts.finalize(delivery_id, fingerprint, delivered)
             self._save()
             return delivered

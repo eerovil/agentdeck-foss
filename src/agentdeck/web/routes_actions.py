@@ -10,6 +10,7 @@ import logging
 import re
 import uuid
 from collections.abc import Callable, Iterable, Mapping
+from contextvars import Context
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
@@ -33,14 +34,12 @@ from ..composer_phrases import (
 )
 from ..config import owned_session_base_url
 from ..db import ISSUE_POST_ACTION, SessionRunBinding
-from ..head_review import review_brief, reviewable_commit
 from ..images import media_type_for_suffix, sniff_suffix, suffix_for_media_type
 from ..inject import InjectionStatus, unsent_messages
 from ..models import (
     OPEN_QUESTIONS_PREFIX,
     Capability,
     ForkFrom,
-    HeadReviewLaunch,
     InjectResult,
     open_questions_id,
 )
@@ -72,7 +71,6 @@ from .action_timing import action_timing, bind_action, supplied_action_id, timin
 from .chat_successor import LOST_RECHECKS, continuation_note
 from .chat_successor import reserve_chat_successor as _reserve_chat_successor
 from .deps import (
-    delegation_account,
     get_accounts,
     get_config,
     get_control_db,
@@ -88,9 +86,6 @@ from .render import (
     SESSION_FRAGMENTS_BY_NAME,
     SessionView,
     humanize_refusal,
-    session_head_review_chip,
-    session_issue_chips,
-    session_pull_request_chips,
     start_failure_message,
 )
 from .side_chat import composer_target as side_chat_composer_target
@@ -490,6 +485,9 @@ def _held_answer_text(
         return f"Dismissed: {prompt}"
     return f"{decision}: {interaction.title}" if decision else interaction.title
 
+
+#: An answer that may have reached the agent, said the same on every box (#5409 review).
+DELIVERY_UNKNOWN = "Delivery unknown — check the chat before answering again"
 
 @router.get("/sessions/{session_key}/transcript-images/{seq}/{image_index}")
 async def transcript_image(
@@ -962,6 +960,33 @@ async def set_session_title(request: Request, session_key: str) -> HTMLResponse:
     return _render_session_title(request, session, saved="Saved · this chat is renamed.")
 
 
+def _report_send_refusal(request, account, session, provider, enabled, action_id):
+    """Report only the checks at the gate, never draft contents or session identity."""
+    snapshot = getattr(provider, "injection_diagnostics", None)
+    current = snapshot(account, session) if snapshot else {}
+    facts = {
+        "provider": account.provider_id,
+        "revision": getattr(request.app.state, "revision", None),
+        "action_hash": hashlib.sha256(action_id.encode()).hexdigest()[:16] if action_id else None,
+        "status": session.status,
+        "thinking": session.thinking,
+        "parent": session.parent_session_key is None,
+        "subagents": session.subagent_count,
+        "enabled": enabled,
+        "reason": "no_send_path" if enabled else "disabled",
+        # A refusal reaches here only when each evaluated check was false.
+        "inject": False if enabled else "unchecked",
+        "can_queue": False if enabled else "unchecked",
+        "runtime_unreachable": False if enabled else "unchecked",
+    }
+    for key in ("client_present", "refresh_ok", "owns", "runtime_inject"):
+        value = current.get(key)
+        facts[key] = value if isinstance(value, bool) else "unchecked"
+    # The ERROR integration sends one grouped event. Drop the ASGI request scope
+    # (including the session URL, headers and breadcrumbs) before it runs.
+    Context().run(log.error, "Message send refused: %s", json.dumps(facts))
+
+
 @router.post("/sessions/{session_key}/inject", response_class=HTMLResponse)
 async def inject_message(request: Request, session_key: str) -> HTMLResponse:
     _require_same_origin(request)
@@ -984,9 +1009,21 @@ async def inject_message(request: Request, session_key: str) -> HTMLResponse:
             # A chat the deck does not run loses its send path with its directory; say
             # that rather than a bare "unavailable" (#2524).
             nowhere_to_run = _nowhere_to_run(session) if config.enabled else None
-            raise nowhere_to_run or HTTPException(
-                status_code=403, detail="message injection unavailable"
-            )
+            if nowhere_to_run:
+                raise nowhere_to_run
+            with contextlib.suppress(Exception):  # reporting cannot change the refusal
+                _report_send_refusal(
+                    request, account, session, provider, config.enabled, client_action_id
+                )
+            detail = "message injection unavailable"
+            if not config.enabled:
+                detail = "Sending is turned off. This message wasn’t queued."
+            elif session.thinking:
+                detail = (
+                    "The deck can’t send to this chat right now. This message wasn’t queued. "
+                    "Retry when the chat reconnects or finishes."
+                )
+            raise HTTPException(status_code=403, detail=detail)
     queued_behind_turn = session.thinking or injector.can_queue(session.key)
     message, uploads, form = await _turn_form(request, attachments_alone=True)
     images = list(uploads.images)
@@ -1398,152 +1435,6 @@ async def interrupt_turn(request: Request, session_key: str) -> HTMLResponse:
     )
 
 
-def _render_related_links(
-    request: Request,
-    session,
-    *,
-    refusal: str = "",
-    status_code: int = 200,
-) -> HTMLResponse:
-    """Re-render the row the commit chip lives in, optionally carrying a refusal.
-
-    The same fragment the stream pushes, built from the same context callable, so a
-    press leaves behind exactly what the next tick would have rendered — plus the
-    one thing the stream has no business knowing, which is why a press was refused.
-    """
-    state = get_state(request)
-    assistant = request.app.state.assistant
-    git_context = assistant.session_context(session)
-    pull_requests = session_pull_request_chips(git_context)
-    view = SessionView(
-        current=session,
-        effective=state.session_presentation().display(session),
-        issues=session_issue_chips(session),
-        pull_requests=pull_requests,
-        head_review=session_head_review_chip(
-            session, git_context, state, get_injector(request)
-        ),
-    )
-    fragment = SESSION_FRAGMENTS_BY_NAME["related-links"]
-    templates = get_templates(request)
-    html = templates.get_template(fragment.template).render(
-        **fragment.context(view),
-        head_review_refusal=refusal,
-    )
-    return HTMLResponse(html, status_code=status_code)
-
-
-@router.post("/sessions/{session_key}/review-head", response_class=HTMLResponse)
-async def review_session_head(request: Request, session_key: str) -> HTMLResponse:
-    """Start a review of this chat's current commit and keep its verdict (#1127).
-
-    One press, one review. A commit that already has a verdict is not re-reviewed
-    and a commit already being reviewed is not reviewed twice: the answer to "has
-    this commit been reviewed" does not change by asking again, and each extra
-    review would spend an agent to say the same thing.
-
-    The review runs as its own top-level coordinator in this chat's working
-    directory, so it can run review-fix-pr's bounded lanes while the session being
-    looked at keeps its context and turn. Every refusal comes back as the chip row
-    itself, with the reason in it.
-    """
-    _require_same_origin(request)
-    _account, session, _provider = resolve_current_leg(request, session_key)
-    session_key = session.key
-    state = get_state(request)
-    git_context = request.app.state.assistant.session_context(session)
-    commit = reviewable_commit(git_context)
-    if commit is None:
-        return _render_related_links(
-            request,
-            session,
-            refusal=(
-                "no commit to review — the deck cannot name this chat's repository "
-                "and commit"
-            ),
-            status_code=422,
-        )
-    repo, sha = commit
-    if git_context is not None and git_context.dirty:
-        return _render_related_links(
-            request,
-            session,
-            refusal=(
-                "commit or discard the checkout's uncommitted changes before starting "
-                "review-fix-pr"
-            ),
-            status_code=409,
-        )
-    if state.review_verdict(repo, sha) is not None:
-        return _render_related_links(
-            request, session, refusal="this commit already has a verdict", status_code=409
-        )
-    launch = state.head_review_launch(repo, sha)
-    running = (
-        get_injector(request).delegation_status(launch.delegation_id)
-        if launch is not None
-        else None
-    )
-    if running is not None and running.state in ("starting", "running"):
-        return _render_related_links(
-            request, session, refusal="a review of this commit is already running", status_code=409
-        )
-    if session.cwd is None:
-        return _render_related_links(
-            request,
-            session,
-            refusal="this chat has no working directory to review in",
-            status_code=422,
-        )
-    try:
-        account = delegation_account(request, None)
-    except HTTPException as exc:
-        # No account can start a chat right now — an unavailable runtime, or more
-        # than one candidate and no default. Said in the row, not as a status code
-        # the person never sees.
-        return _render_related_links(
-            request,
-            session,
-            refusal=f"no account can start a review chat: {exc.detail}",
-            status_code=422,
-        )
-    provider = PROVIDERS[account.provider_id]
-    bind_action(request, session_key=session.key, provider=account.provider_id)
-    with timing_span(request, "queue"):
-        result, delegation_id = await get_injector(request).start_delegation(
-            account,
-            provider,
-            session.cwd,
-            review_brief(
-                repo=repo,
-                sha=sha,
-                base_url=owned_session_base_url(get_config(request)),
-                branch=git_context.branch if git_context is not None else None,
-            ),
-            # review-fix-pr may fix, commit and push. Keep the filesystem writable and
-            # let providers surface the narrow approval they need rather than creating
-            # an agent whose assigned skill cannot complete.
-            sandbox="workspace-write",
-            approval_policy="on-request",
-            # The person pressed Review: this top-level chat coordinates
-            # review-fix-pr and needs its bounded review lanes.
-            session_role="primary",
-        )
-    if not result.accepted or delegation_id is None:
-        return _render_related_links(
-            request,
-            session,
-            refusal=humanize_refusal(result.reason or "the review could not be started"),
-            status_code=422,
-        )
-    state.note_head_review_launch(
-        HeadReviewLaunch(
-            repo=repo, sha=sha, delegation_id=delegation_id, started_at=datetime.now(UTC)
-        )
-    )
-    return _render_related_links(request, session, status_code=202)
-
-
 @router.get("/partials/sessions/{session_key}/interaction", response_class=HTMLResponse)
 async def pending_interaction(
     request: Request,
@@ -1582,6 +1473,10 @@ async def answer_interaction(request: Request, session_key: str) -> HTMLResponse
     )
     with timing_span(request, "form"):
         form = await request.form()
+    epic = tuple(form.getlist("epic_target"))
+    if form.get("box_scope") == "epic" or epic:
+        if len(epic) != 5 or not all(isinstance(v, str) for v in epic) or epic[-1] != session_key:
+            raise HTTPException(409, "Step changed. Check the child chat.")
     free = {value for value in form.getlist("voice_free") if isinstance(value, str)}
     session, remaining, held = await _answer_interaction(
         request,
@@ -1594,6 +1489,14 @@ async def answer_interaction(request: Request, session_key: str) -> HTMLResponse
         ],
         voice_line=answer_line(form.get("voice_answer")),
         spoken_free=free,
+        epic=epic,
+        box_content=form.get("box_content"),
+        displayed={k[5:]: v for k, v in form.items() if k.startswith("key__")},
+        submitted={
+            k.split("__", 1)[1]
+            for k, v in form.multi_items()
+            if k.startswith(("answer__", "other__")) and str(v).strip()
+        },
     )
     with timing_span(request, "render"):
         view = SessionView(
@@ -1603,8 +1506,23 @@ async def answer_interaction(request: Request, session_key: str) -> HTMLResponse
             **step_questions.view_parts(request.app, session, remaining),
         )
         templates = get_templates(request)
-        html = SESSION_FRAGMENTS_BY_NAME["interaction"].render(templates, view)
-        if held:
+        if epic and not remaining:
+            return HTMLResponse(
+                '<p role="status">' + ("Queued" if held else "Answer sent") + "</p>"
+            )
+        if epic or form.get("box_scope") == "row":
+            # An opened front-page row's box (#5341): the same answer, drawn back into it.
+            html = templates.get_template("partials/pending_interaction.html").render(
+                session_key=session.key,
+                interaction=remaining,
+                advice=dict(view.advice),
+                scoped=True,
+                epic_target=epic,
+                epic_keys=step_questions.question_keys(remaining) if epic else {},
+            )
+        else:
+            html = SESSION_FRAGMENTS_BY_NAME["interaction"].render(templates, view)
+        if held and not epic:
             html += templates.get_template("partials/held_messages.html").render(
                 session_key=session.key,
                 held_messages=_held_rows(request, session.key),
@@ -1672,6 +1590,7 @@ def _hold_answer(
     closes: set[str],
     *,
     attempted: bool,
+    epic: tuple = (),
 ) -> None:
     """Keep an answer for a chat whose runtime is restarting (#4106).
 
@@ -1684,9 +1603,23 @@ def _hold_answer(
             status_code=503, detail="The runtime is restarting; send it again in a minute."
         )
     chat_id = _held_chat_id(request, session.key)
-    row_id = "answer-" + hashlib.sha256(
-        json.dumps([chat_id, session.key, interaction.id, answers, decision]).encode()
-    ).hexdigest()[:32]
+    keys = {k: v for k, v in step_questions.question_keys(interaction).items() if k in closes}
+    row_id = (
+        "answer-"
+        + hashlib.sha256(
+            json.dumps(
+                [
+                    chat_id,
+                    session.key,
+                    interaction.id if not interaction.dismissible else None,
+                    answers,
+                    decision,
+                    keys,
+                ],
+                sort_keys=True,
+            ).encode()
+        ).hexdigest()[:32]
+    )
     created_at = datetime.now(UTC)
 
     def hold(message_id: str) -> ScheduledMessage | None:
@@ -1706,6 +1639,8 @@ def _hold_answer(
                     answers,
                     decision,
                     attempted,
+                    keys,
+                    epic,
                 ),
             )
         )
@@ -1888,6 +1823,10 @@ async def _answer_interaction(
     voice_line: str | None = None,
     spoken_free: set[str] | frozenset[str] = frozenset(),
     for_owner_by: str | None = None,
+    epic: tuple = (),
+    box_content=None,
+    displayed=None,
+    submitted=None,
 ):
     """Answer the chat's pending interaction; (its session, the questions still open,
     whether the answer is held for a runtime that is restarting).
@@ -1904,7 +1843,40 @@ async def _answer_interaction(
     if Capability.INTERACT not in session.capabilities and not restarting:
         raise HTTPException(status_code=403, detail="interaction unavailable")
     interaction = provider.pending_interaction(account, session)
-    if restarting and _repeats_held_answer(
+
+    def check_step():
+        _, current, _ = resolve_current_leg(request, epic[-1])
+        if Capability.INTERACT not in current.capabilities and not provider.runtime_unreachable(
+            account, current
+        ):
+            raise HTTPException(409, "Step unavailable. Check the child chat.")
+        box = provider.pending_interaction(account, current) if current.key == epic[-1] else None
+        if not step_questions.eligible(request.app, epic, box):
+            raise HTTPException(409, "Step changed. Check the child chat.")
+        keys = step_questions.question_keys(box)
+        targets = (
+            {decision[8:]}
+            if isinstance(decision, str) and decision.startswith("dismiss:")
+            else submitted
+        )
+        if (
+            not targets
+            or any(k not in keys or keys[k] != displayed.get(k) for k in targets)
+            or (
+                not box.dismissible
+                and (
+                    keys != displayed
+                    or box.id != interaction_id
+                    or box.fingerprint() != box_content
+                )
+            )
+        ):
+            raise HTTPException(409, "Question changed. Check the child chat.")
+        return box
+
+    if epic:
+        interaction = check_step()
+    if restarting and not epic and _repeats_held_answer(
         request, session, interaction, interaction_id, decision, values, voice_line, spoken_free
     ):
         return session, interaction, True
@@ -2010,6 +1982,12 @@ async def _answer_interaction(
         get_control_db(request), claimed_by, step_questions.answer_claims(interaction, answers)
     )
     try:
+        if epic:
+            try:
+                interaction = check_step()
+            except Exception:
+                gate.release()
+                raise
         if gate.failed:
             raise HTTPException(
                 status_code=503, detail="the answer could not be recorded; send it again"
@@ -2034,7 +2012,14 @@ async def _answer_interaction(
                 # have reached the agent, so its claim stays and only the same answer passes.
                 if not result.write_uncertain:
                     gate.release()
-                raise HTTPException(status_code=422, detail=result.reason)
+                    raise HTTPException(status_code=422, detail=result.reason)
+                # It may have reached the agent: never "Not sent", which invites a second
+                # answer typed into the chat (#5409 review). 504 is what a lost reply means too.
+                raise HTTPException(
+                    status_code=504,
+                    detail=f"{DELIVERY_UNKNOWN} ({result.reason})" if result.reason
+                    else DELIVERY_UNKNOWN,
+                )
         if restarting:
             # Held before any send: its replay claims again when it goes, so a cancelled
             # or refused held answer never blocks the next. An answer held after a send
@@ -2052,7 +2037,13 @@ async def _answer_interaction(
                 _held_answer_text(interaction, answer_text, given_decision, dismissed),
                 closed,
                 attempted=not restarting,
+                epic=epic,
             )
+        elif closed and result.accepted and not result.write_uncertain:
+            if request.app.state.scheduled_messages.clear_answer_notices(
+                claimed_by, session.key, interaction, closed
+            ):
+                get_state(request).sessions_changed((claimed_by,))
     finally:
         gate.done()
     if answer_text:

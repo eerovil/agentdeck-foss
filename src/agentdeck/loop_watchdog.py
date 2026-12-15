@@ -52,6 +52,16 @@ from types import FrameType
 
 logger = logging.getLogger(__name__)
 
+# The event loop every served deck process runs on: plain asyncio, never uvloop (#5196).
+# uvicorn picks uvloop by itself when it is installed, and uvloop starts a subprocess by
+# running Python's after-fork cleanup in the child before exec. In a process with threads
+# that cleanup can run a finaliser (a read connection's ``close``) that waits on a SQLite
+# lock another thread held at the fork, which nothing in the child ever releases. The
+# parent waits on the child holding the GIL, so the whole process stops answering and this
+# watchdog cannot even say so: the Work services process froze that way for minutes on
+# 2026-12-07. asyncio's own subprocess start runs no Python code in the child.
+EVENT_LOOP = "asyncio"
+
 # Long enough that a slow but legitimate step (a big Work page build) stays quiet,
 # short enough that the stack is taken while the culprit still holds the loop.
 BLOCKED_S = 5.0

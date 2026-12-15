@@ -237,6 +237,15 @@ class SessionProvider(ABC):
         del account, session
         return False
 
+    def project_published(self, account: Account, sessions: Iterable[Session]) -> None:
+        """Recompute runtime controls just before a scan publishes (#5362).
+
+        Called synchronously, after the scan's last await, so a runtime that failed
+        or recovered meanwhile decides the controls. Most providers have no runtime
+        overlay to refresh.
+        """
+        del account, sessions
+
     def new_session_defaults(
         self, account: Account, *, model_override: str | None = None
     ) -> NewSessionDefaults:
@@ -343,6 +352,15 @@ class SessionProvider(ABC):
         """Current end-of-transcript cursor ``(byte_offset, seq)`` — the point a
         live tail should start from so it streams only subsequent events."""
         return (0, 0)
+
+    def transcript_at_end(self, account: Account, session: Session, offset: int) -> bool:
+        """A stalled tail alone cannot distinguish EOF from a failed or partial read."""
+        path = self._transcript_path(account, session)
+        if path is None or path.stat().st_size != offset:
+            return False
+        with path.open("rb") as handle:
+            handle.seek(offset)
+            return not handle.read(1)
 
     async def tail_transcript(
         self,

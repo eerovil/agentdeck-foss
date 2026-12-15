@@ -5,17 +5,19 @@ import json
 import logging
 import os
 import subprocess
+import time
 from pathlib import Path
 from unittest.mock import AsyncMock, call
 
 import pytest
 
 from agentdeck import github_identity
-from agentdeck.models import Account, InjectResult, PendingInteraction
+from agentdeck.models import Account, InjectResult, PendingInteraction, waits_on_person
 from agentdeck.providers.codex import (
     APPROVALS_REVIEWER_CONFIG_OVERRIDE,
     LOGIN_SHELL_CONFIG_OVERRIDE,
     WRITABLE_ROOTS_CONFIG_OVERRIDE,
+    appserver,
 )
 from agentdeck.providers.codex.appserver import (
     STDOUT_LINE_LIMIT,
@@ -26,12 +28,17 @@ from agentdeck.providers.codex.appserver import (
     _turn_input,
 )
 from agentdeck.providers.codex.diagnostics import redact_diagnostic
+from agentdeck.providers.delivery import DELIVERY_RETRY_HORIZON_S, SessionDeliveryFence
 from agentdeck.providers.instructions import (
     agentdeck_session_instructions,
     relocation_notice,
     strip_session_guide,
     wrap_session_guide,
 )
+
+#: Only a guard against a hang: these waits take milliseconds, but a loaded full-suite
+#: run once stalled one past a 1 s limit after its work had finished (#5488, #5490).
+HANG_GUARD_S = 30
 
 
 def _server(tmp_path: Path) -> CodexAppServer:
@@ -1754,7 +1761,7 @@ async def test_queued_turn_is_acknowledged_when_followup_starts(tmp_path):
             "turn": {"id": "turn-old", "status": "completed"},
         },
     )
-    result = await asyncio.wait_for(queued, timeout=1)
+    result = await asyncio.wait_for(queued, timeout=HANG_GUARD_S)
 
     assert result.accepted
     assert calls[-1] == (
@@ -1815,7 +1822,7 @@ async def test_compact_waits_for_current_turn_and_compaction_completion(tmp_path
         },
     )
 
-    result = await asyncio.wait_for(compacting, timeout=1)
+    result = await asyncio.wait_for(compacting, timeout=HANG_GUARD_S)
     assert result.accepted
     assert server.active_turn("thread-1") is None
 
@@ -1867,7 +1874,7 @@ async def test_maintained_queue_compacts_before_starting_batch(tmp_path):
         },
     )
 
-    result = await asyncio.wait_for(queued, timeout=1)
+    result = await asyncio.wait_for(queued, timeout=HANG_GUARD_S)
 
     assert result.accepted
     assert [method for method, _params in calls] == [
@@ -2372,3 +2379,386 @@ async def test_recovery_cuts_off_a_running_web_only_chat_instead_of_resuming_it(
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
     assert await server._refresh_persistent_backend_if_idle()
+
+
+def _asks(server: CodexAppServer, item_id: str, *titles: str, thread_id: str = "thread-1"):
+    """The app-server telling the deck a chat called ``request_user_input_async`` (#5400)."""
+    server._notification(
+        "item/completed",
+        {
+            "threadId": thread_id,
+            "turnId": "turn-1",
+            "item": {
+                "type": "agentMessage",
+                "id": item_id,
+                "text": "",
+                "questions": [
+                    {"title": title, "options": ["Red", {"label": "Blue", "description": "Sky"}]}
+                    for title in titles
+                ],
+            },
+        },
+    )
+
+
+def _questions_server(tmp_path: Path) -> CodexAppServer:
+    server = CodexAppServer(
+        Account("codex:test", "codex", "test", tmp_path),
+        persistent_backend=False,
+        open_questions_path=tmp_path / "open-questions" / "test.json",
+    )
+    server.start = AsyncMock()
+    server._owned.add("thread-1")
+    return server
+
+
+async def test_an_async_question_opens_a_box_its_answer_reaches_codex_once(tmp_path):
+    server = _questions_server(tmp_path)
+    server._loaded.add("thread-1")
+    _asks(server, "msg-1", "Which colour?")
+
+    box = server.interaction("thread-1")
+    assert box is not None and box.dismissible and box.kind == "question"
+    assert box.id.startswith("questions-")
+    [question] = box.questions
+    assert (question.id, question.prompt) == ("msg-1:0", "Which colour?")
+    assert question.allow_other
+    assert [(o.label, o.description) for o in question.options] == [("Red", ""), ("Blue", "Sky")]
+    # An async question blocks no turn: while one runs the box stays answerable, and the
+    # chat counts as working, not waiting (#5409 review).
+    assert server.blocking_interaction("thread-1") is None
+    server._active_turn["thread-1"] = "turn-0"
+    assert server.interaction("thread-1").id == box.id
+    assert not waits_on_person(server.interaction("thread-1"), active_turn=True)
+    assert waits_on_person(server.interaction("thread-1"), active_turn=False)
+    assert server._unloadable("thread-1") is False
+    del server._active_turn["thread-1"]
+    # An idle chat with an open box can still be unloaded: the answer reloads it.
+    assert server._unloadable("thread-1") is True
+    # The box outlives the runtime: a new client reads it from the store.
+    assert _questions_server(tmp_path).interaction("thread-1").id == box.id
+
+    sent = _record_starts(server)
+    server._active_turn["thread-1"] = "turn-1"
+    turn_done = asyncio.get_running_loop().create_future()
+    server._turn_waiters["turn-1"] = turn_done
+    # The box's Submit button sends ``decision=accept`` with the pick, here an "Other" text.
+    # The answer is taken at once, though Codex is still working (#5400 Simplify).
+    result = await asyncio.wait_for(
+        server.answer("thread-1", box.id, answers={"msg-1:0": ["Teal"]}, decision="accept"),
+        timeout=30,
+    )
+
+    assert result.accepted
+    assert server.interaction("thread-1") is None
+    # Kept on disk until sent: a restart before then cannot lose it.
+    [(thread_id, pending)] = _questions_server(tmp_path)._open_questions.pending()
+    assert thread_id == "thread-1"
+    assert pending["message"] == "My answer to your question:\n\n> Which colour?\n\nTeal"
+    await asyncio.sleep(0)
+    assert sent == []  # queued behind the running turn, as a typed message is
+    del server._active_turn["thread-1"]
+    turn_done.set_result({"status": "completed"})
+    await _answers_settled(server)
+    assert sent == [pending["message"]]
+    assert _questions_server(tmp_path)._open_questions.pending() == []
+    # The same item again (a reconnect, a re-sent item) cannot reopen it, here or after
+    # a restart; a second answer is refused with nothing written.
+    _asks(server, "msg-1", "Which colour?")
+    assert server.interaction("thread-1") is None
+    restarted = _questions_server(tmp_path)
+    _asks(restarted, "msg-1", "Which colour?")
+    assert restarted.interaction("thread-1") is None
+    again = await server.answer("thread-1", box.id, answers={"msg-1:0": ["Red"]})
+    assert not again.accepted and not again.write_uncertain
+    dismissed = await server.answer("thread-1", box.id, answers={}, decision="dismiss:msg-1:0")
+    assert not dismissed.accepted
+    await _answers_settled(server)
+    assert len(sent) == 1
+    # Those refused repeats kept the closed record: a replay, here or after a restart,
+    # still opens nothing (#5409 review).
+    _asks(server, "msg-1", "Which colour?")
+    assert server.interaction("thread-1") is None
+    after = _questions_server(tmp_path)
+    _asks(after, "msg-1", "Which colour?")
+    assert after.interaction("thread-1") is None
+
+
+def _record_starts(server: CodexAppServer, *outcomes) -> list[str]:
+    """Stand in for the turn start; each outcome (a result or an exception) is used once,
+    then every start is taken. Returns the messages of the starts taken."""
+    sent: list[str] = []
+    left = list(outcomes)
+
+    async def start(thread_id, message, *, images=None, effort=None, wait=True, on_started=None):
+        outcome = left.pop(0) if left else InjectResult(True)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        if outcome.accepted:
+            sent.append(message)
+        return outcome
+
+    server._start_turn_unlocked = start
+    return sent
+
+
+async def _answers_settled(server: CodexAppServer) -> None:
+    # The deadline only stops a hang: a working send ends at once, but on a busy host the
+    # loop can wake past a short limit before it runs the finished task (#5490). Waiting
+    # never cancels a send, so a slow host fails nothing but a real hang.
+    deadline = asyncio.get_running_loop().time() + 30
+    while tasks := list(server._answer_tasks.values()):
+        left = deadline - asyncio.get_running_loop().time()
+        assert left > 0, "answer sends still running after 30 s"
+        done, _ = await asyncio.wait(tasks, timeout=left)
+        for task in done:
+            task.result()  # a send that raised fails the test here
+
+
+async def test_a_dismissed_async_question_closes_without_a_message(tmp_path):
+    server = _questions_server(tmp_path)
+    _asks(server, "msg-1", "Which colour?", "Which size?")
+    box = server.interaction("thread-1")
+    server._request = AsyncMock()
+
+    result = await server.answer("thread-1", box.id, answers={}, decision="dismiss:msg-1:0")
+
+    assert result.accepted
+    server._request.assert_not_awaited()
+    assert [q.id for q in server.interaction("thread-1").questions] == ["msg-1:1"]
+    # A proposal withdrawn after a decision elsewhere stays gone on replay (#5423).
+    reopened = _questions_server(tmp_path)
+    _asks(reopened, "msg-1", "Which colour?", "Which size?")
+    remaining = reopened.interaction("thread-1")
+    assert [q.id for q in remaining.questions] == ["msg-1:1"]
+    assert reopened._open_questions.pending() == []
+    reopened._loaded.add("thread-1")
+    sent = _record_starts(reopened)
+    answer = await reopened.answer("thread-1", remaining.id, answers={"msg-1:1": ["Large"]})
+    assert answer.accepted
+    await _answers_settled(reopened)
+    assert sent == ["My answer to your question:\n\n> Which size?\n\nLarge"]
+    assert _questions_server(tmp_path).interaction("thread-1") is None
+
+
+async def test_an_answer_codex_plainly_refused_is_tried_again_and_stays_closed(
+    tmp_path, monkeypatch
+):
+    """A failure known to have written nothing never reopens the box the person was told
+    was answered; the same answer is tried again (#5400 design review)."""
+    monkeypatch.setattr(appserver, "ANSWER_RETRY_FIRST_S", 0.0)
+    server = _questions_server(tmp_path)
+    _asks(server, "msg-1", "Which colour?")
+    box = server.interaction("thread-1")
+    # The app-server goes away while the answer waits for the running turn, before any
+    # write: the wait fails, and that is a refusal.
+    server._active_turn["thread-1"] = "turn-1"
+    turn_done = asyncio.get_running_loop().create_future()
+    server._turn_waiters["turn-1"] = turn_done
+    rejected = AppServerError("no")
+    rejected.rpc_error = {"message": "no"}
+    # Then a JSON-RPC error reply and a plain refusal, both after the arm.
+    sent = _record_starts(server, rejected, InjectResult(False, "Codex is busy"))
+
+    result = await server.answer("thread-1", box.id, answers={"msg-1:0": ["Red"]})
+    assert result.accepted
+    await asyncio.sleep(0)  # the send now waits on the running turn
+    [sending] = server._answer_tasks.values()
+    assert not sending.done()
+    del server._active_turn["thread-1"]
+    turn_done.set_exception(AppServerError("Codex app-server stopped"))
+    await _answers_settled(server)
+
+    assert sent == ["My answer to your question:\n\n> Which colour?\n\nRed"]
+    assert server.interaction("thread-1") is None
+    assert server._open_questions.pending() == []
+
+
+@pytest.mark.parametrize("error", [AppServerError("timed out"), ConnectionResetError("gone")])
+async def test_an_answer_that_may_have_landed_stays_closed_and_is_not_tried_again(
+    tmp_path, error
+):
+    server = _questions_server(tmp_path)
+    _asks(server, "msg-1", "Which colour?")
+    box = server.interaction("thread-1")
+    sent = _record_starts(server, error)
+
+    result = await server.answer("thread-1", box.id, answers={"msg-1:0": ["Red"]})
+    await _answers_settled(server)
+
+    assert result.accepted
+    assert sent == []
+    assert server.interaction("thread-1") is None
+    assert server._open_questions.pending() == []
+
+
+async def test_an_answer_left_waiting_by_a_stopped_runtime_is_sent_once_after(tmp_path):
+    """The runtime stops while the answer waits for a running turn: its fence was never
+    armed, so the next runtime sends it, once (#5400 design review)."""
+    fence = SessionDeliveryFence(tmp_path / "deliveries.json")
+
+    def fenced(server):
+        async def deliver(thread_id, message, delivery_id, send):
+            result = await fence.deliver_staged(
+                "test", thread_id, message, delivery_id=delivery_id, send=send
+            )
+            return InjectResult(result.accepted, result.reason)
+
+        server._deliver_answer = deliver
+        return server
+
+    server = fenced(_questions_server(tmp_path))
+    _asks(server, "msg-1", "Which colour?")
+    box = server.interaction("thread-1")
+    sent = _record_starts(server)
+    server._active_turn["thread-1"] = "turn-1"
+    server._turn_waiters["turn-1"] = asyncio.get_running_loop().create_future()
+    assert (await server.answer("thread-1", box.id, answers={"msg-1:0": ["Red"]})).accepted
+    await asyncio.sleep(0)
+    await server.cancel_answers()
+    assert sent == []
+
+    fence = SessionDeliveryFence(tmp_path / "deliveries.json")
+    restarted = fenced(_questions_server(tmp_path))
+    resent = _record_starts(restarted)
+    restarted.resume_answers()
+    await _answers_settled(restarted)
+    assert resent == ["My answer to your question:\n\n> Which colour?\n\nRed"]
+    # Settled: a third runtime has nothing left to send.
+    third = fenced(_questions_server(tmp_path))
+    third_sent = _record_starts(third)
+    third.resume_answers()
+    await _answers_settled(third)
+    assert third_sent == []
+
+
+async def test_an_answer_whose_fence_could_not_be_saved_is_tried_again_not_settled(
+    tmp_path, monkeypatch
+):
+    """After the box said "answered", a failed save of the fence, before the write or
+    at its arm, is a known-unsent refusal: tried again, sent once (#5409 review)."""
+    monkeypatch.setattr(appserver, "ANSWER_RETRY_FIRST_S", 0.0)
+    fence = SessionDeliveryFence(tmp_path / "deliveries.json")
+    real_save = fence._save
+    saves = []
+
+    def save():
+        # Save 1: the first try's prepare. Save 2: the second try's prepare,
+        # save 3: its arm. Both 1 and 3 fail; the third try goes through.
+        stages = [
+            receipt.get("delivery_stage")
+            for threads in fence._accounts.values()
+            for receipts in threads.values()
+            for receipt in receipts.values()
+        ]
+        saves.append(stages)
+        if len(saves) in (1, 3):
+            raise OSError("disk full")
+        real_save()
+
+    fence._save = save
+
+    async def deliver(thread_id, message, delivery_id, send):
+        result = await fence.deliver_staged(
+            "test", thread_id, message, delivery_id=delivery_id, send=send
+        )
+        return InjectResult(result.accepted, result.reason)
+
+    server = _questions_server(tmp_path)
+    server._deliver_answer = deliver
+    _asks(server, "msg-1", "Which colour?")
+    box = server.interaction("thread-1")
+    sent = _record_starts(server)
+
+    assert (await server.answer("thread-1", box.id, answers={"msg-1:0": ["Red"]})).accepted
+    await _answers_settled(server)
+
+    assert sent == ["My answer to your question:\n\n> Which colour?\n\nRed"]
+    # The third save was the arm's: it failed, and the try was a refusal.
+    assert saves[2] == ["write_may_have_started"] and saves[3] == []
+    assert len(sent) == 1 and len(saves) >= 5
+    assert server._open_questions.pending() == []
+
+
+async def test_a_settled_answer_whose_removal_cannot_be_saved_is_never_sent_again(
+    tmp_path, monkeypatch
+):
+    """The removal is saved again until it lands; and an answer left pending on disk
+    past ``ANSWER_GIVE_UP_S`` is never sent, as by then the fence may have let go of
+    its receipt (#5409 review)."""
+    monkeypatch.setattr(appserver, "ANSWER_RETRY_FIRST_S", 0.0)
+    server = _questions_server(tmp_path)
+    _asks(server, "msg-1", "Which colour?")
+    box = server.interaction("thread-1")
+    sent = _record_starts(server)
+    store = server._open_questions
+    real_save = store.save
+    fails = [True]
+
+    def save():
+        if fails and len(store.pending()) == 0:
+            fails.pop()
+            raise OSError("disk full")
+        real_save()
+
+    store.save = save
+    assert (await server.answer("thread-1", box.id, answers={"msg-1:0": ["Red"]})).accepted
+    await _answers_settled(server)
+    assert len(sent) == 1 and not fails
+    assert _questions_server(tmp_path)._open_questions.pending() == []
+
+    # A pending answer on disk that is older than that is dropped, not sent.
+    old = _questions_server(tmp_path)
+    old._open_questions.hold_answer(
+        "thread-1", {"msg-1:0"}, "late", time.time() - appserver.ANSWER_GIVE_UP_S - 1
+    )
+    old._open_questions.save()
+    restarted = _questions_server(tmp_path)
+    late = _record_starts(restarted)
+    restarted.resume_answers()
+    await _answers_settled(restarted)
+    assert late == []
+    assert _questions_server(tmp_path)._open_questions.pending() == []
+
+
+def test_answers_are_dropped_well_before_the_fence_forgets_them():
+    assert appserver.ANSWER_GIVE_UP_S < DELIVERY_RETRY_HORIZON_S
+
+
+async def test_an_answer_whose_write_may_have_begun_is_never_sent_after_a_restart(tmp_path):
+    path = tmp_path / "deliveries.json"
+    fence = SessionDeliveryFence(path)
+    writes = []
+
+    async def dies_mid_write(arm):
+        arm()
+        writes.append("first")
+        raise asyncio.CancelledError  # the runtime stopping mid-write
+
+    with pytest.raises(asyncio.CancelledError):
+        await fence.deliver_staged(
+            "test", "thread-1", "answer", delivery_id="question-answer:x", send=dies_mid_write
+        )
+
+    async def send(arm):
+        arm()
+        writes.append("again")
+        return InjectResult(True)
+
+    result = await SessionDeliveryFence(path).deliver_staged(
+        "test", "thread-1", "answer", delivery_id="question-answer:x", send=send
+    )
+    assert (result.accepted, result.action) == (True, "uncertain")
+    assert writes == ["first"]
+
+
+async def test_a_request_codex_waits_on_comes_before_the_open_questions(tmp_path):
+    server = _questions_server(tmp_path)
+    _asks(server, "msg-1", "Which colour?")
+    server._server_request(
+        7,
+        "item/commandExecution/requestApproval",
+        {"threadId": "thread-1", "turnId": "turn-1", "command": "ls"},
+    )
+    assert server.interaction("thread-1").kind == "command_approval"
+    assert server.blocking_interaction("thread-1").kind == "command_approval"

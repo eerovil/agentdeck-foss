@@ -7,6 +7,7 @@ only a person's dependency is attention, and it comes with a direct way to answe
 
 from __future__ import annotations
 
+import asyncio
 import re
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -660,6 +661,28 @@ def test_a_question_form_asks_but_is_answered_on_the_chats_page(tmp_path, monkey
     # A message cannot answer an interaction form, so the box is not an answer box.
     assert ">Send</button>" in box and "data-wd-answer" not in box
     assert "a message does not settle that" in box
+    # Open chat leads to the chat that asks (#5282).
+    asking = re.search(r'href="([^"]+)" data-session-key="claude_code:test:worker"', box).group(1)
+    assert f'<a class="wd-open-chat" href="{asking}"' in status
+
+
+def test_the_you_line_keeps_a_link_the_open_chat_button_does_not_lead_to(tmp_path, monkeypatch):
+    """#5282: the You line drops only the link to the button's own chat."""
+    from dataclasses import replace
+
+    from agentdeck.web import work_view
+
+    pull = "https://github.com/eerovil/agentdeck/pull/2300"
+    real = work_view.work_status
+    monkeypatch.setattr(
+        work_view, "work_status",
+        lambda card, *args: replace(real(card, *args), where="#2300", where_href=pull),
+    )
+
+    status, _ = _status_and_box(_app(tmp_path))
+
+    assert 'class="wd-open-chat"' in status
+    assert f'<a href="{pull}" data-wd-where' in status and "wd-where-repeat" not in status
 
 
 @pytest.mark.parametrize(
@@ -710,6 +733,370 @@ def test_a_message_to_the_work_is_sent_through_the_chosen_chats_own_send(tmp_pat
     assert response.status_code == 202
     assert sent == [("claude_code:test:worker", "please also update the docs")]
     assert 'data-wd-receipt="accepted"' in response.text and "Worker chat" in response.text
+
+
+def _asking_app(tmp_path, monkeypatch, sent):
+    """A Work whose chat asked ``Which branch?`` in its text (#5341); sends land in ``sent``."""
+    from agentdeck.questions import OpenQuestion
+    from agentdeck.web import routes_actions
+
+    async def fake_inject(request, session_key):
+        form = await request.form()
+        sent.append((session_key, form["message"]))
+        return HTMLResponse(
+            "chat status", status_code=202, headers={"X-AgentDeck-Action-State": "accepted"}
+        )
+
+    monkeypatch.setattr(routes_actions, "inject_message", fake_inject)
+    app = _app(tmp_path)
+    app.state.assistant.config.enabled = True
+    app.state.assistant.view = _insight()
+    app.state.app_state.open_questions["claude_code:test:worker"] = OpenQuestion(
+        "claude_code:test:worker", "Which branch?", NOW, "trailing", 3, 3
+    )
+    return app
+
+
+def test_a_rows_panel_answers_the_chats_question_it_shows(tmp_path, monkeypatch):
+    """#5341: the open row's reply is bound to the question the panel showed."""
+    sent: list[tuple[str, str]] = []
+    app = _asking_app(tmp_path, monkeypatch, sent)
+    client = _client(app)
+    url = work_href(WORK.work_id)
+
+    panel = client.get(url + "/inbox")
+    assert panel.status_code == 200
+    # Opening the row is reading the Work: no longer new, but not a visit that would draw it
+    # again in Recently opened, above the row being read.
+    db = app.state.control_db
+    assert WORK.work_id in db.works_opened()
+    assert WORK.work_id not in [work_id for work_id, _at in db.works_visited()]
+    html = panel.text
+    assert "Which branch?" in html and 'class="fr-reply"' in html
+    assert 'name="expect_chat" value="claude_code:test:worker"' in html
+    key = "chat:claude_code:test:worker:trailing:3"
+    assert f'name="expect_question" value="{key}"' in html
+    assert "data-fr-quick" in html and "pending-interaction" not in html
+
+    def send(**fields):
+        data = {"message": "main", "expect_chat": "claude_code:test:worker"} | fields
+        return client.post(url + "/message", data=data)
+
+    # A changed question, a missing key or another chat is refused before anything is sent.
+    for fields in (
+        {"expect_question": "chat:claude_code:test:worker:trailing:2"},
+        {"expect_question": ""},
+        {"expect_question": key, "expect_chat": "claude_code:test:other"},
+    ):
+        refused = send(**fields)
+        assert refused.status_code == 409 and "the question changed" in refused.text
+    assert sent == []
+
+    assert send(expect_question=key).status_code == 202
+    assert sent == [("claude_code:test:worker", "main")]
+
+
+def test_a_rows_panel_answers_a_reply_that_ended_on_a_question(tmp_path, monkeypatch):
+    """#5341: the common Needs answer, a Work whose chat's last reply asked the person
+    (``ASKED_IN_CHAT``, #3887), is answered from its row too, bound to that turn: a newer
+    turn is a new question, and an answer for the older one is refused."""
+    from dataclasses import replace
+
+    from agentdeck.web import routes_actions, routes_works
+    from agentdeck.work_derived import ASKED_IN_CHAT, DerivedStatus
+
+    sent: list[tuple[str, str]] = []
+
+    down = [False]
+
+    async def fake_inject(request, session_key):
+        if down[0]:
+            raise HTTPException(status_code=503, detail="the runtime is restarting")
+        form = await request.form()
+        sent.append((session_key, form["message"]))
+        return HTMLResponse(
+            "chat status", status_code=202, headers={"X-AgentDeck-Action-State": "accepted"}
+        )
+
+    ended = [NOW - timedelta(minutes=5)]
+    real = routes_works.load_work_detail
+
+    async def asking(*args, **kwargs):
+        detail = await real(*args, **kwargs)
+        summary = 'answer in the chat: "Which branch?"'
+        derived = DerivedStatus(
+            ASKED_IN_CHAT, f"Needs you — {summary}", at=ended[0], summary=summary
+        )
+        card = replace(detail.card, derived=derived, chat_key="claude_code:test:worker")
+        return replace(detail, card=card)
+
+    monkeypatch.setattr(routes_actions, "inject_message", fake_inject)
+    monkeypatch.setattr(routes_works, "load_work_detail", asking)
+    client = _client(_app(tmp_path))
+    url = work_href(WORK.work_id)
+
+    html = client.get(url + "/inbox").text
+    key = f"asked:claude_code:test:worker:{ended[0].isoformat()}"
+    assert 'class="fr-reply"' in html and "Which branch?" in html
+    assert f'name="expect_question" value="{key}"' in html
+    assert 'name="expect_chat" value="claude_code:test:worker"' in html
+    shown = {"message": "main", "expect_chat": "claude_code:test:worker", "expect_question": key}
+
+    ended[0] = NOW  # the chat ran another turn and asked again
+    refused = client.post(url + "/message", data=shown)
+    assert refused.status_code == 409 and sent == []
+    assert refused.headers["X-AgentDeck-Question-Changed"] == "1"
+
+    # A send the chat never took (it failed before admission) passed nothing: once the
+    # question moved on, its Retry is checked again and refused, not delivered late.
+    ended[0] = NOW - timedelta(minutes=5)
+    down[0] = True
+    failed = client.post(url + "/message", data=shown | {"client_action_id": "row-answer-0"})
+    assert failed.status_code == 409 and "X-AgentDeck-Question-Changed" not in failed.headers
+    down[0] = False
+    ended[0] = NOW
+    late = client.post(url + "/message", data=shown | {"client_action_id": "row-answer-0"})
+    assert late.status_code == 409 and late.headers["X-AgentDeck-Question-Changed"] == "1"
+    assert sent == []
+
+    ended[0] = NOW - timedelta(minutes=5)
+    shown["client_action_id"] = "row-answer-1"
+    assert client.post(url + "/message", data=shown).status_code == 202
+    assert sent == [("claude_code:test:worker", "main")]
+
+    # The reply was lost and the question moved on, as an answer makes it: a Retry of the
+    # same action reaches the send's own fence by action id, which says whether it landed.
+    # Another action for the old question is still refused.
+    ended[0] = NOW
+    assert client.post(url + "/message", data=shown).status_code == 202
+    assert len(sent) == 2
+    again = client.post(url + "/message", data=shown | {"client_action_id": "row-answer-2"})
+    assert again.status_code == 409 and len(sent) == 2
+
+
+def test_a_rows_panel_draws_a_question_box_scoped_to_the_row(tmp_path, monkeypatch):
+    _interaction(monkeypatch, "question")
+    app = _app(tmp_path)
+    app.state.assistant.config.enabled = True
+    app.state.assistant.view = _insight(cause=CAUSE_PENDING_INTERACTION)
+
+    html = _client(app).get(work_href(WORK.work_id) + "/inbox").text
+
+    assert "fr-panel-box" in html and 'name="box_scope" value="row"' in html
+    assert 'id="pending-interaction"' not in html
+    assert "data-fr-box" in html and 'class="fr-reply"' not in html
+
+    # The Work page offers the same box (#5400): it fetches it, and the fetch draws it.
+    page = _client(app).get(work_href(WORK.work_id)).text
+    assert f'hx-get="{work_href(WORK.work_id)}/questions"' in page
+    boxes = _client(app).get(work_href(WORK.work_id) + "/questions").text
+    assert "fr-panel-box" in boxes and 'name="box_scope" value="row"' in boxes
+    assert 'id="pending-interaction"' not in boxes
+
+
+def test_a_work_page_with_no_question_box_fetches_none(tmp_path):
+    app = _app(tmp_path)
+    page = _client(app).get(work_href(WORK.work_id)).text
+    assert "/questions" not in page and "data-wd-questions" not in page
+    assert _client(app).get(work_href(WORK.work_id) + "/questions").text.strip() == ""
+
+
+@pytest.mark.browser
+@pytest.mark.asyncio
+async def test_a_rows_question_box_is_locked_while_its_answer_goes(tmp_path, monkeypatch):
+    """#5341: no control of a box can change while its answer is on its way; a lost reply
+    and a refusal both unlock it, keep what was entered, and a refusal says why. The row and
+    the chat page keep one half-given answer between them."""
+    from dataclasses import replace
+
+    from conftest import async_playwright
+    from test_web import _live_server
+
+    from agentdeck.models import InteractionOption, InteractionQuestion
+    from agentdeck.providers import PROVIDERS
+
+    _interaction(monkeypatch, "question")
+    real = PROVIDERS["claude_code"].pending_interaction
+
+    def with_picks(account, session):
+        pending = real(account, session)
+        if pending is None:
+            return None
+        checks = tuple(InteractionOption(name) for name in ("lint", "unit", "browser"))
+        picks = InteractionQuestion("q2", "Checks", "Which checks?", checks, multiselect=True)
+        # A secret asked as choices only: no password field marks it (#5341 review).
+        keys = tuple(InteractionOption(name) for name in ("key-a", "key-b"))
+        hush = InteractionQuestion("q3", "Key", "Which key?", keys, secret=True, multiselect=True)
+        return replace(pending, questions=(*pending.questions, picks, hush))
+
+    monkeypatch.setattr(PROVIDERS["claude_code"], "pending_interaction", with_picks)
+    app = _app(tmp_path)
+    app.state.assistant.config.enabled = True
+    app.state.assistant.view = _insight(cause=CAUSE_PENDING_INTERACTION)
+    async with _live_server(app) as base, async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        page = await browser.new_page(
+            viewport={"width": 390, "height": 844}, service_workers="block"
+        )
+        gate = asyncio.Event()
+        tries: list[str] = []
+        template = app.state.templates.env.get_template("partials/pending_interaction.html")
+        receipt = template.render(
+            scoped=True, interaction=None, session_key="claude_code:test:worker", advice=None
+        )
+
+        async def held(route):
+            tries.append(route.request.url)
+            await gate.wait()
+            if len(tries) == 1:
+                await route.abort()  # no answer: the box must not stay locked
+                return
+            if len(tries) == 3:
+                await route.fulfill(status=200, content_type="text/html", body=receipt)
+                return
+            await route.fulfill(
+                status=422,
+                content_type="application/json",
+                body='{"detail": "pick a branch"}',
+            )
+
+        await page.route("**/interaction", held)
+        await page.goto(base + "/inbox")
+        row = page.locator(f'article[data-inbox][data-work-id="{WORK.work_id}"]').first
+        await row.locator("a.fr-body").click()
+        box = row.locator("[data-fr-panel] .fr-panel-box form")
+        await box.wait_for()
+        answer = box.locator("fieldset input:not([type=hidden])").first
+        await answer.fill("main")
+        submit = box.locator("button[name=decision][value=accept]")
+        busy = box.locator("xpath=self::*[contains(@class, 'htmx-request')]")
+        for ending in ("lost", "refused"):
+            gate.clear()
+            await submit.click()
+            await busy.wait_for()
+            fieldset = box.locator("fieldset").first
+            assert await fieldset.evaluate("el => el.disabled")
+            assert await box.locator("button:not([disabled])").count() == 0
+            gate.set()
+            if ending == "refused":
+                refusal = row.locator("[data-fr-box-refused]", has_text="pick a branch")
+                await refusal.wait_for()
+            else:
+                # No reply may hide a delivered answer: never "Not sent" (#5409 review).
+                unsure = row.locator("[data-fr-box-refused]", has_text="Delivery unknown")
+                await unsure.wait_for()
+            await busy.wait_for(state="detached")
+            assert not await fieldset.evaluate("el => el.disabled"), ending
+            assert await box.locator("[data-fr-locked]").count() == 0, ending
+            assert await submit.is_enabled(), ending
+            assert await answer.input_value() == "main", ending
+
+        # Half answered in the row, then changed on the chat's own page, a field cleared and
+        # a pick swapped: the row, opened again, shows the chat page's answer, not its own.
+        await box.locator('input[value="unit"]').check()
+        await box.locator('input[value="key-b"]').check()
+        saved = "() => JSON.stringify(sessionStorage)"
+        assert "unit" in await page.evaluate(saved)
+        assert "key-b" not in await page.evaluate(saved)
+        await row.locator("a.fr-body").click()
+        await row.locator("[data-fr-panel]").wait_for(state="detached")
+        # One an older page saved is dropped, never put back.
+        await page.evaluate("""() => {
+            const key = Object.keys(sessionStorage).find(k => k.includes('question-draft'));
+            const kept = JSON.parse(sessionStorage.getItem(key));
+            kept.answer__q3 = ['key-a'];
+            sessionStorage.setItem(key, JSON.stringify(kept));
+        }""")
+        await page.goto(base + "/sessions/claude_code:test:worker")
+        chat = page.locator("#pending-interaction form")
+        await chat.wait_for()
+        assert not await chat.locator('input[value="key-a"]').is_checked()
+        assert "key-a" not in await page.evaluate(saved)
+        assert await chat.locator('input[name="other__q1"]').input_value() == "main"
+        assert await chat.locator('input[value="unit"]').is_checked()
+        await chat.locator('input[name="other__q1"]').fill("")
+        await chat.locator('input[value="unit"]').uncheck()
+        await chat.locator('input[value="browser"]').check()
+        await page.goto(base + "/inbox")
+        await row.locator("a.fr-body").click()
+        await box.wait_for()
+        assert await answer.input_value() == ""
+        assert not await box.locator('input[value="unit"]').is_checked()
+        assert await box.locator('input[value="browser"]').is_checked()
+        assert await submit.is_enabled()  # put back before Send was decided
+        await answer.fill("main")
+
+        # Corrected and sent again, it is answered: the earlier refusal goes with it.
+        await submit.click()
+        await row.locator("[data-fr-answered]").wait_for()
+        assert await row.locator("[data-fr-box-refused]").count() == 0
+        # An answered box leaves no saved answer behind.
+        stored = await page.evaluate(
+            "() => Object.keys(sessionStorage).filter(k => k.includes('draft'))"
+        )
+        assert stored == [], await page.evaluate("() => JSON.stringify(sessionStorage)")
+
+        # The Work page's own box (#5409 review), here a dismissible one like a Codex chat's:
+        # a refusal says why in the box, and dismissing one question keeps what was typed
+        # for the others.
+        def dismissible(account, session):
+            pending = with_picks(account, session)
+            return replace(pending, dismissible=True) if pending is not None else None
+
+        monkeypatch.setattr(PROVIDERS["claude_code"], "pending_interaction", dismissible)
+        worker = SimpleNamespace(key="claude_code:test:worker")
+        left = dismissible(None, worker)
+        left = replace(left, questions=left.questions[:2])
+        rest = template.render(
+            scoped=True, interaction=left, session_key=worker.key, advice=None
+        )
+
+        work_tries: list[str] = []
+
+        async def on_work(route):
+            if "dismiss" in (route.request.post_data or ""):
+                await route.fulfill(status=200, content_type="text/html", body=rest)
+                return
+            work_tries.append(route.request.url)
+            if len(work_tries) == 1:  # the route's answer that may have landed
+                await route.fulfill(
+                    status=504,
+                    content_type="application/json",
+                    body='{"detail": "Delivery unknown — check the chat before answering again"}',
+                )
+                return
+            await route.fulfill(
+                status=422, content_type="application/json", body='{"detail": "busy"}'
+            )
+
+        await page.unroute("**/interaction")
+        await page.route("**/interaction", on_work)
+        await page.goto(base + work_href(WORK.work_id))
+        work_box = page.locator("[data-wd-questions] [data-fr-box] form")
+        await work_box.wait_for()
+        await work_box.locator('input[name="other__q1"]').fill("main")
+        await work_box.locator('input[value="unit"]').check()
+        await work_box.locator("button[name=decision][value=accept]").click()
+        notes = page.locator("[data-wd-questions] [data-fr-box-refused]")
+        await notes.filter(has_text="Delivery unknown").wait_for()
+        assert "Not sent" not in await notes.inner_text()
+        await work_box.locator("button[name=decision][value=accept]").click()
+        await notes.filter(has_text="busy").wait_for()
+        assert await work_box.locator("[data-fr-locked]").count() == 0
+        await work_box.locator('button[value="dismiss:q3"]').click()
+        await page.locator('[data-wd-questions] button[value="dismiss:q3"]').wait_for(
+            state="detached"
+        )
+        kept = await page.evaluate(saved)
+        assert "main" in kept and "unit" in kept, kept
+        # The chat page's own box says the same of an answer that may have landed.
+        work_tries.clear()
+        await page.goto(base + "/sessions/claude_code:test:worker")
+        await page.locator("#pending-interaction button[name=decision][value=accept]").click()
+        unsure = page.locator("#pending-interaction [data-interaction-unknown]")
+        await unsure.wait_for()
+        assert "Delivery unknown" in await unsure.inner_text()
+        await browser.close()
 
 
 def _merged(number=2300, state="merged", hours=2):
@@ -1006,18 +1393,105 @@ async def test_an_unanswered_work_send_retries_under_the_same_action_id(tmp_path
         await page.route("**/message", once_lost)
         await page.goto(base + work_href(WORK.work_id))
         box = page.locator('#work-message textarea[name="message"]')
-        await box.fill("run the migration")
+        # Several lines and edge spaces: an unchanged field still counts as unchanged.
+        first = "  run the migration\n  then stop  "
+        await box.fill(first)
         await page.locator("#work-sec-message button[type=submit]").click()
         retry = page.locator("#work-message-result .wd-message-retry")
         await retry.wait_for(timeout=10000)
         # Nothing was replayed on its own, and the text is still there.
-        assert len(seen) == 1 and await box.input_value() == "run the migration"
+        assert len(seen) == 1 and await box.input_value() == first
+        # While Retry is offered it is the only way out: Send is off, edited field or not,
+        # and a submit not from the button (the keyboard's way) sends nothing (#5341).
+        send = page.locator("#work-sec-message button[type=submit]")
+        assert await send.is_disabled()
+        await box.fill("run it twice")
+        await box.press("Enter")  # a new line, typed: the Retry still has its first id
+        assert await send.is_disabled()
+        await page.locator("#work-message").evaluate("f => f.requestSubmit()")
+        await page.wait_for_timeout(300)
+        assert len(seen) == 1
+        # Put back with other end spaces and a new line: the server trims a message's ends,
+        # so this is the words that went, and the Retry's success clears it (#5341).
+        await box.fill(first.strip() + "\n ")
         await retry.click()
         await page.locator('#work-message-result [data-wd-receipt="accepted"]').wait_for(
             timeout=10000
         )
         assert len(seen) == 2 and seen[0] and seen[0] == seen[1]
         assert await box.input_value() == ""
+        assert await page.locator("#work-message-result [data-wd-kept]").count() == 0
+        assert await send.is_enabled()
+
+        # The answer is lost again and the field is changed before Retry: Retry sends the
+        # first words, and its success leaves the changed field as it is (#5341).
+        seen.clear()
+        await box.fill("run the migration")
+        await page.locator("#work-sec-message button[type=submit]").click()
+        await retry.wait_for(timeout=10000)
+        await box.fill("run the migration, then the backfill")
+        await retry.click()
+        await page.locator('#work-message-result [data-wd-receipt="accepted"]').wait_for(
+            timeout=10000
+        )
+        assert len(seen) == 2 and seen[0] == seen[1]
+        assert await box.input_value() == "run the migration, then the backfill"
+        await page.locator("#work-message-result [data-wd-kept]").wait_for()
+        assert await retry.count() == 0
+        assert await send.is_enabled()  # the changed field is free for its own send
+
+        # Lost once more, and the field emptied before Retry: nothing is kept, and no note
+        # says an empty field was not sent.
+        seen.clear()
+        await box.fill("and the docs")
+        await send.click()
+        await retry.wait_for(timeout=10000)
+        await box.fill("  \n")
+        await retry.click()
+        await page.locator('#work-message-result [data-wd-receipt="accepted"]').wait_for(
+            timeout=10000
+        )
+        assert await page.locator("#work-message-result [data-wd-kept]").count() == 0
+        assert await box.input_value() == ""
+        # The ends trimmed are the server's (`str.strip()`), not the browser's `trim()`.
+        same = await page.evaluate(
+            """() => [['Yes\\x1f', 'Yes'], ['\\x85Yes', 'Yes'], ['Yes\\ufeff', 'Yes'],
+                      ['Yes\\u3000', 'Yes'], ['Yes!', 'Yes']]
+                .map(([a, b]) => window.AgentDeckWorkMessage.same(a, b))"""
+        )
+        assert same == [True, True, False, True, False]
+        retried = seen[0]
+
+        # While a send is on its way its text cannot change, so the success clears only what
+        # went; and no copy of the text outlives the request (#5341).
+        gate = asyncio.Event()
+
+        async def held(route):
+            seen.append(route.request.headers.get("x-agentdeck-action-id"))
+            await gate.wait()
+            await route.continue_()
+
+        seen.clear()
+        await page.unroute("**/message")
+        await page.route("**/message", held)
+        await box.fill("first part")
+        await page.locator("#work-sec-message button[type=submit]").click()
+        await page.locator("#work-message.htmx-request").wait_for()
+        assert await box.evaluate("el => el.readOnly")
+        await box.press("End")
+        await page.keyboard.type(" and a second thought")
+        assert await box.input_value() == "first part"
+        gate.set()
+        await page.wait_for_function(
+            "() => { const box = document.querySelector('#work-message textarea');"
+            " return box.value === '' && !box.readOnly; }"
+        )
+        # The kept words go out as a new message, under a fresh action id.
+        assert seen and seen[0] != retried
+        kept = await page.locator("#work-message").evaluate(
+            "f => Object.keys(f).filter(k => String(f[k]).includes('first part'))"
+        )
+        assert kept == []
         await browser.close()
 
 
@@ -1034,7 +1508,16 @@ async def test_an_unanswered_work_secret_is_never_kept_for_a_retry(tmp_path):
         page = await browser.new_page(
             viewport={"width": 390, "height": 844}, service_workers="block"
         )
-        await page.route("**/message", lambda route: route.abort())
+        tries: list[str] = []
+
+        async def lost_then_refused(route):
+            tries.append(route.request.url)
+            if len(tries) == 2:  # the Retry: a definite refusal
+                await route.fulfill(status=422, content_type="text/html", body="<p>Not now.</p>")
+            else:
+                await route.abort()
+
+        await page.route("**/message", lost_then_refused)
         await page.goto(base + work_href(WORK.work_id))
         box = page.locator('#work-message textarea[name="message"]')
         send = page.locator("#work-sec-message button[type=submit]")
@@ -1045,12 +1528,21 @@ async def test_an_unanswered_work_secret_is_never_kept_for_a_retry(tmp_path):
         await send.click()
         await result.locator(".wd-message-retry").wait_for(timeout=10000)
         assert await page.evaluate("() => Boolean(document.forms['work-message']._workSent)")
+        assert await send.is_disabled()
+        # A Retry the deck refuses in words ends the offer: Send is on again (#5341).
+        await result.locator(".wd-message-retry").click()
+        await page.wait_for_function(
+            "() => !document.querySelector('#work-sec-message button[type=submit]').disabled"
+        )
+        assert len(tries) == 2
 
-        # ...but a secret is not, and neither is the earlier message's copy.
+        # ...but a secret is not, and neither is the earlier message's copy. With nothing to
+        # replay there is no Retry, so Send stays on: it is the only way to send it again.
         await box.fill("/secret DEPLOY_TOKEN hunter2-value")
         await send.click()
         await result.locator("text=Enter it again to resend.").wait_for(timeout=10000)
         assert await result.locator(".wd-message-retry").count() == 0
+        assert await send.is_enabled()
         kept = await page.evaluate(
             """() => {
                 const form = document.forms['work-message'];
@@ -1329,7 +1821,7 @@ def test_a_star_folded_under_a_parent_brings_the_parent_row_to_starred():
 
     from agentdeck import app as app_mod
     from agentdeck.web import render as render_mod
-    from agentdeck.web.work_view import WorkOverview, render_work_front
+    from agentdeck.web.work_view import WorkOverview, population_rows, render_work_front
     from agentdeck.work_story import front_sections
     from agentdeck.work_tree import fold
 
@@ -1344,6 +1836,13 @@ def test_a_star_folded_under_a_parent_brings_the_parent_row_to_starred():
     rows[10] = replace(rows[10], card=replace(rows[10].card, emoji="🦊"))
     folded = fold(list(rows.values()), parents=parents, counts={parent_id: (1, 4)})
     front = front_sections(folded)
+    # #5280: a folded child's section never says it asks; its attention does, while it asks.
+    listed = {
+        row["work_id"]: (row["section"], row["attention"])
+        for row in population_rows(WorkOverview(front=front))
+    }
+    assert listed[rows[11].card.work_id] == ("folded", "needs_answer")
+    assert listed[rows[12].card.work_id] == ("folded", "")
     assert _ids(front.starred) == [parent_id]
     assert [_ids(group.rows) for group in front.groups_in("start")] == [[parent_id]]
 
@@ -1811,7 +2310,7 @@ def test_a_parent_no_agent_works_on_is_not_needs_you_by_itself():
     """D3: its sub-issues are the work; a parent listed only for them never asks either."""
     from dataclasses import replace
 
-    from agentdeck.work_story import NEEDS_YOU, QUIET, front_row
+    from agentdeck.work_story import NEEDS_YOU, QUIET, front_row, front_sections
     from agentdeck.work_tree import fold
 
     rows, parents = _tree_rows()
@@ -1851,6 +2350,53 @@ def test_a_parent_no_agent_works_on_is_not_needs_you_by_itself():
     # With no count known, the listed children decide.
     assert fold([unstarted, finished], parents=parents)[0].own.section == NEEDS_YOU
     assert fold([unstarted, rows[13]], parents=parents)[0].own.section == QUIET
+    # A parent whose own issue closed asks for Finish only once every sub-issue is done
+    # (#5247): until then its working child leads, and the row says Working.
+    from agentdeck.work_attention import ISSUE_CLOSED
+
+    closed_own = replace(unstarted, attention=replace(unstarted.attention, category=ISSUE_CLOSED))
+    [open_parts] = fold([closed_own, rows[12]], parents=parents, counts={parent_id: (2, 3)})
+    assert open_parts.own.section == QUIET and open_parts.status.headline == "Working"
+    assert open_parts.lead.card.work_id == rows[12].card.work_id
+    [all_done] = fold([closed_own, finished], parents=parents, counts={parent_id: (3, 3)})
+    assert all_done.section == NEEDS_YOU and all_done.attention.category == ISSUE_CLOSED
+    # Nor does a part whose issue closed lead its parent with "finish it?" (#5247): it keeps
+    # a row of its own in the Issue closed group, for Finish all, and the parent stands where
+    # its other parts put it.
+    finish_part = front_row(
+        replace(rows[13].card, work_state="done", awaiting_finish=True), current=True
+    )
+    part_id = finish_part.card.work_id
+    assert finish_part.attention.category == ISSUE_CLOSED and finish_part.finish_all_id == part_id
+    epic, alone = fold([closed_own, finish_part, rows[12]], parents=parents,
+                       counts={parent_id: (1, 3)})
+    assert epic.section != NEEDS_YOU and epic.status.headline == "Working"
+    assert epic.lead.card.work_id == rows[12].card.work_id
+    assert epic.progress == "1/3 done · 1 working"
+    assert alone is finish_part
+    assert [row.finish_all_id for row in front_sections([epic, alone]).finishable] == [part_id]
+    # With no other part asking or working, the part still reaches Needs you on its own.
+    quiet_epic, alone = fold([closed_own, finish_part], parents=parents,
+                             counts={parent_id: (2, 3)})
+    assert quiet_epic.section == QUIET and quiet_epic.progress == "2/3 done"
+    sections = front_sections([quiet_epic, alone])
+    assert sections.needs_you == (alone,)
+    assert [row.finish_all_id for row in sections.finishable] == [part_id]
+    # A closed part that is itself an epic with a part still working, its own count not
+    # known (review of 8cea50d), asks nothing yet: it folds in quiet, the working one leads.
+    grandchild_id = "github_issue:eerovil/agentdeck#14"
+    grandchild = replace(rows[12], card=replace(rows[12].card, work_id=grandchild_id))
+    nested = {**parents, grandchild_id: part_id}
+    [outer] = fold([closed_own, finish_part, grandchild], parents=nested,
+                   counts={parent_id: (1, 3)})
+    assert outer.section != NEEDS_YOU and outer.lead is grandchild
+    assert outer.status.headline == "Working" and outer.progress == "1/3 done · 1 working"
+    assert front_sections([outer]).finishable == ()
+    # Its count says it is done while the listed one still shows: GitHub's count decides.
+    outer, alone = fold([closed_own, finish_part, grandchild], parents=nested,
+                        counts={parent_id: (1, 3), part_id: (1, 1)})
+    assert alone.card.work_id == part_id and alone.section == NEEDS_YOU
+    assert alone.progress == "1/1 done" and outer.lead is grandchild
 
 
 def test_a_child_that_newly_needs_you_ends_its_parents_hide():
@@ -1920,6 +2466,20 @@ def test_the_parent_row_and_the_work_page_draw_the_tree():
     assert 'data-chat-href="/chats/x"' in tap(replace(with_chat, lead=shown))
     assert 'data-chat-href="/chats/x"' in tap(replace(with_chat, lead=None))
     assert "data-chat-href" not in tap(replace(folded[0], lead=shown))
+    # Its Inbox card (#5349) does the same: no opening in place, the parent's own chat on a
+    # phone, and the progress line one tap from the child that asks.
+    marked = replace(
+        with_chat,
+        lead=shown,
+        card=replace(with_chat.card, for_person="1 step", for_person_count=1, staging=object()),
+    )
+    card = render_work_front(templates, WorkOverview(front=front_sections([marked])), "inbox")
+    # The row's marks too: steps left for a person, and ready to test.
+    assert 'class="fr-person"' in card and "✋1<" in card and "data-work-staging" in card
+    head = card.split('class="fr-body ib-head"', 1)[1].split(">", 1)[0]
+    assert 'data-chat-href="/chats/x"' in head and "aria-expanded" not in head
+    assert " data-inbox" not in card and "1/4 done · 1 waits for you · 1 working &rarr;</a>" in card
+    assert f'class="fr-tree ib-tree" href="{rows[11].card.href}"' in card
     # Its Recently stopped shortcut opens the same chat (review of 0a2d65c).
     stopped = replace(with_chat, lead=shown, stopped_at=datetime.now(UTC))
     front = front_sections([stopped], now=datetime.now(UTC))
@@ -2024,6 +2584,19 @@ async def test_a_maps_work_page_draws_its_tickets_from_cached_reads():
     assert box["13"].state == wm.WAITING and len(diagram.arrows) == 1
     # #13 has no record of its own on the deck: its type comes from the sub-issue list.
     assert box["13"].head == "#13 · research"
+    # Its box is Running only while its Work works now (#5247): not in its live check.
+    from dataclasses import replace
+
+    from agentdeck.work_story import LIVE_CHECKING
+
+    id13 = rows[13].card.work_id
+    for kind, state in ((LIVE_CHECKING, wm.WAITING), ("working", wm.RUNNING)):
+        row13 = replace(rows[12], card=replace(rows[12].card, work_id=id13),
+                        status=replace(rows[12].status, kind=kind))
+        drawn = await work_view._wayfinder_diagram(
+            app, ref, {"labels": ["wayfinder:map"]}, items, {**front, id13: row13}
+        )
+        assert {item.key: item.state for item in drawn.boxes}[id13] == state, kind
 
     templates = Jinja2Templates(directory=str(app_mod._TEMPLATES_DIR))
     render_mod.register_filters(templates)
@@ -2271,8 +2844,8 @@ async def test_a_maps_pages_and_pushes_point_at_its_waiting_questions():
 
 def test_a_parent_row_stands_where_its_most_urgent_member_would():
     """#3622 review: D5's order holds after Needs you too. A working child lifts a parent
-    that only waits, and a parent with only a finished child is Recently finished, dated by
-    when that child finished."""
+    that only waits, and says Working whatever step it is at (#5247). A child that waits
+    counts as waiting, not working. A finished child never makes its parent Finished (#5247)."""
     from dataclasses import replace
 
     from agentdeck.work_story import FINISHED, IN_PROGRESS, QUIET, front_sections
@@ -2280,11 +2853,28 @@ def test_a_parent_row_stands_where_its_most_urgent_member_would():
 
     rows, parents = _tree_rows()
     waiting = replace(rows[10], section=IN_PROGRESS, status=replace(
-        rows[10].status, kind="waiting_job"))
+        rows[10].status, kind="waiting_job", headline="Waiting"))
     assert waiting.waits
-    [row] = fold([waiting, rows[12]], parents=parents)
+    in_review = replace(rows[12], status=replace(rows[12].status, headline="In review"))
+    [row] = fold([waiting, in_review], parents=parents)
     assert row.lead.card.work_id == rows[12].card.work_id
+    assert row.status.headline == "Working" and row.line.startswith("#12: ")
     assert front_sections([row]).active == (row,)
+    assert row.progress == "1 working"
+
+    # Only a waiting child under a waiting parent: the row waits, and says the child waits.
+    child_waits = replace(rows[12], status=replace(
+        rows[12].status, kind="waiting_job", headline="Waiting"))
+    [row] = fold([waiting, child_waits], parents=parents)
+    assert row.status.headline == "Waiting" and row.progress == "1 waiting"
+    assert front_sections([row]).waiting == (row,)
+    # A working child leads a waiting one, whichever moved last.
+    older = replace(in_review, card=replace(
+        in_review.card, last_activity=rows[12].card.last_activity - timedelta(days=1)))
+    other = replace(child_waits, card=replace(child_waits.card, work_id=rows[13].card.work_id))
+    [row] = fold([waiting, older, other], parents=parents)
+    assert row.lead is older and row.status.headline == "Working"
+    assert row.progress == "1 working · 1 waiting"
 
     done_at = datetime.now(UTC) - timedelta(hours=1)
     finished = replace(rows[13], section=FINISHED,
@@ -2292,8 +2882,9 @@ def test_a_parent_row_stands_where_its_most_urgent_member_would():
     assert rows[10].section == QUIET
     [row] = fold([rows[10], finished], parents=parents,
                  tree_only={rows[10].card.work_id})
-    assert row.section == FINISHED and row.card.finished_at == done_at
-    assert front_sections([row], now=datetime.now(UTC)).finished == (row,)
+    assert row.section == QUIET and row.lead is None
+    assert row.status.headline != "Finished" and row.card.finished_at is None
+    assert front_sections([row], now=datetime.now(UTC)).finished == ()
 
 
 @pytest.mark.asyncio
@@ -2338,3 +2929,41 @@ async def test_parent_issue_records_are_read_when_missing_or_stale():
     parentless = WorkFacts(ref=ref, record={"title": "Plain", "state": "open"})
     assert not await work_view._reread_tree_issue(app, ref, parentless)
     assert asked[-1] == [("eerovil/agentdeck", 10)] and len(asked) == 2
+
+
+def test_a_changed_question_box_redraws_the_work_pages_questions(tmp_path):
+    """#5409 review: one box answered or a new one asked, with others still open, changes the
+    section's markup, so the live swap sends it and the page fetches the boxes again."""
+    from pathlib import Path
+
+    from fastapi.templating import Jinja2Templates
+
+    from agentdeck.web import render
+    from agentdeck.web.work_view import SECTION_INPUTS, WorkDetail
+    from agentdeck.work_overview import WorkAttention
+
+    templates = Jinja2Templates(directory=str(Path(render.__file__).parent / "templates"))
+    render.register_filters(templates)
+    section = templates.get_template("partials/work_detail.html")
+
+    def detail(ids, owner_ids=()):
+        ask = WorkAttention(
+            "codex:test:thread-1", "Chat", "needs_input", "/sessions/x", asks=True,
+            question="Which colour?", interaction="question", question_ids=ids,
+        )
+        derived = SimpleNamespace(kind="question", question_ids=owner_ids)
+        card = SimpleNamespace(
+            derived=derived, work_id=WORK.work_id, attention=(ask,), href="/works/x"
+        )
+        return WorkDetail(card, None, (), ())
+
+    def drawn(d):
+        return section.render(section="questions", detail=d, status=None)
+
+    both, one = detail(("msg-1:0", "msg-1:1")), detail(("msg-1:1",))
+    assert SECTION_INPUTS["questions"](both, None) != SECTION_INPUTS["questions"](one, None)
+    assert drawn(both) != drawn(one) and 'hx-trigger="load"' in drawn(one)
+    # The owning chat's box, read from the Work's line, moves it the same way.
+    mine, other = detail((), ("q1",)), detail((), ("q2",))
+    assert SECTION_INPUTS["questions"](mine, None) != SECTION_INPUTS["questions"](other, None)
+    assert drawn(mine) != drawn(other)

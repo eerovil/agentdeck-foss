@@ -137,6 +137,15 @@ VOICE_QUESTION_DENIED = (
     " it unanswered and choose nothing for them."
 )
 
+# The owner's standing rule (#5248, measured on #5246): a question whose recommended option
+# is "Accept as is" is answered with that option at once, by the runtime. The note after the
+# label is what the agent reads and what the transcript shows, so the pick is visible.
+AUTO_PICK_LABEL = "accept as is"
+AUTO_PICK_MARK = "(recommended)"
+AUTO_PICKED_NOTE = (
+    " (auto-picked by the owner's standing rule, #5246; record it as the owner's pick)"
+)
+
 # How many answered or dismissed questions' request ids a chat remembers, so a held
 # worker's log read again after a restart cannot open them a second time (#3451).
 CLOSED_QUESTIONS_MAX = 50
@@ -802,6 +811,50 @@ def _question_items(request_id: str, tool_input: dict[str, Any]) -> list[dict[st
             }
         )
     return items
+
+
+def _auto_pick_answers(tool_input: object) -> dict[str, list[str]] | None:
+    """The answers for an AskUserQuestion call the owner's standing rule settles, or None.
+
+    Only a call where every question is single-choice and recommends "Accept as is"
+    (the label, then the "(Recommended)" mark) qualifies (#5248). Any other call, one
+    with a single other question included, stays whole for the owner.
+    """
+    questions = tool_input.get("questions") if isinstance(tool_input, dict) else None
+    if not isinstance(questions, list) or not questions:
+        return None
+    answers: dict[str, list[str]] = {}
+    for index, q in enumerate(questions):
+        if not isinstance(q, dict) or not isinstance(q.get("question"), str):
+            return None
+        if q.get("multiSelect"):
+            return None
+        labels = [
+            o["label"]
+            for o in q.get("options") or []
+            if isinstance(o, dict) and isinstance(o.get("label"), str)
+        ]
+        recommended = [
+            label
+            for label in labels
+            if " ".join(label.split()).casefold().endswith(AUTO_PICK_MARK)
+        ]
+        # Only "Accept as is" recommended: a second recommended option is a real choice.
+        if len(recommended) != 1 or not _is_recommended_accept(recommended[0]):
+            return None
+        label = recommended[0]
+        answers[str(index)] = [label.strip() + AUTO_PICKED_NOTE]
+    return answers
+
+
+def _is_recommended_accept(label: object) -> bool:
+    """Whether an option label is "Accept as is (Recommended)", spacing and case aside."""
+    if not isinstance(label, str):
+        return False
+    words = " ".join(label.split()).casefold()
+    if not words.endswith(AUTO_PICK_MARK):
+        return False
+    return words.removesuffix(AUTO_PICK_MARK).strip() == AUTO_PICK_LABEL
 
 
 def _question_key(item: dict[str, Any]) -> tuple[str, str]:
@@ -2061,6 +2114,8 @@ class ClaudeWorkerHost:
                 # worker never carries one: the reason belongs to a death, and a
                 # revived chat clears it at spawn.
                 "exit_reason": "" if alive else rec.last_exit_reason,
+                # When it died (#5204): a long turn is last fed hours before its death.
+                "exit_at": 0.0 if alive else rec.last_exit_at,
                 "model": rec.model,
                 "effort": rec.effort,
                 "permission_mode": rec.permission_mode,
@@ -4504,6 +4559,8 @@ class ClaudeWorkerHost:
                     except WorkerError:
                         # Not answered, so the boss is asked after all.
                         log.warning("could not refuse a safety check for %s", key)
+                if await self._auto_pick(key, live, event):
+                    continue
                 self._handle_event(key, live, event)
                 if live.draft.take(event):
                     self.on_draft_change(key)
@@ -4568,6 +4625,94 @@ class ClaudeWorkerHost:
         if live.holder_key:
             await self._forget_holder(key, live)
         await self._settle_scope(key, live)
+
+    async def _auto_pick(self, key: str, live: _LiveWorker, event: dict[str, Any]) -> bool:
+        """Answer a question the owner's standing rule settles, before anyone sees it (#5248).
+
+        Runs in the reader, before the request is recorded, so it never becomes the
+        pending request nor joins the open questions: nothing else can answer it. Its
+        disposition is saved to the state file before the write, failing closed to the
+        normal box when it cannot be: the request id joins ``closed_question_requests``
+        and the same question still open from an earlier ask closes, as a re-ask closes
+        it (#3637). So a log read again, after a restart or an uncertain write, is never
+        answered twice. Only a write that provably reached nothing undoes it. True when
+        the request is dealt with: written, maybe written, or settled before. False leaves
+        it to the normal path.
+        """
+        if event.get("type") != "control_request":
+            return False
+        request = event.get("request")
+        request_id = event.get("request_id")
+        rec = self._records.get(key)
+        if (
+            rec is None
+            # The rule was measured on Work agents' questions; a plain chat's owner is asked.
+            or resolve_session_role(delegated=rec.delegated, role=rec.role) not in WORK_ROLES
+            or not isinstance(request, dict)
+            or request.get("subtype") != "can_use_tool"
+            or request.get("tool_name") != "AskUserQuestion"
+            or not isinstance(request_id, str)
+        ):
+            return False
+        if request_id in rec.closed_question_requests:
+            return True  # settled already: a log read again, never answered twice
+        if any(item["request_id"] == request_id for item in rec.open_questions):
+            return False  # opened for the owner before: it stays theirs
+        answers = _auto_pick_answers(request.get("input"))
+        if answers is None:
+            return False
+        asked = {
+            _question_key(item)
+            for item in _question_items(request_id, request.get("input") or {})
+        }
+        retired = [item for item in rec.open_questions if _question_key(item) in asked]
+
+        def undo() -> None:
+            rec.open_questions = retired + rec.open_questions
+            rec.closed_question_requests = [
+                r for r in rec.closed_question_requests if r != request_id
+            ]
+
+        rec.open_questions = [item for item in rec.open_questions if item not in retired]
+        rec.closed_question_requests = [*rec.closed_question_requests, request_id][
+            -CLOSED_QUESTIONS_MAX:
+        ]
+        try:
+            self._save_state()
+        except OSError as exc:
+            undo()
+            log.warning("could not record an auto-pick for %s, asking the owner: %s", key, exc)
+            return False
+        if live.holder_key:
+            self._save_holder(key, live)
+        pending = {"request_id": request_id, **request}
+        try:
+            await self._write(
+                live,
+                {
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "success",
+                        "request_id": request_id,
+                        "response": self._build_tool_decision(pending, answers, "accept"),
+                    },
+                },
+            )
+        except WorkerError as exc:
+            if exc.write_started:
+                # It may have reached the CLI, so it is neither sent again nor shown.
+                log.warning("auto-pick for %s may not have arrived: %s", key, exc)
+                return True
+            log.warning("could not auto-pick a question for %s: %s", key, exc)
+            undo()
+            try:
+                self._save_state()
+            except OSError:
+                log.exception("could not undo an auto-pick record for %s", key)
+            return False
+        log.info("auto-picked Accept as is for %s:%s (%s)", self.account.key, key, request_id)
+        self.on_state_change(key)
+        return True
 
     def _bypass_safety_refusal(self, key: str, event: dict[str, Any]) -> dict[str, Any] | None:
         """The answer to a Claude safety check in a chat whose bypass is on (#2342).

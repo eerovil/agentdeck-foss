@@ -157,19 +157,28 @@ async def test_client_maps_sessions_and_delivers():
     await client.stop()
 
 
-async def test_client_waits_for_worker_turn_completion():
+async def test_client_waits_for_worker_turn_completion(monkeypatch):
+    """The wait returns accepted once a read shows the turn ended, and not before.
+
+    The turn ends on the runtime's second read rather than after a wall-clock delay,
+    and the deadline is generous: a 1 s deadline failed on a loaded test pod (#5524).
+    """
     from unittest.mock import MagicMock
 
     app = _runtime_app()
-    active = True
+    reads = 0
+    waiting = False
 
     def snapshot():
+        nonlocal reads
+        if waiting:
+            reads += 1
         return {
             "workers": {
                 "chat-abc": {
                     "session_id": "sid-1",
                     "live": True,
-                    "turn_active": active,
+                    "turn_active": not waiting or reads < 2,
                     "stalled": False,
                 }
             }
@@ -181,16 +190,12 @@ async def test_client_waits_for_worker_turn_completion():
     client = _client_against(app)
     assert await client.probe()
 
-    async def finish():
-        nonlocal active
-        await asyncio.sleep(0.01)
-        active = False
-
-    finishing = asyncio.create_task(finish())
-    result = await client.wait_for_turn("sid-1", timeout_s=1)
-    await finishing
+    monkeypatch.setattr(worker_client, "TURN_POLL_S", 0.01)
+    waiting = True
+    result = await client.wait_for_turn("sid-1", timeout_s=30)
 
     assert result.accepted and result.session_id == "sid-1"
+    assert reads == 2
     await client.stop()
 
 

@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+
+{% block title %}Inbox · agentdeck{% endblock %}
+{% block body_class %}inbox-page{% endblock %}
+{# The Inbox (#5349): what needs the owner, apart from the front page. A big count, the Needs
+   you groups in the front page's order, each Work a card with its main buttons; a tap opens
+   the card in place to answer it or put it off with Later (`inbox_rows.js`, the panel from
+   `/works/<id>/inbox`), and the rest of the deck is counts at the bottom. No card opens by
+   itself: on a phone that would raise the page. Its stream keeps the cards keyed (#3228). #}
+{% block body_sse %}sse-connect="/events?view=works-inbox"{% endblock %}
+{% block topbar_nav %}<a class="back" href="/" aria-label="back to the front page">←</a>{% endblock %}
+
+{% block content %}
+<main class="work-main ib-main" data-inbox-page>
+  {%- set front = work_overview.front %}
+  <h1 class="ib-h">Needs you <b data-inbox-count sse-swap="works-inbox-count" hx-swap="innerHTML">{{ front.needs_you | length }}</b>
+    {#- Shown once a card is done or new ones wait: a tap shows the new and takes the greyed
+        out (#5349, `inbox_rows.js`). #}
+    <a class="ib-tidy" href="/inbox" data-inbox-tidy hidden>Tidy up</a></h1>
+  <div class="ib-list" id="works-inbox" sse-swap="works-inbox" hx-swap="keyed-works" data-keep-place>
+    {%- set part = "inbox" %}{% include "partials/work_front.html" %}
+  </div>
+  <div class="work-action-result" id="work-action-result" aria-live="polite"></div>
+  <p class="ib-rest" id="works-inbox-rest" sse-swap="works-inbox-rest" hx-swap="innerHTML">
+    {%- set part = "inbox_rest" %}{% include "partials/work_front.html" %}
+  </p>
+</main>
+{% endblock %}

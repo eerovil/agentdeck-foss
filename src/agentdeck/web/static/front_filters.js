@@ -613,7 +613,7 @@
     dropSwipe();
     if (e.touches.length !== 1) return;
     var t = e.target && e.target.closest ? e.target : null;
-    if (!t || !t.closest('.front-page main') || t.closest('#front-bar, input, textarea, select')) return;
+    if (!t || !t.closest('.front-page main') || t.closest('#front-bar, input, textarea, select, [data-fr-panel]')) return;
     var x = e.touches[0].clientX;
     if (x < EDGE_PX || x > window.innerWidth - EDGE_PX) return;
     var bar = document.getElementById('front-tabs');
@@ -752,6 +752,75 @@
   // Run where this file loads, in the head: both stylesheets exist before the first row is
   // parsed, so a folded group or a hidden project is never painted first and hidden after.
   apply();
+  // A count in the line at the top opens what it counts (#5324): its first group shown, or for
+  // "new" the first new row, unfolded and scrolled to just under the pinned project line.
+  function shownFirst(selector) {
+    var all = document.querySelectorAll(selector);
+    for (var i = 0; i < all.length; i++) if (!all[i].hidden) return all[i];
+    return null;
+  }
+
+  document.addEventListener('click', function (e) {
+    var link = e.target && e.target.closest ? e.target.closest('a[data-front-jump]') : null;
+    if (!link) return;
+    var keys = (link.getAttribute('data-front-jump') || '').split(' ').filter(function (key) {
+      return FOLD_NAME.test(key);
+    });
+    var target = null;
+    if (keys[0] === 'new') {
+      var hidden = hiddenProjects();
+      // The count is Needs you's unseen rows (`FrontPage.new`), so Starred and Recently opened,
+      // which repeat rows above them, are not where it leads.
+      var rows = document.querySelectorAll('.front-page article.fr-needs_you[data-work-unseen]'
+        + ':not([data-front-in="starred"]):not([data-front-in="opened"])');
+      for (var i = 0; i < rows.length && !target; i++) {
+        if (!rows[i].hidden && !hidden[rows[i].getAttribute('data-work-project')]) target = rows[i];
+      }
+    } else {
+      for (var k = 0; k < keys.length && !target; k++) target = shownFirst('[data-front-group="' + keys[k] + '"]');
+    }
+    if (!target) return;
+    e.preventDefault();
+    var group = target.getAttribute('data-front-group') || target.getAttribute('data-front-in');
+    if (group && folded()[group]) setFold(group, false);
+    landAt(target);
+  });
+
+  // Scrolled to just under the pinned bars, whose height is read, not assumed.
+  function landAt(target) {
+    var bar = document.getElementById('front-bar');
+    var top = bar ? (parseFloat(bar.style.getPropertyValue('--front-tabs-top')) || 0) + bar.offsetHeight : 0;
+    target.style.scrollMarginTop = (top + 6) + 'px';
+    target.scrollIntoView({block: 'start'});
+  }
+
+  // A link to a group from another page (the Inbox's chips, `/#front-group-<key>`, #5349)
+  // lands with its heading in sight under the pinned bars, its group open, as a count does.
+  function landLinked() {
+    var hit = /^#front-group-([a-z_]+)$/.exec(location.hash);
+    var head = hit && document.getElementById('front-group-' + hit[1]);
+    if (!head || head.hidden) return;
+    if (folded()[hit[1]]) setFold(hit[1], false);
+    landAt(head);
+  }
+  window.addEventListener('load', landLinked);
+  window.addEventListener('hashchange', landLinked);
+
+  // A live push redraws the counts, which are links now (#5324): a count that had the focus
+  // gets it back, so a keyboard user is not thrown to the top of the page.
+  var countFocus = null;
+  document.addEventListener('htmx:sseBeforeMessage', function (e) {
+    var a = document.activeElement;
+    countFocus = e.target && e.target.id === 'front-summary' && a && a.closest
+      && a.closest('#front-summary') ? a.getAttribute('data-front-summary') : null;
+  });
+  document.addEventListener('htmx:sseMessage', function (e) {
+    if (!countFocus || !e.target || e.target.id !== 'front-summary') return;
+    var again = e.target.querySelector('[data-front-summary="' + countFocus + '"]');
+    countFocus = null;
+    if (again) again.focus({preventScroll: true});
+  });
+
   window.AgentDeckFront = {
     apply: apply, onlyProject: onlyProject, finishable: finishable, showFinishAll: showFinishAll
   };

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import subprocess
@@ -1190,7 +1191,169 @@ async def test_an_unreachable_cluster_is_skipped_for_a_while_and_the_retry_goes_
     # This host has no cluster to be unreachable.
     here = replace(other, lane=LOCAL, log_path=first.log_path)
     assert queue._mark_if_unreachable(here, 69) is None
+    # The API server answered and could not reach one node's kubelet: the cluster is up
+    # (#5503, the line job b4f9ff4e6ae2 logged).
+    lost.write_text(
+        'E1214 13:13:57.124684  640020 websocket.go:521] "Websocket Ping failed" '
+        'err="websocket: close sent"\n'
+        'error: Internal error occurred: error sending request: Post "https://10.0.0.23:10250'
+        '/exec/ci/agentdeck-test-03602d74/runner?command=bash&error=1": dial timeout, '
+        "backstop\n",
+        encoding="utf-8",
+    )
+    assert queue._mark_if_unreachable(other, 69) is None
+    for line in (
+        "error: dial tcp 10.0.0.23:10250: i/o timeout",
+        "Error from server: error dialing backend: dial tcp 10.0.0.7:10250: connect: "
+        "connection refused",
+    ):
+        lost.write_text(line + "\n", encoding="utf-8")
+        assert queue._mark_if_unreachable(other, 69) is None, line
     assert queue._skipped_lanes() == frozenset()
+
+
+async def test_a_kubelet_drop_retries_on_its_lane_and_a_refused_retry_is_said(
+    tmp_path, monkeypatch
+):
+    """#5503: a verification the queue placed on kube whose kubelet stream dropped (69, no
+    mark) retries on kube, not the desktop it would prefer; when the owner marks every remote
+    lane down meanwhile and this host cannot run it, the refusal is on the job's note."""
+    worktree = _fake_worktree(tmp_path)
+    marked = tmp_path / "job-lanes-down"
+    monkeypatch.setenv("AGENTDECK_JOB_LANES_DOWN", str(marked))
+    once = tmp_path / "dropped-once"
+    _profile_runner(
+        worktree,
+        f'if [ "${KUBE_PROFILE_ENV}" = kube ] && [ ! -e {once} ]; then\n'
+        f"  touch {once}\n"
+        "  echo 'error sending request: Post \"https://10.0.0.9:10250/exec/x\": dial timeout'\n"
+        "  exit 69\n"
+        "fi\n"
+        f'if [ -e {tmp_path}/mark-down ]; then printf "desktop\\nkube\\n" > {marked}; '
+        "echo 'dial tcp 10.0.0.9:10250: i/o timeout'; exit 69; fi\n",
+    )
+    queue = _queue(tmp_path)
+    await queue.start()
+    verify = dict(purpose=VERIFICATION, work_id="github_issue:eerovil/agentdeck#1")
+    first = await _settle(
+        queue,
+        queue.submit(
+            command=["pytest", "-q"],
+            cwd=str(worktree),
+            lane=KUBE,
+            lane_defaulted=True,
+            run_id="gen-1",
+            **verify,
+        ).id,
+    )
+    retry = await _wait_for(
+        lambda: next((job for job in queue.list() if job.follows == first.id), None),
+        what="the retry to be submitted",
+    )
+    retry = await _settle(queue, retry.id)
+    assert (first.exit_code, retry.lane, retry.state) == (69, KUBE, DONE)
+    assert queue._skipped_lanes() == frozenset()
+
+    (tmp_path / "mark-down").touch()
+    second = await _settle(
+        queue,
+        queue.submit(
+            command=["pytest", "-q"],
+            cwd=str(worktree),
+            lane=KUBE,
+            lane_defaulted=True,
+            run_id="gen-2",
+            **verify,
+        ).id,
+    )
+    await queue.stop()
+    assert second.exit_code == 69
+    assert not [job for job in queue.list() if job.follows == second.id]
+    said = queue.get(second.id).note
+    assert "could not start a follow-up: the desktop lane is marked down in" in said
+    assert "--where desktop" in said
+
+
+async def test_a_refused_follow_up_is_in_the_announcement_even_if_dispatch_announces_first(
+    tmp_path,
+):
+    """#5503: dispatch announces pending finished jobs on its own; one whose follow-up is
+    still being decided waits, so its chat reads why no follow-up came."""
+    told: list[str] = []
+
+    async def notify(job: Job, message: str) -> bool:
+        told.append(message)
+        return True
+
+    queue = _queue(tmp_path, notify=notify)
+    await queue.start()
+    job = queue.submit(
+        command=[sys.executable, "-c", "pass"], cwd=str(tmp_path), session_key="claude_code:m:s"
+    )
+    await _wait_for(lambda: told, what="the first completion message")
+    deciding = asyncio.Event()
+
+    async def follow_up_now(finished: Job) -> None:
+        deciding.set()
+        await asyncio.sleep(0.1)  # a checkout being made, while dispatch runs
+        queue._add_note(finished.id, "The queue could not start a follow-up: the queue is full")
+
+    queue._follow_up_now = follow_up_now
+    following = asyncio.create_task(queue._follow_up(job.id))
+    await deciding.wait()
+    # Unannounced again only once the follow-up is deciding (#5566): set before the task
+    # starts, the queue's own dispatch loop could announce it in that gap, note-less.
+    queue._jobs[job.id] = replace(queue.get(job.id), notified=False)
+    await queue._announce_pending()
+    assert len(told) == 1
+    await following
+    await queue._announce_by_id(job.id)
+    await queue.stop()
+    assert len(told) == 2 and "could not start a follow-up: the queue is full" in told[1]
+
+
+async def test_a_suite_no_other_lane_can_run_stays_on_its_unreachable_lane(tmp_path, monkeypatch):
+    """#5503: a remote suite this host cannot run (no virtualenv) is not moved here while
+    its lane is skipped as unreachable, on any path that placed it; a lane the owner marked
+    down still refuses it, and says so."""
+    worktree = _fake_worktree(tmp_path)
+    now = [time.time()]
+    queue = _queue(tmp_path, clock=lambda: now[0])
+    queue._unreachable_until = {DESKTOP: now[0] + 60, KUBE: now[0] + 60}
+
+    # The CLI chose desktop, and the queue would move it here; the `--if-needed` and
+    # follow-up paths arrive here already.
+    chosen = queue.submit(command=["pytest"], cwd=str(worktree), lane=DESKTOP, lane_defaulted=True)
+    placed = queue.submit(command=["pytest"], cwd=str(worktree), lane=LOCAL, lane_defaulted=True)
+    assert (chosen.lane, placed.lane) == (DESKTOP, DESKTOP)
+    assert "no other lane can run this, so it runs on desktop anyway" in placed.note
+    assert "runs on desktop anyway" in chosen.note
+    # A healthy lane that could run it means this host was chosen first: its own refusal.
+    queue._unreachable_until = {DESKTOP: now[0] + 60}
+    with pytest.raises(JobError, match="has no virtualenv"):
+        queue.submit(command=["pytest"], cwd=str(worktree), lane=LOCAL, lane_defaulted=True)
+    queue._unreachable_until = {DESKTOP: now[0] + 60, KUBE: now[0] + 60}
+    # A lane named here is still this host, and still refused for what it lacks.
+    with pytest.raises(JobError, match="has no virtualenv"):
+        queue.submit(command=["pytest"], cwd=str(worktree), lane=LOCAL)
+
+    marked = tmp_path / "job-lanes-down"
+    marked.write_text("desktop\nkube\n", encoding="utf-8")
+    monkeypatch.setenv("AGENTDECK_JOB_LANES_DOWN", str(marked))
+    with pytest.raises(JobError, match="the desktop lane is marked down in .*--where desktop"):
+        queue.submit(command=["pytest"], cwd=str(worktree), lane=LOCAL, lane_defaulted=True)
+    # The owner marks a lane down after the CLI chose it: the queue does not keep it.
+    queue._unreachable_until = {}
+    with pytest.raises(JobError, match="the desktop lane is marked down in"):
+        queue.submit(command=["pytest"], cwd=str(worktree), lane=KUBE, lane_defaulted=True)
+    marked.write_text("kube\n", encoding="utf-8")
+    moved = queue.submit(command=["pytest"], cwd=str(worktree), lane=KUBE, lane_defaulted=True)
+    assert (moved.lane, moved.note) == (
+        DESKTOP,
+        "the kube lane is marked down, so this went to desktop",
+    )
+    named = queue.submit(command=["pytest"], cwd=str(worktree), lane=KUBE)
+    assert named.lane == KUBE
 
 
 # ---- desktop first (#2297) -------------------------------------------------
@@ -2273,8 +2436,15 @@ async def test_an_unavailable_completion_retries_after_restart_exactly_once(tmp_
     already_delivered.state.budget_db.close()
 
 
-async def test_a_crash_after_fenced_delivery_replays_without_a_second_write(tmp_path):
-    _write_jobs(tmp_path, [_row(state=DONE, finished_at=time.time(), exit_code=0)])
+@pytest.mark.parametrize("review", [None, "arrives", "accepted"])
+async def test_a_crash_after_fenced_delivery_replays_without_a_second_write(tmp_path, review):
+    from agentdeck.github_cache import GitHubMetadata, GitHubMetadataCache
+    from agentdeck.models import PullRequestRef
+
+    row = _row(state=DONE, finished_at=time.time(), exit_code=0)
+    if review:
+        row = _failed_verification_row(tmp_path)
+    _write_jobs(tmp_path, [row])
     writes: list[str] = []
     fence_path = tmp_path / "session-deliveries.json"
 
@@ -2301,19 +2471,57 @@ async def test_a_crash_after_fenced_delivery_replays_without_a_second_write(tmp_
         fence_path, budget_exhausted=lambda _label, _session_id: False
     )
     first = _queue(tmp_path, notify=notifier(first_fence))
+    if review:
+        from agentdeck.db import Db
+        from agentdeck.runtime import job_review_pointer
+
+        db = Db(tmp_path / "reviews.db")
+        cache = GitHubMetadataCache(tmp_path / "github.sqlite3")
+        head = row["tested_workspace"]["head"]
+        db.ensure_session_chats([row["session_key"]])
+        db.record_session_pull_request(row["session_key"], PullRequestRef("o/r", 2, row["work_id"]))
+        db.append_review_event("o/r#2", head, "asked", "ask", 1)
+        cache.offer(
+            "pr-ref:v1:o/r:2",
+            GitHubMetadata(dict(state="OPEN", headRefName="topic", headRefOid=head)),
+        )
+
+        def finding():
+            db.append_review_event("o/r#2", head, "findings", "found", 2, {"text": "detail"})
+
+        if review == "accepted":
+            finding()
+        first._prepare_failure = lambda job, msg: job_review_pointer(db, cache, job, msg)
+
     pending = first.load()
-    first._save = MagicMock()  # crash before notified=true reaches disk
+    save = first._save
+    if review:
+        first._save = MagicMock(return_value=False)
+        await first._announce(pending[0])
+        assert not writes  # never write before the text is durable
+    first._save = lambda: False if writes else save()  # crash before notified=true reaches disk
     await first._announce(pending[0])
+    if review:
+        assert ("pending review findings" in writes[0]) == (review == "accepted")
+        if review == "accepted":
+            db.append_review_event("o/r#2", head, "accepted", "accept", 3)
+        else:
+            finding()
+        assert first._prepare_failure(pending[0], job_message(pending[0])) != writes[0]
 
     retry_fence = SessionDeliveryFence(
         fence_path, budget_exhausted=lambda _label, _session_id: False
     )
     retry = _queue(tmp_path, notify=notifier(retry_fence))
+    retry._prepare_failure = first._prepare_failure
     await retry.start()
     await retry.stop()
 
     assert retry.get("job-1").notified is True
     assert len(writes) == 1
+    assert "pending_message" not in retry._read()[0]
+    if review:
+        db.close()
 
 
 @pytest.mark.parametrize(
@@ -2424,7 +2632,11 @@ def test_a_verification_reads_its_checkouts_head_when_submitted(tmp_path):
         ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
     ).stdout.strip()
 
-    assert jobs_module.checkout_at(str(repo)) == {"head": head, "repository": "eerovil/agentdeck"}
+    assert jobs_module.checkout_at(str(repo)) == {
+        "head": head,
+        "repository": "eerovil/agentdeck",
+        "root": str(repo),
+    }
     assert jobs_module.checkout_at(str(tmp_path / "missing")) == {}
     row = Job.from_dict(
         {**_row(), "submitted_workspace": {"head": head, "repository": "eerovil/agentdeck"}}
@@ -2447,12 +2659,17 @@ async def test_a_job_that_waited_all_morning_is_dropped_rather_than_run(tmp_path
     assert queue.get("fresh").state == QUEUED
 
 
-def test_a_row_from_another_version_is_dropped_not_fatal(tmp_path):
+def test_a_malformed_row_blocks_the_whole_queue_until_a_clean_reload(tmp_path):
     _write_jobs(tmp_path, [{"id": "bad"}, _row(id="good", state=DONE)])
     queue = _queue(tmp_path)
     queue.load()
 
+    assert queue.unread
     assert queue.get("bad") is None
+    assert queue.get("good") is None
+    _write_jobs(tmp_path, [_row(id="good", state=DONE)])
+    queue.load()
+    assert not queue.unread
     assert queue.get("good") is not None
 
 
@@ -2553,6 +2770,12 @@ def test_an_unreadable_state_file_starts_empty(tmp_path):
 
     assert queue.load() == []
     assert queue.list() == []
+    with pytest.raises(jobs_module.JobError, match="unreadable"):
+        queue.submit(command=["true"], cwd=str(tmp_path))
+    assert (directory / "jobs.json").read_text() == "{not json"
+    (directory / "jobs.json").write_text("[]")
+    queue.load()
+    assert queue.submit(command=["true"], cwd=str(tmp_path)).state == "queued"
 
 
 # ---- the message -----------------------------------------------------------
@@ -2755,6 +2978,15 @@ async def test_the_runtime_accepts_lists_and_refuses_unknown_jobs(tmp_path):
             "/jobs/rerun-verification", json={**rerun, "repository": "o/s", "command": fast}
         )
 
+        queue = app.state.jobs
+        damaged = json.dumps([submitted.json(), {}])
+        queue._path.write_text(damaged)
+        assert queue.load() == [] and queue.list() == []
+        url = f"/jobs/{submitted.json()['id']}"
+        assert (await client.get(url)).status_code == 503
+        assert (await client.post(url + "/cancel")).status_code == 503
+        assert queue._path.read_text() == damaged
+
     assert other.status_code == 400
     assert script.status_code == 200 and script.json() == {"job": None}
     assert named.status_code == 200 and named.json() == {"job": None}
@@ -2816,6 +3048,298 @@ async def test_a_verification_submitted_to_the_runtime_records_the_head_it_was_q
     assert plain.json()["submitted_workspace"] is None
     assert proof.json()["submitted_workspace"] == {"head": "h", "repository": "o/r"}
     assert read == [str(tmp_path)]
+    app.state.budget_db.close()
+
+
+@pytest.mark.parametrize("failure", ["ledger", "queue", "none"])
+async def test_only_durable_verification_is_reused(tmp_path, monkeypatch, failure):
+    from test_review_paperwork import HEAD, W, _job
+
+    from agentdeck.review_paperwork import verification_gap
+    from agentdeck.work_release import verifies
+
+    queue = _queue(tmp_path)
+    cwd = str(tmp_path)
+    snapshot = dict(_job("j", "done", HEAD)["tested_workspace"], repository="o/r", root=cwd)
+    job = queue.submit(command=["true"], cwd=cwd, work_id=W, purpose=VERIFICATION)
+    queue._jobs[job.id] = replace(
+        job,
+        state=RUNNING,
+        tested_workspace=snapshot,
+        verified_workspace=snapshot,
+        tested_workspaces={"o/r": snapshot},
+        verified_workspaces={"o/r": snapshot},
+    )
+
+    def lookup():
+        return queue.existing_verification(W, snapshot, cwd, job.command)
+
+    queue._finalizing[job.id] = asyncio.current_task()
+    assert lookup()["reused"] == "running"
+    if failure == "ledger":
+        monkeypatch.setattr(queue._evidence, "record", lambda row: False)
+    elif failure == "queue":
+        monkeypatch.setattr(queue, "_save", lambda: False)
+    persisted = queue._finish(job.id, state=DONE, exit_code=0, note="")
+    queue._finalizing.clear()
+    if failure != "none":
+        assert not persisted
+        with pytest.raises(JobError, match="could not save"):
+            lookup()
+        rows = [queue.live_row(queue.get(job.id))]
+        assert "could not save" in verification_gap(rows, W, HEAD, "o/r")
+        assert not verifies(rows, W) and not verifies(rows, W, [job.command])
+    else:
+        assert persisted and lookup()["reused"] == "green"
+        queue._jobs.clear()
+        assert lookup()["id"] == job.id
+        assert queue.existing_verification(W, snapshot, cwd + "/other", job.command) is None
+
+
+async def test_follow_up_preparation_is_pending_until_it_fails(tmp_path, monkeypatch):
+    from test_review_paperwork import HEAD, W, _job
+
+    queue = _queue(tmp_path)
+    cwd = str(tmp_path)
+    snapshot = dict(_job("j", "failed", HEAD)["tested_workspace"], root=cwd, repository="o/r")
+    job = queue.submit(command=["true"], cwd=cwd, work_id=W, purpose=VERIFICATION)
+    queue._jobs[job.id] = replace(
+        job,
+        state=FAILED,
+        result_class="failure",
+        tested_workspace=snapshot,
+        verified_workspace=snapshot,
+        tested_workspaces={"o/r": snapshot},
+        verified_workspaces={"o/r": snapshot},
+    )
+    monkeypatch.setattr(flaky, "follow_up", lambda *args: flaky.FollowUp(flaky.RERUN, job.id))
+    seen = []
+
+    async def prepare(*args):
+        seen.append(queue.existing_verification(W, snapshot, cwd, job.command)["reused"])
+        raise OSError("no checkout")
+
+    monkeypatch.setattr(queue, "_submit_follow_up", prepare)
+    events = []
+    queue.on_change = lambda: events.append(queue.live_row(queue.get(job.id)))
+    await queue._follow_up(job.id)
+    assert events and not events[-1].get("preparing")
+    assert seen == ["pending follow-up"]
+    assert queue.existing_verification(W, snapshot, cwd, job.command) is None
+
+
+@pytest.mark.parametrize("winner", ["author", "robot"])
+async def test_final_admission_uses_the_original_subdirectory(tmp_path, monkeypatch, winner):
+    queue = _queue(tmp_path)
+    work, repo, head = "github_issue:o/r#1", "o/r", "a" * 40
+    original = tmp_path / "source" / "backend"
+    original.mkdir(parents=True)
+    workspace = dict(root=str(original.parent), head=head, repository=repo)
+    command = ["uv", "run", "pytest"]
+    args = dict(command=command, cwd=str(original), purpose=VERIFICATION, work_id=work)
+    last = queue.submit(**args)
+    queue._jobs[last.id] = replace(
+        last, state=DONE, tested_workspace=dict(workspace, head="b" * 40)
+    )
+    monkeypatch.setattr(jobs_module, "_git", lambda *args, **kwargs: "")
+    roots = []
+    barrier = threading.Barrier(2)
+    loop = asyncio.get_running_loop()
+
+    def checkout(source, sha, prefix, *, unique):
+        assert unique
+        root = tmp_path / ".worktrees" / (prefix + str(threading.get_ident()))
+        (root / "backend").mkdir(parents=True)
+        roots.append(str(root))
+        if barrier.wait(timeout=3) == 0 and winner == "author":
+            loop.call_soon_threadsafe(author)
+        barrier.wait(timeout=3)
+        return str(root)
+
+    def author():
+        queue.submit(**args, submitted_workspace=workspace)
+
+    removed = []
+    monkeypatch.setattr(jobs_module, "_pinned_checkout", checkout)
+    monkeypatch.setattr(jobs_module, "_remove_pinned_checkout", removed.append)
+    await asyncio.gather(*(queue.rerun_verification(work, repo, head) for _ in range(2)))
+    [active] = queue.waiting()
+    assert queue.existing_verification(work, workspace, str(original), command)["id"] == active.id
+    assert Path(active.cwd).name == "backend"
+    assert (active.cwd == str(original)) == (winner == "author")
+    assert set(removed) == set(roots) - {str(Path(active.cwd).parent)}
+
+
+async def test_conditional_verification_at_submission(tmp_path, monkeypatch):
+    from agentdeck import runtime
+    from agentdeck.review_paperwork import verification_gap
+
+    app = _runtime_app(tmp_path)
+    queue = app.state.jobs
+    work = "github_issue:o/r#1"
+    workspace = {"head": "a" * 40, "repository": "o/r", "root": str(tmp_path)}
+    monkeypatch.setattr(runtime, "checkout_at", lambda cwd: dict(workspace))
+    body = dict(command=["true"], cwd=str(tmp_path), work_id=work, purpose=VERIFICATION)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://runtime") as client:
+
+        async def submit(**change):
+            response = await client.post("/jobs/if-needed", json={**body, **change})
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        plain = await client.post("/jobs", json={**body, "purpose": ""})
+        first, second = await asyncio.gather(submit(), submit())
+        assert first["id"] == second["id"] != plain.json()["id"]
+        assert {first.get("reused"), second.get("reused")} == {None, "queued"}
+        assert not verification_gap([first], work, workspace["head"], "o/r")
+        assert (await submit(work_id="github_issue:o/r#2"))["id"] != first["id"]
+        assert (await submit(command=["true", "other"]))["id"] != first["id"]
+        (tmp_path / "sub").mkdir()
+        assert (await submit(cwd=str(tmp_path / "sub")))["id"] != first["id"]
+        workspace["head"] = "b" * 40
+        assert verification_gap([first], work, workspace["head"], "o/r")
+        changed = await submit()
+        assert changed["id"] != first["id"]
+        await queue.cancel(changed["id"])
+        retry = await submit()
+        assert retry["id"] != changed["id"]
+        explicit = await client.post("/jobs", json=body)
+        assert explicit.json()["id"] != retry["id"]
+        assert (
+            await client.post("/jobs/if-needed", json={**body, "purpose": ""})
+        ).status_code == 422
+        path = queue._evidence.path(work)
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("{")
+        assert (await client.post("/jobs/if-needed", json=body)).status_code == 422
+    app.state.budget_db.close()
+
+
+async def test_conditional_submission_respects_the_newest_valid_result_across_suites(
+    tmp_path, monkeypatch
+):
+    from test_review_paperwork import HEAD, _job
+
+    from agentdeck import runtime
+    from agentdeck.review_paperwork import verification_gap
+
+    app = _runtime_app(tmp_path)
+    queue = app.state.jobs
+    work = "github_issue:o/r#1"
+    workspace = {"head": HEAD, "repository": "o/r", "root": str(tmp_path)}
+    monkeypatch.setattr(runtime, "checkout_at", lambda cwd: dict(workspace))
+    clean = {**_job("a", "done", HEAD)["tested_workspace"], **workspace}
+
+    def gap():
+        return verification_gap([queue.live_row(j) for j in queue.list()], work, HEAD, "o/r")
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://runtime") as client:
+
+        async def submit(suite):
+            response = await client.post(
+                "/jobs/if-needed",
+                json=dict(
+                    command=["true", suite], cwd=str(tmp_path), work_id=work, purpose=VERIFICATION
+                ),
+            )
+            assert response.status_code == 200, response.text
+            return response.json()["id"]
+
+        first = await submit("a")
+        queue._jobs[first] = replace(
+            queue.get(first),
+            state=RUNNING,
+            tested_workspace=dict(clean, head="", unprovable=["head"]),
+        )
+        queue._finalizing[first] = asyncio.current_task()
+        assert gap()
+        green = await submit("a")
+        assert green != first
+        for suite, state, result in [
+            (green, DONE, "success"),
+            (await submit("b"), FAILED, "failure"),
+        ]:
+            queue._jobs[suite] = replace(
+                queue.get(suite),
+                state=state,
+                result_class=result,
+                tested_workspace=clean,
+                verified_workspace=clean,
+                tested_workspaces={"o/r": clean},
+                verified_workspaces={"o/r": clean},
+            )
+        assert "failed" in gap()
+        retry = await submit("a")
+        assert retry not in {first, green} and not gap()
+        assert await submit("a") == retry
+    app.state.budget_db.close()
+
+
+async def test_a_works_verification_is_refused_where_the_repositorys_own_ci_proves_it(
+    tmp_path, monkeypatch
+):
+    """#5256: the deck merges a ``github_checks`` repository on its checks alone, so a Work's
+    verification job there is a suite nobody reads. Refused with what to do instead; a plain
+    job, a poller Run's job, a repository that needs a job and its checks, a job-proven one,
+    a lighter-review one and an unread manifest are all still queued. Read from a real
+    manifest, as the runtime reads it."""
+    import agentdeck.poller_ops as poller_ops
+    import agentdeck.runtime as runtime_module
+    from agentdeck.jobs import CI_PROVES_REFUSAL
+
+    where = {"repository": "o/ci"}
+    monkeypatch.setattr(
+        runtime_module, "checkout_at", lambda cwd: {"head": "h", "repository": where["repository"]}
+    )
+    app = _runtime_app(tmp_path)
+    repo = '[[repos]]\nid = "{}"\nholds_code = true\nverification = "{}"\n{}'
+    (tmp_path / "poller" / "instances" / "o" / "poller.toml").write_text(
+        'contract = 1\n[board]\norg = "o"\nproject_number = 1\n'
+        + repo.format("ci", "github_checks", "")
+        + repo.format("both", "agentdeck_job", "github_checks_required = true\n")
+        + repo.format("job", "agentdeck_job", "")
+        + repo.format("light", "github_checks", 'light_review = "guarded.json"\n')
+    )
+    # #5258: a Work in another project. Each repository is proven by its own project's
+    # rule, as the release now reads it too; one two projects declare differently ("both")
+    # needs a verification job (#5258 review).
+    (tmp_path / "poller" / "instances" / "t").mkdir()
+    (tmp_path / "poller" / "instances" / "t" / "poller.toml").write_text(
+        'contract = 1\n[board]\norg = "o"\nproject_number = 2\n'
+        + repo.format("tasks", "review_only", "")
+        + repo.format("both", "github_checks", "")
+    )
+    body = {"command": ["true"], "cwd": str(tmp_path), "session_key": None, "label": "a"}
+    proof = {**body, "purpose": VERIFICATION, "work_id": "github_issue:o/ci#1"}
+    queued = []
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://runtime") as client:
+        refused = await client.post("/jobs", json=proof)
+        tasks = {**proof, "work_id": "github_issue:o/tasks#2"}
+        foreign = await client.post("/jobs", json=tasks)
+        where["repository"] = "o/tasks"
+        review = await client.post("/jobs/if-needed", json=tasks)
+        assert review.status_code == 422 and "Review alone" in review.text
+        where["repository"] = "o/both"
+        own = await client.post("/jobs", json=tasks)
+        where["repository"] = "o/ci"
+        queued.append(await client.post("/jobs", json=body))
+        queued.append(await client.post("/jobs", json={**proof, "run_id": "run-1"}))
+        for name in ("o/both", "o/job", "o/light", "o/unlisted"):
+            where["repository"] = name
+            queued.append(await client.post("/jobs", json=proof))
+        where["repository"] = "o/ci"
+
+        def unread(root):
+            raise OSError("no manifest")
+
+        monkeypatch.setattr(poller_ops, "release_policies", unread)
+        queued.append(await client.post("/jobs", json=proof))
+
+    assert refused.status_code == 422
+    assert refused.json()["detail"] == CI_PROVES_REFUSAL.format(repository="o/ci")
+    assert foreign.status_code == 422 and own.status_code == 200
+    assert [reply.status_code for reply in queued] == [200] * 7
+    assert len(app.state.jobs.list()) == 8
     app.state.budget_db.close()
 
 
@@ -2897,6 +3421,16 @@ async def test_the_runtime_lists_one_works_rows_when_asked(tmp_path):
             assert (await client.post(f"/jobs/{ids[name]}/cancel")).status_code == 200
         everything = (await client.get("/jobs")).json()
         scoped = (await client.get("/jobs", params={"work_id": work})).json()
+        for path in ("/jobs", "/job-evidence"):
+            params = {"work_id": work}
+            plain = (await client.get(path, params=params)).json()
+            strict = (await client.get(path, params={**params, "strict": "true"})).json()
+            assert "strict_proof" not in plain
+            assert strict.pop("strict_proof") is True
+            assert strict == plain
+        for params in ({"active": "true", "work_id": work}, {}):
+            partial = await client.get("/jobs", params={**params, "strict": "true"})
+            assert "strict_proof" not in partial.json()
 
     assert {job["id"] for job in everything["jobs"]} == set(ids.values())
     assert "heavy_slots" in everything
@@ -3246,3 +3780,59 @@ def test_a_job_reaches_github_as_its_chat_would_and_never_prompts(tmp_path, monk
     assert ("credential.interactive", "false") in entries
     helpers = [value for key, value in entries if key == "credential.https://github.com.helper"]
     assert helpers[0] == "" and "agentdeck.git_credential" in helpers[-1]
+
+
+def _failed_verification_row(tmp_path):
+    empty = hashlib.sha256(b"").hexdigest()
+    workspace = dict(
+        repository="o/r",
+        branch="topic",
+        head="b" * 40,
+        root=str(tmp_path),
+        staged_sha256=empty,
+        tracked_diff_sha256=empty,
+        untracked_sha256=empty,
+    )
+    return _row(
+        state=FAILED,
+        purpose=VERIFICATION,
+        work_id="github_issue:o/r#1",
+        finished_at=time.time(),
+        exit_code=1,
+        tested_workspace=workspace,
+        verified_workspace=workspace,
+        failures=["test_example.py::test_red"],
+        log_path=str(tmp_path / "failure.log"),
+    )
+
+
+async def test_runtime_keeps_one_failed_delivery_with_a_review_pointer(tmp_path, monkeypatch):
+    from agentdeck.github_cache import GitHubMetadata, GitHubMetadataCache
+    from agentdeck.models import PullRequestRef
+
+    cache = GitHubMetadataCache(tmp_path / "github.sqlite3")
+    monkeypatch.setattr("agentdeck.runtime.GitHubMetadataCache", lambda: cache)
+    row = _failed_verification_row(tmp_path)
+    head = row["tested_workspace"]["head"]
+    work = row["work_id"]
+    _write_jobs(tmp_path, [row])
+    app = _runtime_app(tmp_path)
+    db = app.state.budget_db
+    db.ensure_session_chats([row["session_key"]])
+    db.record_session_pull_request(row["session_key"], PullRequestRef("o/r", 2, work))
+    db.append_review_event("o/r#2", head, "asked", "ask", 1)
+    db.append_review_event("o/r#2", head, "findings", "found", 2, {"text": "detail"})
+    cache.offer(
+        "pr-ref:v1:o/r:2",
+        GitHubMetadata(dict(state="OPEN", headRefName="topic", headRefOid=head)),
+    )
+    capture = AsyncMock(return_value=DeliverResult(True, "queued", session_id="sid"))
+    app.state.restart_nudges.deliver_to_session = capture
+    await app.state.jobs.start()
+    await app.state.jobs.stop()
+    capture.assert_awaited_once()
+    assert capture.await_args.kwargs["delivery_id"] == "job-finished:job-1"
+    sent = capture.await_args.kwargs["message"]
+    assert sent.startswith(job_message(Job.from_dict(row)))
+    assert sent.count("pending review findings for o/r#2") == 1
+    db.close()

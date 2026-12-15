@@ -80,7 +80,12 @@ def waiting_chats(cards: Iterable[Any], owner: Callable[[str], str | None]) -> t
         chat = owner(card.work_id)
         if not chat:
             continue
-        on_deck = kind in DECK_WAIT_KINDS and not getattr(card, "paused", False)
+        # A wait only on a runtime restart may see none come (#5495 review): no paid ping.
+        on_deck = (
+            kind in DECK_WAIT_KINDS
+            and not getattr(card, "paused", False)
+            and not getattr(card.derived, "restart_only", False)
+        )
         waits[chat] = waits.get(chat, True) and on_deck
     return tuple(chat for chat, on_deck in waits.items() if on_deck)
 

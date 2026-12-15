@@ -36,12 +36,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import inspect
 import logging
 import sqlite3
 from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from .providers.instructions import EPIC_RESEARCH
 from .scheduled_messages import ScheduledMessage
 from .work import WorkRef
 from .work_keeper_store import OLD_PREFIXES, RUNNING, WAKE_PREFIX
@@ -65,11 +67,11 @@ WAKE_TEXT = (
     " $AGENTDECK_URL/api/works/{path}/keeper/steps` lists them with each one's Work status;"
     " when its `parts_read` or `parts_fresh` is false, read them live first, as its `note`"
     " says),"
-    " update your plan comment on the issue, and file the next parts that are ready, as `GET"
-    " $AGENTDECK_URL/api/guide/epics` says. Close the epic only once its goal is met live."
+    " and update your plan comment on the issue."
+    f" {EPIC_RESEARCH} Close the epic only once its goal is met live."
     " Where a part asks the person, recommend an answer in its box as that guide says; never"
-    " answer for the person unless they told you to. Write no code yourself; leave running"
-    " parts to their own chats. If nothing needs doing, reply in one line and end your turn."
+    " answer for the person unless they told you to. Write no code yourself."
+    " If nothing needs doing, reply in one line and end your turn."
 )
 
 CUTOVER_TEXT = (
@@ -246,6 +248,42 @@ def held_sub_issues(issues: Any, ref: WorkRef) -> tuple[tuple[dict, ...] | None,
     return (tuple(held), bool(fresh)) if held is not None else (None, False)
 
 
+async def current_sub_issues(issues: Any, ref: WorkRef) -> tuple[tuple[dict, ...] | None, bool]:
+    """The Work's sub-issues read from GitHub now, and whether that read happened (#5354).
+
+    Every part event reads the list again, one GitHub call, even when the cache calls it
+    fresh: the status cache marks it out of date on its own tail, which may not have reached
+    this delivery yet. When that read fails, each listed part's state is taken from its own
+    cached record, and the list is not fresh, so its count is said as old."""
+    if issues is None:
+        return None, False
+    if hasattr(issues, "sub_issues_now"):
+        try:
+            found, fresh = await issues.sub_issues_now(ref.repository, ref.number)
+        except Exception:  # noqa: BLE001 - the held list, said as old
+            log.warning("keeper: re-reading %s's sub-issues failed", ref.work_id, exc_info=True)
+        else:
+            if fresh and found is not None:
+                return tuple(found), True
+    held, _ = held_sub_issues(issues, ref)
+    if held is None:
+        return None, False
+    try:
+        records = issues.cached_issues([_sub_key(sub) for sub in held])
+    except Exception:  # noqa: BLE001 - the list's own states, said as old
+        records = {}
+    parts = []
+    for sub in held:
+        record = records.get(_sub_key(sub))
+        state = str(record.get("state") or "").lower() if isinstance(record, dict) else ""
+        parts.append({**sub, "state": state} if state in ("open", "closed") else sub)
+    return tuple(parts), False
+
+
+def _sub_key(sub: dict) -> tuple[str, int]:
+    return (str(sub.get("repository") or "").lower(), int(sub.get("number") or 0))
+
+
 def _record(issues: Any, repository: str, number: int) -> dict | None:
     try:
         return issues.cached_issues([(repository, number)]).get((repository, number))
@@ -293,22 +331,24 @@ def _message(chat_id: str, message_id: str, text: str) -> ScheduledMessage:
     return ScheduledMessage(id=message_id, chat_id=chat_id, text=text, due_at=now, created_at=now)
 
 
-def epic_events(
+async def epic_events(
     db: Any,
     delivery: Any,
     work_of_pull: Callable[[str, int], str | None],
     parent_of: Callable[[str, int, tuple[str, int] | None], str | None],
     owner_of: Callable[[str], str | None],
-    held: Callable[[WorkRef], tuple[tuple[dict, ...] | None, bool]],
+    parts: Callable[[WorkRef], Any],
 ) -> list[ScheduledMessage]:
     """What one webhook delivery tells an epic's own chat (#4865, #5092), as messages.
 
     A part's issue closing or reopening, or its pull request merging, tells the chat owning
     the part's open parent, every time, with how many parts are still open. ``parent_of``
     gives the open parent's Work id from the cache (``open_parent``), given the payload's own
-    link if it has one: an unknown or closed parent is told nothing, and no event reads
-    GitHub. ``owner_of`` gives a Work's owning chat, ``held`` a Work's sub-issues as the
-    cache holds them, and whether fresh: an unread list gives no count, never none open. An
+    link if it has one: an unknown or closed parent is told nothing, and finding it never
+    reads GitHub. ``owner_of`` gives a Work's owning chat, ``parts`` a Work's sub-issues and
+    whether fresh (``current_sub_issues``, maybe awaitable): the list is read again first
+    (#5354), a part a current list no longer holds tells nothing, a count from a list still
+    old says so, and an unread list gives no count, never none open. An
     issue closing also turns its own hourly wake off. Each id is the delivery's, so a
     delivery read twice sends once.
     """
@@ -349,31 +389,45 @@ def epic_events(
     chat_id = owner_of(parent) if parent_ref is not None else None
     if parent_ref is None or not chat_id:
         return []
-    subs, fresh = held(parent_ref)
+    found = parts(parent_ref)
+    subs, fresh = await found if inspect.isawaitable(found) else found
+    # The read awaited GitHub: the epic may have closed or changed chats meanwhile (#5356
+    # review). Told only while it is still the same open parent with the same chat.
+    if parent_of(child_repo, child, _parent_of_payload(issue)) != parent or (
+        owner_of(parent) != chat_id
+    ):
+        return []
+    # A current list without the part says it left the epic: the old epic is told nothing.
+    if fresh and (child_repo, child) not in {_sub_key(sub) for sub in subs or ()}:
+        return []
     still_open = {
-        (str(sub.get("repository") or "").lower(), int(sub.get("number") or 0))
-        for sub in subs or ()
-        if str(sub.get("state") or "").lower() != "closed"
+        _sub_key(sub) for sub in subs or () if str(sub.get("state") or "").lower() != "closed"
     }
-    if action == "closed" and delivery.event == "issues":
+    # A current read is GitHub's word now, even on a delivery read late (a close then a
+    # reopen); only a held list, said as old, takes the event's own part from its action.
+    if not fresh and action == "closed" and delivery.event == "issues":
         still_open.discard((child_repo, child))
-    elif action == "reopened":
+    elif not fresh and action == "reopened":
         still_open.add((child_repo, child))
     if subs is None or (not still_open and not fresh):
         left = "The deck holds no current list of its parts, so it cannot say how many are open."
         then = (
-            " Read the epic's sub-issues, measure its goal against them, and file what is"
-            " ready; close the epic only once its goal is met live."
+            " Read the epic's sub-issues and measure its goal against them and"
+            " close the epic only once its goal is met live."
         )
     elif still_open:
-        left = f"{len(still_open)} part{'s' if len(still_open) != 1 else ''} still open."
-        then = " Measure the goal again and file what is ready."
+        left = f"{len(still_open)} part{'s' if len(still_open) != 1 else ''} still open"
+        left += (
+            "."
+            if fresh
+            else " by the deck's last list, which may be old; read the epic's sub-issues"
+            " before you rely on it."
+        )
+        then = " Measure the goal again and close the epic only once its goal is met live."
     else:
         left = "No part is open."
-        then = (
-            " Measure the goal: close the epic only once it is met live, else file the next part."
-        )
-    text = f"Sub-issue {child_repo}#{child} of this epic: {what}. {left}{then}"
+        then = " Measure the goal and close the epic only once it is met live."
+    text = f"Sub-issue {child_repo}#{child} of this epic: {what}. {left}{then} {EPIC_RESEARCH}"
     return [_message(chat_id, f"epic-event:{delivery.delivery_id}:{child_repo}#{child}", text)]
 
 
@@ -414,17 +468,22 @@ def asked_text(stop_row: Any, chat_id: str, epic: str = "") -> str:
     if stop_row.asks == "box":
         return (
             f"{head} asks the person in a question box{quoted}.{where} Before you tell the"
-            f" person, read GET $AGENTDECK_URL/api/works/{path}/question: if it lists no"
-            " question, it no longer asks, so tell them nothing."
+            f" person, read GET $AGENTDECK_URL/api/works/{path}/question: if its"
+            " `complete` is true and it lists no question, it no longer asks, so tell them"
+            " nothing."
             + recommend(epic, work_id)
             + answer_for_owner(chat_id, work_id)
         )
-    # No box to read: /question lists none for a question in the chat's own reply (#5060).
+    # Checked by the category this relay is sent on, not ``section``, which says folded for a
+    # sub-issue under its listed parent (#5280), nor /question, whose list of chat questions
+    # has another source (#5060). Both checks count only a ``complete`` read: this is sent once,
+    # and a pass whose read failed can leave out a question that still waits.
     return (
         f"{head} asks the person in its own chat{quoted}.{where} No question box waits."
         f" Before you tell the person, read GET $AGENTDECK_URL/api/works/{path}: if its"
-        " section is no longer needs_you, it no longer asks, so tell them nothing. When the"
-        " person answers it to you (#5110), pass their answer on: POST"
+        f" `complete` is true and its `attention` is not {EPIC_NEEDS_CATEGORY}, it no longer"
+        " asks, so tell them nothing; `section` can say folded while it still asks, so"
+        " do not judge by it. When the person answers it to you (#5110), pass their answer on: POST"
         f' $AGENTDECK_URL/api/works/{path}/message with {{"text": "<their answer, said'
         f' to be theirs>", "from": "<your own session key>"}}.'
     )
@@ -442,7 +501,9 @@ def recommend(epic: str, work_id: str) -> str:
         f" $AGENTDECK_URL/api/works/{path}/keeper/advice with"
         f' {{"step": "{step}", "question_key": "<its key from question_keys>",'
         ' "option": "<an option label>", "why": "<one line>", "from":'
-        ' "$AGENTDECK_SESSION_TOKEN"} (your own token, expanded). It answers nothing: the'
+        ' "<your session token>"}. Use the session token from this chat\'s instructions'
+        " (expand the variable if given one), never the session key. If the token is missing"
+        " or empty, report the missing token and skip the PUT. It answers nothing: the"
         " person still picks, in that box or by telling you."
     )
 
@@ -460,7 +521,9 @@ def answer_for_owner(chat_id: str, work_id: str) -> str:
         f"{path}/question, put their answer in place of each placeholder in its"
         f' answer_body, add "for_owner_by": "{chat_id}" and POST it to $AGENTDECK_URL'
         " plus its answer_url; the deck marks it as given by this chat for them. Then say in"
-        " your reply which questions you answered and with what."
+        " your reply which questions you answered and with what. Name each remaining choice."
+        " For ordinary question boxes without secrets, point to Steps asking you in this"
+        " chat for a direct click. Keep the step link as a fallback."
     )
 
 

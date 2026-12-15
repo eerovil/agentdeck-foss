@@ -51,6 +51,13 @@ def _deck(tmp_path, monkeypatch, *, labels=None, gh=None):
     return app, record, gh
 
 
+@pytest.fixture
+def agent_deck(tmp_path, monkeypatch):
+    """``_deck`` with the ownership label, built as a fixture so the per-test time cap
+    (#3053) charges the test body only, not the app build (#5515)."""
+    return _deck(tmp_path, monkeypatch, labels=["agent"])
+
+
 def _client(app):
     from fastapi.testclient import TestClient
 
@@ -101,10 +108,10 @@ async def test_a_paused_work_is_listed_apart_and_needs_nobody(tmp_path, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_star_on_the_work_page_marks_the_work_everywhere(tmp_path, monkeypatch):
+async def test_star_on_the_work_page_marks_the_work_everywhere(agent_deck):
     """#3116: Star sits on the Work page's status line; a starred Work shows a star on its
     front-page row, and the page then offers Unstar."""
-    app, record, _gh = _deck(tmp_path, monkeypatch, labels=["agent"])
+    app, _record, _gh = agent_deck
     client = _client(app)
     page = client.get(work_href(WORK.work_id)).text
     assert 'data-work-star="star"' in page and "fr-star" not in page
@@ -124,8 +131,20 @@ async def test_star_on_the_work_page_marks_the_work_everywhere(tmp_path, monkeyp
     assert home.count(f'data-work-id="{WORK.work_id}"') == 3
     assert 'data-work-star="unstar"' in client.get(work_href(WORK.work_id)).text
 
-    # #5039, the owner's pick B: steps its agent left for a person show as a ✋ count before
-    # the row's title, the row keeps its place, and the Work page is unchanged.
+    assert client.post(work_href(WORK.work_id) + "/star", data={"action": "x"}).status_code == 422
+    client.post(work_href(WORK.work_id) + "/star", data={"action": "unstar"})
+    assert app.state.control_db.starred_works() == frozenset()
+
+
+@pytest.mark.asyncio
+async def test_steps_left_for_a_person_show_as_a_count_on_the_front_page_row(agent_deck):
+    """#5039, the owner's pick B: steps its agent left for a person show as a ✋ count before
+    the row's title, the row keeps its place, and the Work page is unchanged. Apart from the
+    star test above, which together with it came too close to the 1 s per-test cap (#5515);
+    the Work is starred here as it was there."""
+    app, record, _gh = agent_deck
+    client = _client(app)
+    app.state.control_db.star_work(WORK.work_id)
     assert app.state.control_db.set_person_steps(
         WORK.work_id, "chat-1", ["sudo rpm-ostree cleanup -r", "sudo flatpak uninstall"], ["Ok?"]
     )
@@ -145,10 +164,6 @@ async def test_star_on_the_work_page_marks_the_work_everywhere(tmp_path, monkeyp
     record.update(state="closed", closedAt="2026-12-03T05:00:00Z")
     await app.state.work_overview.refresh()
     assert 'class="fr-person"' not in client.get("/", params={"chats": "0"}).text
-
-    assert client.post(work_href(WORK.work_id) + "/star", data={"action": "x"}).status_code == 422
-    client.post(work_href(WORK.work_id) + "/star", data={"action": "unstar"})
-    assert app.state.control_db.starred_works() == frozenset()
 
 
 @pytest.mark.asyncio

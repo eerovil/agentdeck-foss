@@ -39,6 +39,7 @@ query($owner: String!, $name: String!, $number: Int!) {
       mergeStateStatus
       autoMergeRequest { enabledAt }
       baseRef {
+        name
         refUpdateRule { requiredStatusCheckContexts }
         branchProtectionRule { requiredStatusCheckContexts }
       }
@@ -199,3 +200,88 @@ def never_ran(row: Mapping[str, Any], checks: Mapping[str, Any] | None) -> tuple
     if not isinstance(missing, list):
         return ()
     return tuple(name for name in missing if isinstance(name, str) and name)
+
+
+#: ``release_evidence``'s answers (#5536).
+KNOWN = "known"
+CUT_OFF = "cut_off"
+UNKNOWN = "unknown"
+
+
+def _refused_field(error: object) -> str:
+    """The last path name of a GraphQL error, or "" when it gives none."""
+    path = error.get("path") if isinstance(error, dict) else None
+    return str(path[-1]) if isinstance(path, list) and path else ""
+
+
+def release_evidence(value: object, *, head: str, base: str) -> tuple[str, tuple[str, ...]]:
+    """Whether the deck's own merge of ``head`` into ``base`` waits on a required check that
+    never reported (#5536): ``(KNOWN, missing)``, ``(CUT_OFF, ())`` or ``(UNKNOWN, ())``.
+
+    Only a whole answer about exactly this head and base is ``KNOWN``: ``data`` is there, the
+    base GitHub names is ``base``, ``headRefOid`` and the last commit are ``head``, and no
+    GraphQL error touches anything but ``branchProtectionRule``, which an App installation is
+    always refused (#3199); that one field is then left out, and ``refUpdateRule`` (what GitHub
+    enforces on the login that merges) still counts. A readable classic rule counts too.
+    ``CUT_OFF`` is a rollup with a further page whose first page already holds every required
+    check, so nothing is missing; one with a required check absent from it is ``UNKNOWN``, as
+    that check may be on the next page or may never have run. Anything else is ``UNKNOWN``,
+    never green.
+    """
+    data = value.get("data") if isinstance(value, dict) else None
+    errors = value.get("errors") if isinstance(value, dict) else None
+    refused: set[str] = set()
+    for error in errors if isinstance(errors, list) else ():
+        field = _refused_field(error)
+        if field != "branchProtectionRule":
+            return UNKNOWN, ()
+        refused.add(field)
+    repository = data.get("repository") if isinstance(data, dict) else None
+    pull = repository.get("pullRequest") if isinstance(repository, dict) else None
+    if not isinstance(pull, dict) or not head:
+        return UNKNOWN, ()
+    if str(pull.get("headRefOid") or "").lower() != head.lower():
+        return UNKNOWN, ()
+    ref = pull.get("baseRef")
+    if not isinstance(ref, dict) or not base or ref.get("name") != base:
+        return UNKNOWN, ()
+    required: set[str] = set()
+    for rule in ("refUpdateRule", "branchProtectionRule"):
+        if rule not in ref:
+            return UNKNOWN, ()  # not asked for: not an answer that none applies
+        found = ref.get(rule)
+        if found is None:
+            continue  # no rule, or the refused classic field
+        if not isinstance(found, dict):
+            return UNKNOWN, ()
+        names = found.get("requiredStatusCheckContexts")
+        if names is not None and not isinstance(names, list):
+            return UNKNOWN, ()
+        # ``null`` is a rule that requires no status check (a nullable list, as ``parse``).
+        required |= _strings(names)
+    commits = pull.get("commits")
+    nodes = commits.get("nodes") if isinstance(commits, dict) else None
+    last = nodes[-1] if isinstance(nodes, list) and nodes else None
+    commit = last.get("commit") if isinstance(last, dict) else None
+    if not isinstance(commit, dict) or str(commit.get("oid") or "").lower() != head.lower():
+        return UNKNOWN, ()
+    if "statusCheckRollup" not in commit:
+        return UNKNOWN, ()
+    rollup = commit["statusCheckRollup"]
+    reported: set[str] = set()
+    if rollup is not None:
+        contexts = rollup.get("contexts") if isinstance(rollup, dict) else None
+        page = contexts.get("pageInfo") if isinstance(contexts, dict) else None
+        if not isinstance(page, dict) or not isinstance(contexts.get("nodes"), list):
+            return UNKNOWN, ()
+        if not isinstance(page.get("hasNextPage"), bool):
+            return UNKNOWN, ()
+        for node in contexts["nodes"]:
+            if isinstance(node, dict):
+                name = node.get("context") or node.get("name")
+                if isinstance(name, str):
+                    reported.add(name)
+        if page["hasNextPage"]:
+            # Over 100 checks: the approved exception (#5536 design), held for nothing.
+            return CUT_OFF, ()
+    return KNOWN, tuple(sorted(required - reported))

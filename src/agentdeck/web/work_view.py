@@ -36,8 +36,12 @@ from markupsafe import Markup
 
 from .. import (
     design_review,
+    epic_branch,
+    epic_waits,
     keep_warm,
     live_prototype,
+    pre_review_copy,
+    review_authority,
     review_findings,
     review_history,
     review_refs,
@@ -47,6 +51,7 @@ from .. import (
     wayfinder_map,
     work_bugs,
     work_counter,
+    work_release,
     work_rounds,
     work_tree,
 )
@@ -55,6 +60,8 @@ from ..chat_board import NEEDS_YOU_LABELS
 from ..chat_board import TOPIC as CHAT_BOARD_TOPIC
 from ..chat_notes import TOPIC as CHAT_NOTES_TOPIC
 from ..jobs import WorkRows, rows_for_work
+from ..memory_retry import stopped_by_memory
+from ..memory_retry import wake_pending as memory_wake_pending
 from ..models import IssueRef
 from ..poller_engine import verification
 from ..providers.claude_code.auth import looks_like_auth_failure
@@ -77,6 +84,7 @@ from ..work import Work, WorkEvidence, WorkRef, work_id_for
 from ..work_actions import (
     APPROVE_MERGE,
     BRING_BACK,
+    RELEASE,
     ActionButton,
     WorkActionPress,
     buttons,
@@ -84,6 +92,7 @@ from ..work_actions import (
     merge_approval_control,
     pause_control,
     pause_refusal,
+    release_control,
     ship_now_control,
     star_control,
     tried_buttons,
@@ -110,7 +119,13 @@ from ..work_facts import (
     work_facts,
     work_finished_at,
 )
-from ..work_hidden import HiddenWork, still_hidden
+from ..work_hidden import (
+    HiddenWork,
+    asked_now,
+    box_question_ids,
+    soonest_until,
+    still_hidden,
+)
 from ..work_overview import (
     CONTINUED_GRACE,
     MAX_DASHBOARD_WORKS,
@@ -123,8 +138,10 @@ from ..work_overview import (
     WorkCandidate,
     WorkCard,
     WorkChat,
+    _reopened,
     attribute_insights,
     build_work_card,
+    carries_label,
     chat_legs,
     continued_at,
     front_page_works,
@@ -162,7 +179,7 @@ from ..work_story import (
     work_status,
     workspace_rows,
 )
-from ..work_try_waits import TryWaits
+from ..work_try_waits import TRY_WAIT, TryWaits
 from ..work_workspace import (
     WorkPullRequest,
     WorkWorkspace,
@@ -171,6 +188,7 @@ from ..work_workspace import (
     run_verifications,
 )
 from ..work_workspace_claims import WorkspaceClaim, read_claims
+from . import design_waits
 from .render import chat_board_service
 
 logger = logging.getLogger(__name__)
@@ -247,6 +265,14 @@ async def _runtime_rows(
     found = payload.get(key) if isinstance(payload, dict) else None
     if strict and not isinstance(found, list):
         raise ValueError(f"runtime{path} answered no {key} list")
+    # During a rolling deploy an older Runtime ignores strict=true and returns 200.
+    # The container sweep also raises on unread lists, but requests no release proof.
+    if (
+        strict
+        and (params or {}).get("strict") == "true"
+        and payload.get("strict_proof") is not True
+    ):
+        raise ValueError(f"runtime{path} did not confirm a strict proof read")
     return [row for row in found if isinstance(row, dict)] if isinstance(found, list) else []
 
 
@@ -256,7 +282,7 @@ async def runtime_work_jobs(app: Any, work_id: str) -> list[dict]:
     client: httpx.AsyncClient | None = getattr(app.state, "runtime_http", None)
     if client is None:
         raise RuntimeError("no Runtime client")
-    params = {"work_id": work_id}
+    params = {"work_id": work_id, "strict": "true"}
     evidence = await _runtime_rows(client, "/job-evidence", "evidence", params, strict=True)
     queue = await _runtime_rows(client, "/jobs", "jobs", params, strict=True)
     rows: dict[str, dict] = {}
@@ -322,6 +348,11 @@ _PENDING_JOB_STATES = frozenset({"queued", "running"})
 # next step (#2890). A command that never finishes (a server left running) must not hold the
 # Work forever.
 BACKGROUND_HOLD = timedelta(hours=2)
+# How long a chat's registered restart nudge counts as its Work's next step (#5495). The deploy
+# restarts a held-back runtime anyway after ``QUIET_WAIT_S`` (30 min, scripts/deploy-live.sh);
+# a nudge registered when no restart is coming must not hide an idle Work for the registry's
+# whole 24-hour TTL.
+RESTART_NUDGE_HOLD = timedelta(minutes=60)
 #: How long a review with no live facts (an ask with no chat yet, or a chat the board has not
 #: seen) reads as in review. Past it nothing of the deck's can start a reviewer on it, so it
 #: reads stuck rather than "In review" for good (#3956 review).
@@ -493,7 +524,9 @@ def _attention(
     for insight in insights:
         session = sessions.get(insight.session_key)
         shown = presentation.display(session) if session is not None and presentation else session
-        asks, question, interaction, header = _open_question(state, assistant, insight, session)
+        asks, question, interaction, header, key, ids = _open_question(
+            state, assistant, insight, session
+        )
         retry_id = quota_retry_message_id(session) if session is not None else None
         rows.append(
             WorkAttention(
@@ -505,8 +538,12 @@ def _attention(
                 question=question,
                 interaction=interaction,
                 header=header,
-                recovering=bool(retry_id and retry_id in pending_message_ids),
+                # A quota retry or a memory wake (#5204) starts it again by itself.
+                recovering=bool(retry_id and retry_id in pending_message_ids)
+                or memory_wake_pending(session, pending_message_ids),
                 cause=str(getattr(insight, "cause", "") or ""),
+                question_key=key if asks else "",
+                question_ids=ids if asks else (),
             )
         )
     return tuple(rows)
@@ -519,9 +556,14 @@ _QUESTION_INTERACTIONS = frozenset({"question", "mcp_form"})
 
 def _open_question(
     state: Any, assistant: Any, insight: Any, session: Any
-) -> tuple[bool, str, str, str]:
-    """``(asks, question, interaction kind, header)`` for the chat behind a Deckhand card
-    (#2224); the header is the form question's own short name, "" for a question in text.
+) -> tuple[bool, str, str, str, str, tuple[str, ...]]:
+    """``(asks, question, interaction kind, header, key, ids)`` for the chat behind a Deckhand
+    card (#2224); the header is the form question's own short name, "" for a question in text.
+    ``key`` is the question's identity (``WorkAttention.question_key``, #5341): the box's
+    interaction id, or the parked question's asking chat, source and sequence; "" for a
+    question known only from the session's text, which has none. ``ids`` names each question
+    on its own (``WorkAttention.question_ids``): a box of a chat's open questions taken
+    together has one id for the whole set, which changes when one of them is answered too.
 
     The deck's own facts decide it, never the card. A live pending interaction comes first,
     read the way Deckhand reads it, and asks only when it is question-style. Otherwise the
@@ -543,14 +585,19 @@ def _open_question(
         text = (asked or pending.message or pending.title or "").strip()
         header = str(first.header or "").strip() if first is not None else ""
         kind = pending.kind or "interaction"
-        return pending.kind in _QUESTION_INTERACTIONS, text, kind, header
+        key = str(pending.id or "")
+        ids = box_question_ids(insight.session_key, pending)
+        return pending.kind in _QUESTION_INTERACTIONS, text, kind, header, key, ids
     finder = getattr(state, "open_question_for", None)
     parked = finder(insight.session_key) if finder is not None else None
     if parked is not None:
         text = parked.question.strip() if parked.answered_seq is None else ""
-        return bool(text), text, "", ""
+        key = f"chat:{parked.session_key}:{parked.source}:{parked.asked_seq}" if text else ""
+        return bool(text), text, "", "", key, (key,) if key else ()
     text = str(getattr(session, "question", "") or "").strip()
-    return bool(text), text, "", ""
+    # No record names it: its text does, so Later still sees a different one as new.
+    ids = (f"text:{insight.session_key}:{text}",) if text else ()
+    return bool(text), text, "", "", "", ids
 
 
 @dataclass(frozen=True)
@@ -593,11 +640,14 @@ class _Pass:
     cancelled_retry_ids: frozenset[str] = frozenset()
     # The chats a message is being handed to, or was just delivered to (#3084).
     message_handoffs: dict[str, datetime] = field(default_factory=dict)
+    designs: design_waits.Evidence | None = None
     # Every wake-on, read with the pass (#4845); ``None`` when not, and ``waiting_work_ids``
     # reads the registry itself.
     waits: tuple | None = None
     # ``unstarted_issues`` of the pass's backlog, read with it (#4845); ``None`` when not.
     unstarted: dict | None = None
+    # Each chat's restart-nudge registration by chat identity (#5495), read with the pass.
+    restart_nudges: dict[str, datetime] = field(default_factory=dict)
 
 
 def _cached_issues(
@@ -683,11 +733,13 @@ class _PassReads:
     pending_message_ids: frozenset[str]
     cancelled_retry_ids: frozenset[str]
     message_handoffs: dict[str, datetime]
+    designs: design_waits.Evidence
     chats: Any = READ
     work_links: tuple | None = None
     review_fallback: _FallbackReads | None = None
     wake_fresh: tuple | None = None
     unstarted: dict | None = None
+    restart_nudges: tuple[tuple[str, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -800,9 +852,15 @@ def _pass_reads(app: Any) -> _PassReads:
     cancelled_retry_ids = cancelled() if cancelled is not None else frozenset()
     from ..work_derived import HANDOFF_GRACE
 
+    designs = design_waits.read(app)
     now = datetime.now(UTC)
     handoffs = getattr(scheduler, "handoffs", None)
-    message_handoffs = handoffs(now, now - HANDOFF_GRACE) if handoffs is not None else {}
+    try:
+        message_handoffs = handoffs(now, now - HANDOFF_GRACE) if handoffs is not None else {}
+    except Exception:  # noqa: BLE001 -- a failed read must not invite a second message
+        _degraded("message_handoffs")
+        logger.warning("Unreadable Work message handoffs", exc_info=True)
+        message_handoffs = {}
     state = app.state.app_state
     links = getattr(state, "work_link_rows", None)
     fresh = getattr(_wake_registry(app), "read_fresh", None)
@@ -817,10 +875,11 @@ def _pass_reads(app: Any) -> _PassReads:
         titles=_custom_titles(app),
         agent_titles=_agent_titles(app),
         chat_titles=_chat_titles(app),
-        review_events=_review_events(app.state.app_state),
+        review_events=_review_events(app),
         pending_message_ids=pending_message_ids,
         cancelled_retry_ids=cancelled_retry_ids,
         message_handoffs=message_handoffs,
+        designs=designs,
         chats=state.chat_snapshot() if hasattr(state, "chat_snapshot") else READ,
         work_links=links() if links is not None else None,
         review_fallback=_fallback_reads(app),
@@ -828,7 +887,50 @@ def _pass_reads(app: Any) -> _PassReads:
         unstarted=unstarted_issues(
             backlog, now=now, mine=getattr(app.state, "deck_claims", None)
         ),
+        restart_nudges=_read_restart_nudges(app),
     )
+
+
+def _read_restart_nudges(app: Any) -> tuple[tuple[str, float], ...]:
+    """The restart-nudge registry's ``(session key, registered at)`` pairs (#5495), read off
+    the loop with the pass, again only once the file's mtime moved. Unreadable is none."""
+    settings = getattr(getattr(app.state, "config", None), "restart_nudge", None)
+    if settings is None:
+        return ()
+    from ..restart_nudge import RestartNudgeRegistry
+
+    try:
+        stamp = settings.path.stat().st_mtime_ns
+    except OSError:
+        return ()  # no registry: nobody waits for a restart
+    cached = getattr(app.state, "work_restart_nudges", None)
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
+    try:
+        entries = RestartNudgeRegistry(settings.path, ttl_s=settings.ttl_s).entries()
+    except Exception:  # noqa: BLE001 -- an unreadable registry holds no Work
+        logger.warning("restart-nudge registry unreadable", exc_info=True)
+        return ()
+    found = tuple((entry.session_key, entry.registered_at) for entry in entries)
+    app.state.work_restart_nudges = (stamp, found)
+    return found
+
+
+def _chat_restart_nudges(state: Any, pairs: Any, chats: Any) -> dict[str, datetime]:
+    """``pairs`` by chat identity, from the pass's own chat map (#5495 review): the registry
+    names a leg by its session key, a Work names its chat by its durable identity."""
+    identity = getattr(state, "chat_identity_key", None)
+    found: dict[str, datetime] = {}
+    for key, registered in pairs:
+        try:
+            at = datetime.fromtimestamp(registered, UTC)
+            # No chat map: the key as it is, never a database read on the loop.
+            chat = identity(key, chats) if identity is not None and chats is not None else key
+        except Exception:  # noqa: BLE001 -- a bad entry holds nothing
+            continue
+        if chat not in found or at > found[chat]:
+            found[chat] = at
+    return found
 
 
 async def gather_pass_off_loop(app: Any) -> _Pass:
@@ -890,18 +992,27 @@ def gather_pass(app: Any, reads: _PassReads | None = None) -> _Pass:
         pending_message_ids=reads.pending_message_ids,
         cancelled_retry_ids=reads.cancelled_retry_ids,
         message_handoffs=reads.message_handoffs,
+        designs=reads.designs,
         waits=waits,
         unstarted=reads.unstarted,
+        restart_nudges=_chat_restart_nudges(state, reads.restart_nudges, chats),
     )
 
 
-def _review_events(state: Any) -> dict[str, tuple[review_history.ReviewEvent, ...]]:
+def _work_history(app: Any, events):
+    policy = getattr(getattr(app.state, "config", None), "review", None)
+    if getattr(policy, "pool_account", ""):
+        return review_authority.resolve(events)
+    return events
+
+
+def _review_events(app: Any) -> dict[str, tuple[review_history.ReviewEvent, ...]]:
     """Every open pull request's review history, in one read (#3956)."""
-    read = getattr(state, "all_review_events", None)
+    read = getattr(app.state.app_state, "all_review_events", None)
     if read is None:
         return {}
     try:
-        return {pull: tuple(events) for pull, events in read().items()}
+        return {pull: tuple(_work_history(app, events)) for pull, events in read().items()}
     except Exception:  # noqa: BLE001 -- unreadable: no review is credited, as before
         logger.debug("review history unreadable for the Work overview", exc_info=True)
         _degraded("review_events")
@@ -1267,31 +1378,35 @@ def _derived_key(app: Any, snapshot: Any, ref: WorkRef) -> tuple:
     retrying = tuple(sorted(i for i in pending if i.startswith(QUOTA_RETRY_ID_PREFIX)))
     return (
         owner, waits, reviews, reviewed, awaiting, asked, retried, queued, handed, held, live,
-        retrying, _handed_over(app, ref.work_id),
+        retrying,
+        # A restart nudge its chat registered, while it holds the Work (#5495).
+        _restart_nudged(snapshot, owner[0]) if owner else None,
+        _handed_over(app, ref.work_id),
         # Who tests it (#5109): a hand-over or take-back moves only a stored comment, or the
         # manifest's marker.
         _tester(app, ref),
-        f"{ref.repository}#{ref.number}".lower() in _design_reviews(app, snapshot),
+        _design_reviews(app, snapshot).get(f"{ref.repository}#{ref.number}".lower()),
     )
 
 
-def _design_reviews(app: Any, snapshot: Any) -> dict[str, datetime]:
-    """The issues (``owner/repo#n``, lower case) whose design review is under way, each with
-    when it was asked (#4756), worked out once per pass.
+def _restart_nudged(snapshot: Any, chat: str) -> datetime | None:
+    """When ``chat`` registered the restart nudge that still holds its Work, else None (#5495).
 
-    Under way is a deck design reviewer still running (``agent_review.running``, on the
-    shared reviewer ledger), or the router's saved request for one: waiting for a reviewer
-    place (#4342) or asked of ChatGPT (#4722). A reviewer on an older design comment counts
-    too: it ends within ``agent_review.MAX_AGE_S``, and one that stops with no verdict tells
-    the Work (#4458). Unreadable files are no review.
+    A chat waiting for the runtime restart itself registers a restart nudge (the waits guide);
+    the runtime consumes the registry as it starts and wakes the chat. Until then, and for at
+    most ``RESTART_NUDGE_HOLD``, that is the Work's next step. Read with the pass.
     """
+    at = (getattr(snapshot, "restart_nudges", None) or {}).get(chat)
+    if at is None:
+        return None
+    return at if datetime.now(UTC) < at + RESTART_NUDGE_HOLD else None
+
+
+def _design_reviews(app: Any, snapshot: Any) -> dict[str, datetime]:
+    """Issue to latest design wait start, shared by both card comparisons and status."""
 
     def read() -> dict[str, datetime]:
-        from .. import agent_review, work_router
-
-        config = getattr(app.state, "config", None)
-        found: dict[str, datetime] = {}
-        ledger = getattr(getattr(config, "review", None), "ledger_path", None)
+        evidence = getattr(snapshot, "designs", None) or design_waits.read(app)
         state = getattr(snapshot, "state", None)
         # The pass's own presentation, built once (``gather_pass``): a fresh one walks every
         # session, costly at thousands of them (#4756 review).
@@ -1306,36 +1421,9 @@ def _design_reviews(app: Any, snapshot: Any) -> dict[str, datetime]:
             shown = presentation if presentation is not None else state.session_presentation()
             return bool(shown.display(session).thinking)
 
-        try:
-            lines = json.loads(Path(ledger).read_text()) if ledger else []
-        except (OSError, ValueError, TypeError):
-            lines = []
-        now = time.time()
-        for line in lines if isinstance(lines, list) else ():
-            pull = str(line.get("pull") or "") if isinstance(line, dict) else ""
-            if not pull.startswith("design:"):
-                continue
-            try:
-                if not agent_review.running(line, now, alive):
-                    continue
-                started = datetime.fromtimestamp(float(line.get("started") or 0), UTC)
-            except (TypeError, ValueError, OSError):
-                continue
-            found[pull.removeprefix("design:")] = started
-        root = getattr(getattr(config, "github_webhook", None), "path", None)
-        try:
-            data = json.loads(work_router.pending_path(root).read_text()) if root else {}
-        except (OSError, ValueError, TypeError):
-            data = {}
-        entries = data.get("pending") if isinstance(data, dict) else None
-        for key, entry in (entries.items() if isinstance(entries, dict) else ()):
-            if not str(key).startswith(f"{work_router.DESIGN}:") or not isinstance(entry, dict):
-                continue
-            try:
-                since = datetime.fromtimestamp(float(entry.get("since") or 0), UTC)
-            except (TypeError, ValueError, OSError):
-                continue
-            found.setdefault(str(key).split(":", 1)[1].lower(), since)
+        found = design_waits.waits(evidence, time.time(), alive)
+        if "*" in evidence.unknown:
+            _degraded("design_reviews")
         return found
 
     return _per_pass(("design_reviews", id(snapshot)), read)
@@ -1468,7 +1556,7 @@ def derived_for(
     question box, turn, stall, failure and last text), its wake-ons, the open review chats and
     the card's own facts; nothing is stored.
     """
-    from ..work_derived import DerivedInputs, derived_status
+    from ..work_derived import QUESTION, DerivedInputs, derived_status
     from ..work_router import owner_of_issue
 
     if not _switched(app, ref.repository):
@@ -1491,6 +1579,7 @@ def derived_for(
         session = state.current_session_for_chat(chat) if chat is not None else None
         session = session or state.sessions.get(owner[0])
     question = ""
+    question_ids: tuple[str, ...] = ()  # the box's questions, each by its own id (#5341)
     asked_at = 0.0
     assistant = getattr(app.state, "assistant", None)
     accounts = getattr(assistant, "accounts", None)
@@ -1501,12 +1590,14 @@ def derived_for(
         if pending is not None and pending.kind in _QUESTION_INTERACTIONS:
             asked = next((q.prompt for q in pending.questions if q.prompt.strip()), "")
             question = (asked or pending.message or pending.title or "a question").strip()
+            question_ids = box_question_ids(getattr(session, "key", "") or owner[0], pending)
             asked_at = getattr(pending, "asked_at", 0.0) or 0.0
         elif pending is not None:
             # A permission the provider asks for even under bypass (``rm -rf *``, say) holds
             # the turn as surely as a question: it read as an ending and was filed as a bug
             # (#3138). Its title ("Allow Bash?") is the line; its message is the command.
             question = (pending.title or pending.message or "approve the agent's request").strip()
+            question_ids = box_question_ids(getattr(session, "key", "") or owner[0], pending)
     # A turn or a helper agent, not a background command left running after the turn ended
     # (#683, #2783): the Work overview's own ``_leg_working``, plus a stalled turn, exactly as
     # the release's ``work_busy`` reads it. Only a live worker is ever marked stalled: the
@@ -1663,7 +1754,21 @@ def derived_for(
                 # where this wait read "Waiting" for three hours, then Needs retry.
                 continue
             until = datetime.fromtimestamp(wait.deadline, UTC) if wait.deadline else None
-            (pr_waits if own else waits).append((_wait_words(wait, own_pulls), until))
+            words = _wait_words(wait, own_pulls)
+            if wait.kind == KIND_REVIEW:
+                # The head its page shows, so an older head's blocker is not named.
+                head = next(
+                    (
+                        o.head
+                        for o in card.outputs
+                        if (o.repository.casefold(), o.number)
+                        == (wait.repository.casefold(), wait.number)
+                        and o.head
+                    ),
+                    "",
+                )
+                words += _review_hold_words(app, wait.repository, wait.number, head)
+            (pr_waits if own else waits).append((words, until))
             registered = getattr(wait, "registered_at", 0.0)
             if not own and registered:
                 wait_starts.append(datetime.fromtimestamp(registered, UTC))
@@ -1686,6 +1791,10 @@ def derived_for(
         # one while its reviewer read the design.
         waits.append(("its design review", None))
         wait_starts.append(designing)
+    # The chat waits for the runtime restart itself (#5495): the restart's own nudge wakes it.
+    # #5483 was asked for a next step three minutes after it registered one. Its own rule reads
+    # it after every hold, and it is no wait start: it supersedes no person's try (review).
+    nudged = _restart_nudged(snapshot, owner[0]) if owner is not None and not moved_on else None
     waits.extend((job.label, None) for job in card.jobs)
     for job in card.jobs:
         begun = getattr(job, "queued", None) or job.since
@@ -1807,6 +1916,13 @@ def derived_for(
     ):
         account = str(getattr(session, "account_key", "") or "")
         login_expired = account.partition(":")[2] or account or "chat's"
+    # A turn Codex refused because the account cannot use the chat's model (#5358): every
+    # turn fails the same way, so only a person starting it on another model helps.
+    model_refused = (
+        str(getattr(session, "turn_refusal", "") or "")
+        if session is not None and session.turn_failed and not running
+        else ""
+    )
     cut_off = bool(session is not None and getattr(session, "turn_cut_off", False) and not running)
     cut_off_at = getattr(session, "turn_cut_off_at", None) if cut_off else None
     pr_open = any(output.is_open for output in card.outputs)
@@ -1814,7 +1930,7 @@ def derived_for(
     merged = not pr_open and any(output.state == "merged" for output in card.outputs)
     live = (
         _live_state(app, ref.work_id, card.round_started_at)
-        if card.awaiting_finish or merged
+        if card.awaiting_finish or merged or card.release_wait or card.finish_held
         else _LiveState()
     )
     live_superseded = _try_superseded(state, projection, ref, owner, live, wait_starts)
@@ -1833,6 +1949,7 @@ def derived_for(
         # the runtime keeps an unanswered box for good, and reading it flipped a finished
         # Work to Needs answer, and told its epic's chat, each time the chat was read again.
         question = ""
+        question_ids = ()
     inputs = DerivedInputs(
         question=question,
         running=running,
@@ -1845,7 +1962,12 @@ def derived_for(
         died_at=getattr(session, "last_message_at", None) if session is not None else None,
         retry_at=retry_at,
         login_expired=login_expired,
+        model_refused=model_refused,
         retry_cancelled=retry_cancelled,
+        memory_stopped=stopped_by_memory(session) and not running,
+        memory_wake=memory_wake_pending(
+            session, getattr(snapshot, "pending_message_ids", None) or ()
+        ),
         # A turn a runtime death cut off is not an ending (#3008): asking it for a next step
         # raced the runtime's own revival and read its lost question as none.
         cut_off=cut_off,
@@ -1860,6 +1982,7 @@ def derived_for(
         live_result=live.result,
         live_line=live.line,
         live_superseded=live_superseded,
+        release_wait=card.release_wait,
         # A person finished it (D15): it stays finished until a message wakes its chat.
         finished=finished,
         review_pr=review[0] if review is not None else None,
@@ -1888,6 +2011,7 @@ def derived_for(
         escalated_url=escalated[1].verdict_url if escalated is not None else "",
         waits=tuple(waits),
         pr_waits=tuple(pr_waits),
+        restart_until=nudged + RESTART_NUDGE_HOLD if nudged is not None else None,
         pr_hold=pr_hold.words,
         pr_hold_person=pr_hold.person,
         pr_findings_at=pr_hold.findings_at,
@@ -1922,9 +2046,14 @@ def derived_for(
         handed_over=_handed_over(app, ref.work_id),
         spec_posted_at=spec[0] if spec is not None else None,
         spec_url=spec[1] if spec is not None else "",
+        spec_rev=spec[2] if spec is not None else "",
+        spec_note=spec[3] if spec is not None else "",
     )
     now = datetime.now(UTC)
-    return _settle_ending(app, ref.work_id, derived_status(inputs, now=now), now)
+    status = derived_status(inputs, now=now)
+    if status.kind == QUESTION and question_ids:
+        status = replace(status, question_ids=question_ids)
+    return _settle_ending(app, ref.work_id, status, now)
 
 
 def _settle_ending(app: Any, work_id: str, status: Any, now: datetime) -> Any:
@@ -1995,17 +2124,22 @@ def _epoch(value: object) -> float | None:
 
 def _posted_spec(
     app: Any, ref: WorkRef, card: WorkCard, chat_id: str
-) -> tuple[datetime, str] | None:
-    """``(posted at, url)`` of a spec-only Work's spec waiting for approval, else ``None``.
+) -> tuple[datetime, str, str] | None:
+    """``(posted at, url, revision)`` of a spec-only Work's spec waiting for approval, else
+    ``None``.
 
     The issue carries its project's spec-only label, no pull request is open, and the owning
     chat's newest comment on the issue (``chat_notes``, the deck's own logins) is its spec,
     marked with ``SPEC_MARKER`` as its brief says, and known to be the issue's newest comment
     (``issue_latest_comment``): any other comment since, or no known newest comment, leaves the
-    Work to the rules below as usual (#3247).
+    Work to the rules below as usual (#3247). ``(posted, url, rev, note)``: ``rev`` names
+    the spec an Approve spec press approves (#5383). Once an approval's message row is
+    waiting, being sent, sent or maybe sent (``spec_approval.standing``), or unreadable, the
+    spec still waits, so no next-step ask is sent, but ``rev`` is empty (no button) and
+    ``note`` says why, with the chat to look at.
     """
+    from .. import spec_approval
     from ..issue_latest_comment import newest_comment_id
-    from ..work_overview import carries_label
     from ..work_signals import SPEC_MARKER
 
     if not chat_id or any(output.is_open for output in card.outputs):
@@ -2044,7 +2178,20 @@ def _posted_spec(
         posted = datetime.fromisoformat(note.created_at.replace("Z", "+00:00"))
     except ValueError:
         return None
-    return _aware(posted), note.url
+    rev = spec_approval.revision(note.comment_id, note.body)
+    try:
+        load = spec_approval.loader(getattr(app.state, "scheduled_messages", None))
+        standing = spec_approval.standing(load, ref.work_id, rev).state
+    except Exception:  # noqa: BLE001 -- unread approvals: never offer the press again
+        logger.warning("spec approvals of %s unread", ref.work_id, exc_info=True)
+        return _aware(posted), note.url, "", "its approvals could not be read; look at the chat"
+    if standing == spec_approval.APPROVED:
+        return _aware(posted), note.url, "", "approved; its agent was told to build it"
+    if standing == spec_approval.UNSURE:
+        return _aware(posted), note.url, "", (
+            "an approval may have reached its agent; look at the chat"
+        )
+    return _aware(posted), note.url, rev, ""
 
 
 #: A hand-over's value: a plain email, as the project's board reads it (#5109).
@@ -2531,7 +2678,7 @@ def work_review_findings(app: Any, ref: WorkRef, card: Any) -> review_findings.R
         code: list[review_findings.Finding] = []
         for pull in work_pulls(card):
             events = review_findings.merged(
-                state.kept_review_events(pull), state.review_events(pull)
+                state.kept_review_events(pull), _work_history(app, state.review_events(pull))
             )
             heads = [head for name, head, left in shipped if name == pull and not left]
             kept = [head for name, head, left in shipped if name == pull and left]
@@ -2546,12 +2693,75 @@ def work_review_findings(app: Any, ref: WorkRef, card: Any) -> review_findings.R
     return review_findings.ReviewFindings(tuple(code), tuple(design))
 
 
+def _release_line(app: Any, card: WorkCard) -> str:
+    """Where an epic's release stands (#5269): not open yet and why, under review, ready for the
+    press, or pressed. Read from the release's own row and the card, never from GitHub."""
+    if not card.epic_release and not card.epic_merges:
+        return ""
+    entry = _release_entries(app).get(card.work_id) or {}
+    number = card.work_id.rpartition("#")[2]
+    why = str((entry.get(work_release.RELEASE_PREPARE) or {}).get("text") or "")
+    members = (entry.get(work_release.RELEASE_SET) or {}).get("pulls") or ()
+    opened = [
+        output for output in card.outputs
+        if output.is_open and f"{output.repository}#{output.number}".lower() in members
+    ]
+    # Named before the press, so a part labelled by mistake is seen in time (#5305). Not while
+    # the release waits: the list is the last opened release's, and such a part may hold it now.
+    left = () if why else (entry.get(work_release.RELEASE_SET) or {}).get("after") or ()
+    after = work_release.after_text(left)
+    if not opened:
+        if why == work_release.ALREADY_RELEASED:
+            return f"Release done: everything in epic/{number} is released."
+        if (entry.get(work_release.RELEASE_PREPARE) or {}).get("over"):
+            return f"Release done, but {why}."
+        merged = {
+            f"{output.repository}#{output.number}".lower()
+            for output in card.outputs
+            if output.state == "merged"
+        }
+        if not why and members and merged.issuperset(members):
+            return "Release merged."  # until the deck's next look at the epic
+        why = why or f"the deck opens it once every part is in epic/{number}"
+        return f"Release not open yet: {why}."
+    names = ", ".join(output.label for output in opened)
+    if entry.get("asked"):
+        once = "merge once every one is" if len(opened) > 1 else "merges once it is"
+        return f"Release pressed: {names} {once} reviewed and green.{after}"
+    if why:
+        return f"Release open, but it waits: {why}. Nothing merges before that."
+    if getattr(card.derived, "kind", "") in {"ready", "testing"} or getattr(
+        card.derived, "ready_pr", None
+    ):
+        return f"Release ready: one press of Release merges {names}.{after}"
+    return f"Release under review: {names}. Nothing merges until you press Release.{after}"
+
+
 def _release_handles(release: Any, work_id: str) -> bool:
     """Does the deck release this Work? Unreadable is no."""
     try:
         return bool(release is not None and release.handles(work_id))
     except Exception:  # noqa: BLE001 - nothing offered on an unreadable release
         return False
+
+
+def _review_hold_words(app: Any, repository: str, number: int, head: str = "") -> str:
+    """`` (not started: <why>; next try 14:05)`` when the router kept the review start of
+    ``repository#number`` back and said why (#5532); "" otherwise or unreadable."""
+    from ..work_derived import clock
+
+    read = getattr(getattr(app.state, "work_router", None), "review_hold", None)
+    try:
+        hold = read(f"{repository}#{number}".lower(), head) if read is not None else None
+    except Exception:  # noqa: BLE001 -- unreadable: the wait reads as before
+        logger.debug("review hold unreadable for %s#%s", repository, number, exc_info=True)
+        return ""
+    if not hold:
+        return ""
+    words = f" (not started: {str(hold['held']).rstrip('.')}"
+    if hold.get("retry_at"):
+        words += f"; next try {clock(datetime.fromtimestamp(hold['retry_at'], UTC))}"
+    return words + ")"
 
 
 def _held_for_agent(app: Any, repository: str, number: int) -> bool:
@@ -2567,10 +2777,11 @@ def _held_for_agent(app: Any, repository: str, number: int) -> bool:
         return False
 
 
-def _design_waits(app: Any, work_id: str) -> bool:
+def _design_waits(app: Any, work_id: str) -> bool | None:
     """Whether the Work's design review was asked for and has not answered (#4781,
     ``work_router.design_asked``), or waits on the owner at the series limit (#4800);
-    unreadable is no, so the checklist's words stand."""
+    None when managed history needs attention."""
+    from .. import managed_design
     from ..work_router import design_asked
 
     config = getattr(app.state, "config", None)
@@ -2578,12 +2789,17 @@ def _design_waits(app: Any, work_id: str) -> bool:
     try:
         if config is None or "#" not in issue:
             return False
-        return design_asked(
-            config.github_webhook.path, config.review.ledger_path, issue, time.time()
-        ) or _design_limited(app, work_id)
-    except Exception:  # noqa: BLE001 -- unreadable: the checklist's words, as before
+        waiting = design_asked(
+            config.github_webhook.path,
+            config.review.ledger_path,
+            issue,
+            time.time(),
+            managed_design.path(app),
+        )
+        return None if waiting is None else waiting or _design_limited(app, work_id)
+    except Exception:  # noqa: BLE001 -- suppress advice on unreadable managed history
         logger.debug("design review of %s unread", work_id, exc_info=True)
-        return False
+        return None if managed_design.path(app) is not None else False
 
 
 def _design_limited(app: Any, work_id: str) -> bool:
@@ -2629,7 +2845,10 @@ def _pre_review_waits(
         return ""
     if not pulls:
         return ""
-    if _design_waits(app, work_id):
+    waiting = _design_waits(app, work_id)
+    if waiting is None:
+        return ""
+    if waiting:
         return (
             f"Pre-review: the review of {', '.join(pulls)} waits on the Work's design review;"
             " the agent goes through its checklist once the design passes."
@@ -2715,7 +2934,7 @@ def start_follow_up_round(app: Any, card: Any) -> bool:
         checked_at=live.at,
     ):
         return False
-    earlier = [round_key(output) for output in card.outputs if output.settled]
+    earlier = {round_key(output): output.state for output in card.outputs if output.settled}
     return work_rounds.start(control, card.work_id, earlier, work_rounds.FOLLOW_UP)
 
 
@@ -2740,12 +2959,17 @@ def _live_state(app: Any, work_id: str, since: datetime | None = None) -> _LiveS
     earlier round's, so it is neither pending nor shown.
     """
     store = getattr(getattr(app.state, "work_release", None), "store", None)
-    asked_at = None
+    asked_at, open_at, deferred = None, None, False
     if store is not None:
         try:
-            asked = store.get(work_id).get("live_check_asked")
+            entry = store.get(work_id)
+            asked = entry.get("live_check_asked")
+            deferred = bool(entry.get(epic_waits.DEFERRED))
+            kept = entry.get(epic_waits.CHECK_OPEN)
         except Exception:  # noqa: BLE001 -- unreadable: nothing was asked
-            asked = None
+            asked = kept = None
+        if isinstance(kept, dict) and isinstance(kept.get("at"), (int, float)):
+            open_at = datetime.fromtimestamp(float(kept["at"]), UTC)
         if isinstance(asked, dict) and isinstance(asked.get("at"), (int, float)):
             asked_at = datetime.fromtimestamp(float(asked["at"]), UTC)
     control = getattr(app.state, "control_db", None)
@@ -2757,13 +2981,16 @@ def _live_state(app: Any, work_id: str, since: datetime | None = None) -> _LiveS
         except Exception:  # noqa: BLE001 -- unreadable: no answer yet
             check = None
     checked_at = _aware(check.checked_at) if check is not None and check.checked_at else None
+    # A check a part was asked stays owed across rounds, and so does one held back by it
+    # (#5269): neither is an earlier round's.
+    owed = deferred or (open_at is not None and (checked_at is None or checked_at < open_at))
     if since is not None:
         since = _aware(since)
         if asked_at is not None and asked_at < since:
             asked_at = None
         if checked_at is None or checked_at < since:
             check, checked_at = None, None
-    if asked_at is not None and (checked_at is None or checked_at < asked_at):
+    if owed or (asked_at is not None and (checked_at is None or checked_at < asked_at)):
         return _LiveState(pending=True)
     if check is None:
         return _LiveState()
@@ -2848,7 +3075,16 @@ def _card_inputs(
         display(session) if (session := sessions.get(key)) is not None else None
         for key in (*legs, *owned_keys)
     )
+    # File-only transitions and handoffs can precede a topic change (#5470).
+    issue = f"{ref.repository}#{ref.number}".lower()
+    designing = _design_reviews(app, snapshot).get(issue)
+    evidence = getattr(snapshot, "designs", None)
+    unknown = evidence is not None and (issue in evidence.unknown or "*" in evidence.unknown)
+    handoffs = getattr(snapshot, "message_handoffs", None) or {}
     by_value = (
+        designing, unknown, evidence.attempts.get(issue) if evidence else None,
+        tuple(handoffs.get(m.chat_id) for m in memberships),
+        tuple(_restart_nudged(snapshot, m.chat_id) for m in memberships),
         ref,
         work,
         tuple(tuple(sorted(row.items())) if isinstance(row, dict) else row for row in jobs),
@@ -2863,6 +3099,7 @@ def _card_inputs(
             (
                 quota_retry_message_id(session) in snapshot.pending_message_ids,
                 quota_retry_message_id(session) in snapshot.cancelled_retry_ids,
+                memory_wake_pending(session, snapshot.pending_message_ids),
             )
             if session is not None
             else False
@@ -3355,6 +3592,7 @@ def gather_facts(
     cutoff, signoffs = signoff_inputs(app)
     held = deck_paused_ids(app)
     starred = starred_ids(app)
+    try_checks = try_wait_checks(app)
     for_person = person_steps_labels(app)
     unstarted = unstarted_issues(
         snapshot.backlog, now=now, mine=getattr(app.state, "deck_claims", None)
@@ -3364,6 +3602,7 @@ def gather_facts(
     rounds = work_rounds.load(
         getattr(app.state, "control_db", None), [ref.work_id for ref, _, _ in inputs]
     )
+    kept = _release_entries(app)
     found = {}
     for (ref, open_pulls, registered), item in zip(inputs, candidates, strict=True):
         facts = work_facts(
@@ -3381,10 +3620,25 @@ def gather_facts(
             facts.finished_at, signed[1] if signed else None, cutoff
         ) and not _finishes_by_itself(facts, finished_maps):
             facts = replace(facts, awaiting_finish=True)
+        facts = _release_facts(app, facts, ref.work_id, kept.get(ref.work_id))
         if ref.work_id in held:
             facts = replace(facts, deck_paused=True)
         if ref.work_id.casefold() in starred:
             facts = replace(facts, starred=True)
+        checked = try_checks.get(ref.work_id)
+        began = facts.round_started_at
+        # A reopened issue with no round is left out, as ``deployed_set`` does: the pass
+        # cannot tell a reopen before the check from one after (#5325 helper checks).
+        if (
+            checked is not None
+            and facts.finished_at is None
+            and (
+                _aware(checked) >= _aware(began)
+                if began is not None
+                else not _reopened(facts.record)
+            )
+        ):
+            facts = replace(facts, try_wait=True)
         if ref.work_id.casefold() in for_person and facts.finished_at is None:
             # A finished Work waits on nobody: a list its agent never cleared shows no more.
             label, count = for_person[ref.work_id.casefold()]
@@ -3400,6 +3654,53 @@ def gather_facts(
     return _staging(app, found)
 
 
+def _release_entries(app: Any) -> Mapping[str, dict]:
+    """The release store's rows, in one read for a pass; unread is none."""
+    store = getattr(getattr(app.state, "work_release", None), "store", None)
+    try:
+        works = getattr(store, "works", None)
+    except Exception:  # noqa: BLE001 -- unreadable: no wait shown
+        logger.debug("release rows unreadable for the Work overview", exc_info=True)
+        return {}
+    return works if isinstance(works, Mapping) else {}
+
+
+def _release_facts(app: Any, facts: WorkFacts, work_id: str, entry: Any) -> WorkFacts:
+    """``facts`` with what an epic's release means for this Work (#5269): the release a merged
+    part waits for, why its Finish is held, and whether its own merge button is Release, which it
+    is unless no release is left to make or what it has open is not its release (#5317)."""
+    entry = entry if isinstance(entry, Mapping) else {}
+    branch = epic_waits.waits_for(entry)
+    held = f"it waits for the release of {branch} and a live check after it" if branch else ""
+    if not held and (entry.get(epic_waits.CHECK_OPEN) or entry.get(epic_waits.DEFERRED)):
+        # The check itself still has to be answered; a recorded result lets Finish back.
+        if _live_state(app, work_id, facts.round_started_at).pending:
+            held = "its live check has no answer yet"
+    epic = carries_label(facts.record, epic_branch.LABEL)
+    if not held and not epic:
+        return facts
+    # With the release off here nothing would ever end the wait, so it holds nothing.
+    if not _release_handles(getattr(app.state, "work_release", None), work_id):
+        return facts
+    epic = epic and facts.finished_at is None
+    merges = ""
+    if epic and (entry.get(work_release.RELEASE_PREPARE) or {}).get("over"):
+        merges = "the epic's release is done; a later pull request merges by Merge."
+    elif epic:
+        # The press refuses beside another open pull request, and the deck opens no release
+        # until that one is in. One whose branch is unread may be the release: Release stays.
+        branches = {output.head_branch for output in facts.outputs if not output.settled}
+        if branches and not branches & {"", epic_branch.branch_name(facts.ref.number)}:
+            merges = "its open pull request is not its release; it merges by Merge first."
+    return replace(
+        facts,
+        release_wait=branch,
+        finish_held=held,
+        epic_release=epic and not merges,
+        epic_merges=merges,
+    )
+
+
 def deck_paused_ids(app: Any) -> frozenset[str]:
     """The Works a person paused on this deck (#2559), in one control-DB read."""
     control = getattr(app.state, "control_db", None)
@@ -3411,6 +3712,33 @@ def deck_paused_ids(app: Any) -> frozenset[str]:
         logger.debug("deck pauses unreadable for the Work overview", exc_info=True)
         _degraded("deck_paused")
         return frozenset()
+
+
+# Try requests recorded before this are left off the front page once their chats are a week
+# quiet (#5325): the owner chose not to bring back the ones that had already dropped off it,
+# and every request still listed when the fix shipped was recorded after this.
+TRY_WAITS_KEPT_SINCE = datetime(2026, 12, 5, tzinfo=UTC)
+
+
+def try_wait_checks(app: Any) -> dict[str, datetime]:
+    """When each Work's agent asked a person to try it, since ``TRY_WAITS_KEPT_SINCE``
+    (#5325), in one control-DB read.
+
+    Unread is none, and the pass is marked degraded: a Work quiet for a week then misses
+    one pass rather than the pass failing."""
+    control = getattr(app.state, "control_db", None)
+    reader = getattr(control, "try_wait_checks", None)
+    if reader is None:
+        return {}
+    try:
+        found = reader()
+    except Exception:  # noqa: BLE001 -- unread: no Work is kept for its try this pass
+        logger.debug("try waits unreadable for the Work overview", exc_info=True)
+        _degraded("try_waits")
+        return {}
+    return {
+        work_id: when for work_id, when in found.items() if _aware(when) >= TRY_WAITS_KEPT_SINCE
+    }
 
 
 def person_steps_label(steps: int, questions: int) -> str:
@@ -3637,20 +3965,22 @@ def _hidden_works(app: Any, cards: dict[str, WorkCard]) -> dict[str, HiddenWork]
     control = getattr(app.state, "control_db", None)
     if control is None:
         return {}
+    now = datetime.now(UTC)
     kept: dict[str, HiddenWork] = {}
     for work_id, hidden in control.hidden_works().items():
         card = cards.get(work_id)
         if card is None:
             continue
         continued = continued_at(card.finished_at, card.last_activity)
-        if not still_hidden(hidden, card.comments, continued):
-            logger.info("hidden Work %s came back: its issue, card or chat moved", work_id)
-            control.unhide_work(work_id)
+        if not still_hidden(hidden, card.comments, continued, now=now, asked=asked_now(card)):
+            logger.info("hidden Work %s came back: its time, issue, question or chat", work_id)
+            # Only the hide this pass read (#5341): a Later pressed meanwhile stands.
+            control.unhide_work(work_id, hidden.hidden_at)
             continue
         seen = card.comments
         if seen is not None and (hidden.comments is None or seen < hidden.comments):
             # A deleted comment lowers the baseline, so the next new one still counts.
-            control.note_hidden_comments(work_id, card.comments)
+            control.note_hidden_comments(work_id, card.comments, hidden.hidden_at)
         kept[work_id] = hidden
     return kept
 
@@ -3833,6 +4163,10 @@ class WorkOverview:
     # The reads this pass failed, so the refresher asks no Work for a next step from it
     # (#3031). Not part of equality.
     degraded: tuple[str, ...] = field(default=(), compare=False)
+    design_unknown: frozenset[str] = field(default=frozenset(), compare=False)
+    # When the next Work put off with Later comes back (#5341): the refresher wakes then, with
+    # nobody watching too, so it comes back on a quiet night. Not part of equality.
+    hidden_until: datetime | None = field(default=None, compare=False)
 
 
 def owned_chat_ids(projection: Any) -> frozenset[str]:
@@ -4031,6 +4365,8 @@ class NeedsYouMenu:
     new: int = 0  # every new Work, also the ones past ``NEEDS_YOU_MENU_LIMIT``
     total: int = 0  # everything in Needs you, for the footer link
     ids: tuple[str, ...] = ()  # every new Work's id, for "Mark all read" (#3246)
+    # The Inbox link's count (#5349): the front page's Needs you rows, a folded parent once.
+    inbox: int = 0
 
     @property
     def more(self) -> int:
@@ -4042,6 +4378,7 @@ class NeedsYouMenu:
         return (
             self.new,
             self.total,
+            self.inbox,
             self.ids,
             tuple(
                 (
@@ -4069,6 +4406,7 @@ def needs_you_menu(overview: WorkOverview | None, seen: Iterable[str] = ()) -> N
         len(new),
         len(overview.front.needs_you_works),
         tuple(row.card.work_id for row in new),
+        len(overview.front.needs_you),
     )
 
 
@@ -4428,6 +4766,7 @@ POPULATION_SECTIONS = {
     "waiting": "Waiting",
     "live": "Live checking",
     "trying": "Waiting for a try",
+    "testing": "In testing",
     "idle": "Starred, quiet",
     "finished": "Recently finished",
     "paused": "Paused",
@@ -4582,6 +4921,7 @@ def population_rows(overview: WorkOverview) -> list[dict[str, Any]]:
         ("waiting", front.waiting),
         ("live", front.live),
         ("trying", front.trying),
+        ("testing", front.testing),
         ("idle", front.idle),
         ("finished", front.finished),
         ("paused", front.paused),
@@ -4603,7 +4943,12 @@ def population_rows(overview: WorkOverview) -> list[dict[str, Any]]:
                     "headline": op.label if op is not None else item.status.headline,
                     "reason": op.reason if op is not None else item.reason,
                     "line": item.line,
-                    "actions": list(op.actions) if op is not None else [],
+                    # A Waiting for a try or In testing row's own buttons (#4210, #5225).
+                    "actions": (
+                        list(op.actions) if op is not None
+                        else [button.action for button in item.tried]
+                        if section in {"trying", "testing"} else []
+                    ),
                 }
             )
             # A sub-issue's Work folded into this parent row (#3622): listed under it.
@@ -4920,6 +5265,9 @@ def ask_for_next_steps(
         if owner is None:
             continue
         try:
+            text = _nudge_text(app, card, owner[1])
+            if not text:
+                continue
             endings.record(card.work_id, derived.at)
             key = message_id(card.work_id, derived.at)
             if not messages.exists(key):
@@ -4928,7 +5276,7 @@ def ask_for_next_steps(
                     ScheduledMessage(
                         id=key,
                         chat_id=owner[0],
-                        text=_nudge_text(app, card, owner[1]),
+                        text=text,
                         due_at=now,
                         created_at=now,
                     )
@@ -4969,14 +5317,19 @@ def _nudge_text(app: Any, card: WorkCard, ref: str) -> str:
     ]
     if held:
         bodies = " or ".join(f'`{{"pull_request": "{pull}"}}`' for pull in held)
+        waiting = _design_waits(app, card.work_id)
+        if waiting is None:
+            return ""
         text = (
             DESIGN_LIMIT_NUDGE_TEXT
             if _design_limited(app, card.work_id)
             else DESIGN_WAIT_NUDGE_TEXT
-            if _design_waits(app, card.work_id)
+            if waiting
             else PRE_REVIEW_NUDGE_TEXT
         )
-        return text.format(ref=ref, pulls=", ".join(held), bodies=bodies)
+        return text.format(
+            ref=ref, pulls=", ".join(held), bodies=bodies, folder=pre_review_copy.FOLDER
+        )
     if _waiting_on_tests(app, card.work_id):
         return REVIEW_PASSED_NUDGE_TEXT.format(ref=ref)
     return NUDGE_TEXT.format(ref=ref)
@@ -5164,13 +5517,19 @@ def _parse_time(value: str | None) -> datetime | None:
     return when.replace(tzinfo=UTC) if when is not None and when.tzinfo is None else when
 
 
-def _end_hides(app: Any, hidden: frozenset[str], ended: frozenset[str]) -> frozenset[str]:
-    """End the hides of parent rows a child newly needs the owner in (#3622)."""
+def _end_hides(
+    app: Any, hidden: frozenset[str], ended: frozenset[str], read: Mapping[str, str]
+) -> frozenset[str]:
+    """End the hides of parent rows a child newly needs the owner in (#3622).
+
+    Only the hide this pass read ends (``read``: its ``hidden_at``): a Later pressed since
+    is the person's newer choice and stays (#5341).
+    """
     control = getattr(app.state, "control_db", None)
     for work_id in ended:
         logger.info("hidden Work %s came back: a sub-issue's Work needs you", work_id)
         if control is not None:
-            control.unhide_work(work_id)
+            control.unhide_work(work_id, read.get(work_id))
     return hidden - ended
 
 
@@ -5193,11 +5552,13 @@ async def _work_candidates(app: Any, snapshot: _Pass, queue: Sequence[dict]) -> 
         ),
         # A Work paused on the deck stays built, like one waiting for Finish, so it stays on
         # the Paused list and its chats stay held however long it sits quiet (#2559). So does
-        # a starred one, on the Starred list (#4121).
+        # a starred one, on the Starred list (#4121), and one asking a person to try it, as
+        # Waiting for a try has no time limit (#4210, #5325); a closed one is left out later.
         awaiting_work_ids=(
             await asyncio.to_thread(awaiting_work_ids, app)
             | held
             | await asyncio.to_thread(starred_works, app)
+            | frozenset(await asyncio.to_thread(try_wait_checks, app))
         ),
         presentation=snapshot.presentation,
         let_go=_let_go_works(app),
@@ -5311,6 +5672,46 @@ async def load_work_overview(
     return overview
 
 
+async def _kept_tries(
+    app: Any,
+    snapshot: _Pass,
+    selection: Any,
+    tries: frozenset[str],
+    facts: Mapping[str, WorkFacts],
+    queue_rows: Any,
+    *,
+    now: datetime,
+) -> tuple[Any, ...]:
+    """``selection``'s Works, less each one shown only for its try that no longer waits for one.
+
+    Waiting for a try has no time limit (#4210, #5325), so a Work whose live check asks a person
+    to try it is built however long its chats are quiet. Its card's status decides whether it
+    still waits: one that moved on (a new question, a reopen with no merge this round) goes
+    back to being archived rather than standing in another group weeks later.
+    """
+    archived = {item.ref.work_id for item in selection.buckets.archived}
+    kept = []
+    for item in selection.shown:
+        work_id = item.ref.work_id
+        if work_id in tries and work_id in archived:
+            card, _ = _cached_card(
+                app,
+                snapshot,
+                item.ref,
+                item.work,
+                hydrated=False,
+                now=now,
+                jobs=queue_rows.for_work(work_id),
+                claims=(),
+                facts=facts[work_id],
+            )
+            if getattr(card.derived, "kind", "") != TRY_WAIT:
+                continue
+            await asyncio.sleep(0)
+        kept.append(item)
+    return tuple(kept)
+
+
 async def _load_work_overview(
     app: Any, *, now: datetime, degraded: list[str], changed_since: datetime | None = None
 ) -> WorkOverview:
@@ -5332,8 +5733,16 @@ async def _load_work_overview(
         for work_id, item in facts.items()
         if item.awaiting_finish or item.starred or (item.deck_paused and item.finished_at is None)
     )
-    selection = front_page_works(candidates, now=now, finished_at=finished_at, awaiting=awaiting)
-    shown = selection.shown
+    tries = frozenset(work_id for work_id, item in facts.items() if item.try_wait)
+    selection = front_page_works(
+        candidates, now=now, finished_at=finished_at, awaiting=awaiting | tries
+    )
+    # Each queue row by its Work, from one walk of the queue (#2841): the whole queue scanned
+    # again for every card was much of a pass's time on a deck with a long job history.
+    queue_rows = WorkRows(queue)
+    shown = await _kept_tries(
+        app, snapshot, selection, tries - awaiting, facts, queue_rows, now=now
+    )
     # The parent issues the shown Works fold into (#3622): each is built too, and the ones
     # listed only for their children (``tree_only``) are kept out of everything per-Work.
     parents, tree_only = await _tree_parents(app, snapshot, shown, candidates, facts)
@@ -5351,9 +5760,6 @@ async def _load_work_overview(
     # 1. Classify every sectioned Work cheaply (#2219): candidate facts, owned attention,
     #    finish times and the live queue. No workspace claims per Work, and no retained job
     #    evidence: neither moves a Work between sections.
-    # Each Work's rows of the queue, from one walk of it (#2841): the whole queue scanned
-    # again for every card was much of a pass's time on a deck with a long job history.
-    queue_rows = WorkRows(queue)
 
     def light(item: Any) -> tuple[WorkCard, FrontRow]:
         card, _ = _cached_card(
@@ -5460,7 +5866,8 @@ async def _load_work_overview(
         hidden_at={work_id: _parse_time(item.hidden_at) for work_id, item in hides.items()},
     )
     if ended:
-        hidden = await asyncio.to_thread(_end_hides, app, hidden, ended)
+        read = {work_id: item.hidden_at for work_id, item in hides.items()}
+        hidden = await asyncio.to_thread(_end_hides, app, hidden, ended, read)
     board = snapshot.board
     if board is not None and not getattr(board, "complete", True):
         _degraded("board_incomplete")
@@ -5468,7 +5875,12 @@ async def _load_work_overview(
     await asyncio.to_thread(
         _log_status, app, rows, now, hidden=hidden, degraded=tuple(degraded)
     )
-    await asyncio.to_thread(_report_bugs, app, rows, board, now, tuple(degraded))
+    designs = getattr(snapshot, "designs", None)
+    uncertain = frozenset(
+        f"github_issue:{issue}" for issue in (designs.unknown if designs else ())
+    )
+    known = [row for row in rows if row.card.work_id not in uncertain] if uncertain else rows
+    await asyncio.to_thread(_report_bugs, app, known, board, now, tuple(degraded))
     states = snapshot.insight_states
     other, other_hidden = other_activity(
         snapshot.state,
@@ -5507,9 +5919,28 @@ async def _load_work_overview(
         work_chat_ids=owned_chat_ids(snapshot.projection),
         projection=snapshot.projection,
         degraded=tuple(degraded),
+        design_unknown=uncertain,
         open_parents=open_parents(parents, facts),
         closed_parents=open_parents(parents, facts, state="closed"),
+        hidden_until=soonest_until(
+            (item for work_id, item in hides.items() if work_id in hidden), now
+        ),
     )
+    # A Work put off with Later says on its Hidden row when it comes back (#5341); the time
+    # is on the row so that its revision, and with it every cache and stub, follows it.
+    back_at = {
+        work_id: moment
+        for work_id, item in hides.items()
+        if work_id in hidden and (moment := item.until_time()) is not None
+    }
+    if back_at:
+        rows = tuple(
+            replace(row, back_at=back_at[row.card.work_id])
+            if row.card.work_id in back_at
+            else row
+            for row in overview.front.hidden
+        )
+        overview = replace(overview, front=replace(overview.front, hidden=rows))
     return replace(overview, epic_asked=_epic_asked_now(app, overview, snapshot.projection))
 
 
@@ -5954,14 +6385,20 @@ class WorkOverviewService:
                 filter(None, (
                     time_deadline(now, overview.cards, overview.other),
                     idle_deadline(overview.front.rows, now),
+                    overview.hidden_until,
                 )),
                 default=None,
             )
             self._seen_end = seen_end
             # The derived states the deck acts on by itself (a quiet review, an unanswered
-            # request) fall due with nobody watching too (#2960).
+            # request) fall due with nobody watching too (#2960), and so does a put-off's end
+            # (#5341): its return is a Needs you row the counts and phone pushes read.
             self._work_deadline = min(
-                (moment for moment in _derived_deadlines(overview.cards) if moment > now),
+                (
+                    moment
+                    for moment in (*_derived_deadlines(overview.cards), overview.hidden_until)
+                    if moment is not None and moment > now
+                ),
                 default=None,
             )
             changed = overview != self.overview
@@ -5978,7 +6415,12 @@ class WorkOverviewService:
         # paused was refused, yet recorded as asked (#3103). On the loop: it schedules a
         # message and publishes, neither of which is thread-safe.
         held = await reread_ended_issues(self._app, overview.cards, degraded=overview.degraded)
-        ask_for_next_steps(self._app, overview.cards, degraded=overview.degraded, held=held)
+        ask_for_next_steps(
+            self._app,
+            overview.cards,
+            degraded=overview.degraded,
+            held=held | overview.design_unknown,
+        )
         try:
             self._keep_warm_at = keep_warm.tend_waiting_chats(
                 self._app, overview.cards, degraded=overview.degraded, now=datetime.now(UTC)
@@ -6431,6 +6873,8 @@ class WorkDetail:
     # (#4212), and whether the deck releases this Work at all.
     shippable: tuple[str, ...] = ()
     deck_release: bool = False
+    # Where an epic's release stands, in one plain line (#5269); "" on any other Work.
+    release_line: str = ""
     # The first line of those findings, quoted in Ship now's confirm (#4212 D10).
     ship_findings: tuple[tuple[str, str], ...] = ()
     # This Work's pull requests shipped with findings left to fix in it, so the page says
@@ -6494,7 +6938,8 @@ class WorkDetail:
     def buttons(self) -> tuple[ActionButton, ...]:
         """The same controls the front page's row offers (#2237); Hide only while not hidden.
 
-        A Work waiting for a person to try it (#4210) offers Works, close and Doesn't work."""
+        A Work waiting for a person to try it (#4210) offers Works, close and Doesn't work, and
+        one In testing (#5225) offers Merge."""
         return buttons(
             self.card,
             self.attention,
@@ -6517,6 +6962,17 @@ class WorkDetail:
     def merge_approval_control(self) -> ActionButton | None:
         """Merge when ready, or Withdraw while a press stands (#3320), beside the headline."""
         return merge_approval_control(self.card, self.attention, self.approval)
+
+    @property
+    def release_control(self) -> ActionButton | None:
+        """An epic's Release beside the headline (#5261)."""
+        return release_control(self.card, self.deck_release)
+
+    @property
+    def release_beside(self) -> ActionButton | None:
+        """``release_control``, unless the page's button list already shows Release (#5269)."""
+        shown = any(button.action == RELEASE for button in self.buttons)
+        return None if shown else self.release_control
 
     @property
     def ship_now_control(self) -> ActionButton | None:
@@ -6889,6 +7345,7 @@ async def load_work_detail(
         shipped=_shipped_of(snapshot.state, ref, card),
         review=await asyncio.to_thread(work_review_findings, app, ref, card),
         deck_release=_release_handles(release, ref.work_id),
+        release_line=_release_line(app, card),
         tree=tree,
         issue_text=issue_text,
         diagram=await asyncio.to_thread(work_diagram, app, ref, chats),
@@ -7125,7 +7582,8 @@ async def _wayfinder_diagram(
         state = wayfinder_map.ticket_state(
             closed=child.work_id in shut,
             section=row.section if row is not None else None,
-            waits=bool(row.waits) if row is not None else False,
+            # Running only while it works now (#5247), as the map's working count reads it.
+            waits=not work_tree.working_now(row) if row is not None else False,
             held=bool(waiting_on) and unstarted,
         )
         # The ticket's own record first; the sub-issue list's copy for one never read (#3627).
@@ -7175,6 +7633,7 @@ def _overview(app: Any) -> Any:
 # then the collapsed Runs, Chats and technical details.
 WORK_SECTIONS = (
     "status",
+    "questions",
     "tree",
     "message",
     "lifecycle",
@@ -7203,7 +7662,20 @@ SECTION_INPUTS: dict[str, Callable[[WorkDetail, Any], tuple]] = {
         d.attention, d.buttons, d.finish_control, d.pause_control, d.star_control,
         d.pause_refusal, d.last_action_followed, d.bring_back, d.merge_approval_control,
         d.approval, d.approval_cleared, d.approval_reason, d.approval_waits, d.pre_review_waits,
-        d.diagram, d.ship_now_control, d.shipped,
+        d.diagram, d.ship_now_control, d.shipped, d.release_beside,
+        d.release_line,
+    ),
+    # The open question boxes (#5400): fetched by the page, so drawn again only when a chat
+    # starts or stops asking, never on a status tick that would clear a pick being made.
+    "questions": lambda d, line: (
+        d.card.work_id,
+        tuple(
+            (a.session_key, a.interaction, a.question, a.question_ids)
+            for a in d.card.attention
+            if a.asks
+        ),
+        getattr(d.card.derived, "kind", None),
+        getattr(d.card.derived, "question_ids", ()),
     ),
     # The issue's parent and sub-issues (#3622), each line as the front page last drew it.
     "tree": lambda d, line: (d.tree,),
@@ -7305,13 +7777,13 @@ def render_changed_sections(
 FRONT_GROUP_PARTS = tuple(category for groups in PLACE_GROUPS.values() for category in groups)
 FRONT_ROW_PARTS = frozenset(
     {
-        "starred", "opened", "active", "waiting", "live", "try",
+        "starred", "opened", "active", "waiting", "live", "try", "testing",
         "finished", "paused", "parked", "stopped", "hidden", *FRONT_GROUP_PARTS,
     }
 )
 FRONT_PARTS = (
     "summary", "starred", "opened", *PLACE_GROUPS["start"], *PLACE_GROUPS["release"],
-    *PLACE_GROUPS["stuck"], "active", *PLACE_GROUPS["cleanup"], "waiting",
+    *PLACE_GROUPS["stuck"], "active", *PLACE_GROUPS["cleanup"], "testing", "waiting",
     "live", "try", "finished", "paused", "parked", "stopped", "board",
 )
 # The ``/events?view=`` values that show Works: the front page, ``/works?view=hidden`` and the
@@ -7319,7 +7791,9 @@ FRONT_PARTS = (
 WORKS_FRONT_VIEW = "works"
 WORKS_HIDDEN_VIEW = "works-hidden"
 WORKS_INDEX_VIEW = "works-index"
-WORKS_VIEWS = frozenset({WORKS_FRONT_VIEW, WORKS_HIDDEN_VIEW, WORKS_INDEX_VIEW})
+# The Inbox page (#5349, ``/inbox``): Needs you as cards, its count and the rest of the deck.
+WORKS_INBOX_VIEW = "works-inbox"
+WORKS_VIEWS = frozenset({WORKS_FRONT_VIEW, WORKS_HIDDEN_VIEW, WORKS_INDEX_VIEW, WORKS_INBOX_VIEW})
 
 
 class RowRenders:

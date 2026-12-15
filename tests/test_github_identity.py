@@ -273,6 +273,27 @@ def test_the_shim_reads_the_target_owner_the_same_way():
     assert classify.target_owner(["api", "search/issues"], remote=remote) == "eerovil"
     assert classify.target_owner(["pr", "list"], remote="/var/home/me/agentdeck") == ""
     assert classify.target_owner(["pr", "list"]) == ""
+    # A boolean flag before the path does not swallow it (#5262).
+    for flag in ("--paginate", "--slurp", "--include", "-i"):
+        argv = ["api", flag, f"repos/{ORG}/issues/5/sub_issues", "--jq", ".[]"]
+        assert classify.target_owner(argv, remote=remote) == "acmecorp"
+        assert classify.target_repo(argv, remote=remote) == ORG
+    # Other subcommands' boolean flags before a URL, too (#5263 helper checks).
+    url = f"https://github.com/{ORG}/pull/5"
+    for argv in (["pr", "ready", "--undo", url], ["pr", "review", "--approve", url],
+                 ["run", "view", "--log-failed", url]):
+        assert classify.target_owner(argv, remote=remote) == "acmecorp", argv
+    # `-d`/`-c` take a text value in `repo create`/`label create`: never read as an owner.
+    argv = ["repo", "create", "-d", f"https://github.com/{ORG}", "name"]
+    assert classify.target_owner(argv, remote=remote) == "eerovil"
+    argv = ["label", "create", "-c", f"https://github.com/{ORG}", "name"]
+    assert classify.target_owner(argv, remote=remote) == "eerovil"
+    assert github_identity.owner_in_argv(["gh", *argv]) == ""
+    # ...but `-c` is `--comments` in `issue view`/`pr view`, for both parsers (#5263).
+    for group in ("issue", "pr"):
+        argv = [group, "view", "-c", f"https://github.com/{ORG}/issues/5"]
+        assert classify.target_owner(argv, remote=remote) == "acmecorp", argv
+        assert github_identity.owner_in_argv(["gh", *argv]) == "acmecorp", argv
 
 
 # --- git transport for workers --------------------------------------------------------------

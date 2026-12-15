@@ -906,8 +906,17 @@ def test_the_front_page_is_work_first(tmp_path):
     assert positions == sorted(positions)
     assert f'data-work-id="{WORK.work_id}"' in html
     assert "Other activity" in html and f'data-session-key="{manual}"' in html
-    # No Deckhand, no chat list, no board card list: Works are the page.
-    for absent in ('id="assistant-panel"', 'id="chat-list"', 'id="sessions"', 'id="board-strip"'):
+    # The top bar's chats say which: the deck chat a speech bubble, not a microphone, and
+    # the chat board by a word.
+    deck_chat = html.split('class="meta-chat-nav-link"', 1)[1].split("</a>", 1)[0]
+    assert "M8 2c-3.31" in deck_chat and "M8 1.5A2.5" not in html
+    # The chat board's word is styled small, like the icons beside it.
+    css = (Path(__file__).parents[1] / "src/agentdeck/web/static/app.css").read_text()
+    assert ".nav-word { font-size: 10px;" in css
+    # No Deckhand, no chat list, no board card list: Works are the page. No marks legend
+    # either: the owner had it removed (#5324).
+    for absent in ('id="assistant-panel"', 'id="chat-list"', 'id="sessions"', 'id="board-strip"',
+                   'id="front-legend"', "front-bar-end"):
         assert absent not in html, absent
     board = html.split('id="front-board"', 1)[1].split("</p>", 1)[0]
     # No card counts any more (#3741): only the links off the page.
@@ -1614,14 +1623,18 @@ def test_the_older_slices_routes_are_the_work_page_now(tmp_path):
         "/works/{work_id:path}/take-over",  # another deck's Work comes here (#3834)
         "/works/finish-all",  # Finish all (#4623); this deck's record only, no workspace
         "/works/{work_id:path}/visibility",  # Hide and Bring back (#2238)
+        "/works/{work_id:path}/inbox",  # a Needs-you row's panel, opened in place (#5341)
+        "/works/{work_id:path}/questions",  # the Work page's question boxes (#5400)
         "/works/{work_id:path}/star",  # Star and Unstar (#3116)
         "/api/works/{work_id:path}/star",  # the same for agents (#3116)
         "/api/works/{work_id:path}/message",  # another Work's agent changing its request (#3908)
         "/api/works/{work_id:path}/start",  # a chat starting an issue with its own label (#4141)
         "/api/works/{work_id:path}/keeper/steps",  # a Work keeper asks for a step (#4865)
+        "/api/works/{work_id:path}/epic-base",  # a stopped epic part rechecks its branch (#5250)
         "/api/works/{work_id:path}/keeper/advice",  # its pick for a step's question (#4980)
         "/api/works/{work_id:path}/map-layout",  # a wayfinder map's moved boxes (#3627)
         "/api/works/{work_id:path}/question",  # its question boxes, for agents (#3481)
+        "/api/works/{work_id:path}/approve-spec/claim",  # may its agent act on it (#5383)
         "/works/{work_id:path}/title",  # the Work's own name on this deck (#2328)
         "/works/{work_id:path}/new-chat",  # a side chat for the Work (#2388)
         "/works/{work_id:path}/side-chat",  # a copy of its working chat to ask in (#4199)
@@ -1631,6 +1644,7 @@ def test_the_older_slices_routes_are_the_work_page_now(tmp_path):
         "/works/new/warm",  # an open New work form keeps a Work spare (#3590)
         "/works/{work_id:path}/chat",  # the New work receipt's link to the Work's chat (#3590)
         "/works/seen",  # mark Works read from the top bar's list (#3246)
+        "/api/works/close-check",
         "/api/works/filed",  # an issue the deck filed starts its Work now (#3371)
         "/api/works/pr-ready",  # an agent's `gh pr ready` re-reads its row now (#3903)
         "/api/works/pr-ready/received",  # it printed that press's checklist (#4253)
@@ -3738,13 +3752,19 @@ def test_the_work_page_names_the_chat_a_desktop_opens_beside_it(tmp_path):
     if target:
         assert key == target.group(1)
     assert path.startswith(("/chats/", "/sessions/"))
-    assert f'href="{path}" data-session-key="{key}"' in html
+    # The status box's big button leads to that chat (#5282), and its You line marks its
+    # own link there as the repeat, which shows only where the button is hidden (app.css).
+    button = re.search(r'<a class="wd-open-chat"[^>]*>', html).group(0)
+    assert f'href="{path}" data-session-key="{key}"' in button
+    you = re.search(r'data-wd-you>.*?</div>', html, flags=re.S).group(0)
+    assert re.search(rf'<span class="wd-where-repeat"> · <a href="{re.escape(path)}"', you)
 
     html = client.get(work_href(UNSTARTED.work_id)).text
     assert "data-open-chat" not in html
+    assert "wd-open-chat" not in html
 
 
-def test_a_front_page_row_names_the_chat_its_work_opens_into(tmp_path):
+async def test_a_front_page_row_names_the_chat_its_work_opens_into(tmp_path, monkeypatch):
     """#2512: a front-page row carries the chat its Work opens into — the same one the Work
     page names for a desktop (#2345) — and still links to the Work; a Work with no chat yet
     names none."""
@@ -3764,6 +3784,28 @@ def test_a_front_page_row_names_the_chat_its_work_opens_into(tmp_path):
     assert f'href="{work_href(WORK.work_id)}"' in link
     assert f'data-chat-href="{opens}"' in link
     assert "data-chat-href" not in body(UNSTARTED)
+    # A Work that needs you opens its page or chat from the front page again (#5349): opening
+    # in place is the Inbox page's, where its card is shut on load and carries its Start agent.
+    assert "aria-expanded" not in body(UNSTARTED) and "aria-expanded" not in link
+    inbox = client.get("/inbox").text
+
+    def article(work, html):
+        found = re.search(rf'<article[^>]*data-work-id="{re.escape(work.work_id)}"[^>]*>', html)
+        return found.group(0) if found else ""
+
+    assert "data-inbox" not in article(UNSTARTED, front)
+    assert "data-inbox" in article(UNSTARTED, inbox) and not article(WORK, inbox)
+    card = re.search(
+        rf'<article[^>]*data-work-id="{re.escape(UNSTARTED.work_id)}".*?</article>', inbox, re.S
+    ).group(0)
+    assert 'aria-expanded="false"' in card and 'data-front-action="start"' in card
+    assert 'data-front-action="answer"' not in card and 'data-front-action="hide"' not in card
+    # Idle two days, it still needs you and its card still opens in place.
+    from agentdeck import work_story
+
+    monkeypatch.setattr(work_story, "idle_days", lambda row, now: 3)
+    await app.state.work_overview.refresh()
+    assert "data-inbox" in article(UNSTARTED, client.get("/inbox").text)
 
 
 def _front_row(app, ref):
@@ -4139,16 +4181,549 @@ async def test_a_phone_opens_a_works_chat_straight_from_the_front_page(tmp_path)
         )
         await page.close()
 
-        # A Work no chat has joined yet opens its page, as before.
+        # A Work no chat has joined yet waits on you, so its Inbox card opens in place
+        # (#5341, on its own page since #5349): a second tap shuts it, and the open card's
+        # link reaches the Work's page.
         page = await browser.new_page(viewport={"width": 390, "height": 844},
                                       service_workers="block")
-        await page.goto(base + "/")
+        await page.goto(base + "/inbox")
         await page.wait_for_function("window.htmx")
-        await page.locator(f'[data-work-id="{UNSTARTED.work_id}"] a.fr-body').first.click()
+        body = page.locator(f'[data-work-id="{UNSTARTED.work_id}"] a.fr-body').first
+        await body.click()
+        work_link = page.locator("[data-fr-panel] .fr-panel-links a", has_text="Work page")
+        await work_link.wait_for()
+        assert await body.get_attribute("aria-expanded") == "true"
+        if screenshot_dir:
+            await page.screenshot(path=str(Path(screenshot_dir) / "issue-5341-open-row.png"))
+        await body.click()
+        await page.wait_for_function("!document.querySelector('[data-fr-panel]')")
+        assert await body.get_attribute("aria-expanded") == "false"
+        assert await page.evaluate("location.pathname") == "/inbox"
+        # A card a pressed Finish holds back (`work_list.js` hideFinishing) is hidden, though
+        # the card has a display of its own (#5350 review).
+        card = page.locator(f'article.ib-card[data-work-id="{UNSTARTED.work_id}"]')
+        await card.evaluate("el => { el.hidden = true; }")
+        assert await card.is_hidden()
+        await card.evaluate("el => { el.hidden = false; }")
+        # A press the deck took shows on its card at once (#5383 keeper's check), before the
+        # deck's newer card comes: shut, the card greys with what was done and its pressed
+        # button is gone; a refused one leaves the card as it was.
+        answers = [409, 200, 200]
+        swapped = asyncio.Event()
+
+        async def answer(route):
+            status = answers.pop(0)
+            if len(answers) == 1:
+                await swapped.wait()
+            await route.fulfill(
+                status=status, body="ok", content_type="text/html",
+                headers={"X-AgentDeck-Action-State": "refused" if status == 409 else "done"},
+            )
+
+        await page.route("**/action", answer)
+        page.on("dialog", lambda dialog: asyncio.ensure_future(dialog.accept()))
+        start = card.locator('button[data-front-action="start"]')
+        await start.click()
+        await page.wait_for_function("() => !document.querySelector('form.htmx-request')")
+        assert await card.get_attribute("data-fr-taken") is None and await start.is_enabled()
+        # A push that put in the card's newer copy before the answer came: the newer card
+        # shows what the deck sent, not the mark meant for the card that was pressed.
+        await start.focus()
+        await page.keyboard.press("Enter")
+        await page.locator("form.htmx-request").wait_for(state="attached")
+        await page.evaluate("""id => {
+          const list = document.querySelector('#works-inbox');
+          const card = list.querySelector(`article[data-work-id="${id}"]`);
+          const copy = card.cloneNode(true);
+          copy.setAttribute('data-work-rev', copy.getAttribute('data-work-rev') + ':5');
+          copy.querySelectorAll('[disabled]').forEach(el => el.removeAttribute('disabled'));
+          copy.querySelectorAll('.htmx-request').forEach(el => el.classList.remove('htmx-request'));
+          const html = [...list.children].map(el => el === card ? copy.outerHTML : el.outerHTML);
+          htmx.swap(list, html.join(''), {swapStyle: 'keyed-works'}, {contextElement: list});
+        }""", UNSTARTED.work_id)
+        swapped.set()
+        await page.wait_for_function("() => !document.querySelector('form.htmx-request')")
+        assert await card.get_attribute("data-fr-taken") is None and await start.is_enabled()
+        await start.focus()
+        await page.keyboard.press("Enter")
+        await card.locator(".fr-taken", has_text="✓ Agent started").wait_for(state="attached")
+        assert await start.count() == 0 and await card.get_attribute("data-fr-taken") == ""
+        # Pressed from the keyboard, the shut card's head keeps its place: its buttons are hidden.
+        assert await body.evaluate("el => document.activeElement === el")
+        assert await card.evaluate("el => getComputedStyle(el).opacity") == "0.45"
+        assert await card.evaluate(
+            "el => getComputedStyle(el.querySelector('.ib-age'), '::before').content"
+        ) == '"✓ Agent started"'
+        if screenshot_dir:
+            await card.screenshot(path=str(Path(screenshot_dir) / "issue-5383-taken-shut.png"))
+        # Open, it is the reader's: it is not greyed, but the words stand for the button.
+        await body.click()
+        await work_link.wait_for()
+        assert await card.evaluate("el => getComputedStyle(el).opacity") == "1"
+        assert await card.locator(".fr-taken").is_visible()
+        if screenshot_dir:
+            await card.screenshot(path=str(Path(screenshot_dir) / "issue-5383-taken-open.png"))
+        await page.unroute("**/action")
+        await work_link.click()
         await page.wait_for_function(
             f"location.pathname === {work_href(UNSTARTED.work_id)!r}"
         )
         await page.locator("body.work-page main.work-main").wait_for()
+        await browser.close()
+
+
+@pytest.mark.browser
+@pytest.mark.asyncio
+async def test_a_phone_answers_a_chats_question_in_its_open_row(tmp_path, monkeypatch):
+    """#5341: a chat's question is answered from its open row. Send waits for an answer, a
+    quick word only fills the field, a live push keeps what was typed and where, and the
+    answer reaches the asking chat once."""
+    import threading
+
+    from conftest import async_playwright
+    from fastapi.responses import HTMLResponse
+    from test_web import _live_server
+
+    from agentdeck.models import Capability
+    from agentdeck.questions import OpenQuestion
+    from agentdeck.web import routes_actions
+
+    sent: list[tuple[str, str]] = []
+    slow = threading.Event()
+    slow.set()
+
+    async def fake_inject(request, session_key):
+        form = await request.form()
+        await asyncio.to_thread(slow.wait, 10)
+        sent.append((session_key, form["message"]))
+        return HTMLResponse(
+            "chat status", status_code=202, headers={"X-AgentDeck-Action-State": "accepted"}
+        )
+
+    monkeypatch.setattr(routes_actions, "inject_message", fake_inject)
+    app = _browser_app(tmp_path)
+    app.state.config.inject.enabled = True
+    worker = _add(app, "claude_code:test:worker", WORK, title="Promote Work to the UI",
+                  cwd=tmp_path, capabilities=frozenset({Capability.INJECT}))
+    app.state.app_state.open_questions[worker] = OpenQuestion(
+        worker, "Which branch?", NOW, "trailing", 3, 3
+    )
+    _attention(app, _insight(worker, "waiting"))
+    await app.state.work_overview.refresh()
+    screenshot_dir = os.environ.get("AGENTDECK_SCREENSHOT_DIR")
+    async with _live_server(app) as base, async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        page = await browser.new_page(viewport={"width": 390, "height": 844},
+                                      service_workers="block")
+        await page.add_init_script(
+            "document.addEventListener('htmx:sseOpen', () => { window.__sseOpen = true; }, true)"
+        )
+        await page.goto(base + "/inbox")
+        await page.wait_for_function("() => window.__sseOpen === true")
+        row = page.locator(f'article[data-inbox][data-work-id="{WORK.work_id}"]').first
+        await row.locator("a.fr-body").click()
+        field = row.locator("[data-fr-panel] textarea[name=message]")
+        await field.wait_for()
+        send = row.locator(".fr-reply-send")
+        assert await send.is_disabled()
+        await row.locator('[data-fr-quick="Yes"]').click()
+        assert await field.input_value() == "Yes" and sent == []
+        # A temporary secret is never saved for a later opening.
+        draft = f"() => sessionStorage.getItem('agentdeck:row-draft:{WORK.work_id}')"
+        await field.fill("/secret TOKEN abc")
+        assert await page.evaluate(draft) is None
+        await field.fill("Use main")
+        assert await send.is_enabled()
+        await field.focus()
+        if screenshot_dir:
+            await page.screenshot(path=str(Path(screenshot_dir) / "issue-5341-reply.png"))
+
+        # A push that changes the row is held while the row holds an answer.
+        await row.evaluate("el => { el.__before = true; }")
+        _add(app, worker, WORK, title="Promote Work to the UI, renamed", cwd=tmp_path,
+             capabilities=frozenset({Capability.INJECT}))
+        await app.state.work_overview.refresh()
+        await page.wait_for_function(
+            "id => !!document.querySelector(`article[data-work-id=\"${id}\"]`)._agentdeckOwed",
+            arg=WORK.work_id,
+        )
+        assert await row.evaluate("el => el.__before === true")
+        assert await field.input_value() == "Use main"
+        assert await field.evaluate("el => document.activeElement === el")
+
+        # The chat asked again meanwhile: the answer is refused and kept, and the row may
+        # shut, which lets the held push land, to show the new question.
+        app.state.app_state.open_questions[worker] = OpenQuestion(
+            worker, "Which branch?", NOW, "trailing", 4, 4
+        )
+        await send.click()
+        await row.locator("#fr-reply-result", has_text="the question changed").wait_for()
+        assert sent == [] and await field.input_value() == "Use main"
+        if screenshot_dir:
+            await page.screenshot(path=str(Path(screenshot_dir) / "issue-5341-refused.png"))
+
+        # A push never touches an open row: one that drops the row keeps it, marked gone,
+        # with its text; one that lists it again clears the mark.
+        assert "Use main" in await page.evaluate(draft)
+        asked = app.state.app_state.open_questions.pop(worker)
+        # Its source line nearly full (a long size), so a status added after it would wrap.
+        await row.evaluate("el => el.querySelector('.ib-line').insertAdjacentHTML('beforeend',"
+                           " '<span> · 2,480 lines in 31 files changed</span>')")
+        line = row.locator(".ib-line")
+        tall = (await line.bounding_box())["height"]
+        assert tall < 30
+        typing = (await field.bounding_box())["y"]
+        _attention(app)  # the Work leaves the list
+        await app.state.work_overview.refresh()
+        await page.wait_for_function(
+            'id => !!document.querySelector(`article[data-work-id="${id}"][data-fr-gone]`)',
+            arg=WORK.work_id,
+        )
+        assert await field.input_value() == "Use main"
+        # On the Inbox the card's source line says so, not a note above the field (#5349).
+        assert (await field.bounding_box())["y"] == typing
+        assert (await line.bounding_box())["height"] == tall
+        assert "No longer needs you" in await row.evaluate(
+            "el => getComputedStyle(el.querySelector('.ib-line'), '::after').content")
+        if screenshot_dir:
+            await page.screenshot(path=str(Path(screenshot_dir) / "issue-5349-open-gone.png"))
+        await row.evaluate("el => el.querySelector('.ib-line > span:last-child').remove()")
+        app.state.app_state.open_questions[worker] = asked
+        _attention(app, _insight(worker, "waiting"))
+        await app.state.work_overview.refresh()
+        await page.wait_for_function(
+            'id => !document.querySelector(`article[data-work-id="${id}"][data-fr-gone]`)',
+            arg=WORK.work_id,
+        )
+        assert await field.input_value() == "Use main"
+
+        # Owed the renamed row, then dropped again: the owed row is older than the drop, so
+        # shutting the row keeps it gone rather than bringing that row back.
+        assert await row.evaluate("el => !!el._agentdeckOwed")
+        app.state.app_state.open_questions.pop(worker)
+        _attention(app)
+        await app.state.work_overview.refresh()
+        gone = 'id => !!document.querySelector(`article[data-work-id="${id}"][data-fr-gone]`)'
+        back = gone.replace("!!", "!", 1)
+        await page.wait_for_function(gone, arg=WORK.work_id)
+        assert await row.evaluate("el => !el._agentdeckOwed")
+        tidy = page.locator("a.ib-tidy")
+        # Tidy up leaves an open row alone, so it offers nothing until the row is shut.
+        assert not await tidy.is_visible()
+        # A tap always shuts a row, typed text or not; the text is kept for the next opening.
+        # Shut, the Inbox keeps it where it was, greyed and with no buttons, so the next card
+        # does not move up under the reader (#5349); Tidy up, a reload, takes it out.
+        top = (await row.bounding_box())["y"]
+        await row.locator("a.fr-body").click()
+        await page.wait_for_function(
+            "() => !document.querySelector('[data-fr-panel]')"
+        )
+        assert await row.get_attribute("data-fr-gone") == ""
+        assert (await row.bounding_box())["y"] == top and await tidy.is_visible()
+        app.state.app_state.open_questions[worker] = asked
+        _attention(app, _insight(worker, "waiting"))
+        await app.state.work_overview.refresh()
+        await page.wait_for_function(back, arg=WORK.work_id)
+        assert await row.locator("[data-fr-panel]").count() == 0
+        assert (await row.bounding_box())["y"] == top and not await tidy.is_visible()
+        # A shut card the push drops stays in its place too.
+        app.state.app_state.open_questions.pop(worker)
+        _attention(app)
+        await app.state.work_overview.refresh()
+        await page.wait_for_function(gone, arg=WORK.work_id)
+        assert (await row.bounding_box())["y"] == top and await tidy.is_visible()
+        # Greyed, it says what was pressed on it here, when something was.
+        # The answer sent above was refused, so it says nothing was done here.
+        assert await row.get_attribute("data-fr-did") is None
+        age = "el => getComputedStyle(el.querySelector('.ib-age'), '::before').content"
+        assert "No longer needs you" in await row.evaluate(age)
+        if screenshot_dir:
+            await page.screenshot(path=str(Path(screenshot_dir) / "issue-5349-done-card.png"))
+        app.state.app_state.open_questions[worker] = asked
+        _attention(app, _insight(worker, "waiting"))
+        await app.state.work_overview.refresh()
+        await page.wait_for_function(back, arg=WORK.work_id)
+        assert not await tidy.is_visible()
+        # A new card waits, hidden, pushing nothing down, until the reader asks for it, even
+        # when the same push redraws the card in sight (#5349 review r-2be505f43271).
+        rev = await row.get_attribute("data-work-rev")
+        _add(app, "claude_code:test:cleanup", OTHER, title="Remove legacy paths", cwd=tmp_path)
+        app.state.app_state.open_questions["claude_code:test:cleanup"] = OpenQuestion(
+            "claude_code:test:cleanup", "Delete it?", NOW, "trailing", 1, 1
+        )
+        _attention(app, replace(_insight(worker, "waiting"), headline="Asks which branch again"),
+                   _insight("claude_code:test:cleanup", "waiting"))
+        await app.state.work_overview.refresh()
+        new = page.locator(f'article[data-work-id="{OTHER.work_id}"]')
+        await page.wait_for_function(
+            "id => !!document.querySelector(`article[data-fr-held][data-work-id=\"${id}\"]`)",
+            arg=OTHER.work_id,
+        )
+        assert await row.get_attribute("data-work-rev") != rev
+        assert not await new.is_visible() and (await row.bounding_box())["y"] == top
+        assert await tidy.inner_text() == "Show 1 new"
+        if screenshot_dir:
+            await page.screenshot(path=str(Path(screenshot_dir) / "issue-5349-new-waits.png"))
+        await tidy.click()
+        assert await new.is_visible() and not await tidy.is_visible()
+        # A redraw that would change a card's height in sight waits for Tidy up, so the card
+        # below keeps its place; shutting the card does not apply it, and Tidy up then shows
+        # at once (#5361 review r-52b288feb65f, design review 7660303994).
+        # Opened once first, and a push after, so the row is seen before its redraw is held.
+        await row.locator("a.fr-body").click()
+        await row.locator("[data-fr-panel]").wait_for()
+        await row.locator("a.fr-body").click()
+        await row.locator("[data-fr-panel]").wait_for(state="detached")
+        await app.state.work_overview.refresh()
+        await page.wait_for_timeout(300)
+        below = (await new.bounding_box())["y"]
+        rev = await row.get_attribute("data-work-rev")
+        # The push's own row with a line more; through the list's swap.
+        taller = """([id, step]) => {
+          const list = document.querySelector('#works-inbox');
+          const html = [...list.children].map(el => {
+            if (el.getAttribute('data-work-id') !== id) return el.outerHTML;
+            const copy = el.cloneNode(true);
+            // As the server sends it: shut, with no panel.
+            copy.querySelector(':scope > [data-fr-panel]')?.remove();
+            copy.classList.remove('fr-open');
+            ['data-fr-gone', 'data-fr-did', 'data-fr-stale'].forEach(n => copy.removeAttribute(n));
+            copy.querySelector('a.fr-body').setAttribute('aria-expanded', 'false');
+            copy.setAttribute('data-work-rev', copy.getAttribute('data-work-rev') + step);
+            // A line more each time, as a progress or tree row adds one.
+            copy.querySelector('.ib-line').insertAdjacentHTML('afterend',
+              '<span class="ib-line">Asks which branch to use, main or dev</span>');
+            return copy.outerHTML;
+          }).join('');
+          htmx.swap(list, html, {swapStyle: 'keyed-works'}, {contextElement: list});
+        }"""
+        await page.evaluate(taller, [WORK.work_id, ":2"])
+        await tidy.wait_for(state="visible")
+        assert await row.get_attribute("data-work-rev") == rev
+        assert (await new.bounding_box())["y"] == below and await tidy.inner_text() == "Tidy up"
+        await row.locator("a.fr-body").click()
+        await row.locator("[data-fr-panel]").wait_for()
+        # A taller redraw pushed while it is open waits for Tidy up too, not for the shut.
+        await page.evaluate(taller, [WORK.work_id, ":2b"])
+        # The link is worked out again while it is open, as after any push.
+        await page.evaluate("() => document.querySelector('#works-inbox').dispatchEvent("
+                            "new CustomEvent('agentdeck:works-reconciled', {bubbles: true}))")
+        assert not await tidy.is_visible()
+        await row.locator("a.fr-body").click()
+        await row.locator("[data-fr-panel]").wait_for(state="detached")
+        assert await row.get_attribute("data-work-rev") == rev and await tidy.is_visible()
+        await tidy.click()
+        assert await row.get_attribute("data-work-rev") != rev and not await tidy.is_visible()
+        assert (await new.bounding_box())["y"] > below
+        # A card back from gone that owes a redraw of another height to Tidy up shows stale,
+        # its out-of-date buttons hidden, whether it came back shut or while open, and an
+        # opening and shutting keeps it so; Tidy up puts in its newer card (#5374 review).
+        drop = """id => {
+          const list = document.querySelector('#works-inbox');
+          const html = [...list.children].filter(el => el.getAttribute('data-work-id') !== id)
+            .map(el => el.outerHTML).join('');
+          htmx.swap(list, html, {swapStyle: 'keyed-works'}, {contextElement: list});
+        }"""
+        stale = "el => el.hasAttribute('data-fr-stale') && !el.hasAttribute('data-fr-gone')"
+        hidden = ("el => [...el.querySelectorAll('.ib-actions > *')]"
+                  ".every(b => getComputedStyle(b).visibility === 'hidden')")
+        for step, opened in ((":5", False), (":6", True)):
+            rev = await row.get_attribute("data-work-rev")
+            if opened:
+                await row.locator("a.fr-body").click()
+                await row.locator("[data-fr-panel]").wait_for()
+            await page.evaluate(drop, WORK.work_id)
+            assert await row.get_attribute("data-fr-gone") == ""
+            await page.evaluate(taller, [WORK.work_id, step])
+            if not opened:
+                assert await row.evaluate(stale) and await row.evaluate(hidden)
+                await row.locator("a.fr-body").click()
+                await row.locator("[data-fr-panel]").wait_for()
+            await row.locator("a.fr-body").click()
+            await row.locator("[data-fr-panel]").wait_for(state="detached")
+            assert await row.get_attribute("data-work-rev") == rev
+            assert await row.evaluate(stale) and await row.evaluate(hidden)
+            assert await tidy.is_visible()
+            await tidy.click()
+            assert await row.get_attribute("data-work-rev") != rev
+            assert not await row.evaluate("el => el.hasAttribute('data-fr-stale')")
+            assert not await tidy.is_visible()
+        # A card in sight moving into a group new on the page stays where it is; the new
+        # group's heading waits hidden, and Tidy up shows it and puts the card under it.
+        moved = await page.evaluate("""id => {
+          const list = document.querySelector('#works-inbox');
+          const [head, ...cards] = [...list.children];
+          const card = cards.find(el => el.getAttribute('data-work-id') === id);
+          const rest = cards.filter(el => el !== card).map(el => el.outerHTML).join('');
+          const top = card.getBoundingClientRect().top;
+          const copy = card.cloneNode(true);
+          copy.setAttribute('data-work-rev', copy.getAttribute('data-work-rev') + ':3');
+          copy.setAttribute('data-op-category', 'needs_retry');
+          const retry = '<h2 class="ib-group" data-key="group:needs_retry" data-rev="1">Retry'
+            + '<span class="ib-group-n"> · 1</span></h2>';
+          const kept = head.cloneNode(true);
+          kept.setAttribute('data-rev', 'moved');
+          htmx.swap(list, kept.outerHTML + rest + retry + copy.outerHTML,
+                    {swapStyle: 'keyed-works'}, {contextElement: list});
+          const now = [...list.children].find(el => el.getAttribute('data-work-id') === id);
+          return [now.getBoundingClientRect().top === top,
+                  list.querySelector('[data-key="group:needs_retry"]').hidden];
+        }""", OTHER.work_id)
+        assert moved == [True, True] and await tidy.inner_text() == "Tidy up"
+        await tidy.click()
+        order = await page.evaluate(
+            "() => [...document.querySelectorAll('#works-inbox > *')].map(el =>"
+            " el.hidden ? 'hidden'"
+            " : el.getAttribute('data-key') || el.getAttribute('data-work-id'))"
+        )
+        assert order == ["group:needs_answer", WORK.work_id, "group:needs_retry", OTHER.work_id]
+        assert not await tidy.is_visible()
+        # The last card of its group moving to a group already shown: it stays under its old
+        # heading, kept, until Tidy up (#5322 keeper's replay).
+        await page.evaluate("""id => {
+          const list = document.querySelector('#works-inbox');
+          const [head, work, , card] = [...list.children];
+          const copy = card.cloneNode(true);
+          copy.setAttribute('data-work-rev', copy.getAttribute('data-work-rev') + ':4');
+          copy.setAttribute('data-op-category', 'needs_answer');
+          htmx.swap(list, head.outerHTML + work.outerHTML + copy.outerHTML,
+                    {swapStyle: 'keyed-works'}, {contextElement: list});
+        }""", OTHER.work_id)
+        await tidy.wait_for(state="visible")
+        await tidy.click()
+        order = await page.evaluate(
+            "() => [...document.querySelectorAll('#works-inbox > *')].map(el =>"
+            " el.getAttribute('data-key') || el.getAttribute('data-work-id'))"
+        )
+        assert order == ["group:needs_answer", WORK.work_id, OTHER.work_id]
+        assert not await tidy.is_visible()
+        # A card out of sight that the push drops just goes: nothing in view moves.
+        await page.set_viewport_size({"width": 390, "height": int(top)})
+        assert await new.evaluate("el => el.getBoundingClientRect().top >= innerHeight")
+        app.state.app_state.open_questions.pop("claude_code:test:cleanup")
+        _add(app, "claude_code:test:cleanup", OTHER, title="Remove legacy paths", thinking=True)
+        _attention(app, _insight(worker, "waiting"))
+        await app.state.work_overview.refresh()
+        await new.wait_for(state="detached")
+        await page.set_viewport_size({"width": 390, "height": 844})
+        # Reopened, it shows the new question; the words typed for the old one are not put
+        # back here, and are dropped, since that question cannot come back.
+        await row.locator("a.fr-body").click()
+        await field.wait_for()
+        assert await field.input_value() == "" and await send.is_disabled()
+        assert await page.evaluate(draft) is None
+
+        # Taken by the chat, its answer lost on the way back: the words may be with the chat,
+        # so no write path saves them again, not the same quick word, nor an edit put back.
+        async def taken_then_lost(route):
+            await route.fetch()
+            await route.abort()
+
+        await page.route("**/message", taken_then_lost)
+        await row.locator('[data-fr-quick="Yes"]').click()
+        await send.click()
+        retry = row.locator("#fr-reply-result .wd-message-retry")
+        await retry.wait_for(timeout=10000)
+        await page.unroute("**/message")
+        assert sent == [(worker, "Yes")]
+        # Retry is the only way out meanwhile: Send is off, and a submit not from the button
+        # sends nothing (#5341, the owner's pick).
+        assert await send.is_disabled()
+        await row.locator("form[data-work-message]").evaluate("f => f.requestSubmit()")
+        await page.wait_for_timeout(300)
+        assert sent == [(worker, "Yes")]
+        await row.locator('[data-fr-quick="Yes"]').click()
+        assert await page.evaluate(draft) is None
+        await field.fill("Yes!")
+        assert "Yes!" in await page.evaluate(draft)  # new words, not sent: kept
+        assert await send.is_disabled()
+        await field.fill("Yes")
+        assert await page.evaluate(draft) is None
+        # Only end spaces or a new line added: the server trims them, so it is the same
+        # message, and it is not saved either (#5341, review r-5916326f55a9).
+        await field.fill("Yes \n")
+        assert await page.evaluate(draft) is None
+        await row.locator("a.fr-body").click()
+        await row.locator("[data-fr-panel]").wait_for(state="detached")
+        await row.locator("a.fr-body").click()
+        await field.wait_for()
+        assert await field.input_value() == ""  # the question is still the current one
+
+        # A lost reply: its words are not saved for a later opening, where they could go
+        # again under a new action id. Its field is changed before Retry: Retry sends the
+        # first words, and the changed field stays, saved, and says it was not sent.
+        lost: list[str | None] = []
+
+        async def once_lost(route):
+            lost.append(route.request.headers.get("x-agentdeck-action-id"))
+            if len(lost) == 1:
+                await route.abort()
+            else:
+                await route.continue_()
+
+        await page.route("**/message", once_lost)
+        await field.fill("Use dev")
+        await send.click()
+        retry = row.locator("#fr-reply-result .wd-message-retry")
+        await retry.wait_for(timeout=10000)
+        assert await page.evaluate(draft) is None
+        await field.fill("Use dev, then rebase")
+        await retry.click()
+        await row.locator("#fr-reply-result [data-wd-kept]").wait_for(timeout=10000)
+        await page.unroute("**/message")
+        assert sent[1:] == [(worker, "Use dev")] and lost[0] == lost[1]
+        assert await field.input_value() == "Use dev, then rebase"
+        assert await field.evaluate("el => !el.readOnly")
+        assert await row.locator('[data-fr-quick="No"]').is_enabled()
+        assert await send.is_enabled()  # the Retry went through: the field is free again
+        await row.locator("a.fr-body").click()
+        await row.locator("[data-fr-panel]").wait_for(state="detached")
+        await row.locator("a.fr-body").click()
+        await field.wait_for()
+        assert await field.input_value() == "Use dev, then rebase"
+        assert await send.is_enabled()  # a restored answer can be sent at once
+
+        # It then answers once more, and the sent field is gone.
+        await field.fill("Use main")
+        # While it goes, the field cannot change: what a success removes is what was sent.
+        slow.clear()
+        await send.click()
+        await row.locator("form.htmx-request").wait_for()
+        assert await field.evaluate("el => el.readOnly")
+        assert await row.locator('[data-fr-quick="No"]').is_disabled()
+        await field.press("End")
+        await page.keyboard.type(" please")
+        assert await field.input_value() == "Use main"
+        # A tap while it goes does not shut the row: its receipt or Retry is still to come.
+        await row.locator("a.fr-body").click()
+        assert await row.locator("[data-fr-panel]").count() == 1
+        slow.set()
+        await row.locator("#fr-reply-result [data-wd-receipt]").wait_for()
+        assert sent == [(worker, "Yes"), (worker, "Use dev"), (worker, "Use main")]
+        assert await field.count() == 0 and await send.count() == 0
+        assert await page.evaluate(draft) is None
+        kept = await row.locator("form[data-work-message]").evaluate(
+            "f => Object.keys(f).filter(k => String(f[k]).includes('Use main'))"
+        )
+        assert kept == []
+
+        # A question box answered in a row says so: the receipt is not hidden as an empty box.
+        template = app.state.templates.env.get_template("partials/pending_interaction.html")
+        receipt = template.render(scoped=True, interaction=None, session_key=worker, advice=None)
+        await row.locator("[data-fr-panel]").evaluate(
+            "(el, html) => el.insertAdjacentHTML('beforeend', html)", receipt
+        )
+        assert await row.locator("[data-fr-answered]").is_visible()
+        await row.locator("a.fr-body").click()
+        await page.wait_for_function("!document.querySelector('[data-fr-panel]')")
+        # Answered here and then dropped, the greyed card says so on the line a reader sees
+        # (#5349 review r-2be505f43271): the label is read where the CSS draws it.
+        assert await row.get_attribute("data-fr-did") == "Answered"
+        app.state.app_state.open_questions.pop(worker)
+        _attention(app)
+        await app.state.work_overview.refresh()
+        await page.wait_for_function(gone, arg=WORK.work_id)
+        assert await row.evaluate(age) == '"✓ Answered"'
         await browser.close()
 
 
@@ -4843,4 +5418,26 @@ async def test_show_older_rows_survive_a_push_and_follow_the_project_tab(tmp_pat
             return document.getElementById('front-bar').offsetHeight; }""") == 0
         box = await page.locator("[data-find-open]").bounding_box()
         assert box and box["x"] + box["width"] <= 390 and box["y"] > 0
+        # It hangs beside the counts (#5324): on the page, over none, and short counts keep to
+        # one line.
+        overlap = """(long) => {
+            const r = e => e.getBoundingClientRect();
+            const list = document.getElementById('front-summary');
+            const first = list.firstElementChild;
+            if (long) for (let n = 0; n < 6; n++) list.append(first.cloneNode(true));
+            const icons = [...document.querySelectorAll('#front-bar > .front-find-open')].map(r);
+            const counts = [...document.querySelectorAll('#front-summary .fs-item')].map(r);
+            const over = icons.some(i => counts.some(c => i.left < c.right && c.left < i.right
+                && i.top < c.bottom && c.top < i.bottom));
+            return {icons: icons.length, over, right: Math.max(...icons.map(i => i.right)),
+                    lines: new Set(counts.map(c => Math.round(c.top))).size,
+                    width: counts.reduce((sum, c) => sum + c.width + 14, 0)};
+        }"""
+        shut = await page.evaluate(overlap, False)
+        assert shut["icons"] == 1 and not shut["over"] and shut["right"] <= 390
+        if shut["width"] < 390 - 24 - 44:
+            assert shut["lines"] == 1, shut
+        # Counts long enough to wrap: they wrap clear of the icons, not under them.
+        long = await page.evaluate(overlap, True)
+        assert long["lines"] > 1 and not long["over"], long
         await browser.close()

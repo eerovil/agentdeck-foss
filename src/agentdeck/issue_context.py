@@ -1057,7 +1057,20 @@ class IssueResolver:
         Each is ``{"repository", "number", "title", "state"}``. Kept a day (#3739): a
         ``sub_issues`` or child's ``issues`` delivery marks the row out of date, and the day
         only covers a lost delivery. Shared across processes like every other row here."""
+        return (await self._sub_issues_lookup(repository, number))[0]
 
+    async def sub_issues_now(
+        self, repository: str, number: int
+    ) -> tuple[tuple[dict, ...] | None, bool]:
+        """The sub-issues read from GitHub now, whatever the cache holds, and whether that
+        read happened (#5354): a part's event may reach its epic's chat before the status
+        cache marked the list out of date. A failed read gives the held list and False."""
+        found, lookup = await self._sub_issues_lookup(repository, number, force=True)
+        return found, bool(found is not None and lookup.complete and lookup.refreshed)
+
+    async def _sub_issues_lookup(
+        self, repository: str, number: int, *, force: bool = False
+    ) -> tuple[tuple[dict, ...] | None, Any]:
         async def fetch() -> GitHubMetadata | None:
             if self._gh is None:
                 return None
@@ -1077,12 +1090,16 @@ class IssueResolver:
             return GitHubMetadata(value, terminal=True) if isinstance(value, list) else None
 
         lookup = await self._metadata.resolve(
-            wayfinder_map.cache_key(wayfinder_map.SUB_ISSUES_KEY, repository, number), fetch
+            wayfinder_map.cache_key(wayfinder_map.SUB_ISSUES_KEY, repository, number),
+            fetch,
+            force=force,
         )
         found = _issue_rows(lookup.value)
-        if found is not None:
+        # Only a list GitHub just gave links its children: a held one, after a failed read,
+        # would write back a link an unlink since removed (#5356 review).
+        if found is not None and lookup.refreshed:
             self._link_children(repository, number, found)
-        return found
+        return found, lookup
 
     def held_sub_issues(self, repository: str, number: int) -> tuple[tuple[dict, ...] | None, bool]:
         """``sub_issues``' held value without asking GitHub, and whether it is fresh (#3739):

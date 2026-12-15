@@ -374,7 +374,8 @@ async def test_a_work_that_stops_again_is_new_until_its_page_is_opened(tmp_path,
     assert 'href="/chats/abc?work=w"' in item.split("</a>", 1)[0]
     globals_["needs_you_menu"] = plain
     assert f'datetime="{row.stopped_at.isoformat()}"' in top_bar
-    assert "All Needs you (1)" in top_bar
+    # Its footer reaches the Inbox page with the whole Needs you count (#5349).
+    assert 'href="/inbox">Inbox (1) &rarr;' in top_bar
     assert 'id="works-stopped"' in page and 'data-front-group="stopped"' in page
     stopped_row = page.split('data-front-section="stopped"', 1)[1].split("</article>", 1)[0]
     # The unseen mark carries the stop, which orders the front page's project tabs (#3226).

@@ -19,7 +19,7 @@ import uuid
 import weakref
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -29,6 +29,8 @@ from .chat_identity import ChatIdentity, ChatLinkConflict
 from .composer_phrases import ComposerPhrase
 from .context_delivery import ContextDelivery
 from .db_migrations import apply_ordered_migrations
+from .epic_preview_store import SCHEMA as _EPIC_PREVIEW_SCHEMA
+from .epic_preview_store import EpicPreviewStore
 from .models import (
     AttentionReport,
     GeneratedTitle,
@@ -42,7 +44,13 @@ from .question_answer_store import SCHEMA as _QUESTION_SCHEMA
 from .question_answer_store import QuestionAnswerStore
 from .questions import OpenQuestion
 from .review_history import ReviewEvent, ShippedHead
-from .scheduled_messages import HeldAnswer, HeldAttachment, ScheduledMessage
+from .scheduled_messages import (
+    SCHEDULED_BATCH_PREFIX,
+    SCHEDULED_RIDER_PREFIX,
+    HeldAnswer,
+    HeldAttachment,
+    ScheduledMessage,
+)
 from .sqlite_open import OPEN_LOCK_WAIT_S, create_schema, use_wal
 from .work import WorkRef
 from .work_keeper_store import SCHEMA as _KEEPER_SCHEMA
@@ -56,6 +64,10 @@ if TYPE_CHECKING:
     from .work_stops import WorkStop
 
 log = logging.getLogger(__name__)
+
+
+class _BatchRaced(Exception):
+    """A batch member moved on before its batch was stored: roll the batch back."""
 
 # A chat message the operator also posted to the Work's issue (#2416). It is reserved in the
 # ``work_actions`` ledger under the same at-most-once rules as a press, but it is not a Work
@@ -670,11 +682,16 @@ CREATE INDEX IF NOT EXISTS idx_spoken_presses_chat ON spoken_presses(chat_id);
 -- deck only: nothing on GitHub or the board changes. ``comments`` is the source issue's
 -- comment count when it was hidden; a new comment expires the row. NULL is "not known then".
 -- ``card_mark`` was a Poller card's fingerprint (#3741 removed the cards): no longer written.
+-- Later (#5341) is a hide with an end: ``until`` is when it ends by itself (NULL for a plain
+-- Hide), ``questions`` the JSON list of the question ids the Work asked when it was put off,
+-- so a new question brings it back early (NULL: no question compared).
 CREATE TABLE IF NOT EXISTS work_hidden (
     work_id TEXT PRIMARY KEY,
     hidden_at TEXT NOT NULL,
     comments INTEGER,
-    card_mark TEXT
+    card_mark TEXT,
+    until TEXT,
+    questions TEXT
 );
 -- One row per Work a person paused on this deck (#2559), for a Work whose pause no Poller label
 -- carries: no live card, so the deck itself is all that could start anything on it. While the
@@ -829,6 +846,17 @@ CREATE TABLE IF NOT EXISTS mac_runner_callbacks (
     -- web restart the same way the fence itself does (#2003). Null means no send
     -- has reached the provider yet, and the next attempt is the first that can.
     handed_over_at TEXT
+);
+-- Only newly reserved callbacks have a dispatch slot. No slot on a legacy
+-- callback means the original destination is unknown, not permission to send.
+CREATE TABLE IF NOT EXISTS mac_dispatches (
+    run_id TEXT PRIMARY KEY REFERENCES mac_runner_callbacks(run_id),
+    destination TEXT,
+    worker TEXT,
+    sent_at TEXT,
+    payload TEXT,
+    digest TEXT,
+    replayed INTEGER NOT NULL DEFAULT 0
 );
 -- Optimistic rows a person threw away (#2031).
 --
@@ -1211,6 +1239,22 @@ CREATE TABLE IF NOT EXISTS pending_event_claims (
 """
 
 
+def _question_ids(raw: Any) -> frozenset[str] | None:
+    """A put-off's stored question ids (``work_hidden.questions``, #5341); None when unreadable.
+
+    None compares no question, so a hide that cannot be read stays an ordinary Hide.
+    """
+    if raw is None:
+        return None
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        return None
+    return frozenset(value)
+
+
 @functools.lru_cache(maxsize=1)
 def _declared_columns() -> dict[str, tuple[tuple[str, str, bool, str | None], ...]]:
     """The column shape ``_SCHEMA`` declares, read back from a throwaway database.
@@ -1338,7 +1382,16 @@ class _ReaderSlot:
 _RUNNING_LOCK_WAIT_MS = 5000
 
 
-class Db(WorkKeeperStore, QuestionAnswerStore):
+class MacDispatch(NamedTuple):
+    destination: str | None
+    worker: str | None
+    sent_at: str | None
+    payload: str | None
+    digest: str | None
+    replayed: int
+
+
+class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
     def __init__(
         self,
         path: Path,
@@ -1395,7 +1448,9 @@ class Db(WorkKeeperStore, QuestionAnswerStore):
             # One transaction, not one per statement: a hundred separate commits
             # each wait on the disk, which made opening a fresh database cost
             # seconds (#3052).
-            create_schema(self._conn, _SCHEMA + _KEEPER_SCHEMA + _QUESTION_SCHEMA)
+            create_schema(
+                self._conn, _SCHEMA + _KEEPER_SCHEMA + _QUESTION_SCHEMA + _EPIC_PREVIEW_SCHEMA
+            )
             self._backfill_chat_identities()
         self._prune_usage_history()
         self.prune_context_deliveries(self.context_retention_days)
@@ -2859,14 +2914,15 @@ class Db(WorkKeeperStore, QuestionAnswerStore):
             self._log_failure("session token/chat link", exc)
             return None
 
-    def session_key_for_token(self, token: str) -> str | None:
-        rows = self._query("SELECT session_key FROM session_tokens WHERE token = ?", (token,))
+    def session_key_for_token(self, token: str, *, strict: bool = False) -> str | None:
+        """``strict`` raises a read error instead of reading it as "no such token"."""
+        query = self._query_or_raise if strict else self._query
+        rows = query("SELECT session_key FROM session_tokens WHERE token = ?", (token,))
         return str(rows[0][0]) if rows else None
 
-    def session_key_has_token(self, session_key: str) -> bool:
-        rows = self._query(
-            "SELECT 1 FROM session_tokens WHERE session_key = ? LIMIT 1", (session_key,)
-        )
+    def session_key_has_token(self, session_key: str, *, strict: bool = False) -> bool:
+        query = self._query_or_raise if strict else self._query
+        rows = query("SELECT 1 FROM session_tokens WHERE session_key = ? LIMIT 1", (session_key,))
         return bool(rows)
 
     def runtime_relation_stamp(self) -> tuple[int, ...] | None:
@@ -3047,44 +3103,45 @@ class Db(WorkKeeperStore, QuestionAnswerStore):
             ),
         )
 
-    def register_chat_pull_request(
-        self, current: str, keys: Iterable[str], ref: PullRequestRef
+    def register_chat_pull_requests(
+        self, current: str, keys: Iterable[str], refs: Iterable[PullRequestRef]
     ) -> bool:
-        """Register ``ref`` with a chat in one transaction (#4212): it ends up on the working
-        leg ``current`` alone, its rows on the chat's other legs ``keys`` removed, so no older
-        leg keeps it for another Work or none. The Work is ``ref``'s, else the one the chat
-        already gave it (the working leg's first); every other pull request is left alone.
-        Whether it committed: a failed statement rolls the whole change back."""
+        """Register ``refs`` with a chat in one transaction (#4212), all or none (#5269): each
+        ends up on the working leg ``current`` alone, its rows on the chat's other legs ``keys``
+        removed, so no older leg keeps it for another Work or none. The Work is the ref's, else
+        the one the chat already gave it (the working leg's first); every other pull request is
+        left alone. Whether it committed: a failed statement rolls the whole change back."""
         others = tuple(key for key in dict.fromkeys(keys) if key != current)
         chat = (current, *others)
         marks = ", ".join("?" for _ in chat)
         try:
             with self._lock, self._conn:
-                work = ref.work_id
-                if not work:
-                    row = self._conn.execute(
-                        "SELECT work_id FROM session_pull_requests"
-                        f" WHERE session_key IN ({marks}) AND repository = ? AND number = ?"
-                        " AND work_id != ''"
-                        " ORDER BY session_key = ? DESC, added_at LIMIT 1",
-                        (*chat, ref.repository, ref.number, current),
-                    ).fetchone()
-                    work = row[0] if row else ""
-                if others:
+                for ref in refs:
+                    work = ref.work_id
+                    if not work:
+                        row = self._conn.execute(
+                            "SELECT work_id FROM session_pull_requests"
+                            f" WHERE session_key IN ({marks}) AND repository = ? AND number = ?"
+                            " AND work_id != ''"
+                            " ORDER BY session_key = ? DESC, added_at LIMIT 1",
+                            (*chat, ref.repository, ref.number, current),
+                        ).fetchone()
+                        work = row[0] if row else ""
+                    if others:
+                        self._conn.execute(
+                            "DELETE FROM session_pull_requests"
+                            f" WHERE session_key IN ({', '.join('?' for _ in others)})"
+                            " AND repository = ? AND number = ?",
+                            (*others, ref.repository, ref.number),
+                        )
                     self._conn.execute(
-                        "DELETE FROM session_pull_requests"
-                        f" WHERE session_key IN ({', '.join('?' for _ in others)})"
-                        " AND repository = ? AND number = ?",
-                        (*others, ref.repository, ref.number),
+                        "INSERT INTO session_pull_requests"
+                        "(session_key, repository, number, added_at, work_id)"
+                        " VALUES (?, ?, ?, ?, ?)"
+                        " ON CONFLICT(session_key, repository, number) DO UPDATE"
+                        " SET work_id = excluded.work_id",
+                        (current, ref.repository, ref.number, datetime.now(UTC).isoformat(), work),
                     )
-                self._conn.execute(
-                    "INSERT INTO session_pull_requests"
-                    "(session_key, repository, number, added_at, work_id)"
-                    " VALUES (?, ?, ?, ?, ?)"
-                    " ON CONFLICT(session_key, repository, number) DO UPDATE"
-                    " SET work_id = excluded.work_id",
-                    (current, ref.repository, ref.number, datetime.now(UTC).isoformat(), work),
-                )
             return True
         except sqlite3.Error as exc:
             self._log_failure("write", exc)
@@ -3600,8 +3657,13 @@ class Db(WorkKeeperStore, QuestionAnswerStore):
             return None
         return existing
 
-    def load_scheduled_message(self, message_id: str) -> ScheduledMessage | None:
-        rows = self._query(
+    def load_scheduled_message(
+        self, message_id: str, *, strict: bool = False
+    ) -> ScheduledMessage | None:
+        """The stored message, or ``None``; with ``strict`` a failed read raises instead of
+        reading as no message (#5227: an absent message and an unreadable one differ)."""
+        read = self._query_or_raise if strict else self._query
+        rows = read(
             f"SELECT {_SCHEDULED_COLUMNS} FROM scheduled_messages WHERE id = ?",
             (message_id,),
         )
@@ -3615,6 +3677,30 @@ class Db(WorkKeeperStore, QuestionAnswerStore):
             "SELECT id FROM scheduled_messages WHERE chat_id = ? AND substr(id, 1, ?) = ?"
             " AND created_at >= ? AND state != 'cancelled'",
             (chat_id, len(prefix), prefix, since.isoformat()),
+        )
+        return [str(row[0]) for row in rows]
+
+    def scheduled_message_ids_with_prefix_since(self, prefix: str, since: datetime) -> list[str]:
+        """The ids starting with ``prefix`` stored at or after ``since`` for any chat, in any
+        state but cancelled (#5204): a Work's memory wakes, whichever of its chats they went
+        to."""
+        rows = self._query(
+            "SELECT id FROM scheduled_messages WHERE substr(id, 1, ?) = ?"
+            " AND created_at >= ? AND state != 'cancelled'",
+            (len(prefix), prefix, since.isoformat()),
+        )
+        return [str(row[0]) for row in rows]
+
+    def scheduled_message_ids_with_prefix_sent_since(
+        self, prefix: str, since: datetime
+    ) -> list[str]:
+        """The ids starting with ``prefix`` handed to a runtime, or given up after a try,
+        at or after ``since``, by the time they last moved (#5204): a Work's memory wakes
+        that went out in the last hour, however long ago they were planned."""
+        rows = self._query(
+            "SELECT id FROM scheduled_messages WHERE substr(id, 1, ?) = ?"
+            " AND state IN ('dispatching', 'delivered', 'failed') AND updated_at >= ?",
+            (len(prefix), prefix, since.isoformat()),
         )
         return [str(row[0]) for row in rows]
 
@@ -3666,6 +3752,13 @@ class Db(WorkKeeperStore, QuestionAnswerStore):
         rows = self._query("SELECT state FROM scheduled_messages WHERE id = ?", (message_id,))
         return str(rows[0][0]) if rows else None
 
+    def scheduled_message_created(self, message_id: str) -> float | None:
+        """When the stored message was made, in epoch seconds, or None when there is none."""
+        rows = self._query(
+            "SELECT created_at FROM scheduled_messages WHERE id = ?", (message_id,)
+        )
+        return datetime.fromisoformat(rows[0][0]).timestamp() if rows else None
+
     def deck_message_ids(
         self, chat_id: str, texts
     ) -> dict[str, list[tuple[str, datetime | None]]]:
@@ -3673,7 +3766,8 @@ class Db(WorkKeeperStore, QuestionAnswerStore):
         its ID and when it was handed over (#3200).
 
         A person's held send carries a ``hold_reason``; the deck's own messages never do,
-        and their ID prefix names the sender (``deck_notices.DECK_KINDS``).
+        but for a batch of them sent as one (#5228), whose hold reason names its leg, and
+        their ID prefix names the sender (``deck_notices.DECK_KINDS``).
         """
         wanted = sorted({text for text in texts if text})
         found: dict[str, list[tuple[str, datetime | None]]] = {}
@@ -3681,9 +3775,10 @@ class Db(WorkKeeperStore, QuestionAnswerStore):
             chunk = wanted[start : start + 200]
             rows = self._query(
                 "SELECT message, id, updated_at FROM scheduled_messages WHERE chat_id = ?"
-                " AND hold_reason IS NULL AND state IN ('dispatching', 'delivered')"
+                " AND (hold_reason IS NULL OR substr(hold_reason, 1, ?) = ?)"
+                " AND state IN ('dispatching', 'delivered')"
                 f" AND message IN ({', '.join('?' for _ in chunk)})",
-                (chat_id, *chunk),
+                (chat_id, len(SCHEDULED_BATCH_PREFIX), SCHEDULED_BATCH_PREFIX, *chunk),
             )
             for message, message_id, updated_at in rows:
                 try:
@@ -3693,15 +3788,58 @@ class Db(WorkKeeperStore, QuestionAnswerStore):
                 found.setdefault(message, []).append((message_id, at))
         return found
 
+    def clear_answer_notices(self, chat_id: str, session_key: str, keys: set[str]) -> bool:
+        """Retire only confirmed questions from terminal epic notices, keeping queue history."""
+        if not keys:
+            return False
+        try:
+            with self._lock, self._conn:
+                rows = self._conn.execute(
+                    "SELECT id, interaction_answer FROM scheduled_messages WHERE chat_id = ?"
+                    " AND state IN ('failed', 'cancelled') AND interaction_answer IS NOT NULL",
+                    (chat_id,),
+                ).fetchall()
+                changed = False
+                for row_id, raw in rows:
+                    answer = HeldAnswer.from_json(raw)
+                    if not answer or not answer.epic or answer.session_key != session_key:
+                        continue
+                    if not answer.keys or keys.isdisjoint(answer.keys.values()):
+                        continue
+                    left = {k: v for k, v in answer.keys.items() if v not in keys}
+                    updated = replace(answer, keys=left, epic=answer.epic if left else ())
+                    self._conn.execute(
+                        "UPDATE scheduled_messages SET interaction_answer = ? WHERE id = ?"
+                        " AND interaction_answer = ? AND state IN ('failed', 'cancelled')",
+                        (updated.to_json(), row_id, raw),
+                    )
+                    changed = True
+                return changed
+        except sqlite3.Error as exc:
+            self._log_failure("clear answer notices", exc)
+            return False
+
+    def epic_answer_rows(self, chat_id: str) -> tuple[ScheduledMessage, ...]:
+        """Include cancellations and settled answers even after the box disappears."""
+        rows = self._query_or_raise(
+            f"SELECT {_SCHEDULED_COLUMNS} FROM scheduled_messages WHERE chat_id = ?"
+            " AND interaction_answer IS NOT NULL ORDER BY created_at DESC, id DESC",
+            (chat_id,),
+        )
+        return tuple(self._scheduled_message_from_row(row) for row in rows)
+
     def load_visible_scheduled_messages(
         self, chat_id: str
     ) -> tuple[ScheduledMessage, ...]:
         rows = self._query(
             f"SELECT {_SCHEDULED_COLUMNS} FROM scheduled_messages WHERE chat_id = ?"
+            # A batch of deck messages (#5228) shows only once it failed: its members
+            # are deck rows no one sees, so this is the one place it is not lost.
             " AND hold_reason IS NOT NULL"
+            " AND (substr(hold_reason, 1, ?) != ? OR state = 'failed')"
             " AND state IN ('scheduled', 'dispatching', 'failed')"
             " ORDER BY due_at, created_at, id",
-            (chat_id,),
+            (chat_id, len(SCHEDULED_BATCH_PREFIX), SCHEDULED_BATCH_PREFIX),
         )
         return tuple(
             message
@@ -3754,7 +3892,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore):
         meanwhile, but a row that stays unsent past ``since`` counts no longer. A keep-warm
         ping hands a chat nothing to do (#4737), so its row is no handoff.
         """
-        rows = self._query(
+        rows = self._query_or_raise(
             "SELECT chat_id, due_at, updated_at FROM scheduled_messages"
             " WHERE (state IN ('scheduled', 'dispatching') AND due_at <= ?)"
             " OR (state = 'delivered' AND updated_at >= ?"
@@ -3805,12 +3943,80 @@ class Db(WorkKeeperStore, QuestionAnswerStore):
     def settle_scheduled_message(
         self, message_id: str, state: str, reason: str | None = None
     ) -> None:
+        """Write a send's outcome; the rows that rode with it in one message (#5228) get
+        the same outcome in the same transaction. A rider keeps its ``with:`` link when
+        the outcome has no reason of its own."""
         if state not in ("delivered", "failed"):
             raise ValueError("invalid scheduled message outcome")
-        self._write(
-            "UPDATE scheduled_messages SET state = ?, reason = ?, updated_at = ?"
-            " WHERE id = ? AND state = 'dispatching'",
-            (state, reason, datetime.now(UTC).isoformat(), message_id),
+        now = datetime.now(UTC).isoformat()
+        try:
+            with self._lock, self._conn:
+                self._conn.execute(
+                    "UPDATE scheduled_messages SET state = ?, reason = ?, updated_at = ?"
+                    " WHERE id = ? AND state = 'dispatching'",
+                    (state, reason, now, message_id),
+                )
+                self._conn.execute(
+                    "UPDATE scheduled_messages SET state = ?, reason = COALESCE(?, reason),"
+                    " updated_at = ? WHERE reason = ? AND state = 'dispatching'",
+                    (state, reason, now, f"{SCHEDULED_RIDER_PREFIX}{message_id}"),
+                )
+        except sqlite3.Error as exc:
+            self._log_failure("scheduled message settle", exc)
+
+    def form_scheduled_batch(
+        self, batch: ScheduledMessage, member_ids: Sequence[str]
+    ) -> bool:
+        """Store ``batch`` as a claimed row and move every member onto it (#5228).
+
+        One transaction: each member must still be ``scheduled``, or nothing changes and
+        the answer is False, so a row cancelled meanwhile is never sent inside a batch.
+        """
+        now = datetime.now(UTC).isoformat()
+        try:
+            with self._lock, self._conn:
+                moved = 0
+                for member_id in member_ids:
+                    moved += self._conn.execute(
+                        "UPDATE scheduled_messages SET state = 'dispatching', reason = ?,"
+                        " updated_at = ? WHERE id = ? AND chat_id = ? AND state = 'scheduled'",
+                        (f"{SCHEDULED_RIDER_PREFIX}{batch.id}", now, member_id, batch.chat_id),
+                    ).rowcount
+                if moved != len(member_ids):
+                    raise _BatchRaced
+                self._conn.execute(
+                    "INSERT INTO scheduled_messages"
+                    " (id, chat_id, message, effort, due_at, created_at, state,"
+                    " reason, updated_at, hold_reason)"
+                    " VALUES (?, ?, ?, NULL, ?, ?, 'dispatching', NULL, ?, ?)",
+                    (
+                        batch.id,
+                        batch.chat_id,
+                        batch.text,
+                        batch.due_at.isoformat(),
+                        batch.created_at.isoformat(),
+                        now,
+                        batch.hold_reason,
+                    ),
+                )
+            return True
+        except _BatchRaced:
+            return False
+        except sqlite3.Error as exc:
+            self._log_failure("scheduled batch", exc)
+            return False
+
+    def scheduled_batch_members(self, batch_id: str) -> tuple[ScheduledMessage, ...]:
+        """The rows that rode in ``batch_id``'s message, oldest first (#5228)."""
+        rows = self._query(
+            f"SELECT {_SCHEDULED_COLUMNS} FROM scheduled_messages WHERE reason = ?"
+            " ORDER BY due_at, created_at, id",
+            (f"{SCHEDULED_RIDER_PREFIX}{batch_id}",),
+        )
+        return tuple(
+            message
+            for row in rows
+            if (message := self._scheduled_message_from_row(row)) is not None
         )
 
     def fail_waiting_scheduled_message(self, message_id: str, reason: str) -> bool:
@@ -3898,7 +4104,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore):
         Read from disk rather than from the web process's own queue, because the
         fence outlives a web restart and this answer has to as well (#2003).
         """
-        rows = self._query(
+        rows = self._query_or_raise(
             "SELECT handed_over_at FROM mac_runner_callbacks WHERE run_id = ?", (run_id,)
         )
         return bool(rows and rows[0][0])
@@ -3944,20 +4150,87 @@ class Db(WorkKeeperStore, QuestionAnswerStore):
                     (run_id, session_key, outcome, datetime.now(UTC).isoformat()),
                 )
                 if cursor.rowcount == 1:
+                    self._conn.execute("INSERT INTO mac_dispatches(run_id) VALUES (?)", (run_id,))
                     return True
                 retried = self._conn.execute(
                     "UPDATE mac_runner_callbacks"
-                    " SET reserved_at = ?, settled_at = NULL, state = NULL, detail = ''"
+                    " SET settled_at = NULL, state = NULL, detail = ''"
                     " WHERE run_id = ? AND (state IS NULL OR state = 'failed')",
-                    (datetime.now(UTC).isoformat(), run_id),
+                    (run_id,),
                 )
                 return retried.rowcount == 1
         except sqlite3.Error as exc:
             log.debug("mac runner callback reservation failed: %s", exc)
             return None
 
+    def mac_dispatch(self, run_id: str) -> MacDispatch | None:
+        rows = self._query_or_raise(
+            "SELECT destination, worker, sent_at, payload, digest, replayed FROM mac_dispatches"
+            " WHERE run_id = ?",
+            (run_id,),
+        )
+        return MacDispatch(*rows[0]) if rows else None
+
+    def claim_mac_replay(self, run_id: str, payload: str, generation: int) -> bool:
+        # A late refusal from the first request can no longer release this
+        # destination once a second copy may be waiting under its runtime lock.
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                "UPDATE mac_dispatches SET replayed=replayed+1"
+                " WHERE run_id=? AND payload=? AND replayed=?"
+                " AND EXISTS (SELECT 1 FROM mac_runner_callbacks WHERE run_id=?"
+                " AND state IS NOT 'delivered' AND handed_over_at IS NULL)",
+                (run_id, payload, generation, run_id),
+            )
+            return cursor.rowcount == 1
+
+    def prepare_mac_dispatch(
+        self, run_id, destination, worker, sent_at, payload, digest, action_id, notes, chats
+    ):
+        with self._lock, self._conn:
+            # A crash saving the payload may leave an unbound claim from another leg.
+            # Never release a winner's notes or bind a stale copy after their release.
+            self._conn.execute("BEGIN IMMEDIATE")
+            if not self._conn.execute(
+                "SELECT 1 FROM mac_dispatches WHERE run_id=? AND payload IS NULL", (run_id,)
+            ).fetchone():
+                return False
+            claimed = self._conn.execute(
+                "SELECT chat_id, text FROM pending_events WHERE action_id=? ORDER BY seq",
+                (action_id,),
+            ).fetchall()
+            if [text for _, text in claimed] != notes:
+                return False
+            if any(chat not in chats for chat, _ in claimed):
+                self._release_pending_events(action_id)
+                return False
+            cursor = self._conn.execute(
+                "UPDATE mac_dispatches SET destination=?, worker=?, sent_at=?, payload=?, digest=?"
+                " WHERE run_id=? AND EXISTS"
+                " (SELECT 1 FROM mac_runner_callbacks WHERE run_id=? AND state IS NOT 'delivered')",
+                (destination, worker, sent_at, payload, digest, run_id, run_id),
+            )
+            return cursor.rowcount == 1
+
+    def refuse_mac_dispatch(
+        self, run_id: str, payload: str, action_id: str, generation: int = 0
+    ) -> bool:
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                "UPDATE mac_dispatches SET destination=NULL, worker=NULL, sent_at=NULL,"
+                " payload=NULL, digest=NULL, replayed=0"
+                " WHERE run_id=? AND payload=? AND replayed=? AND EXISTS"
+                " (SELECT 1 FROM mac_runner_callbacks WHERE run_id=? AND state IS NOT 'delivered'"
+                " AND handed_over_at IS NULL)",
+                (run_id, payload, generation, run_id),
+            )
+            if cursor.rowcount != 1:
+                return False
+            self._release_pending_events(action_id)
+            return True
+
     def settle_mac_runner_callback(
-        self, run_id: str, state: str, detail: str = ""
+        self, run_id: str, state: str, detail: str = "", *, payload: str | None = None
     ) -> None:
         """Record whether the reserved outcome reached the chat."""
         try:
@@ -3965,8 +4238,19 @@ class Db(WorkKeeperStore, QuestionAnswerStore):
                 self._conn.execute(
                     "UPDATE mac_runner_callbacks"
                     " SET settled_at = ?, state = ?, detail = ?"
-                    " WHERE run_id = ? AND state IS NULL",
-                    (datetime.now(UTC).isoformat(), state, detail[:2000], run_id),
+                    " WHERE run_id = ? AND (state IS NULL OR (state='failed' AND ?='delivered'))"
+                    " AND (? IS NULL OR EXISTS (SELECT 1 FROM mac_dispatches"
+                    " WHERE run_id=? AND payload=?))",
+                    (
+                        datetime.now(UTC).isoformat(),
+                        state,
+                        detail[:2000],
+                        run_id,
+                        state,
+                        payload,
+                        run_id,
+                        payload,
+                    ),
                 )
         except sqlite3.Error as exc:
             log.debug("mac runner callback settle failed: %s", exc)
@@ -4037,20 +4321,58 @@ class Db(WorkKeeperStore, QuestionAnswerStore):
             log.warning("pending events not read for %s: %s", action_id, exc)
             return []
 
+    def _release_pending_events(self, action_id: str) -> None:
+        """Run inside the caller's transaction so a failed release rolls it all back."""
+        self._conn.execute(
+            "UPDATE pending_events SET action_id = NULL, claimed_at = NULL WHERE action_id = ?",
+            (action_id,),
+        )
+        self._conn.execute("DELETE FROM pending_event_claims WHERE action_id = ?", (action_id,))
+
     def release_pending_events(self, action_id: str) -> None:
         """Put back the notes a delivery took when the provider cleanly refused it."""
         try:
             with self._lock, self._conn:
-                self._conn.execute(
-                    "UPDATE pending_events SET action_id = NULL, claimed_at = NULL"
-                    " WHERE action_id = ?",
-                    (action_id,),
-                )
-                self._conn.execute(
-                    "DELETE FROM pending_event_claims WHERE action_id = ?", (action_id,)
-                )
+                self._release_pending_events(action_id)
         except sqlite3.Error as exc:
             log.warning("pending events of %s not released: %s", action_id, exc)
+
+    def add_pending_event_once(self, event_id: str, chat_id: str, text: str) -> str:
+        """Keep ``text`` under ``event_id`` unless it already holds another text (#5227).
+
+        ``held`` when the row now holds ``text`` (new, or the same text again), ``conflict``
+        when it holds another, ``unavailable`` when the database could not answer. One
+        transaction: a row's text never changes once written, so whoever wrote it first
+        decides, and a second process sees that text, not an empty slot."""
+        try:
+            with self._lock, self._conn:
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO pending_events (id, chat_id, text, created_at)"
+                    " VALUES (?, ?, ?, ?)",
+                    (event_id, chat_id, text, datetime.now(UTC).isoformat()),
+                )
+                row = self._conn.execute(
+                    "SELECT text FROM pending_events WHERE id = ?", (event_id,)
+                ).fetchone()
+        except sqlite3.Error as exc:
+            log.warning("pending event %s not stored: %s", event_id, exc)
+            return "unavailable"
+        if row is None:
+            return "unavailable"
+        return "held" if row[0] == text else "conflict"
+
+    def pending_event_taken(self, event_id: str) -> bool | None:
+        """Whether a delivery has taken the note ``event_id`` (#5333); None when there is no
+        such note or it could not be read."""
+        try:
+            with self._reading() as conn:
+                row = conn.execute(
+                    "SELECT action_id FROM pending_events WHERE id = ?", (event_id,)
+                ).fetchone()
+        except sqlite3.Error as exc:
+            log.debug("pending event %s unreadable: %s", event_id, exc)
+            return None
+        return None if row is None else row[0] is not None
 
     def pending_events(self, chat_id: str) -> list[dict[str, Any]]:
         """The notes still waiting for ``chat_id``'s next message, oldest first."""
@@ -4070,8 +4392,13 @@ class Db(WorkKeeperStore, QuestionAnswerStore):
         """Forget delivered notes older than ``delivered_before``; waiting ones stay."""
         try:
             with self._lock, self._conn:
+                # A Work's notice (#5227) keeps its id while its message is stored: the id is
+                # what refuses a retry or a reused name, however late it comes.
                 self._conn.execute(
-                    "DELETE FROM pending_events WHERE claimed_at IS NOT NULL AND claimed_at < ?",
+                    "DELETE FROM pending_events WHERE claimed_at IS NOT NULL AND claimed_at < ?"
+                    " AND NOT (id LIKE 'work-notice:%' AND EXISTS (SELECT 1 FROM"
+                    " scheduled_messages AS m WHERE pending_events.id LIKE"
+                    " 'work-notice:' || m.id || ':%'))",
                     (delivered_before.isoformat(),),
                 )
                 self._conn.execute(
@@ -4097,7 +4424,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore):
         except sqlite3.Error as exc:
             log.debug("dismissed delivery record failed: %s", exc)
 
-    def delivery_was_dismissed(self, action_id: str) -> bool:
+    def delivery_was_dismissed(self, action_id: str, *, strict: bool = False) -> bool:
         """Whether that decision is on record. False on any doubt.
 
         Answering False merely puts the caller back where it was before #2031 —
@@ -4111,6 +4438,8 @@ class Db(WorkKeeperStore, QuestionAnswerStore):
                     (action_id,),
                 ).fetchone()
         except sqlite3.Error as exc:
+            if strict:
+                raise
             log.debug("dismissed delivery lookup failed: %s", exc)
             return False
         return row is not None
@@ -4461,28 +4790,80 @@ class Db(WorkKeeperStore, QuestionAnswerStore):
             return False
         return True
 
-    def unhide_work(self, work_id: str) -> bool:
-        """Bring a hidden Work back; True also when it was not hidden. False on failure."""
+    def put_off_work(
+        self,
+        work_id: str,
+        until: str,
+        questions: Sequence[str],
+        comments: int | None,
+        seen: str,
+    ) -> bool | None:
+        """Hide a Work until ``until`` (Later, #5341), only over the hide the press saw.
+
+        ``seen`` is the ``hidden_at`` of the hide the person's panel was drawn over, "" for
+        none: the row is written only when that is still so, so a press from an older view
+        never overwrites a newer choice or brings back a hide Bring back ended. False when
+        the row changed meanwhile, None when the write failed.
+        """
+        now = datetime.now(UTC).isoformat()
+        values = (now, comments, until, json.dumps(sorted(set(questions))))
         try:
             with self._lock, self._conn:
-                self._conn.execute("DELETE FROM work_hidden WHERE work_id = ?", (work_id,))
+                if seen:
+                    cursor = self._conn.execute(
+                        "UPDATE work_hidden SET hidden_at = ?, comments = ?, until = ?,"
+                        " questions = ? WHERE work_id = ? AND hidden_at = ?",
+                        (*values, work_id, seen),
+                    )
+                else:
+                    cursor = self._conn.execute(
+                        "INSERT OR IGNORE INTO work_hidden"
+                        " (work_id, hidden_at, comments, until, questions) VALUES (?, ?, ?, ?, ?)",
+                        (work_id, *values),
+                    )
+        except sqlite3.Error as exc:
+            log.debug("work put-off failed: %s", exc)
+            return None
+        return cursor.rowcount == 1
+
+    def unhide_work(self, work_id: str, hidden_at: str | None = None) -> bool:
+        """Bring a hidden Work back; True also when it was not hidden. False on failure.
+
+        With ``hidden_at`` only the hide of that moment ends: an overview pass ending the hide
+        it read never ends a newer one a press wrote meanwhile (#5341). Bring back passes
+        none: it is the person's latest word.
+        """
+        try:
+            with self._lock, self._conn:
+                if hidden_at is None:
+                    self._conn.execute("DELETE FROM work_hidden WHERE work_id = ?", (work_id,))
+                else:
+                    self._conn.execute(
+                        "DELETE FROM work_hidden WHERE work_id = ? AND hidden_at = ?",
+                        (work_id, hidden_at),
+                    )
         except sqlite3.Error as exc:
             log.debug("work unhide failed: %s", exc)
             return False
         return True
 
-    def note_hidden_comments(self, work_id: str, comments: int) -> None:
+    def note_hidden_comments(
+        self, work_id: str, comments: int, hidden_at: str | None = None
+    ) -> None:
         """Lower a hidden Work's comment baseline to ``comments``, or set it when unknown.
 
         Never raises it: a higher count is a new comment, which ends the hide instead. A
         lower one is a deleted comment, and the next new comment must still count (#2238).
+        With ``hidden_at`` only the hide of that moment changes (#5341): a pass holding an
+        old count never lowers the baseline of a hide a press wrote meanwhile.
         """
         try:
             with self._lock, self._conn:
                 self._conn.execute(
                     "UPDATE work_hidden SET comments = ?"
-                    " WHERE work_id = ? AND (comments IS NULL OR comments > ?)",
-                    (comments, work_id, comments),
+                    " WHERE work_id = ? AND (comments IS NULL OR comments > ?)"
+                    " AND (? IS NULL OR hidden_at = ?)",
+                    (comments, work_id, comments, hidden_at, hidden_at),
                 )
         except sqlite3.Error as exc:
             log.debug("work hide update failed: %s", exc)
@@ -4494,7 +4875,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore):
         try:
             with self._reading() as conn:
                 rows = conn.execute(
-                    "SELECT work_id, hidden_at, comments FROM work_hidden"
+                    "SELECT work_id, hidden_at, comments, until, questions FROM work_hidden"
                 ).fetchall()
         except sqlite3.Error as exc:
             log.debug("work hide read failed: %s", exc)
@@ -4504,6 +4885,8 @@ class Db(WorkKeeperStore, QuestionAnswerStore):
                 str(row[0]),
                 str(row[1]),
                 int(row[2]) if row[2] is not None else None,
+                until=str(row[3]) if row[3] is not None else None,
+                questions=_question_ids(row[4]),
             )
             for row in rows
         }
@@ -4531,12 +4914,15 @@ class Db(WorkKeeperStore, QuestionAnswerStore):
             return False
         return True
 
-    def paused_works(self) -> dict[str, datetime]:
-        """Every Work paused on this deck, by id (#2559). Unreadable is empty."""
+    def paused_works(self, *, strict: bool = False) -> dict[str, datetime]:
+        """Every Work paused on this deck, by id (#2559). Unreadable is empty; with ``strict``
+        a failed read raises instead, for a check that must not read it as no pause (#5383)."""
         try:
             with self._reading() as conn:
                 rows = conn.execute("SELECT work_id, paused_at FROM work_paused").fetchall()
         except sqlite3.Error as exc:
+            if strict:
+                raise
             log.debug("work pause read failed: %s", exc)
             return {}
         found: dict[str, datetime] = {}
@@ -5112,6 +5498,31 @@ class Db(WorkKeeperStore, QuestionAnswerStore):
             return {}
         return {str(work_id): (str(title), str(key)) for work_id, title, key in rows}
 
+    def helper_membership(self, session: str) -> tuple[set[str], set[str]]:
+        """A missing leg or Work could make a legacy PR look unambiguous. Raise on read errors."""
+        with self._lock:
+            chat = self._chat_for_session_conn(session)
+            legs = set(chat.legs if chat else (session,))
+            marks = ",".join("?" for _ in legs)
+            works = {
+                work
+                for (work,) in self._conn.execute(
+                    _OWN_CHAT_CTE + f" SELECT work_id FROM own WHERE session_key IN ({marks})"
+                    " UNION SELECT work_id FROM session_work_bindings"
+                    f" WHERE session_key IN ({marks})"
+                    " AND evidence NOT IN ('ambiguous', 'none') AND work_id != ''",
+                    (*legs, *legs),
+                )
+            }
+            works.update(
+                WorkRef(repo, number).work_id
+                for repo, number in self._conn.execute(
+                    f"SELECT repository, number FROM session_issues WHERE session_key IN ({marks})",
+                    tuple(legs),
+                )
+            )
+            return legs, works
+
     def work_agent_chat(self, work_id: str) -> str | None:
         """The session key the Work's own agent chat started under, as ``work_start_chats``
         reads it, or None (#4181): a helper or reviewer chat joined to the Work is not it."""
@@ -5355,6 +5766,23 @@ class Db(WorkKeeperStore, QuestionAnswerStore):
         except ValueError:
             checked = None
         return LiveCheck(work_id, str(row[0]), str(row[1] or ""), checked, str(row[3] or ""))
+
+    def try_wait_checks(self) -> dict[str, datetime]:
+        """When each Work's agent recorded ``needs_person``, by id (#5325): every Work that may
+        wait for a person's try, however long ago its chats moved. Raises when unread, so the
+        overview pass can tell an unread store from no try waits."""
+        rows = self._query_or_raise(
+            "SELECT work_id, live_check_at FROM work_metadata"
+            " WHERE live_check_result = 'needs_person'",
+            (),
+        )
+        found: dict[str, datetime] = {}
+        for work_id, checked_at in rows:
+            try:
+                found[str(work_id)] = datetime.fromisoformat(str(checked_at))
+            except ValueError:
+                continue
+        return found
 
     def set_work_live_check(
         self, work_id: str, result: str, note: str, session_key: str
@@ -5838,6 +6266,33 @@ class Db(WorkKeeperStore, QuestionAnswerStore):
             self._log_failure("write", exc)
             return False
 
+    def drop_from_work_rounds(self, pull: str, rounds: Mapping[str, datetime]) -> list[str]:
+        """Take ``pull`` out of the earlier set of each Work in ``rounds``, which says when the
+        round the caller looked at started (#5300); the Works whose round is a newer one by
+        now, which are left as they are.
+
+        One ``BEGIN IMMEDIATE`` transaction. ``started_at`` stays, so what was recorded in the
+        round still belongs to it. Raises on a failure: none changed, and the caller tries
+        again."""
+        moved = []
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            for work_id, started_at in rounds.items():
+                row = self._conn.execute(
+                    "SELECT started_at, earlier FROM work_rounds WHERE work_id = ?", (work_id,)
+                ).fetchone()
+                stored = _json_strings(row[1]) if row is not None else ()
+                if pull not in stored:
+                    continue
+                if datetime.fromisoformat(str(row[0])) != started_at:
+                    moved.append(work_id)
+                    continue
+                self._conn.execute(
+                    "UPDATE work_rounds SET earlier = ? WHERE work_id = ?",
+                    (json.dumps([kept for kept in stored if kept != pull]), work_id),
+                )
+        return moved
+
     def load_work_rounds(self, work_ids: Iterable[str] | None = None) -> dict[str, WorkRound]:
         """``work_id`` -> its current round; a Work never reopened has none. Raises when
         unread: a caller decides whether that is "no round" (everything counts, as before)."""
@@ -5857,6 +6312,26 @@ class Db(WorkKeeperStore, QuestionAnswerStore):
                 continue
             found[str(work_id)] = WorkRound(started, frozenset(_json_strings(earlier)))
         return found
+
+    def work_round_facts(
+        self, work_id: str
+    ) -> tuple[WorkRound | None, tuple[str, datetime] | None]:
+        """The Work's round and its recorded live check, ``(result, when)`` (#5304). Raises
+        when either is unread or has a time nobody can read, so neither reads as "none"."""
+        row = self._query_or_raise(
+            "SELECT started_at, earlier FROM work_rounds WHERE work_id = ?", (work_id,)
+        )
+        check = self._query_or_raise(
+            "SELECT live_check_result, live_check_at FROM work_metadata"
+            " WHERE work_id = ? AND live_check_result IS NOT NULL",
+            (work_id,),
+        )
+        return (
+            WorkRound(datetime.fromisoformat(str(row[0][0])), frozenset(_json_strings(row[0][1])))
+            if row
+            else None,
+            (str(check[0][0]), datetime.fromisoformat(str(check[0][1]))) if check else None,
+        )
 
     # --- lighter review of robot pull requests (#4399) ---
 
@@ -6088,10 +6563,15 @@ class Db(WorkKeeperStore, QuestionAnswerStore):
             marks.append(int(rows[0][0] or 0) if rows else 0)
         return (marks[0], marks[1])
 
+    def review_events_or_raise(self, pull: str) -> list[ReviewEvent]:
+        """``review_events``, raising when the read fails instead of reading as no events: a
+        caller that cancels on "nothing owed" must not cancel on an unread table (#5519)."""
+        return self._review_rows(" WHERE pull = ?", (pull.lower(),), strict=True)
+
     def _review_rows(
-        self, where: str, params: tuple, table: str = "review_events"
+        self, where: str, params: tuple, table: str = "review_events", *, strict: bool = False
     ) -> list[ReviewEvent]:
-        rows = self._query(
+        rows = (self._query_or_raise if strict else self._query)(
             f"SELECT seq, pull, head, at, kind, key, data FROM {table}"
             + where
             + " ORDER BY seq",

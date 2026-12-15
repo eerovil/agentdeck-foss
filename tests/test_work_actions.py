@@ -26,11 +26,13 @@ from agentdeck import chat_review, gh_cli, spoken_merge
 from agentdeck import chat_review as _chat_review
 from agentdeck.voice_mode import VOICE_LINE
 from agentdeck.work_actions import (
+    CONFIRMS,
     RECENT_ACTION_S,
     TRIED_COMMENT,
     WRITES,
     Refused,
     WorkActionPress,
+    approval_refusal,
     buttons,
     merge_approval_control,
     plan,
@@ -142,13 +144,49 @@ def test_merge_is_refused_for_a_work_the_deck_does_not_release():
 
     with pytest.raises(Refused, match="does not release"):
         plan("merge", work, operator_attention(work, work_status(work)))
+    # An epic the deck releases merges by its Release alone (#5269).
+    with pytest.raises(Refused, match="merges by Release"):
+        plan("merge", replace(work, epic_release=True), None, deck_release=True)
 
 
 def test_the_writes():
     assert WRITES == {
         "close", "agent_review", "chatgpt_review", "merge", "pause", "resume", "approve_merge",
-        "withdraw_merge", "start", "ship_now", "tried_ok",
+        "withdraw_merge", "start", "ship_now", "tried_ok", "release", "approve_spec",
     }
+
+
+def test_release_is_offered_only_on_an_epic_branch_epic_the_deck_releases():
+    """#5261: one Release on an ``epic-branch`` epic; the press checks the rest on GitHub."""
+    from agentdeck.work_actions import RELEASE, release_control
+
+    epic = SimpleNamespace(
+        work_id="github_issue:eerovil/agentdeck#7", labels=("epic-branch",), finished_at=None
+    )
+    button = release_control(epic, True)
+    assert button is not None and button.action == RELEASE and "one after another" in button.confirm
+    assert release_control(epic, False) is None
+    assert release_control(SimpleNamespace(**{**epic.__dict__, "labels": ()}), True) is None
+    step = plan(RELEASE, epic, None, deck_release=True)
+    assert (step.kind, step.repository, step.number) == ("epic_release", "eerovil/agentdeck", 7)
+    # Its release merged (#5317): what it opens later has the ordinary Merge.
+    over = SimpleNamespace(**epic.__dict__, epic_merges="it merges by Merge.")
+    assert release_control(over, True) is None
+    with pytest.raises(Refused, match="merges by Merge"):
+        plan(RELEASE, over, None, deck_release=True)
+    with pytest.raises(Refused, match="not labelled"):
+        plan(RELEASE, SimpleNamespace(**{**epic.__dict__, "labels": ()}), None, deck_release=True)
+
+
+def test_an_epics_one_button_is_release():
+    """#5269: a ready epic offers Release where any other Work offers Merge, never both."""
+    work = replace(_ready(), epic_release=True)
+    shown = operator_attention(work, work_status(work)).actions
+    plain = operator_attention(_ready(), work_status(_ready())).actions
+    assert shown == tuple("release" if action == "merge" else action for action in plain)
+    assert "merge" in plain and "release" in shown
+    assert "Release is offered" in approval_refusal("approve_merge", work, None, "offered")
+    assert "a later fix needs a new press" in CONFIRMS["release"]
 
 
 def test_merge_when_ready_and_withdraw_follow_the_releases_press():
@@ -177,10 +215,19 @@ def test_merge_when_ready_and_withdraw_follow_the_releases_press():
     assert plan("merge", asked, attention, deck_release=True).kind == "deck_merge"
     with pytest.raises(Refused, match="Merge is offered instead"):
         plan("approve_merge", asked, attention, approval="offered")
-    # #5109: a Work a person tests offers no Merge when ready either: it would merge under them.
-    # Nor under a headline that hides In testing: a question, or a turn on the tester's fault.
-    # A press made before the hand-over can still be withdrawn.
-    for kind in ("testing", "question", "working", "review"):
+    # #5225: In testing offers Merge itself, on its row and the Work page, so not Merge when
+    # ready; the press goes to the release like Ready for merge's.
+    tested = _work_of(derived=_derived("testing", "x", tester="Kuutti", pr=7))
+    assert [b.action for b in tried_buttons(tested)] == ["merge"]
+    assert plan("merge", tested, None, deck_release=True).kind == "deck_merge"
+    with pytest.raises(Refused, match="Merge is offered instead"):
+        plan("approve_merge", tested, None, approval="offered")
+    with pytest.raises(Refused, match="not offered"):
+        plan("merge", replace(tested, paused=True), None, deck_release=True)
+    # #5109: under a headline that hides In testing (a question, or a turn on the tester's
+    # fault) Merge when ready waits: it would merge their fix before they see it. A press made
+    # before the hand-over can still be withdrawn.
+    for kind in ("question", "working", "review"):
         tested = _work_of(derived=_derived(kind, "x", tester="Kuutti"))
         with pytest.raises(Refused, match="a person is testing it"):
             plan("approve_merge", tested, operator_attention(tested, work_status(tested)),
@@ -618,6 +665,8 @@ def test_chatgpt_review_is_the_existing_review_workflow(tmp_path, monkeypatch):
         config, target, *, start=True, pulls=(), board=None, releases=None, earlier=None,
         shipped=None,
         pressed=False,
+        read_epic=None,
+        strictness=None,
     ):
         asked.append((target, start))
         assert pulls == (f"{ORG}/agentdeck#7",), "the open pull request rides along (#2637)"
@@ -651,6 +700,8 @@ def test_agent_review_opens_the_review_chat_and_starts_a_claude_reviewer_on_it(
         config, target, *, start=True, pulls=(), board=None, releases=None, earlier=None,
         shipped=None,
         pressed=False,
+        read_epic=None,
+        strictness=None,
     ):
         asked.append((target, start))
         assert pulls == (f"{ORG}/agentdeck#7",)
@@ -686,6 +737,8 @@ def test_agent_review_leaves_a_chat_someone_already_holds(tmp_path, monkeypatch)
         config, target, *, start=True, pulls=(), board=None, releases=None, earlier=None,
         shipped=None,
         pressed=False,
+        read_epic=None,
+        strictness=None,
     ):
         return chat_review.ReviewOutcome(
             f"{ORG}/agentdeck", 5, "u", 12, False, note="#12 is in-progress"
@@ -880,6 +933,26 @@ def test_a_spoken_merge_before_ready_presses_merge_when_ready(tmp_path, monkeypa
     standing = _say(_client(app)).json()
     assert standing["state"] == "sent" and "already pressed" in standing["detail"]
     assert presses == [(WORK.work_id, True)]
+
+
+def test_a_spoken_merge_of_a_work_in_testing_presses_its_merge(tmp_path, monkeypatch):
+    """#5225: In testing offers Merge on its row with no Needs you entry; a spoken merge
+    presses that Merge, not a Merge when ready it refuses."""
+    from agentdeck.web import routes_works
+
+    def testing(**extra):
+        return _work_of(derived=_derived("testing", "Kuutti", tester="Kuutti", pr=7), **extra)
+
+    app, presses = _spoken_app(tmp_path, monkeypatch, testing)
+    real = routes_works.load_work_detail
+
+    async def detail(app_, ref, **kw):
+        return replace(await real(app_, ref, **kw), approval="offered")
+
+    monkeypatch.setattr(routes_works, "load_work_detail", detail)
+    answer = _say(_client(app)).json()
+    assert (answer["state"], answer["button"]) == ("sent", "Merge"), answer
+    assert presses == [(WORK.work_id, False)]
 
 
 def test_a_spoken_merge_is_refused_without_the_owners_words_or_one_work(tmp_path, monkeypatch):
@@ -1274,6 +1347,31 @@ def test_a_title_word_that_stops_the_ask_counts_for_nothing():
     assert spoken_merge.refusal(
         "yhdistä se", "eerovil/shop", 390, others=iter(["acme/shop"]), reply="Työ 390 valmis."
     )
+
+
+def test_release_words_ask_only_for_an_epic_the_deck_releases():
+    """#5261 review r-25b7f64b06a8: "release"/"julkaise" press an epic's Release, never an
+    ordinary Work's Merge, with every check a word for merge has."""
+
+    def why(message, release=True, reply=""):
+        return spoken_merge.refusal(
+            message, "eerovil/agentdeck", 5, reply=reply, work_numbers={5, 6}, release=release
+        )
+
+    for said in ("Release agentdeck 5", "julkaise 5", "release", "julkaise se", "merge 5"):
+        bare = not any(c.isdigit() for c in said)
+        reply = "Epic agentdeck 5 is ready to release." if bare else ""
+        assert why(said, reply=reply) == "", said
+    assert why("Release agentdeck 5", release=False) == "it has no word for merge"
+    assert why("julkaise se", release=False, reply="Työ 5 on valmis.") == "it has no word for merge"
+    for said in ("don't release 5", "älä julkaise 5", "release 5 tomorrow", "release 5 6"):
+        assert why(said), said
+    assert why("release", reply="Työt 5 ja 6 odottavat.")  # the reply named two Works
+    # A bare yes answers "Julkaisenko työn 5?" only for such an epic.
+    asked = "Epic 5 is green. Julkaisenko työn 5?"
+    assert why("kyllä", reply=asked) == ""
+    assert "bare yes" in why("kyllä", release=False, reply=asked)
+    assert why("yes", reply="Shall I release agentdeck 5?") == ""
 
 
 def test_a_title_word_never_turns_a_no_or_a_maybe_into_a_yes():
@@ -2026,3 +2124,420 @@ def test_a_merge_press_reads_as_done_once_the_work_merged():
     when_ready = replace(armed, last_action=_press("approve_merge", ago_s=60))
     assert when_ready.last_action_followed == line
     assert replace(armed, approval="offered").last_action_followed == ""
+
+
+def test_a_spoken_merge_of_an_epic_presses_its_release(tmp_path, monkeypatch):
+    """#5261: on an ``epic-branch`` epic the deck releases, the owner's "merge" or "release"
+    presses Release, whose pull requests are registered to the epic's own chat."""
+    from agentdeck import epic_branch, epic_release_press, work_keeper, work_start
+    from agentdeck.web import routes_works, services_hooks
+
+    app, _presses = _spoken_app(
+        tmp_path, monkeypatch, lambda **extra: replace(_idle(**extra), labels=("epic-branch",))
+    )
+    real = routes_works.load_work_detail
+
+    async def detail(app_, ref, **kw):
+        return replace(await real(app_, ref, **kw), deck_release=True)
+
+    monkeypatch.setattr(routes_works, "load_work_detail", detail)
+    monkeypatch.setattr(work_keeper, "owner_chat", lambda state, ref: "chat-1")
+    monkeypatch.setattr(
+        work_keeper, "current_leg", lambda state, chat: SimpleNamespace(key="epic-leg")
+    )
+    # The epic sits in a tracker and its code elsewhere, named as ``work_epic_layout`` names
+    # them: keys lowercased, values as each project's manifest spells them.
+    layout = epic_branch.Layout(
+        code={"eerovil/agentdeck": ("Eerovil/Shop",)},
+        trackers={"eerovil/shop": ("Eerovil/AgentDeck", "eerovil/AgentDeck")},
+    )
+    monkeypatch.setattr(work_start, "epic_layout", lambda app_: layout)
+
+    async def not_opted_in(repository, number, *, strict=False):
+        return False, ""
+
+    monkeypatch.setattr(epic_branch, "_opted_in_issue", not_opted_in)
+    pressed, registered, asked, failing = [], [], [], []
+    refs = ["eerovil/agentdeck#20", "eerovil/agentdeck#21"]
+    # A project that waits for a person: the press is then recorded as their Merge.
+    answer = {"refs": refs, "text": "AgentDeck: Release pressed.", "approve": True}
+
+    class Release:
+        def handles(self, work_id):
+            return True
+
+        async def release_press(self, work_id, repositories, trackers=None):
+            pressed.append((work_id, repositories))
+            # The real owner check finds the tracker's epic whatever the spelling.
+            epic = work_id.partition(":")[2]
+            why = await epic_release_press.owner_problem(
+                epic_release_press.ReleaseGitHub(), epic, 5, repositories, trackers
+            )
+            assert why == ""
+            return dict(answer)
+
+        async def request_merge(self, work_id, *, only=None):
+            asked.append(only)
+            if failing:
+                raise failing[0]
+            return "eerovil/agentdeck#20 has no review pass yet"
+
+    app.state.work_release = Release()
+    state = app.state.app_state
+
+    def register(app_, key, refs_):
+        registered.extend((key, ref) for ref in refs_)
+        return True
+
+    monkeypatch.setattr(services_hooks, "register_pulls", register)
+
+    def say(words="Merge agentdeck 5"):
+        _hear(state, words)
+        return _say(_client(app)).json()
+
+    said = say()
+    assert (said["state"], said["button"]) == ("sent", "Release"), said
+    assert "no review pass yet" in said["detail"]
+    # "Release" and "julkaise" ask for it too (review r-25b7f64b06a8); each is one press.
+    for words in ("Release agentdeck 5", "julkaise 5"):
+        said = say(words)
+        assert (said["state"], said["button"]) == ("sent", "Release"), (words, said)
+    assert len(pressed) == 3
+    del pressed[1:]
+    registered[2:] = []
+    del asked[1:]
+    assert pressed == [(WORK.work_id, ["Eerovil/Shop"])]
+    assert [(key, ref.number, ref.work_id) for key, ref in registered] == [
+        ("epic-leg", 20, WORK.work_id),
+        ("epic-leg", 21, WORK.work_id),
+    ]
+    assert asked == [refs], "the Merge is for exactly the release's"
+    # A registration that failed or was not stored is uncertain, naming both open ones, with
+    # no Merge recorded; pressing again registers both and records it (review r-6c2e51170ca2).
+    registered.clear()
+
+    def broken(*_args):
+        raise OSError("disk full")
+
+    for failure in (broken, lambda *_args: False):
+        monkeypatch.setattr(services_hooks, "register_pulls", failure)
+        said = say()
+        assert said["state"] != "sent", said
+        assert all(ref in said["detail"] for ref in refs) and "again is safe" in said["detail"]
+        assert len(asked) == 1, "no Merge is recorded after a registration failed"
+    monkeypatch.setattr(services_hooks, "register_pulls", register)
+    said = say()
+    assert said["state"] == "sent", said
+    assert [ref.number for _key, ref in registered] == [20, 21] and asked[-1] == refs
+    # What the deck registered before the press is not written again (#5269).
+    monkeypatch.setattr(
+        state, "pull_requests_for", lambda key, chats=None: tuple(ref for _k, ref in registered)
+    )
+    said = say()
+    assert said["state"] == "sent" and len(registered) == 2 and asked[-1] == refs, said
+    monkeypatch.setattr(state, "pull_requests_for", lambda key, chats=None: ())
+    # GitHub opened one and the next could not be (a draft found): uncertain, the reason
+    # named, nothing registered or noted, no Merge (review r-6921c7a2f5df).
+    registered.clear()
+    answer.update(
+        refs=refs[:1],
+        approve=False,
+        unfinished="eerovil/agentdeck#21 is a draft; mark it ready for review, then press"
+        f" Release again; already open: {refs[0]}",
+    )
+    asked.clear()
+    said = say()
+    assert said["state"] != "sent" and "is a draft" in said["detail"], said
+    assert registered == [] and asked == []
+    answer.pop("unfinished")
+    answer.update(refs=refs, approve=True)
+    said = say()
+    assert said["state"] == "sent", said
+    assert [ref.number for _key, ref in registered] == [20, 21] and asked == [refs]
+    # The Merge refused after they are open and registered: uncertain, not "not sent".
+    from agentdeck.work_release import PressRefused
+
+    failing.append(PressRefused("eerovil/agentdeck#31 is open on the Work"))
+    said = say()
+    assert said["state"] != "sent" and "not sent" not in said["detail"].lower(), said
+    assert all(ref in said["detail"] for ref in refs) and "#31" in said["detail"]
+    # The Merge's call failing is uncertain, not done (review r-742aa65daeb0).
+    failing[:] = [RuntimeError("services process went away")]
+    said = say()
+    assert said["state"] != "sent" and "pressing Release again is safe" in said["detail"], said
+    # Once the Work no longer offers Release, "release" asks for nothing: no Merge is pressed.
+    failing.clear()
+    monkeypatch.setattr(routes_works, "load_work_detail", real)
+    before = (len(pressed), len(asked))
+    said = say("Release agentdeck 5")
+    assert said["state"] == "refused" and "nothing was sent" in said["detail"].lower(), said
+    assert (len(pressed), len(asked)) == before
+
+
+# --- Approve spec (#5383) ------------------------------------------------------------------------
+
+SPEC_BODY = "## Spec\n\n<!-- agentdeck-spec -->"
+SPEC_URL = f"https://github.com/{ORG}/agentdeck/issues/5#issuecomment-30"
+
+
+def _spec_rev(body=SPEC_BODY):
+    from agentdeck import spec_approval
+
+    return spec_approval.revision(30, body)
+
+
+def _spec_wait(**extra):
+    """A spec-only Work whose agent posted its spec, waiting for a person's approval."""
+    derived = _derived("spec_wait", "approve the spec", summary_url=SPEC_URL, spec_rev=_spec_rev())
+    return _work_of(derived=derived, **extra)
+
+
+class _SpecGitHub:
+    """``gh_cli.run`` reading the issue, the spec comment, the comments since and open pulls."""
+
+    def __init__(self):
+        self.issue = {"state": "open", "labels": [{"name": "agent"}, {"name": "spec-only"}]}
+        self.comment = {
+            "id": 30, "body": SPEC_BODY, "html_url": SPEC_URL,
+            "created_at": "2026-12-13T06:51:00Z", "updated_at": "2026-12-13T06:51:00Z",
+        }
+        self.later: list = [{"id": 30}]
+        self.pulls: list = []
+        self.fail = False
+        self.reads = 0
+
+    async def __call__(self, argv, *, timeout, repo=None, owner=None):
+        import json
+
+        self.reads += 1
+        if self.fail:
+            raise TimeoutError("timed out")
+        path = " ".join(argv)
+        if "pr list" in path:
+            answer = self.pulls
+        elif "/comments?" in path:
+            answer = [self.later]
+        elif "issues/comments/30" in path:
+            answer = self.comment
+        else:
+            answer = self.issue
+        return 0, json.dumps(answer).encode()
+
+
+def _spec_app(tmp_path, monkeypatch):
+    from agentdeck import work_router
+    from agentdeck.db import Db
+    from agentdeck.scheduled_messages import ScheduledMessageService
+
+    app, gh, holder = _route_app(tmp_path, monkeypatch, _spec_wait)
+    github = _SpecGitHub()
+    github.writes = gh
+    monkeypatch.setattr(gh_cli, "run", github)
+    store = Db(tmp_path / "messages.db")
+    app.state.scheduled_messages = ScheduledMessageService(store, None, lambda _chat: None)
+    policy = SimpleNamespace(spec_only_label="spec-only", paused_label="on-hold")
+    app.state.work_release = SimpleNamespace(
+        ports=SimpleNamespace(policy=lambda repo: policy), handles=lambda work_id: False
+    )
+    monkeypatch.setattr(
+        work_router, "owner_of_issue", lambda state, repo, n, *a: ("chat-w", ISSUE)
+    )
+    return app, github, holder, store
+
+
+def _settle(store, message_id, state, reason):
+    """A send ending as the dispatch loop would end it."""
+    with store._conn:
+        store._conn.execute(
+            "UPDATE scheduled_messages SET state = ?, reason = ? WHERE id = ?",
+            (state, reason, message_id),
+        )
+
+
+def _approvals(store):
+    return store._query("SELECT id, chat_id, message, state FROM scheduled_messages")
+
+
+def test_approve_spec_is_offered_on_a_spec_wait_and_carries_the_spec_it_shows():
+    work = _spec_wait()
+    attention = operator_attention(work, work_status(work))
+    (approve, *_rest) = buttons(work, attention)
+
+    assert (approve.action, approve.label, approve.confirmed) == (
+        "approve_spec", "Approve spec", _spec_rev()
+    )
+    assert approve.confirm == CONFIRMS["approve_spec"] and "approve_spec" in WRITES
+    step = plan("approve_spec", work, attention, confirmed=_spec_rev())
+    assert (step.kind, step.issue, step.body) == ("approve_spec", ISSUE, _spec_rev())
+    # Not on any other Work.
+    other = _idle()
+    assert "approve_spec" not in [b.action for b in buttons(other, operator_attention(
+        other, work_status(other)))]
+
+
+def test_a_press_sends_one_approval_and_a_repeat_sends_nothing_more(tmp_path, monkeypatch):
+    app, github, _, store = _spec_app(tmp_path, monkeypatch)
+    client = _client(app)
+
+    first = _post(client, "approve_spec", "press-0001", confirmed=_spec_rev())
+    replay = _post(client, "approve_spec", "press-0001", confirmed=_spec_rev())
+    again = _post(client, "approve_spec", "press-0002", confirmed=_spec_rev())
+
+    assert first.status_code == 200 and "Spec approved" in first.text
+    assert replay.status_code == 200 and "Already sent" in replay.text
+    assert again.status_code == 409 and "already approved" in again.text
+    ((row_id, chat_id, text, state),) = _approvals(store)
+    assert row_id.endswith(f"@{_spec_rev()}:1") and (chat_id, state) == ("chat-w", "scheduled")
+    assert "pressed Approve spec" in text and "remove the `spec-only` label" in text
+    assert "no `on-hold`, `paused` or `parked` label" in text
+    assert row_id in text and "updated_at 2026-12-13T06:51:00Z" in text
+    # The deck itself wrote nothing to GitHub: its agent removes the label and leaves the trace.
+    assert github.writes.calls == []
+
+
+def test_a_press_from_an_older_card_or_a_work_that_no_longer_waits_sends_nothing(
+    tmp_path, monkeypatch
+):
+    app, github, holder, store = _spec_app(tmp_path, monkeypatch)
+    client = _client(app)
+
+    older = _post(client, "approve_spec", "press-0001", confirmed=_spec_rev("older spec"))
+    holder["card"] = _idle()
+    moved = _post(client, "approve_spec", "press-0002", confirmed=_spec_rev())
+
+    assert older.status_code == 409 and "a newer spec was posted" in older.text
+    assert moved.status_code == 409 and "no longer waits" in moved.text
+    assert _approvals(store) == [] and github.reads == 0
+
+
+@pytest.mark.parametrize(
+    ("change", "why"),
+    [
+        (lambda g: g.later.append({"id": 31}), "commented on the issue after the spec"),
+        (lambda g: g.comment.update(body=SPEC_BODY + "\nedited"), "edited"),
+        (lambda g: g.issue.update(labels=[{"name": "agent"}]), "no longer carries"),
+        (lambda g: g.issue.update(state="closed"), "closed"),
+        (lambda g: g.issue["labels"].append({"name": "paused"}), "paused"),
+        # The project's own paused label (helper checks of #5386).
+        (lambda g: g.issue["labels"].append({"name": "On-Hold"}), "paused"),
+        (lambda g: g.pulls.append({"number": 9, "title": "x", "body": "Refs #5"}),
+         "pull request for it is open"),
+        (lambda g: setattr(g, "fail", True), "could not check the spec on GitHub"),
+    ],
+    ids=[
+        "comment-since", "edited", "label-off", "closed", "paused", "project-paused", "pull-open",
+        "unread",
+    ],
+)
+def test_github_read_live_at_the_press_refuses_a_spec_that_moved_on(
+    tmp_path, monkeypatch, change, why
+):
+    """The card is drawn from cached webhooks: the press checks GitHub itself, failing closed."""
+    app, github, _, store = _spec_app(tmp_path, monkeypatch)
+    change(github)
+
+    response = _post(_client(app), "approve_spec", confirmed=_spec_rev())
+
+    assert response.status_code == 409 and why in response.text
+    assert _approvals(store) == []
+
+
+def test_an_approval_proven_unsent_may_be_pressed_again_as_a_new_attempt(tmp_path, monkeypatch):
+    from agentdeck import spec_approval
+
+    app, github, _, store = _spec_app(tmp_path, monkeypatch)
+    client = _client(app)
+    _post(client, "approve_spec", "press-0001", confirmed=_spec_rev())
+    first = spec_approval.attempt_id(WORK.work_id, _spec_rev(), 1)
+    from agentdeck.scheduled_messages import HOLD_EXPIRED_REASON
+
+    _settle(store, first, "failed", HOLD_EXPIRED_REASON)  # it never left the store
+
+    again = _post(client, "approve_spec", "press-0002", confirmed=_spec_rev())
+
+    assert again.status_code == 200, again.text
+    assert [row[0][-2:] for row in _approvals(store)] == [":1", ":2"]
+    # One that may have reached the agent is never sent again.
+    _settle(
+        store,
+        spec_approval.attempt_id(WORK.work_id, _spec_rev(), 2),
+        "failed",
+        "injection cancelled",  # the runtime had it when the turn was cancelled
+    )
+    unsure = _post(client, "approve_spec", "press-0003", confirmed=_spec_rev())
+    assert unsure.status_code == 409 and "look at the chat" in unsure.text
+    assert len(_approvals(store)) == 2
+
+
+def test_the_agent_acts_on_an_approval_only_while_its_chat_still_runs_the_work(
+    tmp_path, monkeypatch
+):
+    """The approval may wait behind a running turn; the agent asks the deck before acting."""
+    from agentdeck import spec_approval, work_router
+    from agentdeck.web import deps
+
+    app, github, _, store = _spec_app(tmp_path, monkeypatch)
+    monkeypatch.setattr(deps, "resolve_chat_key", lambda request, key: (key, None))
+    monkeypatch.setattr(app.state.app_state, "chat_identity_key", lambda key: key, raising=False)
+    client = _client(app)
+    _post(client, "approve_spec", "press-0001", confirmed=_spec_rev())
+    sent = spec_approval.attempt_id(WORK.work_id, _spec_rev(), 1)
+    url = f"/api/works/{ORG}/agentdeck/5/approve-spec/claim"
+
+    def claim(message_id=sent, sender="chat-w"):
+        return client.post(url, json={"id": message_id, "from": sender}).json()
+
+    assert claim() == {"work_id": WORK.work_id, "go": True, "why": ""}
+    assert claim(sender="chat-other")["go"] is False
+    assert claim(message_id=sent.replace(":1", ":7"))["go"] is False
+    monkeypatch.setattr(
+        work_router, "owner_of_issue", lambda state, repo, n, *a: ("chat-other", ISSUE)
+    )
+    assert claim() == {
+        "work_id": WORK.work_id,
+        "go": False,
+        "why": "this chat no longer runs the Work, or it is paused",
+    }
+
+
+def test_an_unreadable_store_or_pause_refuses_and_a_failed_store_is_never_made_again(
+    tmp_path, monkeypatch
+):
+    """Unread is never "not approved" or "not paused" (helper checks of #5386); an error while
+    storing may have stored the row, so that press settles as uncertain."""
+    import sqlite3
+
+    from agentdeck.web import deps
+
+    app, github, _, store = _spec_app(tmp_path, monkeypatch)
+    monkeypatch.setattr(deps, "resolve_chat_key", lambda request, key: (key, None))
+    monkeypatch.setattr(app.state.app_state, "chat_identity_key", lambda key: key, raising=False)
+    client = _client(app)
+    real_load = store.load_scheduled_message
+
+    def locked(message_id, *, strict=False):
+        assert strict
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store, "load_scheduled_message", locked)
+    unread = _post(client, "approve_spec", "press-0001", confirmed=_spec_rev())
+    assert unread.status_code == 409 and "could not read the approvals" in unread.text
+    monkeypatch.setattr(store, "load_scheduled_message", real_load)
+
+    tried = []
+
+    def lost(message):
+        tried.append(message.id)
+        raise RuntimeError("disk I/O error")
+
+    monkeypatch.setattr(app.state.scheduled_messages, "schedule", lost)
+    unsure = _post(client, "approve_spec", "press-0002", confirmed=_spec_rev())
+    assert "may have stored the approval" in unsure.text
+    _post(client, "approve_spec", "press-0002", confirmed=_spec_rev())
+    assert len(tried) == 1
+    # The claim, unread, never says go; nor does a pause it cannot read.
+    url = f"/api/works/{ORG}/agentdeck/5/approve-spec/claim"
+    claim = {"id": f"approve-spec:{WORK.work_id}@{_spec_rev()}:1", "from": "chat-w"}
+    monkeypatch.setattr(store, "load_scheduled_message", locked)
+    assert client.post(url, json=claim).json()["go"] is False
+    assert real_load is not None

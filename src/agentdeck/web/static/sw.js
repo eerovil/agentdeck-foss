@@ -45,6 +45,7 @@ const ASSETS = [
   '/static/side_chat_panel.js',
   '/static/rollback.js',
   '/static/session_navigation.js',
+  '/static/inbox_rows.js',
   '/static/session_panels.js',
   '/static/activity_elapsed.js',
   '/static/message_age.js',

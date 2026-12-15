@@ -20,6 +20,7 @@ import re
 import shlex
 import subprocess
 from dataclasses import dataclass
+from urllib.parse import unquote, urlsplit
 
 from .. import github_identity
 from ..poller_engine import github_authority
@@ -108,8 +109,9 @@ class Invocation:
 def _split_flags(args: list[str]) -> tuple[list[str], list[tuple[str, str]]]:
     """Separate positionals from flags, normalizing ``--flag=value`` spellings.
 
-    A flag's value is only consumed when it does not itself look like a flag,
-    so a boolean flag followed by a positional keeps them apart.
+    A flag's value is only consumed when it does not itself look like a flag
+    and ``gh`` expects a value for the flag in this subcommand, so ``--paginate
+    repos/o/r/…`` keeps the path a positional (#5262).
     """
     positionals: list[str] = []
     flags: list[tuple[str, str]] = []
@@ -126,7 +128,11 @@ def _split_flags(args: list[str]) -> tuple[list[str], list[tuple[str, str]]]:
             index += 1
             continue
         following = args[index + 1] if index + 1 < len(args) else ""
-        if following and not following.startswith("-"):
+        if (
+            following
+            and not following.startswith("-")
+            and not github_identity.takes_no_value(token, positionals)
+        ):
             flags.append((token, following))
             index += 2
         else:
@@ -235,6 +241,179 @@ def api_method(argv: list[str]) -> str:
         elif token.split("=", 1)[0] in _FIELD_FLAGS:
             fields = True
     return method or ("POST" if fields else "")
+
+
+_PUBLIC_HOSTS = ("github.com", "www.github.com", "api.github.com")
+_REMOTE_HOSTS = ("github.com", "www.github.com")
+
+
+def _github_path(
+    value: str, schemes: tuple[str, ...], hosts: tuple[str, ...] = _PUBLIC_HOSTS
+) -> str:
+    """Match gh on the parsed hostname and once-decoded path."""
+    try:
+        # urlsplit strips leading spaces and control characters that gh rejects.
+        if value.startswith(" ") or re.search(r"[\x00-\x1f\x7f]", value):
+            return ""
+        url = urlsplit(value)
+        if url.scheme not in schemes or url.hostname not in hosts:
+            return ""
+        # gh accepts arbitrary digit ports. Its URL parser leaves the query raw.
+        user, _, host = url.netloc.rpartition("@")
+        if not re.fullmatch(r"[a-zA-Z0-9._~!$&'()*+,;=:@%-]*", user):
+            return ""
+        if not re.fullmatch(r"[^:]+(?::[0-9]*)?", host):
+            return ""
+        if any(re.search(r"%(?![0-9a-fA-F]{2})", part) for part in (user, url.path, url.fragment)):
+            return ""
+        return unquote(url.path, errors="strict")
+    except ValueError:
+        pass
+    return ""
+
+
+def _github_repo_url(value: str, hosts: tuple[str, ...] = _PUBLIC_HOSTS) -> str:
+    """gh strips a literal .git suffix from URLs only, never from OWNER/REPO."""
+    value = re.sub(r"^git@([a-zA-Z0-9.-]+):", r"ssh://git@\1/", value, flags=re.I)
+    path = _github_path(value, ("https", "http", "ssh", "git"), hosts)
+    match = re.fullmatch(r"/([\w.-]+/[\w.-]+)/?", path)
+    return match[1].removesuffix(".git") if match else ""
+
+
+def _close_default_repo() -> str:
+    """Apply gh's remote priority to configured defaults, then to fetch URLs."""
+
+    def git(*args: str) -> str:
+        result = subprocess.run(  # noqa: S603
+            ["git", *args],
+            env={**os.environ, "LC_ALL": "C"},
+            capture_output=True,
+            text=True,
+            timeout=_REMOTE_TIMEOUT_S,
+            check=False,
+        )
+        if result.returncode == 1 and args[0] == "config":
+            return ""  # No matching config key.
+        result.check_returncode()
+        return result.stdout
+
+    try:
+        # Git applies url.*.insteadOf before listing the fetch URLs.
+        fetches = dict(re.findall(r"^(\S+)\t(.+) \(fetch\)", git("remote", "-v"), re.M))
+        defaults = git("config", "--get-regexp", r"^remote\..*\.gh-resolved$")
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return ""
+    settings = {}
+    for line in defaults.splitlines():
+        key, _, value = line.partition(" ")
+        name = key.removeprefix("remote.").removesuffix(".gh-resolved")
+        if "." not in name:
+            settings[name] = value
+    priority = {"upstream": 0, "github": 1, "origin": 2}
+    first = ""
+    for name in sorted(fetches, key=lambda n: priority.get(n, 3)):
+        # gh accepts api.github.com in -R and URLs but skips it as a remote (#5494).
+        repo = _github_repo_url(fetches[name], _REMOTE_HOSTS)
+        if not repo:
+            continue
+        first = first or repo
+        if value := settings.get(name):
+            return repo if value == "base" else value
+    return first
+
+
+FRESH_FLAG = "--agentdeck-fresh"
+
+
+def prepare_close(argv: list[str], env: dict[str, str]) -> tuple[list[str], str] | None:
+    """Bind the checked issue to the actual worker write. None means another command."""
+    if "issue" not in argv or "close" not in argv:
+        return None
+    cleaned = []
+    positions = []
+    options = {}
+    names = {"-R": "--repo", "-r": "--reason", "-c": "--comment"}
+    args = iter(argv)
+    parsing = True
+    supported = True
+    show_help = False
+    for arg in args:
+        if parsing and arg == FRESH_FLAG:
+            continue
+        cleaned.append(arg)
+        if not parsing or not arg.startswith("-"):
+            positions.append(len(cleaned) - 1)
+            continue
+        if arg == "--":
+            parsing = False
+            continue
+        name, sep, value = arg.partition("=")
+        if arg[:2] in names and len(arg) > 2:
+            # gh treats a lone equals sign as the short flag’s literal value.
+            name, sep, value = arg[:2], "=", arg[3:] if len(arg) > 3 and arg[2] == "=" else arg[2:]
+        name = names.get(name, name)
+        if name == "--help":
+            # gh accepts Go boolean spellings. A bare --help takes no value.
+            show_help = not sep or value in ("1", "t", "T", "true", "True", "TRUE")
+            if not show_help and value not in ("0", "f", "F", "false", "False", "FALSE"):
+                supported = False
+            continue
+        if name not in ("--repo", "--reason", "--comment", "--duplicate-of"):
+            supported = False
+            continue
+        if not sep:
+            value = next(args, None)
+            if value is None:
+                supported = False
+                break
+            cleaned.append(value)
+        options[name] = value
+    if [cleaned[i] for i in positions[:2]] != ["issue", "close"]:
+        return None
+    if (
+        len(positions) != 3
+        or not supported
+        or show_help
+        or options.get("--reason", "completed").lower() != "completed"
+        or options.get("--duplicate-of")
+        or not env.get("AGENTDECK_URL")
+        or not any(
+            env.get(k)
+            for k in ("AGENTDECK_SESSION_KEY", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID")
+        )
+    ):
+        return cleaned, ""
+    index = positions[2]
+    issue = _completion_target(cleaned[index], options.get("--repo", ""), env)
+    if issue:
+        repo, number = issue.split("#")
+        cleaned[index] = f"https://github.com/{repo}/issues/{number}"
+    return cleaned, issue
+
+
+def _completion_target(target: str, repo: str, env: dict[str, str]) -> str:
+    path = _github_path(target, ("https", "http"))
+    url = re.match(r"/([\w.-]+/[\w.-]+)/(?:issues|pull)/([0-9]+)", path)
+    if url:
+        repo, number = url.groups()
+    else:
+        number = target.removeprefix("#").removeprefix("+")
+        if not number.isascii() or not number.isdecimal():
+            return ""
+        repo = repo or env.get("GH_REPO") or _close_default_repo()
+        remote = _github_repo_url(repo)
+        if remote:
+            repo = remote
+        elif repo.count("/") == 2:
+            host, _, repo = repo.partition("/")
+            if host.lower() not in _PUBLIC_HOSTS:
+                return ""
+        elif env.get("GH_HOST", "github.com").lower() not in _PUBLIC_HOSTS:
+            return ""
+    repo = repo.lower()
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or len(number) > 20:
+        return ""
+    return f"{repo}#{int(number)}"
 
 
 def sub_issue_parent(argv: list[str]) -> tuple[str, int] | None:
@@ -443,6 +622,9 @@ def classify(
     )
 
 
+_GRAPHQL_MUTATION = re.compile(r"\bmutation\b", re.IGNORECASE)
+
+
 def _graphql_is_a_query(flags: list[tuple[str, str]]) -> bool:
     """Is this ``gh api graphql`` asking a question rather than changing something?
 
@@ -454,14 +636,23 @@ def _graphql_is_a_query(flags: list[tuple[str, str]]) -> bool:
     because guessing wrong towards "read" would cache a mutation's answer.
     """
     for name, value in flags:
-        if name in ("--input", "-X", "--method"):
+        if name in ("--input", "--method") or name.startswith("-X"):
             return False
         if name in ("-f", "--field", "-F", "--raw-field"):
-            _, _, body = value.partition("=")
-            if body.startswith("@"):
-                return False
-            if body.lstrip().lower().startswith("mutation"):
-                return False
+            field, _, body = value.partition("=")
+        elif name.startswith(("-f", "-F")) and not name.startswith("--"):
+            # Attached, as `api_method` reads it too: `-fquery=…` splits into the
+            # name `-fquery` and the body (#5263 review).
+            field, body = name[2:], value
+        else:
+            continue
+        if body.startswith("@"):
+            return False
+        # Only the operation text, but anywhere in it: a leading `# comment` or a
+        # second operation picked by `operationName` would otherwise pass a
+        # mutation as a read. A variable that says "mutation" is not one (#5263).
+        if field == "query" and _GRAPHQL_MUTATION.search(body):
+            return False
     return True
 
 

@@ -72,7 +72,9 @@ MECHANISM_ASK = (
     " rounds did ({rounds}). Fix the findings as usual. Then, as the last thing in"
     " this turn, ask the owner one question about it in your question box. Its prompt opens"
     ' with "Mechanism check: `{path}`" and asks whether to keep, simplify or drop the mechanism'
-    " in `{path}` these rounds keep patching. Offer three options: Keep (as it is, fixing"
+    " in `{path}` these rounds keep patching. Offer three options, each with its likely"
+    " total cost counting the review rounds it starts, as this message says for a question"
+    " about a finding: Keep (as it is, fixing"
     " findings as they come); Simplify, naming the simplest alternative you see: what stays,"
     " what goes, and roughly how many lines; Drop (what the pull request does without it)."
     " This is the owner's call, not yours: do not pick for them, do not answer it in prose or"

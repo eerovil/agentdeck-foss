@@ -76,6 +76,11 @@ IMAGE_FORMATS: tuple[ImageFormat, ...] = (
 #: plenty of headroom under the 2000px cliff.
 MAX_IMAGE_DIMENSION = 1568
 
+#: A picture longer than this many times its shorter side is handed over as a file, not
+#: shrunk (#5308, assumed): at 4 the shorter side still comes out about 390 pixels, and an
+#: ordinary phone screenshot is 2.2. Review point: a long screenshot an agent could not read.
+MAX_IMAGE_ASPECT = 4
+
 #: The media types AgentDeck accepts anywhere it renders or forwards an image.
 SUPPORTED_IMAGE_MEDIA_TYPES: frozenset[str] = frozenset(
     fmt.media_type for fmt in IMAGE_FORMATS
@@ -207,6 +212,27 @@ def shrink_to_limit(media_type: str, data: bytes, limit: int = MAX_IMAGE_DIMENSI
         size[1],
     )
     return buffer.getvalue()
+
+
+def shrink_would_ruin(data: bytes) -> bool:
+    """Whether ``shrink_to_limit`` would make this picture unreadable, or cannot do it (#5308).
+
+    A long scrolling screenshot (1080 x 40,424) comes out of the shrink 42 pixels wide, and
+    the agent has no full-size copy to go back to. One with more pixels than Pillow agrees to
+    open would go out unshrunk, at the size that breaks a chat (#2038). Reads the header only.
+    """
+    try:
+        from PIL import Image
+    except ImportError:
+        return False
+    try:
+        with Image.open(io.BytesIO(data)) as opened:
+            longest, shortest = max(opened.size), min(opened.size)
+    except Image.DecompressionBombError:
+        return True
+    except Exception:  # noqa: BLE001 - what cannot be measured is sent as any picture is
+        return False
+    return longest > MAX_IMAGE_DIMENSION and longest > MAX_IMAGE_ASPECT * shortest
 
 
 def read_supported_image(path_value: str | Path) -> tuple[str, bytes]:

@@ -88,4 +88,74 @@ class AirPodsPressTest {
         assertNull(drop.up(8500, ours = true))
     }
 
+    @Test
+    fun aDropIsOursByWhatAndroidLastAnnounced() {
+        val car = AudioDeviceInfo.TYPE_BLUETOOTH_A2DP to "Car audio"
+        val owner = CallLinkOwner()
+        // Nothing seen yet, or call mode alone: not ours.
+        owner.announced(true)
+        owner.media(emptyList())
+        assertFalse(owner.ours)
+        owner.media(listOf(airpods))
+        assertTrue(owner.ours)
+        // Measured on 8 Dec: the media output went away, the call link and presses did not (#5276).
+        owner.media(emptyList())
+        assertTrue(owner.ours)
+        // Measured on 10 Dec: the mode reads normal for the drop, no change announced.
+        owner.reads(false)
+        assertTrue(owner.ours)
+        // The page closed its microphone: announced, so a drop is no press.
+        owner.announced(false)
+        assertFalse(owner.ours)
+        // Call mode read with its announcement missed: ours again.
+        owner.reads(true)
+        assertTrue(owner.ours)
+        // A car playing media, beside the earbuds or last seen alone: never.
+        owner.media(listOf(airpods, car))
+        assertFalse(owner.ours)
+        owner.media(listOf(car))
+        owner.media(emptyList())
+        assertFalse(owner.ours)
+        owner.media(listOf(airpods))
+        assertTrue(owner.ours)
+    }
+
+    @Test
+    fun earbudsThatLeftAreForgotten() {
+        val owner = CallLinkOwner(windowMs = 2500)
+        owner.announced(true)
+        owner.linkUp(0)
+        owner.media(listOf(airpods))
+        owner.media(emptyList())
+        // Presses on the same link, the longest gap measured on 8 Dec, one after another.
+        for (at in listOf(1000L, 5000L)) {
+            owner.linkDown(at)
+            owner.linkUp(at + 761)
+            owner.media(emptyList())
+            assertTrue(owner.ours)
+        }
+        // The earbuds left; a car on hands-free only took the call link later.
+        owner.linkDown(9000)
+        owner.linkUp(20000)
+        owner.media(emptyList())
+        assertFalse(owner.ours)
+        owner.linkDown(21000)
+        owner.linkUp(21500)
+        owner.media(emptyList())
+        assertFalse(owner.ours)
+        // The earbuds back, even after a long drop: ours again.
+        owner.linkDown(22000)
+        owner.linkUp(40000)
+        owner.media(listOf(airpods))
+        assertTrue(owner.ours)
+        // Gone before any call link was seen to go down: the next link is not theirs.
+        owner.media(emptyList())
+        owner.linkUp(41000)
+        assertFalse(owner.ours)
+        // Voice mode off and on again starts afresh.
+        owner.media(listOf(airpods))
+        owner.start()
+        owner.media(emptyList())
+        assertFalse(owner.ours)
+    }
 }

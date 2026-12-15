@@ -139,6 +139,22 @@ def _observe(
     github_suspension.observe(authority, ok=not done.returncode, text=done.stderr)
 
 
+def run_blocking(
+    argv: Sequence[str],
+    *,
+    timeout: float,
+    repo: object = None,
+    owner: str | None = None,
+) -> tuple[int, bytes, bytes]:
+    """``run_once`` for a caller already on a worker thread, never on the event loop: the
+    same authority, the same refusal and the same suspension report (#5553: a bare ``gh``
+    in a service has no login and failed every read)."""
+    environment, authority = _environment(argv, repo, owner)
+    done = _spawn(argv, environment, timeout, stdin=None, keep_stderr=True)
+    _observe(authority, done)
+    return (done.returncode or 0, done.stdout, done.stderr)
+
+
 async def run_once(
     argv: Sequence[str],
     *,

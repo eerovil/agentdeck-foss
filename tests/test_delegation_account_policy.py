@@ -1,4 +1,4 @@
-"""Account-selection contract shared by delegation and head-review launches."""
+"""Account-selection contract for delegation launches."""
 
 from dataclasses import dataclass
 from itertools import permutations

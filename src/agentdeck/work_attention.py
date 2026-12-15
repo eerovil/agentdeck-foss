@@ -66,11 +66,15 @@ OPEN = "open"
 INSPECT = "inspect"
 REVIEW = "review"
 MERGE = "merge"
+# An epic's Merge (#5261): shown in its place on an epic the deck releases (#5269).
+RELEASE = "release"
 CLOSE = "close"
 AGENT_REVIEW = "agent_review"
 CHATGPT_REVIEW = "chatgpt_review"
 HIDE = "hide"
 FINISH = "finish"
+# Approve spec (#5383): a posted spec waiting for its approval, approved from the deck.
+APPROVE_SPEC = "approve_spec"
 # A person's pause on the Work, and the end of it (#2548): the paused label on its issue,
 # offered from the Work's own state rather than from a category (``work_actions.pausable``).
 PAUSE = "pause"
@@ -112,6 +116,18 @@ FRONT_PLACES = {
 PLACE_GROUPS = {
     place: tuple(c for c in FRONT_ORDER if FRONT_PLACES.get(c, "cleanup") == place)
     for place in ("start", "release", "stuck", "cleanup")
+}
+# The Needs you groups each count in the front page's top line adds up (#5324), in the page's
+# order: the count's link goes to the first of them shown, so it lands where the count starts.
+SUMMARY_GROUPS = {
+    key: tuple(c for c in FRONT_ORDER if c in members)
+    for key, members in (
+        ("merge", {READY_FOR_MERGE}),
+        ("stuck", {NEEDS_RETRY, RELEASE_BLOCKED, WORK_ERROR}),
+        ("cleanup", {ISSUE_CLOSED}),
+        ("answer", {NEEDS_ANSWER}),
+        ("review", {NEEDS_REVIEW}),
+    )
 }
 GLYPHS = {
     READY_FOR_MERGE: "↑",
@@ -196,6 +212,14 @@ def operator_attention(card: WorkCard, story: WorkStatus) -> OperatorAttention |
     refused while the issue is open.
     """
     attention = _attention(card, story)
+    if attention is not None and getattr(card, "epic_release", False):
+        # One button (#5269): an epic's Merge is its Release.
+        shown = tuple(RELEASE if action == MERGE else action for action in attention.actions)
+        attention = replace(attention, actions=shown)
+    if attention is not None and getattr(card, "finish_held", ""):
+        # A part is finished after its epic's release and its live check (#5269).
+        kept = tuple(action for action in attention.actions if action != FINISH)
+        attention = replace(attention, actions=kept)
     if attention is None or CLOSE in attention.actions or not close_offered(card):
         return attention
     kept = tuple(action for action in attention.actions if action not in {FINISH, HIDE})
@@ -266,9 +290,11 @@ def _derived(card: WorkCard, row_reason: str, made) -> OperatorAttention:
             NEEDS_ANSWER, row_reason, (*answer, MERGE, HIDE), ", ".join(card.targets),
             _review_url(card),
         )
+    if kind == "spec_wait" and card.derived.spec_rev:
+        # A posted spec waiting for approval (#3247) is approved from the deck (#5383).
+        return made(NEEDS_ANSWER, row_reason, APPROVE_SPEC, OPEN)
     if kind in {"question", "review_escalated", "spec_wait"}:
-        # The reviewer's escalation is a question for the owner too (#3216), and so is a
-        # posted spec waiting for approval (#3247).
+        # The reviewer's escalation is a question for the owner too (#3216).
         return made(NEEDS_ANSWER, row_reason, OPEN)
     if kind == "asked_in_chat":
         # The agent's reply asks the person something (#3887): a message answers it.
@@ -287,9 +313,18 @@ def _derived(card: WorkCard, row_reason: str, made) -> OperatorAttention:
     if kind == "login_expired":
         # The account's sign-in expired (#3354): a person signs in again, not AgentDeck's bug.
         return made(NEEDS_RETRY, row_reason, ANSWER, OPEN)
+    if kind == "model_refused":
+        # The account cannot use the chat's model (#5358): every turn fails the same way, so
+        # a person starts it again on another model. The model was a person's pick, not the
+        # deck's defect. No Answer: a message to this chat fails the same way.
+        return made(NEEDS_RETRY, row_reason, OPEN)
     if kind == "retry_cancelled":
         # A person cancelled the retry at the reset (#4074): nothing starts it again, so it
         # stays theirs, but the deck knows why it stopped and did nothing wrong.
+        return made(NEEDS_RETRY, row_reason, ANSWER, OPEN)
+    if kind == "memory_stopped":
+        # Its memory cap stopped it and the deck's wakes are used up (#5204): the work was
+        # too heavy, not AgentDeck's defect.
         return made(NEEDS_RETRY, row_reason, ANSWER, OPEN)
     if kind == "cut_off":
         # Its process died mid-turn and no revival is coming (#3008): a person starts it

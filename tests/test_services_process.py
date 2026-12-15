@@ -3,22 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
 import pytest
 
-from agentdeck import services_link, session_copy, work_services
+from agentdeck import services_link, session_copy, work_release, work_services
 from agentdeck.db import Db
-from agentdeck.models import IssueRef, PullRequestRef, Session, SessionStatus
+from agentdeck.models import Capability, IssueRef, PullRequestRef, Session, SessionStatus
 from agentdeck.state import AppState
 from agentdeck.webhook_tailer import WebhookTailer
 from agentdeck.work_router import (
+    AgainBusy,
     AgainRefused,
     owner_of_issue,
     owner_of_pull,
     pulls_by_work,
+    work_asking,
     work_busy,
     work_pulls,
 )
@@ -90,7 +93,9 @@ def web(tmp_path):
             activity="Working",
             issue_url="https://github.com/eerovil/agentdeck/issues/8",
         ),
-        "codex:main:c": _session("codex:main:c", minutes=9, stalled=True),
+        "codex:main:c": _session(
+            "codex:main:c", minutes=9, stalled=True, capabilities=frozenset({Capability.INTERACT})
+        ),
     }
     state.set_issues("claude_code:main:a", (SEVEN,))
     state.set_issues("codex:main:c", (SEVEN, EIGHT))
@@ -123,6 +128,7 @@ def test_the_copy_answers_the_moved_code_as_the_live_chats_do(web):
         work_id = f"github_issue:eerovil/agentdeck#{number}"
         assert work_pulls(copy, work_id) == work_pulls(web, work_id)
         assert work_busy(copy, work_id) == work_busy(web, work_id)
+        assert work_asking(copy, work_id) == work_asking(web, work_id)
         assert owner_of_issue(copy, "eerovil/agentdeck", number) == owner_of_issue(
             web, "eerovil/agentdeck", number
         )
@@ -131,6 +137,15 @@ def test_the_copy_answers_the_moved_code_as_the_live_chats_do(web):
             web, "eerovil/agentdeck", number
         )
     assert work_busy(web, "github_issue:eerovil/agentdeck#8"), "a thinking member holds it"
+    # A question box open in the codex chat, a member of both Works (#5201).
+    assert work_asking(web, "github_issue:eerovil/agentdeck#7")
+    assert work_asking(copy, "github_issue:eerovil/agentdeck#8")
+
+
+def test_a_question_the_reply_ends_on_also_asks_the_person():
+    """#5201: the reply's own question waits on a person as a question box does."""
+    assert not _session("claude_code:main:q", minutes=1).asks_the_person
+    assert _session("claude_code:main:q", minutes=1, question="Which one?").asks_the_person
 
 
 def test_a_field_the_copy_does_not_carry_is_an_error_not_a_default(web):
@@ -204,8 +219,12 @@ class _Services:
 
     async def call(self, target, method, args, kwargs):
         self.calls.append((target, method, args, kwargs))
+        if method == "ask_again" and args[2] == "held":
+            raise AgainBusy("not started yet", hold={"held": "the cap", "retry_at": 5.0})
         if method == "ask_again":
             raise AgainRefused("a review of abc is already asked for")
+        if method == "release_press":
+            raise work_release.ReleaseOver("already released")
         return {"outcome": "asked"}
 
 
@@ -229,10 +248,20 @@ async def test_an_act_reaches_the_services_and_its_refusal_comes_back_by_name(tm
         ["eerovil/agentdeck", 9, "the owner kept it"],
         {},
     )
+    # #5532: a held start's reason crosses with its AgainBusy; a plain one carries none.
+    with pytest.raises(AgainBusy) as busy:
+        await router.ask_again("eerovil/agentdeck", 9, "held")
+    assert busy.value.hold == {"held": "the cap", "retry_at": 5.0}
+    assert str(busy.value) == "not started yet"
+    assert AgainBusy("plain").hold is None
     # #4478: a timed-out review wait's verdict read-back crosses too.
     assert "recover_review" in work_services.CALLS["router"]
     assert await router.recover_review("eerovil/agentdeck", 9) == {"outcome": "asked"}
-    assert app.state.services.calls[2][:3] == ("router", "recover_review", ["eerovil/agentdeck", 9])
+    recovered = app.state.services.calls[-1][:3]
+    assert recovered == ("router", "recover_review", ["eerovil/agentdeck", 9])
+    # A narrower refusal arrives as the one the web knows, never as a failed call (#5317).
+    with pytest.raises(work_release.PressRefused, match="already released"):
+        await transport.call("release", "release_press", ("w", [], {}), {})
 
 
 async def test_a_call_waits_for_a_whole_chat_copy_and_says_restarting_without_one(
@@ -373,6 +402,22 @@ async def test_only_the_listed_calls_run_and_a_router_call_reads_the_registratio
     # A pull request registered a moment ago is known to the call it caused (#4016).
     await services.call("router", "note_registered", ["eerovil/agentdeck", 9], {})
     assert seen == ["reloaded", ("registered", "eerovil/agentdeck", 9)]
+    # An epic's Release registers its pull requests in the web, then has the release read
+    # them: those calls read the registrations first too (#5261, review r-742aa65daeb0).
+    services.release = SimpleNamespace(
+        release_press=lambda *a: seen.append("press"),
+        prepare_release=lambda *a: seen.append("prepare"),
+        request_merge=lambda *a, **k: seen.append("merge"),
+        evaluate=lambda *a: seen.append("evaluate"),
+    )
+    seen.clear()
+    await services.call("release", "release_press", ["w", [], {}], {})
+    await services.call("release", "prepare_release", ["w", [], {}], {})
+    await services.call("release", "request_merge", ["w"], {"only": ["a#1"]})
+    await services.call("release", "evaluate", ["w"], {})
+    assert seen == [
+        *("reloaded", "press", "reloaded", "prepare", "reloaded", "merge", "evaluate")
+    ]
     # The web's note of a deployed Work is a listed call too (#4384).
     assert "note_deployed" in work_services.CALLS["router"]
 
@@ -481,6 +526,127 @@ async def test_one_commit_status_walks_the_deck_once_however_many_works(web, tmp
     with work_counter.counting() as spent:
         await services.release.look_at_reviewed()
     assert spent[work_counter.PULL_WALK] == 1
+
+
+async def test_a_works_ready_pull_request_in_an_undeclared_repository_is_the_decks(web, tmp_path):
+    """#5315: the backstop's candidates and the real registrations, placed by the router."""
+    lib = "eerovil/lib"
+    web.set_pull_requests(
+        "codex:main:c",
+        (
+            PullRequestRef("eerovil/agentdeck", 11, "github_issue:eerovil/agentdeck#7"),
+            PullRequestRef("Eerovil/Lib", 3, "github_issue:eerovil/agentdeck#7"),
+        ),
+    )
+    issues = _Issues()
+    issues.cached_pulls = lambda refs: {
+        ref: {"state": "OPEN", "headRefOid": "a" * 40, "isDraft": ref[1] == 11} for ref in refs
+    }
+    router = work_services.build(
+        work_services_config(tmp_path), state=web, db=web.db, issues=issues, hooks=_hooks(tmp_path)
+    ).router
+    router._switched = lambda repository: repository == "eerovil/agentdeck"
+    assert (lib, 3, "a" * 40) in router._ready_pulls()
+    assert router.runs_pull(lib, 3) and not router.runs_pull(lib, 4)
+
+
+@pytest.mark.parametrize("one_batch", [False, True])
+async def test_a_pull_request_reopened_after_its_issue_counts_again(
+    web, tmp_path, monkeypatch, one_batch
+):
+    """#5300: an issue is reopened, then its pull request. The round files the pull request,
+    still closed in the cache; GitHub then says it is open, and the release looks at it."""
+    from test_work_router import deliver
+
+    from agentdeck import work_published
+    from agentdeck.config import GitHubWebhookConfig
+
+    work, pull = "github_issue:eerovil/agentdeck#7", "eerovil/agentdeck#11"
+    states, evaluated = {pull: "CLOSED"}, []
+
+    async def live(ref):
+        return states[ref]
+
+    issues = _Issues()
+    issues.cached_pulls = lambda refs: {("eerovil/agentdeck", 11): {"state": "CLOSED"}}
+    monkeypatch.setattr(work_published, "gh_pull_state", live)
+    config = work_services_config(tmp_path)
+    config.github_webhook = GitHubWebhookConfig(state_dir=str(tmp_path / "hooks" / "streams"))
+
+    async def evaluate(self, work_id, **kwargs):
+        evaluated.append((work_id, pull in self.ports.pulls(work_id)))
+
+    monkeypatch.setattr(work_services.work_release.WorkReleaseService, "evaluate", evaluate)
+    services = work_services.build(
+        config, state=web, db=web.db, issues=issues, hooks=_hooks(tmp_path)
+    )
+    router = services.router
+    router._switched = lambda repository: True
+    tailer = WebhookTailer(config.github_webhook.path, consumer="rounds")
+    person = {"login": "someone", "type": "User"}
+    work_published.configure(router.pending)
+    try:
+        deliver(config.github_webhook.path, event="issues", delivery="d-1", action="reopened",
+                sender=person, issue={"number": 7, "state": "open", "labels": []})
+        if not one_batch:
+            await router.apply(tailer.read())
+            tailer.commit()
+            assert pull in web.db.load_work_rounds()[work].earlier
+        states[pull] = "OPEN"
+        deliver(config.github_webhook.path, event="pull_request", delivery="d-2",
+                action="reopened", sender=person,
+                pull_request={"number": 11, "state": "open", "merged": False})
+        await router.apply(tailer.read())
+        evaluated.clear()
+        router.pending.hurry(["reopened-pull:"], 0.0)  # a filed one waits 10 s
+        await router.retry_pending()
+        await router._published_task
+    finally:
+        work_published.configure(None)
+    assert web.db.load_work_rounds()[work].earlier == frozenset()
+    assert (work, True) in evaluated
+    assert f"reopened-pull:{pull}" not in router.pending.entries
+
+
+async def test_what_is_stored_of_a_part_is_read_past_its_chat_and_its_rounds(web, tmp_path):
+    """#5304: no chat of the part is in the deck's view; an unread database is no answer."""
+    from agentdeck.models import PullRequestRef
+
+    work, pull = "github_issue:eerovil/agentdeck#70", "eerovil/agentdeck#71"
+    # Only the database has them: the web's own copy can be behind.
+    refs = (
+        PullRequestRef("Eerovil/AgentDeck", 71, work_id=work),
+        PullRequestRef("eerovil/agentdeck", 72),
+    )
+    for ref in refs:
+        web.db.record_session_pull_request("claude_code:gone", ref)
+    assert "claude_code:gone" not in web.session_pull_requests
+    config = work_services_config(tmp_path)
+    services = work_services.build(
+        config, state=web, db=web.db, issues=_Issues(), hooks=_hooks(tmp_path)
+    )
+    ports = services.release.ports
+    assert ports.pulls(work) == ()
+    assert ports.stored_part(work) == ({pull}, frozenset(), 0.0)
+    # An answer that ends no round moves nothing; one that ends it may have been followed by one.
+    web.db.set_work_live_check(work, "not_live", "", "k")
+    assert ports.stored_part(work).since == 0.0
+    checked = web.db.set_work_live_check(work, "verified", "", "k").checked_at
+    assert ports.stored_part(work).since == checked.timestamp()
+    web.db.start_work_round(work, [pull], "reopened")
+    stored = ports.stored_part(work)
+    assert stored.earlier == {pull} and stored.since > checked.timestamp()
+    web.db._conn.execute("UPDATE work_rounds SET started_at = 'x'")
+    web.db._conn.commit()
+    with pytest.raises(ValueError):
+        ports.stored_part(work)
+    web.db._conn.execute("DELETE FROM work_rounds")
+    web.db._conn.commit()
+    assert ports.stored_part(work).pulls == {pull}
+    web.db._conn.execute("DROP TABLE session_pull_requests")
+    web.db._conn.commit()
+    with pytest.raises(sqlite3.Error):
+        ports.stored_part(work)
 
 
 async def test_the_design_review_takes_the_code_reviewers_places(web, tmp_path, monkeypatch):
@@ -960,3 +1126,183 @@ def test_a_second_services_process_sees_the_first_and_a_stale_socket_is_not_one(
         assert _answering(path)
         server.close()
         assert path.exists() and not _answering(path)
+
+
+async def test_astra_crosses_the_web_once_and_rechecks_at_launch(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+
+    from agentdeck.config import AccountConfig
+    from agentdeck.services_process import (
+        WebCalls,
+        WebNoAnswer,
+        WebUnreachable,
+        caller_key_path,
+        remote_hooks,
+        write_caller_key,
+    )
+    from agentdeck.web.routes_services import router
+
+    monkeypatch.setattr(services_link, "IN_PROCESS", False)
+    account = AccountConfig(provider="codex", label="test", config_dir=str(tmp_path))
+    app = FastAPI()
+    app.include_router(router)
+    config = app.state.config = work_services_config(tmp_path)
+    config.accounts = [account]
+    app.state.accounts = config.build_accounts()
+    app.state.control_db = Db(tmp_path / "control.db")
+    app.state.app_state = AppState(db=app.state.control_db, budget_db=app.state.control_db)
+    app.state.injector = SimpleNamespace(start_new=None)
+    key = write_caller_key(caller_key_path(config))
+    calls = WebCalls("http://deck", key, transport=httpx.ASGITransport(app=app))
+    choice = dict(
+        account="codex:test", repository="owner/repo", model="gpt-6.3-astra", effort="low"
+    )
+    eligible = choice
+    monkeypatch.setattr(work_services, "work_reviewer", lambda _: "chatgpt")
+    monkeypatch.setattr(work_services.agent_review, "astra_choice", lambda *_: eligible)
+    from agentdeck import review_fallback
+
+    monkeypatch.setattr(review_fallback, "active", lambda _: False)
+    starts = []
+
+    async def launch(account, provider, cwd, text, **kwargs):
+        starts.append((account.key, kwargs))
+        return SimpleNamespace(accepted=True, reason="")
+
+    monkeypatch.setattr(app.state.injector, "start_new", launch)
+    hooks = remote_hooks(
+        config,
+        web=calls,
+        state=app.state.app_state,
+        db=app.state.control_db,
+        feed=None,
+        scanned=None,
+        runtime_http=None,
+        wake_registry=None,
+        copied=None,
+    ).reviewer()
+    start = hooks["start"]
+    for _ in range(2):
+        assert (await start("codex", tmp_path, "brief", "first", astra=choice))[0]
+    assert starts == [
+        ("codex:test", dict(model="gpt-6.3-astra", effort="low", session_token="first"))
+    ]
+    eligible = None
+    assert not (await start("codex", tmp_path, "brief", "second", astra=choice))[0]
+    assert app.state.control_db.work_action("review-start:second").outcome == "failed"
+    # Switch both ends to the managed policy. The same transport now pins Sol
+    # and Astra and refuses a legacy start from an old services process.
+    from unittest.mock import AsyncMock
+
+    from agentdeck import review_cutover, review_pool
+
+    config.review.reviewer = "codex"
+    config.review.pool_account = "codex:test"
+    config.chat_board.nudge_state_file = str(tmp_path / "nudges")
+    pool = review_pool.Pool(app.state.control_db.path, config.review.pool_account)
+    pool.activate()
+    with review_cutover.fence(config.chat_board, True) as path:
+        review_cutover.mark(path, "active")
+    monkeypatch.setattr(review_pool, "current", AsyncMock(return_value=True))
+    eligible = choice
+    app.state.injector.new_start_answer = AsyncMock(
+        return_value=SimpleNamespace(accepted=True, reason="")
+    )
+    assert not (await start("codex", tmp_path, "brief", "legacy"))[0]
+    for target, model in (
+        ("owner/repo#7", "gpt-6.2-sol"),
+        ("design:owner/repo#3", "gpt-6.3-astra"),
+    ):
+        token, options = pool.plan(config, target, "abc", "", {})
+        pool.checkout(token, tmp_path, tmp_path)
+        pool.bind(token, options, "brief")
+        for _ in range(2):
+            assert (await start("codex", tmp_path, "brief", token, astra=options))[0]
+        assert starts[-1] == ("codex:test", dict(model=model, effort="low", session_token=token))
+    assert len(starts) == 3
+    from agentdeck.models import InjectResult
+
+    for uncertain in (False, True):
+        app.state.injector.new_start_answer.return_value = InjectResult(
+            False, "provider refused", write_uncertain=uncertain
+        )
+        token, options = pool.plan(config, "owner/repo#8", "abc", "", {})
+        pool.checkout(token, tmp_path, tmp_path)
+        pool.bind(token, options, "brief")
+        assert not (await start("codex", tmp_path, "brief", token, astra=options))[0]
+        attempt = pool.get(token)
+        assert attempt["status"] == ("dispatching" if uncertain else "refused")
+        assert not attempt["cost"]
+        assert work_services.failed_start(app.state.control_db, token) == (not uncertain)
+    await calls.aclose()
+    attempts = []
+
+    async def lost(act, body, **kwargs):
+        attempts.append(body["token"])
+        if len(attempts) % 2:
+            raise WebNoAnswer()
+        if body["token"] != "lost":
+            return {"started": False, "why": "refused"}
+        raise WebUnreachable()
+
+    monkeypatch.setattr(calls, "post", lost)
+    assert (await start("codex", tmp_path, "brief", "lost", astra=choice))[0]
+    assert attempts == ["lost", "lost"]
+    assert (await start("codex", tmp_path, "brief", "unknown", astra=choice))[0]
+    assert await start("codex", tmp_path, "brief", "second", astra=choice) == (False, "refused")
+
+
+@pytest.mark.parametrize("light", [False, True])
+@pytest.mark.parametrize("unread", ["/jobs", "/job-evidence", "old", "old-jobs", "old-evidence"])
+async def test_release_retries_unread_proof_and_respects_the_live_override(
+    web, tmp_path, light, unread
+):
+    from test_review_paperwork import _job
+    from test_work_release import HEAD, PR, WORK, Fake, _light, passed, timed
+
+    fake = Fake(tmp_path)
+    if light:
+        _light(fake)
+    tick, _ = timed(fake)
+    green = dict(_job("j", "done", HEAD, work=WORK), command=["bin/test.sh"])
+    live = [dict(green, state="unresolved", result_class="")]
+
+    def handle(request):
+        assert request.url.params["work_id"] == WORK
+        if request.url.path == unread:
+            return httpx.Response(503)
+        assert request.url.params["strict"] == "true"
+        # A previous Runtime ignores the query and returns ordinary 200 lists.
+        if request.url.path == "/job-evidence":
+            reply = {"evidence": [green]}
+            old = unread in ("old", "old-evidence")
+        else:
+            reply = {"jobs": [] if unread else live}
+            old = unread in ("old", "old-jobs")
+        if not old:
+            reply["strict_proof"] = True
+        return httpx.Response(200, json=reply)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://rt"
+    ) as client:
+        hooks = _hooks(tmp_path)
+        hooks.runtime_http = lambda: client
+        ports = work_services.build(
+            work_services_config(tmp_path), state=web, db=web.db, issues=_Issues(), hooks=hooks
+        ).release.ports
+        fake.service.ports.green_heads = ports.green_heads
+        fake.service.ports.script_green_heads = ports.script_green_heads
+        if light:
+            await fake.service.evaluate(WORK)
+        else:
+            await passed(fake)
+        assert not fake.merged and fake.entry["retry"]
+        unread = None
+        await tick(work_release.RETRY_FIRST_S)
+        assert not fake.merged and fake.entry["waiting_tests"]
+        live.clear()
+        await fake.service.on_tests(jobs=True, chats=False)
+        assert fake.merged == [(PR, "merge")]

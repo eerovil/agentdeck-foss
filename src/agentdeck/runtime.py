@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import shutil
 import time
 import uuid
@@ -27,6 +28,7 @@ from .flaky_quarantine import FILENAME as QUARANTINE_FILENAME
 from .flaky_quarantine import Quarantine
 from .github_cache import GitHubMetadataCache
 from .host_slots import MemoryGate, describe_heavy_slots, heavy_slot_paths
+from .jobs import CI_PROVES_REFUSAL as JOB_CI_PROVES_REFUSAL
 from .jobs import LOCAL as JOB_LANE_LOCAL
 from .jobs import QUEUED as JOB_QUEUED
 from .jobs import RUNNING as JOB_RUNNING
@@ -215,7 +217,14 @@ class VerificationRerunRequest(BaseModel):
     command: list[str] | None = None
 
 
+class HelperReceipt(BaseModel):
+    head: str
+    text: str
+    token: str = Field(repr=False)
+
+
 class JobSubmitRequest(BaseModel):
+    helper_token: str = Field(default="", repr=False)
     command: list[str]
     cwd: str
     # Where to run it: this host, or a dev-cluster pod (#1368). Defaulted rather
@@ -760,6 +769,7 @@ class CodexRuntime:
         self._base_url = owned_session_base_url(config)
         self._artifact_root = config.keyed_workers.state_path / "command-artifacts"
         self._backend_scope = str(runtime_socket_path().resolve())
+        self._open_questions_root = config.keyed_workers.state_path / "codex-open-questions"
         self._persistent_backend = config.keyed_workers.persistent_backend
         self._budget_db = budget_db
         self._start_bypassed = {
@@ -803,6 +813,24 @@ class CodexRuntime:
             send=send,
         )
 
+    async def _deliver_answer(
+        self,
+        label: str,
+        thread_id: str,
+        message: str,
+        delivery_id: str,
+        send: Callable[[Callable[[], None]], Awaitable[InjectResult]],
+    ) -> InjectResult:
+        """A question-box answer, fenced like a typed message but staged (#5400)."""
+        result = await self._session_deliveries.deliver_staged(
+            label, thread_id, message, delivery_id=delivery_id, send=send
+        )
+        return InjectResult(
+            result.accepted,
+            result.reason,
+            write_uncertain=result.action == "uncertain",
+        )
+
     def set_worker_change_callback(self, callback: Callable[[str, str], None]) -> None:
         self._worker_change = callback
 
@@ -840,9 +868,14 @@ class CodexRuntime:
                         self._budget_db.web_only(f"{account.key}:{thread_id}")
                     ),
                     artifact_root=self._artifact_root,
+                    open_questions_path=self._open_questions_root / f"{label}.json",
+                    deliver_answer=lambda thread_id, message, delivery_id, send, at=label: (
+                        self._deliver_answer(at, thread_id, message, delivery_id, send)
+                    ),
                 )
                 await client.start()
                 self.clients[label] = client
+                client.resume_answers()
         except Exception:
             await self.stop()
             raise
@@ -866,6 +899,11 @@ class CodexRuntime:
                     log.exception("idle thread unload failed for %s", client.account.key)
 
     async def stop(self) -> None:
+        # Each unsent answer stays on disk and is sent again on the next start.
+        await asyncio.gather(
+            *(client.cancel_answers() for client in self.clients.values()),
+            return_exceptions=True,
+        )
         if self._unload_task is not None:
             self._unload_task.cancel()
             await asyncio.gather(self._unload_task, return_exceptions=True)
@@ -1057,7 +1095,7 @@ class CodexRuntime:
         """Number of Codex turns doing work rather than awaiting an interaction."""
         return sum(
             client.active_turn(thread_id) is not None
-            and client.interaction(thread_id) is None
+            and client.blocking_interaction(thread_id) is None
             for client in self.clients.values()
             for thread_id in client.owned_threads()
         )
@@ -1068,7 +1106,8 @@ class CodexRuntime:
             f"codex:{label}:{thread_id}"
             for label, client in self.clients.items()
             for thread_id in client.owned_threads()
-            if client.active_turn(thread_id) is not None and client.interaction(thread_id) is None
+            if client.active_turn(thread_id) is not None
+            and client.blocking_interaction(thread_id) is None
         }
 
     def snapshot(self, label: str) -> dict[str, Any]:
@@ -2073,6 +2112,93 @@ def job_chat_leg(budget_db: Db, job: Job) -> str:
     return newest
 
 
+def _tested_pull(
+    db: Db, cache: GitHubMetadataCache, job: Job, repo: str, branch: str, head: str
+) -> str:
+    """The unique open PR for this Work and checkout, using only fresh local records."""
+    from .git_context import _pull_cache_key
+
+    chat = db.chat_for_session(job.session_key or "")
+    if chat is None:
+        return ""
+    registered = db.load_session_pull_requests_or_raise()
+    owners: dict[int, set[str]] = {}
+    for leg in chat.legs:
+        for ref in registered.get(leg, ()):
+            if ref.identity[0] == repo:
+                owners.setdefault(ref.number, set()).add(ref.work_id.casefold())
+
+    match = ""
+    work = job.work_id.casefold()
+    for number, works in owners.items():
+        if work not in works and "" not in works:
+            continue
+        lookup = cache.peek(_pull_cache_key(repo, number))
+        row = lookup.value
+        if not lookup.complete or not row:
+            return ""
+        state = str(row.get("state")).upper()
+        if state in ("MERGED", "CLOSED"):
+            continue
+        if state != "OPEN" or not row.get("headRefName"):
+            return ""
+        if row["headRefName"] != branch:
+            continue
+        if match or works != {work} or row.get("headRefOid") != head:
+            return ""
+        match = f"{repo}#{number}"
+    return match
+
+
+def job_review_pointer(db: Db, cache: GitHubMetadataCache, job: Job, message: str) -> str:
+    """Add a reference only to an existing failed test notice. Never delay it for review."""
+    from .jobs import FAILED
+    from .models import IssueRef
+    from .poller_engine.workspace import WorkspaceSnapshot
+    from .review_history import pending_direct_finding
+
+    if job.state != FAILED or job.purpose != JOB_VERIFICATION or not job.failures:
+        return message
+    try:
+        issue = IssueRef.parse(job.work_id.removeprefix("github_issue:"))
+        tested = WorkspaceSnapshot.from_record(job.tested_workspace)
+        after = WorkspaceSnapshot.from_record(job.verified_workspace)
+        repo = tested.repository.lower()
+        head = tested.head
+        branch = tested.branch
+        if (
+            not job.session_key
+            or not issue
+            or not repo
+            or not branch
+            or not tested.clean
+            or not after.clean
+            or after.snapshot_id != tested.snapshot_id
+            or after.repository.lower() != repo
+            or not re.fullmatch("[0-9a-f]{40}", head)
+        ):
+            return message
+        pull = _tested_pull(db, cache, job, repo, branch, head)
+        if not pull:
+            return message
+        finding = pending_direct_finding(db.review_events(pull), head)
+        if not finding:
+            return message
+        link = str(finding.data.get("url") or "").strip()
+        if not link and not str(finding.data.get("text") or "").strip():
+            return message
+        # Registrations and cached heads can change independently of review history.
+        if _tested_pull(db, cache, job, repo, branch, head) != pull:
+            return message
+        return (
+            f"{message}\n\nBefore pushing, check the pending review findings for "
+            f"{pull} at {head[:12]} and consider fixing both together. {link or issue.url}"
+        )
+    except Exception:  # noqa: BLE001 - optional local context must never block delivery
+        log.warning("jobs: review context unavailable for %s", job.id, exc_info=True)
+        return message
+
+
 def chat_waits_on_proof(budget_db: Db, job: Job, cache: GitHubMetadataCache) -> bool:
     """Whether ``job``'s chat has not marked its Work's pull requests ready yet (#4556).
 
@@ -2303,6 +2429,7 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
         # The deck's starred Works (#3116), from the history DB the web writes them to.
         starred=budget_db.starred_works,
         notify=_tell_submitter,
+        prepare_failure=lambda job, text: job_review_pointer(budget_db, pull_cache, job, text),
         notify_progress=_tell_progress,
         slot_paths=(
             heavy_slot_paths(config.jobs.slots) if config.jobs.slots else None
@@ -2438,7 +2565,21 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
     def _require_jobs() -> JobQueue:
         if not config.jobs.enabled:
             raise HTTPException(status_code=404, detail="the job queue is disabled")
+        if jobs.unread:
+            raise HTTPException(503, "Job queue unreadable. Restore jobs.json and reload.")
         return jobs
+
+    def _verification_policy(repository: str):
+        from .poller_ops import release_policies
+
+        poller = getattr(config, "poller", None)
+        if not repository or poller is None:
+            return None
+        try:
+            return release_policies(poller.root).get(repository.lower())
+        except Exception:
+            log.warning("runtime: manifests unread for a job submission", exc_info=True)
+            return None
 
     def _job_or_404(job_id: str) -> Job:
         found = _require_jobs().get(job_id)
@@ -2448,7 +2589,24 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
 
     @app.post("/jobs")
     async def submit_job(body: JobSubmitRequest) -> dict[str, Any]:
+        return await enqueue(body, conditional=False)
+
+    @app.post("/jobs/if-needed")
+    async def submit_if_needed(body: JobSubmitRequest) -> dict:
+        if (
+            body.purpose != JOB_VERIFICATION
+            or not body.work_id.strip()
+            or body.run_id
+            or body.workspaces
+            or not body.command
+        ):
+            raise HTTPException(422, "conditional submission needs one Work verification checkout")
+        return await enqueue(body, conditional=True)
+
+    async def enqueue(body: JobSubmitRequest, *, conditional: bool) -> dict:
         queue = _require_jobs()
+        policy = None
+        script = False
         # Where a verification's checkout is now says which head it will test, before it
         # starts (#5186): a queued run of a new head already supersedes the old one's.
         submitted_workspace = (
@@ -2456,8 +2614,39 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
             if body.purpose == JOB_VERIFICATION
             else None
         )
+        if submitted_workspace and body.work_id and not body.run_id:
+            # A Work's job in a repository its own CI proves is evidence nothing reads
+            # (#5256). A poller Run's job is its card's business, and an unread manifest
+            # refuses nothing.
+            repository = str(submitted_workspace.get("repository") or "")
+            policy = await asyncio.to_thread(_verification_policy, repository)
+            if policy and repository in policy.review_only:
+                raise HTTPException(
+                    422, "Review alone proves this repository. No verification job was queued."
+                )
+            if policy and repository in policy.github_checks and policy.light(repository) is None:
+                raise HTTPException(
+                    status_code=422, detail=JOB_CI_PROVES_REFUSAL.format(repository=repository)
+                )
+        from .helper_binding import admission
+
         try:
+            binding = await asyncio.to_thread(admission, budget_db, config, body)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        try:
+            if conditional:
+                if binding:
+                    raise JobError("helper checks are separate from verification")
+                if policy and policy.light(repository) is not None:
+                    script = tuple(body.command) in policy.light_commands(repository)
+                existing = queue.existing_verification(
+                    body.work_id, submitted_workspace or {}, body.cwd, body.command, script=script
+                )
+                if existing:
+                    return existing
             job = queue.submit(
+                helper_binding=vars(binding) if binding else None,
                 command=body.command,
                 cwd=body.cwd,
                 lane=body.lane,
@@ -2465,7 +2654,7 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
                 session_key=body.session_key,
                 label=body.label,
                 purpose=body.purpose,
-                work_id=body.work_id,
+                work_id=binding.work.work_id if binding else body.work_id,
                 run_id=body.run_id,
                 workspaces=body.workspaces,
                 max_minutes=body.max_minutes,
@@ -2475,6 +2664,37 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
         except JobError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
         return job.to_dict()
+
+    @app.get("/jobs/{job_id}/helper")
+    async def verify_helper(job_id: str) -> dict:
+        from .helper_binding import Binding
+
+        job = _job_or_404(job_id)
+        if job.state != JOB_RUNNING or not job.helper_binding:
+            raise HTTPException(409, "no active bound helper job")
+        try:
+            await asyncio.to_thread(Binding(**job.helper_binding).verify, budget_db, config)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from None
+        if job.helper_binding.get("session") != job.session_key:
+            # Adopted at admission (#5502): it may continue its chat's run, never start one.
+            return {**job.helper_binding, "continues": True}
+        return job.helper_binding
+
+    @app.post("/jobs/{job_id}/helper-receipt")
+    async def post_helper_receipt(job_id: str, body: HelperReceipt) -> dict:
+        from .helper_binding import Binding, receipt
+
+        job = _job_or_404(job_id)
+        if not job.helper_binding:
+            raise HTTPException(409, "no bound helper job")
+        try:
+            url = await receipt(
+                budget_db, config, Binding(**job.helper_binding), body.head, body.text, body.token
+            )
+        except (ValueError, OSError) as exc:
+            raise HTTPException(409, str(exc)) from None
+        return {"url": url}
 
     @app.post("/jobs/rerun-verification")
     async def rerun_verification(body: VerificationRerunRequest) -> dict[str, Any]:
@@ -2502,20 +2722,25 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
                     status_code=400,
                     detail="only bin/test.sh or the repository's test_command is run again",
                 )
-        job = await _require_jobs().rerun_verification(
-            body.work_id, body.repository, body.head, command=body.command, allowed=allowed
-        )
-        return {"job": job.to_dict() if job is not None else None}
+        try:
+            job = await _require_jobs().rerun_verification(
+                body.work_id, body.repository, body.head, command=body.command, allowed=allowed
+            )
+        except JobError as exc:
+            raise HTTPException(422, detail=str(exc)) from exc
+        return {"job": job if isinstance(job, dict) else job.to_dict() if job is not None else None}
 
     @app.get("/jobs")
-    async def list_jobs(work_id: str = "", active: bool = False) -> dict[str, Any]:
+    async def list_jobs(
+        work_id: str = "", active: bool = False, strict: bool = False
+    ) -> dict[str, Any]:
         queue = _require_jobs()
         jobs = queue.list()
         if active:
             # The topbar pill asks only for what is running or waiting (#2864): the retained
             # finished rows were most of a 930 KB answer it read every two seconds.
             jobs = [job for job in jobs if job.state in (JOB_QUEUED, JOB_RUNNING)]
-        rows = [job.to_dict() for job in jobs]
+        rows = [queue.live_row(job) for job in jobs]
         # Each waiting job's place in line (#3116): reruns and a starred Work's jobs go ahead
         # of earlier submissions, so the submission time alone no longer gives the order.
         places = {job.id: index for index, job in enumerate(queue.waiting())}
@@ -2525,7 +2750,10 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
         if work_id:
             # One Work's page reads only its own rows: the whole queue is over a megabyte of
             # retained finished jobs, read on every open and every refresh (#2837).
-            return {"jobs": rows_for_work(rows, work_id)}
+            result = {"jobs": rows_for_work(rows, work_id)}
+            if strict and not active:
+                return {**result, "strict_proof": True}
+            return result
         return {
             "jobs": rows,
             # Rides along with the queue read the panel already makes, so
@@ -2542,9 +2770,16 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
         }
 
     @app.get("/job-evidence")
-    async def job_evidence(work_id: str = "") -> dict[str, Any]:
+    async def job_evidence(work_id: str = "", strict: bool = False) -> dict[str, Any]:
         """Finished verification jobs' evidence, kept past the queue's retention (#2148)."""
-        return {"evidence": _require_jobs().evidence(work_id=work_id)}
+        queue = _require_jobs()
+        try:
+            evidence = queue.evidence(work_id=work_id, strict=strict)
+            if strict:
+                return {"evidence": evidence, "strict_proof": True}
+            return {"evidence": evidence}
+        except (ValueError, OSError) as exc:
+            raise HTTPException(503, "Verification evidence unreadable") from exc
 
     def _require_work_workspaces() -> work_claims.WorkWorkspaceService:
         if work_workspaces is None:
@@ -2634,7 +2869,7 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
 
     @app.get("/jobs/{job_id}")
     async def read_job(job_id: str) -> dict[str, Any]:
-        return _job_or_404(job_id).to_dict()
+        return _require_jobs().live_row(_job_or_404(job_id))
 
     @app.post("/jobs/{job_id}/cancel")
     async def cancel_job(job_id: str) -> dict[str, Any]:
@@ -2953,8 +3188,17 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
 
     @app.get("/workers/accounts/{provider}/{label}/delivery-receipt")
     async def worker_delivery_receipt(
-        provider: str, label: str, key: str, delivery_id: str
+        provider: str, label: str, key: str, delivery_id: str, queue_thread: str | None = None
     ) -> dict[str, Any]:
+        if provider == "codex" and queue_thread is not None:
+            # Queue turns use the session fence, not the keyed worker's ledger.
+            if not runtime.client(label).owns(queue_thread):
+                raise HTTPException(409, "thread is no longer owned")
+            try:
+                receipt = runtime._session_deliveries.receipt(label, queue_thread, delivery_id)
+            except ValueError as exc:
+                raise HTTPException(503, str(exc)) from exc
+            return {"queue_thread": queue_thread, "receipt": receipt}
         host = _worker_host(provider, label)
         return {
             "receipt": host.delivery_receipt(key, delivery_id),

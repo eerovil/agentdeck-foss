@@ -349,7 +349,7 @@ async def test_a_stopped_chat_waits_when_it_cannot_usefully_move(tmp_path, monke
     assert started == []
 
 
-async def test_a_moved_leg_starts_as_the_same_chat_with_the_work_role(tmp_path):
+async def test_a_moved_leg_starts_as_the_same_chat_with_the_work_role(tmp_path, monkeypatch):
     from agentdeck.usage_move import RETRY, STARTED, Move, start_moved_leg
 
     session = _work_session(tmp_path, datetime.now(UTC) + timedelta(hours=2))
@@ -442,6 +442,13 @@ async def test_a_moved_leg_starts_as_the_same_chat_with_the_work_role(tmp_path):
     # An unknown answer may have launched, so it counts as a start.
     starter.accept, starter.answer = True, None
     assert await start_moved_leg(app, move) == STARTED
+    # Inventory lost between choosing the account and completing the continuation note.
+    calls.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr("agentdeck.work_start.work_accounts", lambda *args: None)
+        assert await start_moved_leg(app, replace(move, repository="o/repo")) == RETRY
+    assert calls[-2:] == [("release", token), ("released", token)]
+    assert not any(call[0] == "start" for call in calls)
     # A fence that did not land starts nothing; a busy successor fence starts nothing.
     calls.clear()
     store.marks = False
@@ -509,3 +516,18 @@ async def test_a_retry_is_made_at_its_time_with_no_chat_changing(tmp_path, monke
     finally:
         await service.stop()
     assert len(started) == 2
+
+
+async def test_auto_effort_never_moves_to_another_provider(tmp_path):
+    from agentdeck.db import StartChoice
+
+    now = datetime.now(UTC)
+    far = _work_session(tmp_path, now + timedelta(hours=2))
+    accounts = ["claude_code:alt", "codex:other"]
+    for choice in (StartChoice(effort="high"), StartChoice(model="opus")):
+        service, started = _moves(tmp_path, far, accounts, choice=choice)
+        assert await service.reconcile(now=now) == 0
+        assert started == []
+    service, started = _moves(tmp_path, far, accounts)
+    assert await service.reconcile(now=now) == 1
+    assert started[0].account.key == "codex:other"

@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import dataclasses
 import json
 import logging
 import os
@@ -27,8 +28,8 @@ from agentdeck.context_delivery import ContextDelivery
 from agentdeck.db import ChatNote, Db
 from agentdeck.deployment import refresh_deployment_status
 from agentdeck.git_context import GitContext, PullRequestContext
-from agentdeck.host_stats import HostStats
-from agentdeck.inject import DelegationStatus, InjectionStatus
+from agentdeck.host_stats import DiskUsage, HostStats
+from agentdeck.inject import InjectionStatus
 from agentdeck.models import (
     Account,
     Capability,
@@ -428,6 +429,22 @@ async def test_dashboard_renders_usage_and_session(tmp_path):
             memory_used_bytes=10,
             memory_total_bytes=20,
             sampled_at=datetime.now(UTC),
+            disks=(
+                DiskUsage(
+                    mount="/var",
+                    name="var",
+                    used_bytes=221 * 2**30,
+                    total_bytes=237 * 2**30,
+                    available_bytes=12 * 2**30,
+                ),
+                DiskUsage(
+                    mount="/var/mnt/ssd",
+                    name="ssd",
+                    used_bytes=169 * 2**30,
+                    total_bytes=234 * 2**30,
+                    available_bytes=53 * 2**30,
+                ),
+            ),
         )
     )
     app.state.app_state.container_report = _container_report()
@@ -443,6 +460,26 @@ async def test_dashboard_renders_usage_and_session(tmp_path):
     assert "MEM" in r.text
     assert "61%" in r.text
     assert 'class="acct host-acct"' in r.text
+    # #5212: each disk on its own bar in the opened panel, and none on the collapsed line.
+    panel = r.text[r.text.index('class="limit-bars"') :]
+    collapsed = r.text[r.text.index('class="usage-mini"') : r.text.index('class="limit-bars"')]
+    rows = [
+        chunk.split('class="bar-reset"')[0]
+        for chunk in panel.split('<div class="bar-row disk-row">')[1:]
+    ]
+    assert len(rows) == 2
+    assert 'title="Disk mounted at /var">var</span>' in rows[0] and "95%" in rows[0]
+    # 169 / (169 + 53) is 76.1 %: shown rounded up, as `df` shows it.
+    assert 'title="Disk mounted at /var/mnt/ssd">ssd</span>' in rows[1] and "77%" in rows[1]
+    assert re.search(r"221G /\s+237G", panel)
+    assert "Disk mounted" not in collapsed
+    # A read that failed or is stuck keeps the last figures, marked as not read now.
+    state = app.state.app_state
+    state.set_host_stats(dataclasses.replace(state.host_stats, disks_stale=True))
+    async with _client(app) as c:
+        stale = await c.get("/chats")
+    assert stale.text.count('<div class="bar-row disk-row stale">') == 2
+    assert stale.text.count("not read now") == 2 and "221G" not in stale.text
     # The "hide closed" filter toggle is present as a form field (#2603); there is
     # no "show done" any more (#2599).
     assert 'name="closed" value="0"' in r.text
@@ -1504,7 +1541,8 @@ async def test_the_collapsed_line_shows_both_windows_in_provider_order(tmp_path)
         r'<span class="mini-window-kind">([^<]+)</span>',
         panel,
     )
-    assert compact[:2] == [("", "7%", "5h"), (" crit", "96%", "7d")]
+    # 96% of a week with one day left is ahead of pace but not out (#5413).
+    assert compact[:2] == [("", "7%", "5h"), (" warn", "96%", "7d")]
     # Expanded and collapsed views both retain the provider's stable order.
     assert re.findall(r'<span class="bar-kind">([^<]*)</span>', panel)[:2] == ["5h", "7d"]
 
@@ -1555,6 +1593,26 @@ async def test_each_meter_draws_the_elapsed_share_of_its_window_inside_the_bar(t
     # Inside the track, after the usage fill, so it is drawn over it.
     bar = five_hour_row.split('<div class="bar">', 1)[1].split('<span class="bar-pct">', 1)[0]
     assert bar.index('class="fill') < bar.index('class="elapsed"')
+
+
+async def test_a_planned_week_reset_keeps_the_plain_colour(tmp_path):
+    """#5413. With a reset planned before the week's own, lasting until the natural
+    reset is beside the point, so 60% a day in is green rather than paced red."""
+    app = _app_with_state(tmp_path)
+    _seed_windows(
+        app,
+        five_hour=5.0,
+        five_hour_in=timedelta(hours=4, minutes=15),
+        seven_day=60.0,
+        seven_day_in=timedelta(days=6),
+    )
+    async with _client(app) as c:
+        paced = _limit_bars((await c.get("/chats")).text)
+        app.state.db.record_planned_reset("claude_code:test", datetime.now(UTC) + timedelta(days=1))
+        planned = _limit_bars((await c.get("/chats")).text)
+
+    assert '<b class="mini-pct crit">60%</b>' in paced
+    assert '<b class="mini-pct">60%</b>' in planned
 
 
 async def test_a_window_being_spent_at_its_own_pace_is_not_flagged(tmp_path):
@@ -2065,7 +2123,6 @@ async def test_a_reviewed_head_ticks_the_row_pill_on_the_card(tmp_path):
     # only the chat's own page said so. The row says it now, on the one pill it
     # already has, and only while that commit is still the pull request's head —
     # so "reviewed" on a row always means "what would merge has passed".
-    from agentdeck.models import PollerReviewVerdict
 
     app = _app_with_state(tmp_path)
     assistant = app.state.assistant
@@ -11963,6 +12020,7 @@ async def test_session_page_uses_the_same_render_as_each_live_fragment(
         "related-links": "session-related-links",
         "use-info": "session-use-numbers",
         "interaction": "pending-interaction-slot",
+        "worker-exit": "worker-exit-slot",
         "step-questions": "step-questions-slot",
     }
     for fragment in SESSION_FRAGMENTS:
@@ -11991,6 +12049,7 @@ def test_live_fragment_signatures_ignore_tool_age_only(tmp_path):
         "related-links",
         "use-info",
         "interaction",
+        "worker-exit",
         "step-questions",
     )
 
@@ -12066,15 +12125,10 @@ async def test_session_sse_primes_and_pushes_each_live_fragment(
         pytest.fail(f"no {expected} event")
 
     try:
-        events = [
-            await asyncio.wait_for(gen.__anext__(), timeout=5.0)
-            for _ in range(10)
-        ]
-        topics = [topic(event) for event in events]
         # No old Deckhand attention panel (#2256), no chat list (#2603) and no done
         # bar (#2599) around the chat's own Deckhand section any more,
         # and no pin shelf (#3478).
-        assert topics == [
+        expected_topics = [
             "usage",
             "assistant-session",
             "held-messages",
@@ -12084,8 +12138,12 @@ async def test_session_sse_primes_and_pushes_each_live_fragment(
             "tools",
             "related-links",
             "use-info",
+            "worker-exit",
+            "step-questions",  # even empty, to clear a stale panel on reconnect
             "needs_you",  # the top bar's list, once per connection (#3239)
         ]
+        events = [await asyncio.wait_for(gen.__anext__(), timeout=5.0) for _ in expected_topics]
+        assert [topic(event) for event in events] == expected_topics
         status, subagents = events[3:5]
         assert "event: status" in status
         assert 'status-tag thinking' in status
@@ -12977,24 +13035,28 @@ async def test_account_index_is_always_reachable_and_lists_configured_accounts(t
     assert '<a href="/accounts">Manage accounts' in settings.text
     assert index.status_code == 200
     assert index.text.count('class="account-card"') == 3
-    # #5167: every Claude account's week meter added up by hour, the line topping at 300%.
-    assert "Claude accounts by hour" in index.text and "Line: top = 300%" in index.text
+    # #5167: every account's week meter added up by hour, the line topping at 300%.
+    assert "Accounts by hour" in index.text and "Claude accounts" not in index.text
+    assert "Line: top = 300%" in index.text
     assert "the 3 week meters added up" in index.text and "+5.0%" in index.text
     assert "(known meters at 21%)" in index.text
     assert 'class="week-chart-pace"' in index.text and "each account reaching 100%" in index.text
     assert "before an account's first reading the sum leaves it out" in index.text
     # With one account the index still shows the sum's last 7 days, not "no reset known".
-    # A Codex account's week meter stays out of the sum (the owner's ask).
+    # A Codex account's week meter counts in the sum too (#5410, the owner's ask).
     alone = _app_with_metered_accounts(tmp_path / "alone", ["main"], ["gpt"])
     gpt = replace(alone.state.app_state.usage["claude_code:main"], account_key="codex:gpt")
     alone.state.db.record_usage(replace(gpt, seven_day_pct=2.0, fetched_at=two_hours_ago))
     alone.state.db.record_usage(gpt)
+    # The dashed even-use line needs Codex's reset as well.
+    alone.state.app_state.usage["codex:gpt"] = gpt
     async with _client(alone) as client:
         one = await client.get("/accounts")
     assert "each account's week resets at its own time" in one.text
-    assert "No reset time is known" not in one.text and "(known meters at 7%)" in one.text
+    assert "No reset time is known" not in one.text and "(known meters at 14%)" in one.text
+    assert "the 2 week meters added up, 0–200%" in one.text
     assert 'class="week-chart-pace"' in one.text
-    assert 'href="/accounts/codex%3Agpt"' in one.text and "+5.0%" not in one.text
+    assert 'href="/accounts/codex%3Agpt"' in one.text and "+5.0%" in one.text
     for label in ("main", "alt", "codex"):
         assert f'href="/accounts/claude_code%3A{label}"' in index.text
     # Each card's usage figures follow the page's stream (#3228), as does an account's page.
@@ -14691,7 +14753,7 @@ async def test_the_diff_pane_follows_the_chat_the_deck_navigates_to(tmp_path):
         await browser.close()
 
 
-# --- the current commit's review chip (#1127) ---
+# --- the current commit has no review button (#1127 removed in #5377) ---
 
 _HEAD_SHA = "e" * 40
 
@@ -14730,118 +14792,20 @@ def _app_with_a_commit(tmp_path, *, dirty=False):
     return app
 
 
-def _stub_review_launch(app, monkeypatch, *, accepted=True, reason=None):
-    """Answer the review launch without starting an agent; keep what was asked."""
-    from agentdeck.web import routes_actions
-
-    account = app.state.accounts[0]
-    monkeypatch.setattr(
-        routes_actions, "delegation_account", lambda request, account_key: account
-    )
-    calls = []
-
-    async def fake_start_delegation(account, provider, cwd, message, **kwargs):
-        calls.append({"cwd": cwd, "message": message, **kwargs})
-        if not accepted:
-            return InjectResult(False, reason or "no headroom"), None
-        # What the real service does before it answers: the delegation is on
-        # record as starting, which is how the chip knows a review is under way
-        # before the provider has named its chat.
-        app.state.injector._remember_delegation(
-            DelegationStatus("deleg-1127", "starting", account.key)
-        )
-        return InjectResult(True), "deleg-1127"
-
-    monkeypatch.setattr(app.state.injector, "start_delegation", fake_start_delegation)
-    return calls
-
-
-async def test_the_commit_chip_offers_a_review_and_pressing_it_starts_one(
-    tmp_path, monkeypatch
-):
+async def test_a_chat_with_a_commit_offers_no_review_button(tmp_path):
+    """The review & fix chip and its route are gone (#5377); the issue and PR chips stay."""
     app = _app_with_a_commit(tmp_path)
     key = "claude_code:test:sid1"
-    calls = _stub_review_launch(app, monkeypatch)
 
     async with _client(app) as client:
         page = await client.get(f"/sessions/{key}")
-        bar = _session_action_bar(page.text)
-        assert f'hx-post="/sessions/{key}/review-head"' in bar
-        assert f"{_HEAD_SHA[:7]} · review &amp; fix?" in " ".join(bar.split())
-
         pressed = await client.post(f"/sessions/{key}/review-head")
 
-    assert pressed.status_code == 202
-    assert f"{_HEAD_SHA[:7]} · reviewing…" in " ".join(pressed.text.split())
-    # The review runs in this chat's own directory as a primary coordinator and is told
-    # which commit it is about and where to put the verdict. Its review-fix-pr
-    # pass can request the narrow approvals needed to commit and push fixes.
-    assert len(calls) == 1
-    assert calls[0]["cwd"] == tmp_path
-    assert "parent_session_id" not in calls[0]
-    assert calls[0]["sandbox"] == "workspace-write"
-    assert calls[0]["approval_policy"] == "on-request"
-    assert calls[0]["session_role"] == "primary"
-    assert _HEAD_SHA in calls[0]["message"]
-    assert "Run the installed `review-fix-pr` skill exactly once" in calls[0]["message"]
-    assert "/api/review-verdicts" in calls[0]["message"]
-    launch = app.state.app_state.head_review_launch("eerovil/agentdeck", _HEAD_SHA)
-    assert launch is not None
-    assert launch.delegation_id == "deleg-1127"
-
-
-async def test_a_commit_being_reviewed_is_not_reviewed_twice(tmp_path, monkeypatch):
-    app = _app_with_a_commit(tmp_path)
-    key = "claude_code:test:sid1"
-    calls = _stub_review_launch(app, monkeypatch)
-    monkeypatch.setattr(
-        app.state.injector,
-        "delegation_status",
-        lambda delegation_id: DelegationStatus(
-            delegation_id, "running", "claude_code:test", session_key="claude_code:test:rev"
-        ),
-    )
-
-    async with _client(app) as client:
-        first = await client.post(f"/sessions/{key}/review-head")
-        second = await client.post(f"/sessions/{key}/review-head")
-
-    assert first.status_code == 202
-    assert second.status_code == 409
-    assert "already running" in second.text
-    assert len(calls) == 1
-    # The refusal still leaves the row it replaced, so nothing vanishes from the page.
-    assert f"{_HEAD_SHA[:7]} · reviewing…" in " ".join(second.text.split())
-    assert 'href="/sessions/claude_code:test:rev"' in second.text
-
-
-async def test_a_commit_that_has_a_verdict_shows_it_and_is_not_reviewed_again(
-    tmp_path, monkeypatch
-):
-    app = _app_with_a_commit(tmp_path)
-    key = "claude_code:test:sid1"
-    calls = _stub_review_launch(app, monkeypatch)
-
-    async with _client(app) as client:
-        recorded = await client.post(
-            "/api/review-verdicts",
-            json={
-                "repo": "eerovil/agentdeck",
-                "sha": _HEAD_SHA,
-                "verdict": "changes-needed",
-            },
-        )
-        page = await client.get(f"/sessions/{key}")
-        pressed = await client.post(f"/sessions/{key}/review-head")
-
-    assert recorded.status_code == 200
-    assert recorded.json()["recorded"] is True
     bar = _session_action_bar(page.text)
-    assert f"{_HEAD_SHA[:7]} · changes-needed" in " ".join(bar.split())
-    assert "review-head" not in bar
-    assert pressed.status_code == 409
-    assert "already has a verdict" in pressed.text
-    assert calls == []
+    assert "PR #1128" in bar and "Issue #1127" in bar
+    assert "head-review" not in bar and "review-head" not in bar
+    assert "review &amp; fix" not in bar
+    assert pressed.status_code in (404, 405)
 
 
 async def test_a_review_verdict_only_speaks_the_two_words_a_reviewer_reports(tmp_path):
@@ -14855,141 +14819,6 @@ async def test_a_review_verdict_only_speaks_the_two_words_a_reviewer_reports(tmp
 
     assert refused.status_code == 422
     assert app.state.app_state.review_verdict("eerovil/agentdeck", _HEAD_SHA) is None
-
-
-async def test_a_refused_review_says_why_in_the_row_that_was_pressed(
-    tmp_path, monkeypatch
-):
-    app = _app_with_a_commit(tmp_path)
-    key = "claude_code:test:sid1"
-    _stub_review_launch(app, monkeypatch, accepted=False, reason="message injection is disabled")
-
-    async with _client(app) as client:
-        refused = await client.post(f"/sessions/{key}/review-head")
-
-    assert refused.status_code == 422
-    assert refused.headers["content-type"].startswith("text/html")
-    assert "head-review-refused" in refused.text
-    # The chip it was pressed from is still there, still pressable.
-    assert "review-head" in refused.text
-
-
-async def test_a_dirty_checkout_is_not_handed_to_review_fix_pr(tmp_path, monkeypatch):
-    app = _app_with_a_commit(tmp_path, dirty=True)
-    key = "claude_code:test:sid1"
-    calls = _stub_review_launch(app, monkeypatch)
-
-    async with _client(app) as client:
-        page = await client.get(f"/sessions/{key}")
-        refused = await client.post(f"/sessions/{key}/review-head")
-
-    assert refused.status_code == 409
-    assert "uncommitted changes" in refused.text
-    assert "review-fix-pr" in refused.text
-    assert calls == []
-    assert "commit first" in _session_action_bar(page.text)
-    assert "review-head" not in _session_action_bar(page.text)
-
-
-async def test_a_chat_with_no_commit_has_no_commit_chip(tmp_path):
-    app = _app_with_state(tmp_path, with_transcript=True)
-    key = "claude_code:test:sid1"
-
-    async with _client(app) as client:
-        page = await client.get(f"/sessions/{key}")
-        pressed = await client.post(f"/sessions/{key}/review-head")
-
-    assert "head-review" not in _session_action_bar(page.text)
-    assert pressed.status_code == 422
-    assert "no commit to review" in pressed.text
-
-
-@pytest.mark.browser
-async def test_pressing_the_commit_chip_flips_it_to_reviewing(tmp_path, monkeypatch):
-    # The real control in the real action bar: the button is legible at the
-    # narrowest supported width, and pressing it swaps the row it lives in (#1127).
-    app = _app_with_a_commit(tmp_path)
-    key = "claude_code:test:sid1"
-    _stub_review_launch(app, monkeypatch)
-    started = {"value": False}
-
-    def status(delegation_id):
-        if not started["value"]:
-            return None
-        return DelegationStatus(
-            delegation_id, "running", "claude_code:test", session_key="claude_code:test:rev"
-        )
-
-    monkeypatch.setattr(app.state.injector, "delegation_status", status)
-    screenshot_dir = os.environ.get("AGENTDECK_SCREENSHOT_DIR")
-
-    async with _live_server(app) as base, async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        for viewport_width in (390, 1100):
-            page = await browser.new_page(
-                viewport={"width": viewport_width, "height": 844},
-                service_workers="block",
-            )
-            # Each width starts from a commit nobody is reviewing: the press made
-            # at the previous width would otherwise be refused as a duplicate.
-            app.state.app_state.head_review_launches.clear()
-            started["value"] = False
-            await page.goto(f"{base}/sessions/{key}")
-            await page.wait_for_function("window.htmx")
-            button = page.locator("#session-related-links button.head-review-start")
-            await button.wait_for(state="visible")
-            assert "review & fix?" in (await button.inner_text())
-            if screenshot_dir:
-                await page.locator("#session-action-bar").screenshot(
-                    path=str(
-                        Path(screenshot_dir)
-                        / f"issue-1155-review-fix-chip-{viewport_width}.png"
-                    )
-                )
-            started["value"] = True
-            page.once("dialog", lambda dialog: asyncio.create_task(dialog.accept()))
-            await button.click()
-            running = page.locator("#session-related-links a.head-review-running")
-            await running.wait_for(state="visible")
-            assert "reviewing" in (await running.inner_text())
-            started["value"] = False
-            await page.close()
-        await browser.close()
-
-
-@pytest.mark.browser
-async def test_the_commit_chip_shows_a_recorded_verdict(tmp_path):
-    # The other end of the same control: a commit with a verdict is a plain chip,
-    # in the verdict's own colour, with no button to press (#1127).
-    app = _app_with_a_commit(tmp_path)
-    key = "claude_code:test:sid1"
-    app.state.app_state.record_review_verdict(
-        PollerReviewVerdict(
-            repo="eerovil/agentdeck",
-            sha=_HEAD_SHA,
-            verdict="pass",
-            result="none",
-            recorded_at=datetime.now(UTC),
-        )
-    )
-
-    async with _live_server(app) as base, async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        page = await browser.new_page(
-            viewport={"width": 390, "height": 844}, service_workers="block"
-        )
-        await page.goto(f"{base}/sessions/{key}")
-        chip = page.locator("#session-related-links .chip.head-review-pass")
-        await chip.wait_for(state="visible")
-        assert "pass" in (await chip.inner_text())
-        await expect(page.locator("button.head-review-start")).to_have_count(0)
-        screenshot_dir = os.environ.get("AGENTDECK_SCREENSHOT_DIR")
-        if screenshot_dir:
-            await page.locator("#session-action-bar").screenshot(
-                path=str(Path(screenshot_dir) / "issue-1127-commit-chip-reviewed-390.png")
-            )
-        await page.close()
-        await browser.close()
 
 
 def _chained_chat_app(tmp_path):

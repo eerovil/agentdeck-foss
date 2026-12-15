@@ -54,7 +54,7 @@
     (#3377): one grey line with its time, and the full text behind a tap. It keeps its
     anchor and is a turn boundary for static/tool_call_groups.js, so the reply before it
     is not folded away as part of the automatic turn after it. #}
-<details id="event-{{ event_id }}" class="ev deck-notice" data-event-seq="{{ e.seq }}" data-event-id="{{ event_id }}" data-event-session-key="{{ session_key }}"{{ observed_attrs }}>
+<details id="event-{{ event_id }}" class="ev deck-notice"{% if e.queued %} data-queued{% endif %} data-event-seq="{{ e.seq }}" data-event-id="{{ event_id }}" data-event-session-key="{{ session_key }}"{{ observed_attrs }}>
   <summary>
     <span class="deck-notice-dot" aria-hidden="true">●</span>
     <span class="deck-notice-label">{{ deck_label or e.notice }}</span>

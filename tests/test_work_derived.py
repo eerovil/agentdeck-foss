@@ -16,6 +16,7 @@ from public_copy import private_feature
 
 from agentdeck import chat_board as _chat_board
 from agentdeck import mac_runner as _mac_runner
+from agentdeck import spec_approval
 from agentdeck.web import work_view
 from agentdeck.web.work_view import WORK_INPUTS_TOPIC
 from agentdeck.work import WorkRef
@@ -28,6 +29,8 @@ from agentdeck.work_derived import (
     FINISHED,
     HANDOFF_GRACE,
     LOGIN_EXPIRED,
+    MEMORY_STOPPED,
+    MODEL_REFUSED,
     NUDGE_GRACE,
     NUDGED,
     PARKED,
@@ -61,7 +64,7 @@ from agentdeck.work_derived import (
 )
 from agentdeck.work_facts import OutputFact, work_facts
 from agentdeck.work_overview import build_work_card
-from agentdeck.work_story import derived_story, front_row, work_status
+from agentdeck.work_story import derived_story, front_row, front_sections, work_status
 
 NOW = datetime(2026, 10, 12, 10, 0, tzinfo=UTC)
 AT = NOW - timedelta(minutes=20)
@@ -133,6 +136,19 @@ def test_the_first_rule_that_matches_wins(drop, kind, line):
     assert (found.kind, found.line) == (kind, line)
 
 
+def test_a_part_waits_for_its_epics_release_before_anything_is_checked_or_finished():
+    """#5269: nothing deploys ``epic/<n>``, so a closed issue or an older live result does not
+    ask the owner for anything; an open pull request or a check already asked reads first."""
+    wait = {"release_wait": "epic/7", "ended_at": AT, "last_text": "Merged. Done."}
+    line = "Waiting on the release of epic/7"
+    for extra in ({}, {"closed": True}, {"live_result": "failed"}):
+        found = status(**wait, **extra)
+        assert (found.kind, found.line) == (WAITING, line), extra
+    assert status(**wait, question="Which branch?").kind == QUESTION
+    assert status(**wait, live_pending=True).line != line
+    assert status(**wait, pr=9, pr_open=True).line != line
+
+
 def test_a_turn_that_ended_with_no_text_just_says_so():
     assert status(ended_at=AT).line == "Needs you — the agent ended without a next step · 09:40"
     assert status().line == "Needs you — the agent ended without a next step"
@@ -158,6 +174,26 @@ def test_a_wait_on_its_own_pull_request_alone_says_what_that_waits_for():
     assert status(pr_waits=own, waits=(("its tests", None),)).line == "Waiting on its tests"
     queued = status(pr_waits=own, queue_pr=9, queue_place=1, queue_size=2)
     assert queued.kind == "queued"
+    # #5495 review: a restart nudge fills only a Work nothing else holds. A person's hold, a
+    # spec to approve and any other wait keep their line, and only its own line is restart-only.
+    restart = {"restart_until": UNTIL}
+    held = status(pr_waits=own, pr_hold="no checks for an hour", pr_hold_person=True, **restart)
+    assert held.kind == PR_HELD and not held.restart_only
+    spec = status(spec_posted_at=AT, **restart)
+    assert spec.kind == SPEC_WAIT and not spec.restart_only
+    tests = status(waits=(("its tests", None),), **restart)
+    assert tests.line == "Waiting on its tests" and not tests.restart_only and tests.self_waking
+    pr = status(pr_waits=own, pr_hold="no test run started", pr_quiet_since=AT, **restart)
+    assert pr.line.startswith("Waiting on pull request o/r#9") and not pr.restart_only
+    alone = status(ended_at=AT, **restart)
+    assert alone.line == "Waiting on the runtime restart, until 11:00"
+    assert (alone.kind, alone.deadline, alone.restart_only) == (WAITING, UNTIL, True)
+    # A person's "leave it until I write" stands over it, as over the ending it fills (round 3);
+    # another wait keeps its own line, as before.
+    assert status(ended_at=AT, parked=True, **restart).kind == PARKED
+    closed = dict(merged=True, live_result="not_live", parked=True, **restart)
+    assert status(**closed).kind == PARKED
+    assert status(waits=(("its tests", None),), parked=True, **restart).kind == WAITING
 
 
 def test_a_wait_names_its_nearest_deadline_and_carries_it():
@@ -241,6 +277,9 @@ def card(**fields):
         # live too, not a plain wait; a fix's open pull request still leads.
         ({"merged": True, "live_result": "not_live", "waits": (("Sentry quiet", AT),)},
          "Live checking", "waiting on Sentry quiet, until 09:40"),
+        # #5495: a nudge registered after ``not_live`` is the same wait for the deploy.
+        ({"merged": True, "live_result": "not_live", "restart_until": AT},
+         "Live checking", "waiting on the runtime restart, until 09:40"),
         # #4305 review: one rule for what outranks a recorded ``not_live``: a new turn is a fix
         # and reads Working, an ending the deck asks about reads Live checking, and an ending
         # nothing wakes is Needs you (the cases below); an asked check's turn is the check.
@@ -439,6 +478,86 @@ def test_a_turn_an_expired_sign_in_failed_asks_for_a_sign_in_and_is_not_a_bug():
     # Any other failure is still a death.
     session.last_text = "API Error: 500 Internal server error"
     assert derived_for(app, snapshot, WORK, card()).kind == DIED
+
+
+def test_a_chat_whose_model_the_account_refused_needs_a_restart_and_is_not_a_bug():
+    """#5358: a Work's Codex chat started on a model its ChatGPT account cannot use. Every
+    turn, the deck's request for a next step included, failed at once with no reply, so the
+    Work read as ended without a next step and was filed as the deck's bug."""
+    from agentdeck.web.work_view import derived_for
+
+    refused = status(died=True, died_at=AT, model_refused="not supported")
+    assert refused.kind == MODEL_REFUSED
+    assert refused.line == "Needs you — the account cannot use this chat's model · 09:40"
+    row = front_row(card(derived=refused), current=True)
+    assert (row.section, row.attention.category, row.attention.bug) == (
+        "needs_you", "needs_retry", "",
+    )
+    assert "on a model the account supports" in work_status(card(derived=refused)).you
+    # A message to the same chat fails the same way, so none is offered.
+    assert "answer" not in row.attention.actions
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            work_router=SimpleNamespace(switched=lambda repository: True),
+            assistant=None,
+            wake_on=None,
+            control_db=None,
+        )
+    )
+    message = "The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account."
+    session = _session(
+        turn_failed=True,
+        turn_refusal=message,
+        last_role="user",
+        account_key="codex:codex",
+        key="chat-a",
+    )
+    snapshot = SimpleNamespace(state=_state(session))
+    assert derived_for(app, snapshot, WORK, card()).kind == MODEL_REFUSED
+    # A failure Codex gave no such cause for is still a death.
+    session.turn_refusal = ""
+    assert derived_for(app, snapshot, WORK, card()).kind == DIED
+
+
+def test_a_chat_its_memory_cap_stopped_waits_on_the_decks_wake_then_needs_you():
+    """#5204: a Work ran four heavy runs at once, its 8G cap killed the chat, and the Work
+    sat in Needs retry until the owner noticed. The deck's wake makes it a wait; with no wake
+    left it needs a person, with the reason, and is not filed as a deck bug."""
+    from agentdeck.memory_retry import message_id_for
+    from agentdeck.web.work_view import derived_for
+
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            work_router=SimpleNamespace(switched=lambda repository: True),
+            assistant=None,
+            wake_on=None,
+            control_db=None,
+        )
+    )
+    session = _session(
+        worker_exit_reason="memory_cap", turn_cut_off=True, turn_cut_off_at=AT,
+        key="chat-a", chat_id="chat-a",
+    )
+    wake = message_id_for(session, WORK.work_id)
+    pending = SimpleNamespace(state=_state(session), pending_message_ids=frozenset({wake}))
+    waiting = derived_for(app, pending, WORK, card())
+    assert waiting.kind == WAITING
+    assert waiting.line == "Waiting on a restart after running out of memory"
+    gone = SimpleNamespace(state=_state(session), pending_message_ids=frozenset())
+    stopped = derived_for(app, gone, WORK, card())
+    assert stopped.kind == MEMORY_STOPPED
+    assert stopped.line.startswith("Needs you — stopped for using too much memory")
+    row = front_row(card(derived=stopped), current=True)
+    assert (row.section, row.attention.category, row.attention.bug) == (
+        "needs_you", "needs_retry", "",
+    )
+    assert "one at a time" in work_status(card(derived=stopped)).you
+    # A wake of an earlier death of the same chat is not this one's.
+    session.turn_cut_off_at = AT + timedelta(minutes=5)
+    assert derived_for(app, pending, WORK, card()).kind == MEMORY_STOPPED
+    # A chat that runs again is not stopped, whatever reason is left on it.
+    session.thinking = True
+    assert derived_for(app, gone, WORK, card()).kind != MEMORY_STOPPED
 
 
 def test_a_turn_the_usage_limit_stopped_waits_on_the_decks_own_retry(tmp_path):
@@ -671,10 +790,30 @@ def test_a_work_handed_to_a_tester_is_in_testing_not_ready_for_merge(tmp_path, m
     assert found.line == (
         f"In testing — Kuutti since {deck_clock(posted)} · reviewed clean {deck_clock(AT)}"
     )
-    row = front_row(card(derived=found), current=False)
+    row = front_row(card(derived=found), current=True)
     assert row.attention is None and row.section != "needs_you"
-    assert "Merge" not in [button.label for button in row.buttons]
+    # #5225: its own group, out of Needs you and Waiting, whose row still offers Merge.
+    front = front_sections([row])
+    assert front.testing == (row,) and not front.waiting and not front.needs_you
+    assert [button.label for button in row.tried] == ["Merge"]
     assert work_status(card(derived=found)).headline == "In testing"
+    from starlette.templating import Jinja2Templates
+
+    from agentdeck import app as app_mod
+    from agentdeck.web import render as render_mod
+    from agentdeck.web.work_view import FRONT_PARTS, WorkOverview, render_work_front
+
+    templates = Jinja2Templates(directory=str(app_mod._TEMPLATES_DIR))
+    render_mod.register_filters(templates)
+    html = render_work_front(templates, WorkOverview(front=front), "testing")
+    assert 'data-front-group="testing"' in html and 'data-front-in="testing"' in html
+    assert 'data-front-action="merge"' in html
+    assert "testing" in FRONT_PARTS
+    from agentdeck.web.work_view import population_rows
+
+    (listed,) = population_rows(SimpleNamespace(front=front, cards=(row.card,)))
+    assert (listed["section"], listed["bucket"]) == ("testing", "In testing")
+    assert listed["actions"] == ["merge"]
     # A wait it stands over is still named, as on a Ready line.
     from agentdeck.wake_on import KIND_TIME, WakeRequest
 
@@ -687,9 +826,9 @@ def test_a_work_handed_to_a_tester_is_in_testing_not_ready_for_merge(tmp_path, m
     # It still carries the tester, so Merge when ready waits (review finding 1).
     fixing = _derived_with_reviews({}, control_db=db, policy=policy)
     assert (fixing.kind, fixing.tester) == (ENDED, "Kuutti")
-    # A question asked meanwhile keeps its headline, without the Merge beside it.
+    # A question asked meanwhile keeps its headline, and its Merge beside it (#5225).
     asked = status(question="Which day?", ready_pr=40, tester="Kuutti")
-    assert (asked.ready_pr, asked.tester) == (None, "Kuutti")
+    assert (asked.ready_pr, asked.tester) == (40, "Kuutti")
     parked = status(parked=True, ready_pr=40, tester="Kuutti")
     assert (parked.kind, parked.tester) == (PARKED, "Kuutti")
     # A marker quoted in a code block, a quote or a sentence, on a pull request, or another
@@ -1472,7 +1611,7 @@ def test_a_deck_run_works_verification_job_is_a_wait(tmp_path):
     ledger.write_text(json.dumps([line]))
     assert derived_for(app, snapshot, WORK, card()).line == "Waiting on its design review"
     # The cached card rebuilds when the review starts and when it ends.
-    assert _derived_key(app, snapshot, WORK)[-1] is True
+    assert _derived_key(app, snapshot, WORK)[-1] == datetime.fromtimestamp(line["started"], UTC)
     # A reviewer past its first minutes runs while its chat thinks, read from the pass's own
     # presentation, never one built again per reviewer.
     reviewer = SimpleNamespace(thinking=True)
@@ -1483,14 +1622,84 @@ def test_a_deck_run_works_verification_job_is_a_wait(tmp_path):
     ledger.write_text(json.dumps([{**line, "started": time.time() - 3600}]))
     assert derived_for(app, snapshot, WORK, card()).kind == WAITING
     reviewer.thinking = False
+    # The sweep has yet to account for the stop, even though its chat is idle.
+    assert derived_for(app, snapshot, WORK, card()).kind == WAITING
+    (tmp_path / "design-verdicts.json").write_text(json.dumps({issue: {"7": "pass"}}))
     assert derived_for(app, snapshot, WORK, card()).kind == UNFINISHED
-    assert _derived_key(app, snapshot, WORK)[-1] is False
+    assert _derived_key(app, snapshot, WORK)[-1] is None
     ledger.unlink()
     # Waiting for a reviewer place (#4342), or asked of ChatGPT (#4722): the router's entry.
     pending = {"pending": {f"design:{issue}": {"since": time.time(), "next_at": 0}}}
     (tmp_path / "hooks").mkdir()
     (tmp_path / "hooks" / "work-router-pending.json").write_text(json.dumps(pending))
     assert derived_for(app, snapshot, WORK, card()).kind == WAITING
+    (tmp_path / "hooks" / "work-router-pending.json").unlink()
+    assert derived_for(app, snapshot, WORK, card()).kind == UNFINISHED
+    # #5495: a chat that registered a restart nudge waits for the runtime restart itself, for
+    # at most an hour; another chat's nudge, or an unreadable registry, holds nothing.
+    from agentdeck.web.work_view import _chat_restart_nudges, _read_restart_nudges
+
+    nudges = tmp_path / "restart-nudge.json"
+    app.state.config.restart_nudge = SimpleNamespace(path=nudges, ttl_s=86_400.0)
+
+    def read(sessions):
+        # The pass reads the file off the loop, and maps each leg to its chat on it.
+        nudges.write_text(json.dumps({"sessions": sessions}))
+        app.state.work_restart_nudges = None  # each write is a new mtime; force one read
+        snapshot.restart_nudges = _chat_restart_nudges(
+            snapshot.state, _read_restart_nudges(app), None
+        )
+        return derived_for(app, snapshot, WORK, card())
+
+    for sessions, kind in (
+        ({"chat-a": {"registered_at": time.time() - 300}}, WAITING),
+        ({"chat-a": {"registered_at": time.time() - 61 * 60}}, UNFINISHED),
+        ({"chat-b": {"registered_at": time.time() - 300}}, UNFINISHED),
+        ({"chat-a": {"registered_at": 1e300}}, UNFINISHED),  # a bad stamp holds nothing
+    ):
+        assert read(sessions).kind == kind, sessions
+    nudges.write_text("{not json")
+    app.state.work_restart_nudges = None
+    assert _read_restart_nudges(app) == ()
+    registered = time.time() - 300
+    found = read({"chat-a": {"registered_at": registered}})
+    assert found.line.startswith("Waiting on the runtime restart"), found.line
+    # Its only wait: no keep-warm ping is spent on it (#5495 review).
+    assert found.restart_only is True
+    from agentdeck import keep_warm
+
+    held = SimpleNamespace(work_id=WORK.work_id, derived=found, paused=False)
+    assert keep_warm.waiting_chats([held], lambda work_id: "chat-a") == ()
+    # The file is read again only once it changed (D5).
+    assert _read_restart_nudges(app) == (("chat-a", registered),)
+    nudges.unlink()
+    assert _read_restart_nudges(app) == ()
+    # The cached card rebuilds when the nudge is registered and when the runtime consumes it.
+    snapshot.restart_nudges = _chat_restart_nudges(
+        snapshot.state, (("chat-a", registered),), None
+    )
+    assert _derived_key(app, snapshot, WORK)[-4] == datetime.fromtimestamp(registered, UTC)
+    # A real chat's identity is not its leg's session key, which the registry holds.
+    snapshot.state.chat_identity_key = (
+        lambda key, chats=None: "chat-a" if key == "codex:codex:leg-1" else key
+    )
+    snapshot.restart_nudges = _chat_restart_nudges(
+        snapshot.state, (("codex:codex:leg-1", registered),), chats=object()
+    )
+    assert derived_for(app, snapshot, WORK, card()).kind == WAITING
+    # It is no wait start (round 3): a person's reply to "Waiting for a try" stays unsuperseded.
+    from agentdeck.web import work_view
+
+    seen = []
+    real = work_view._try_superseded
+    work_view._try_superseded = lambda *args: seen.append(list(args[-1])) or real(*args)
+    try:
+        derived_for(app, snapshot, WORK, card())
+    finally:
+        work_view._try_superseded = real
+    assert seen and datetime.fromtimestamp(registered, UTC) not in seen[-1]
+    snapshot.restart_nudges = {}
+    assert _derived_key(app, snapshot, WORK)[-4] is None
 
 
 def test_a_message_just_handed_to_the_chat_is_its_next_step():
@@ -1667,6 +1876,7 @@ def _derived_with_reviews(
     control_db=None,
     policy=None,
     records=None,
+    holds=None,
 ):
     """``open_reviews`` (``(repository, number) -> (_open(...), ...)``) are review chats opened
     at their heads and still open; ``passes`` (``pull -> {"head", "at", "chat"}``) pass verdicts;
@@ -1683,7 +1893,9 @@ def _derived_with_reviews(
     app = SimpleNamespace(
         state=SimpleNamespace(
             work_router=SimpleNamespace(
-                switched=lambda repository: True, pre_review_held=lambda pull: pull in pre_review
+                switched=lambda repository: True,
+                pre_review_held=lambda pull: pull in pre_review,
+                review_hold=lambda pull, head="": (holds or {}).get(pull),
             ),
             assistant=None,
             wake_on=SimpleNamespace(registry=SimpleNamespace(for_chat=lambda chat: waits)),
@@ -1970,6 +2182,18 @@ def test_a_wait_on_its_own_pull_request_does_not_hide_ready_for_merge():
     review = (wait(KIND_REVIEW),)
     held = _derived_with_reviews({}, waits=review, ended=fresh, pre_review={"eerovil/agentdeck#9"})
     assert held.kind == ENDED
+    # #5532: a review start the router keeps back says why, and when it tries again.
+    retry = datetime.now(UTC) + timedelta(minutes=5)
+    why = "3 agent reviews already run (the cap)"
+    holds = {"eerovil/agentdeck#9": {"held": why, "retry_at": retry.timestamp()}}
+    found = _derived_with_reviews({}, waits=review, ended=fresh, holds=holds)
+    assert found.kind == WAITING
+    assert found.line.startswith(
+        f"Waiting on the review of its pull request (not started: {why};"
+        f" next try {deck_clock(retry)}), until "
+    ), found.line
+    plain = _derived_with_reviews({}, waits=review, ended=fresh)
+    assert plain.line.startswith("Waiting on the review of its pull request, until ")
     # #3097: abacus#2084's pass was lost, and its Work read Waiting for a day.
     stuck = _derived_with_reviews({}, waits=own)
     assert stuck.kind == "pr_stuck" and stuck.line.endswith(f"nothing since {deck_clock(AT)}")
@@ -2170,6 +2394,24 @@ def test_the_overview_pass_sends_one_request_and_forgets_a_work_that_rests_again
     assert ask_for_next_steps(app, [ended]) == 1, "a repeat pass re-records, never re-sends"
     assert [m.id for m in scheduled] == [message_id(ended.work_id, AT)]
     assert scheduled[0].chat_id == "chat-a" and "question box" in scheduled[0].text
+    from agentdeck.work_endings import COMPLETION_CHECK, EndingLedger
+
+    assert scheduled[0].text.count(COMPLETION_CHECK) == 1
+    assert "safe, reversible offline experiment" in COMPLETION_CHECK
+    assert "research-only requests and stops" in COMPLETION_CHECK
+    assert "finish independent work" in COMPLETION_CHECK
+    assert "ask for the specific missing decision" in COMPLETION_CHECK
+    app.state.work_endings = EndingLedger(tmp_path / "work-endings.json", clock=lambda: NOW)
+    ask_for_next_steps(app, [ended])
+    assert len(scheduled) == 1
+    # #5395: completing an experiment can leave the original request unfinished.
+    text = scheduled[0].text
+    assert text.index("original issue and the person's follow-ups") < text.index("close the issue")
+    assert "narrow or stop the work" in text
+    assert "leaves the scope and permissions unchanged" in text
+    assert "If the main task still stands" in text
+    assert "apply its findings to the main task and continue within your authority" in text
+    assert "give your recommendation and ask" in text
     assert published
     ledger = app.state.work_endings
     assert ledger.get(ended.work_id) == (NOW, AT)
@@ -2218,7 +2460,7 @@ def test_a_review_stuck_after_the_decks_own_reviewer_tells_the_work_chat_once(tm
     assert nobody.derived.review_failed and ask_for_next_steps(app, [nobody]) == 1
 
 
-def test_a_pass_that_failed_a_read_asks_no_work_for_a_next_step(tmp_path):
+def test_a_pass_that_failed_a_read_asks_no_work_for_a_next_step(tmp_path, monkeypatch):
     """#3031: the job queue read timed out, so agentdeck#3008's queued verification job was
     missing from the pass and its Work read as ended; the deck asked it for a next step."""
     from agentdeck.web.work_view import ask_for_next_steps
@@ -2226,6 +2468,29 @@ def test_a_pass_that_failed_a_read_asks_no_work_for_a_next_step(tmp_path):
     app, scheduled, _ = _asking_app(tmp_path, _state(_session()))
     ended = card(derived=status(ended_at=AT, asks=True))
     assert ask_for_next_steps(app, [ended], degraded=("runtime/jobs",)) == 0
+    # #5470: a broken SQLite read must not look like a successful empty handoff query.
+    import sqlite3
+
+    from agentdeck.db import Db
+
+    db = Db(tmp_path / "handoffs.db")
+    app.state.scheduled_messages.handoffs = db.scheduled_message_handoffs
+    degraded = []
+    token = work_view._DEGRADED.set(degraded)
+    try:
+        with monkeypatch.context() as patch:
+            def failed():
+                raise sqlite3.OperationalError("locked")
+
+            patch.setattr(db, "_reading", failed)
+            assert work_view._pass_reads(app).message_handoffs == {}
+            assert degraded == ["message_handoffs"]
+            assert ask_for_next_steps(app, [ended], degraded=degraded) == 0
+        degraded.clear()
+        assert work_view._pass_reads(app).message_handoffs == {} and not degraded
+    finally:
+        work_view._DEGRADED.reset(token)
+        db.close()
     assert scheduled == []
     assert app.state.work_endings.get(ended.work_id) == (None, None)
     assert ask_for_next_steps(app, [ended]) == 1, "the next whole pass asks"
@@ -2418,6 +2683,7 @@ def test_a_work_held_only_for_its_tests_is_asked_to_run_them(tmp_path):
     assert ask_for_next_steps(app, [ended]) == 1
     assert "its review passed" in scheduled[0].text
     assert "question box" not in scheduled[0].text
+    assert "offline experiment" not in scheduled[0].text
 
 
 def test_a_work_whose_review_waits_on_its_checklist_is_asked_for_pre_review_done(
@@ -2459,6 +2725,9 @@ def test_a_work_whose_review_waits_on_its_checklist_is_asked_for_pre_review_done
     text = scheduled[0].text
     assert '{"pull_request": "eerovil/agentdeck#9"}' in text
     assert '{"pull_request": "eerovil/agentdeck#10"}' in text
+    # It says where a printed checklist went, so a cut `gh pr ready` output is no dead end.
+    assert "under `~/.local/share/agentdeck/pre-review/` if its file is there" in text
+    assert "else in this chat" in text
     # While the Work's design review is asked and unanswered, pre-review-done would be
     # refused: the request says to wait for its verdict first (#4781).
     from agentdeck.web import work_view
@@ -2588,6 +2857,19 @@ def test_a_parked_work_waits_for_a_person_and_is_never_asked_for_a_next_step(tmp
     assert wayfinder_map.ticket_state(
         closed=False, section=parked.section, waits=bool(parked.waits)
     ) == wayfinder_map.WAITING
+    # Only a ticket working now is working (#5247): one in its live check, waiting for a try
+    # or in testing is not, in the count and on its box alike; a working sibling is both.
+    from agentdeck.work_story import AWAITING_TRY, IN_TESTING, LIVE_CHECKING
+    from agentdeck.work_tree import working_now
+
+    working = replace(waiting, status=replace(waiting.status, kind="working"))
+    others = [replace(waiting, status=replace(waiting.status, kind=kind))
+              for kind in (LIVE_CHECKING, AWAITING_TRY, IN_TESTING)]
+    assert map_progress(the_map, [working, *others], counts=(0, 4)).working == 1
+    boxes = [wayfinder_map.ticket_state(closed=False, section=row.section,
+                                        waits=not working_now(row))
+             for row in (working, *others)]
+    assert boxes == [wayfinder_map.RUNNING] + [wayfinder_map.WAITING] * 3
     assert front_sections([replace(parked, card=replace(parked.card, starred=True))]).starred
     from starlette.templating import Jinja2Templates
 
@@ -2668,12 +2950,16 @@ def test_a_posted_spec_waits_for_approval_and_is_never_asked_for_a_next_step(tmp
     assert ask_for_next_steps(app, [replace(spec, derived=found)]) == 0 and scheduled == []
     row = front_row(replace(spec, derived=found), current=False)
     assert (row.section, row.attention.category) == ("needs_you", "needs_answer")
+    # Approve spec (#5383) carries the spec it was drawn with: its comment and body digest.
+    rev = spec_approval.revision(30, note(30).body)
+    assert found.spec_rev == rev and row.attention.actions[0] == "approve_spec"
+    assert [(b.action, b.confirmed) for b in row.buttons][:1] == [("approve_spec", rev)]
     # Inside one pass the project's policy is read once: each read stats every manifest (#4639).
     reads: list[str] = []
     app.state.work_release.ports.policy = lambda repo: (reads.append(repo), policy)[1]
     token = work_view._PASS_REPOS.set({})
     for _ in range(2):
-        assert work_view._posted_spec(app, WORK, spec, "chat-a") == (AT, url)
+        assert work_view._posted_spec(app, WORK, spec, "chat-a") == (AT, url, rev, "")
     work_view._PASS_REPOS.reset(token)
     assert len(reads) == 1
     # A read that fails is not the pass's answer: the next card reads again.
@@ -2688,9 +2974,63 @@ def test_a_posted_spec_waits_for_approval_and_is_never_asked_for_a_next_step(tmp
     app.state.work_release.ports.policy = flaky
     token = work_view._PASS_REPOS.set({})
     assert work_view._posted_spec(app, WORK, spec, "chat-a") is None
-    assert work_view._posted_spec(app, WORK, spec, "chat-a") == (AT, url)
+    assert work_view._posted_spec(app, WORK, spec, "chat-a") == (AT, url, rev, "")
     work_view._PASS_REPOS.reset(token)
     app.state.work_release.ports.policy = lambda repo: policy
+    # Approved (#5383): the approval's message row decides. Waiting, being sent, sent, or
+    # failed in a way that may have reached the agent: the spec no longer waits. A row proven
+    # unsent (failed or cancelled while it waited) asks again; a newer spec has rows of its
+    # own. A failure after the hand-over began may have reached the agent, even once a person
+    # removed the row; an unreadable row is not "never approved" (helper checks of #5386).
+    from agentdeck.scheduled_messages import (
+        HOLD_EXPIRED_MID_SEND_REASON,
+        HOLD_EXPIRED_REASON,
+        SPEC_APPROVAL_STALE_MID_SEND_REASON,
+    )
+
+    rows: dict = {}
+    unreadable = []
+
+    def load(message_id, *, strict=False):
+        assert strict
+        if unreadable:
+            raise OSError("database is locked")
+        return rows.get(message_id)
+
+    app.state.scheduled_messages._store = SimpleNamespace(load_scheduled_message=load)
+    first = spec_approval.attempt_id(WORK.work_id, rev, 1)
+    for state, reason, waits in (
+        ("scheduled", None, False), ("dispatching", None, False), ("delivered", None, False),
+        ("failed", HOLD_EXPIRED_REASON, True), ("cancelled", None, True),
+        ("cancelled", HOLD_EXPIRED_REASON, True),
+        ("failed", "injection cancelled", False), ("failed", "delivery refused", False),
+        ("cancelled", "boom", False), ("cancelled", HOLD_EXPIRED_MID_SEND_REASON, False),
+        ("failed", SPEC_APPROVAL_STALE_MID_SEND_REASON, False),
+    ):
+        rows[first] = SimpleNamespace(state=state, reason=reason)
+        posted = work_view._posted_spec(app, WORK, spec, "chat-a")
+        # Approved or maybe approved, the spec still waits (no next-step ask, review of
+        # #5386) but offers no press, and says why.
+        assert posted[:2] == (AT, url) and (posted[2] == rev) == waits, (state, reason)
+        assert (posted[3] == "") == waits, (state, reason)
+    assert "look at the chat" in posted[3]
+    rows[spec_approval.attempt_id(WORK.work_id, rev, 2)] = SimpleNamespace(
+        state="delivered", reason=None
+    )
+    assert work_view._posted_spec(app, WORK, spec, "chat-a")[2:] == (
+        "", "approved; its agent was told to build it"
+    )
+    found = derived_for(app, snapshot, WORK, spec)
+    assert (found.kind, found.spec_rev) == (SPEC_WAIT, "")
+    assert found.summary.startswith("approved; its agent was told to build it")
+    assert ask_for_next_steps(app, [replace(spec, derived=found)]) == 0 and scheduled == []
+    row = front_row(replace(spec, derived=found), current=False)
+    assert "approve_spec" not in row.attention.actions
+    assert work_status(replace(spec, derived=found)).you.startswith("Look at the chat")
+    rows.clear()
+    unreadable.append(True)
+    assert work_view._posted_spec(app, WORK, spec, "chat-a")[2] == ""
+    unreadable.clear()
     assert status(spec_posted_at=AT, running=True).kind == WORKING
     # No spec posted (only the start comment, or a progress comment without the spec's
     # marker), the agent's own comment after it, a person's comment after it, a pull request
@@ -3696,3 +4036,348 @@ def test_the_reviewer_ledger_read_off_the_loop_leaves_the_token_map_to_the_loop(
     asked.clear()
     assert work_view._fallback_started(app, reads) == started
     assert asked == []
+
+
+def test_work_credit_follows_source_dispatch_and_refusal():
+    from agentdeck.review_history import ReviewEvent
+
+    pull = "owner/repo#7"
+    a, b = "a" * 40, "b" * 40
+    output = SimpleNamespace(repository="owner/repo", number=7, head=b)
+    events = [
+        ReviewEvent(pull, a, 1, "pass", "original", {"digest": "d"}, 1),
+        ReviewEvent(pull, b, 2, "pass", "carried:b", {"digest": "d", "carried_from": a}, 2),
+        ReviewEvent(pull, a, 3, "dispatch", "rerun", {}, 3),
+    ]
+    state = SimpleNamespace(all_review_events=lambda: {pull: events})
+    policy = SimpleNamespace(pool_account="")
+    app = SimpleNamespace(
+        state=SimpleNamespace(app_state=state, config=SimpleNamespace(review=policy))
+    )
+
+    def credited():
+        snapshot = SimpleNamespace(review_events=work_view._review_events(app))
+        return work_view._head_review(snapshot, output)[0].passed
+
+    assert credited()
+    policy.pool_account = "codex:test"
+    assert not credited()
+    dispatch = events.pop()
+    assert credited()
+    events.append(replace(dispatch, kind="asked"))
+    assert not credited()
+    assert work_view._work_history(app, events)[1].kind == "invalid_link"
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+@pytest.mark.parametrize("before_receipt", [False, True])
+def test_design_stop_during_pass(tmp_path, monkeypatch, deferred, before_receipt):
+    """#5470 A1/A2. Deliver between the ledger, receipt and handoff reads."""
+    import json
+    from pathlib import Path
+
+    from agentdeck.work_release import ReleaseStore
+
+    now = datetime.now(UTC)
+    app, scheduled, _ = _asking_app(
+        tmp_path, _state(_session(last_message_at=now - timedelta(minutes=6)))
+    )
+    app.state.work_router = SimpleNamespace(switched=lambda repo: True)
+    ledger = tmp_path / "ledger.json"
+    app.state.config = SimpleNamespace(review=SimpleNamespace(ledger_path=ledger))
+    release = ReleaseStore(tmp_path / "release.json")
+    app.state.work_release = SimpleNamespace(store=release)
+    issue = WORK.work_id.split(":", 1)[1]
+    line = dict(token="t", pull=f"design:{issue}", head="comment-7", started=now.timestamp() - 365)
+    dropped = tmp_path / "design-dropped.json"
+    ledger.write_text(json.dumps([] if deferred else [line]))
+    if deferred:
+        dropped.write_text(json.dumps({"unheard": {"t": {"line": line, "since": now.timestamp()}}}))
+    state = app.state.app_state
+    state.session_key_for_token = lambda token: "reviewer"
+    state.sessions["reviewer"] = SimpleNamespace(thinking=False)
+    handed = {}
+    app.state.scheduled_messages.handoffs = lambda at, since: {
+        chat: stamp for chat, stamp in handed.items() if since <= stamp <= at
+    }
+    read = Path.read_text
+
+    def deliver(path, *args, **kwargs):
+        if path != release.path or handed:
+            return read(path, *args, **kwargs)
+        old = read(path)
+        handed["chat-a"] = datetime.now(UTC)
+        release.put(WORK.work_id, {"told": ["design-dropped:7:t"]})
+        ledger.write_text("[]")
+        dropped.write_text("{}")
+        return read(path) if before_receipt else old
+
+    release.put(WORK.work_id, {"told": []})
+    monkeypatch.setattr(Path, "read_text", deliver)
+    for _ in range(2):
+        reads = work_view._pass_reads(app)
+        snapshot = SimpleNamespace(
+            state=state,
+            presentation=SimpleNamespace(display=lambda s: s),
+            designs=reads.designs,
+            message_handoffs=reads.message_handoffs,
+        )
+        derived = work_view.derived_for(app, snapshot, WORK, card())
+        assert derived.kind in (WORKING, WAITING) and not derived.bug
+        assert work_view.ask_for_next_steps(app, [card(derived=derived)]) == 0
+    assert handed and not scheduled and derived.kind == WORKING
+
+
+def test_design_files_alone_move_the_cached_card(tmp_path, monkeypatch):
+    """#5470 A3–A5. No bus movement, chat change or full-check bucket change."""
+    import json
+
+    from agentdeck.agent_review import MAX_AGE_S
+    from agentdeck.work_services import RETELL_S
+
+    state = _state(_session())
+    state.session_key_for_token = lambda token: "reviewer"
+    state.sessions["reviewer"] = SimpleNamespace(thinking=False)
+    ledger = tmp_path / "ledger.json"
+    config = SimpleNamespace(review=SimpleNamespace(ledger_path=ledger))
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            app_state=state,
+            config=config,
+            work_router=SimpleNamespace(switched=lambda repo: True),
+        )
+    )
+    work = state.work_projection().get(WORK)
+    snapshot = SimpleNamespace(
+        state=state,
+        board=None,
+        backlog=None,
+        chat_reviews={},
+        review_chats={},
+        review_events={},
+        projection=SimpleNamespace(get=lambda ref: work, works_for_chat=lambda chat: [work]),
+        presentation=SimpleNamespace(display=lambda session: session),
+        legs={},
+        owned={},
+        insight_states={},
+        titles={},
+        agent_titles={},
+        chat_titles={},
+        pending_message_ids=frozenset(),
+        cancelled_retry_ids=frozenset(),
+        message_handoffs={},
+    )
+    now = NOW.timestamp()
+    monkeypatch.setattr(work_view, "time", SimpleNamespace(time=lambda: now, monotonic=lambda: 1))
+    built = []
+
+    def build(*args, **kwargs):
+        built.append(work_view._design_reviews(app, snapshot).get(issue))
+        return card(), ()
+
+    monkeypatch.setattr(work_view, "_card", build)
+    issue = WORK.work_id.split(":", 1)[1]
+    start = now - MAX_AGE_S + 1
+    line = dict(token="t", pull=f"design:{issue}", head="comment-7", started=start)
+    dropped = tmp_path / "design-dropped.json"
+
+    def check(expected, count, unknown=False):
+        snapshot.designs = work_view.design_waits.read(app)
+        token = work_view._PASS_REPOS.set({})
+        try:
+            work_view._cached_card(
+                app,
+                snapshot,
+                WORK,
+                work,
+                hydrated=False,
+                now=NOW,
+                jobs=[],
+                claims=None,
+                facts=work_facts(WORK),
+            )
+        finally:
+            work_view._PASS_REPOS.reset(token)
+        assert len(built) == count
+        assert built[-1] == (datetime.fromtimestamp(expected, UTC) if expected else None)
+        assert bool(snapshot.designs.unknown) == unknown
+
+    check(None, 1)
+    ledger.write_text("bad")
+    check(None, 2, True)
+    check(None, 2, True)
+    ledger.write_text("[]")
+    check(None, 3)
+    ledger.write_text(json.dumps([line]))
+    check(start, 4)
+    now += 1
+    check(None, 5)
+    ledger.write_text(json.dumps([{**line, "started": "bad"}]))
+    check(None, 6, True)
+    assert snapshot.designs.unknown == {issue}
+    ledger.write_text(json.dumps([{**line, "started": start + 10}]))
+    check(start + 10, 7)
+    newer = {**line, "started": start + 20, "token": "new"}
+    ledger.write_text(json.dumps([newer]))
+    check(start + 20, 8)
+    state.person_message_at = lambda chats: datetime.fromtimestamp(start + 15, UTC)
+    tried = work_view._LiveState(result="needs_person", at=datetime.fromtimestamp(start, UTC))
+    assert [
+        work_view._try_superseded(state, snapshot.projection, WORK, ("chat-a", issue), tried, [at])
+        for at in built[-2:]
+    ] == [False, True]
+    notice = {"t": {"line": line, "since": now - RETELL_S + 1}}
+    dropped.write_text(json.dumps({"unheard": notice}))
+    check(start + 20, 8)
+    ledger.write_text("[]")
+    check(start, 9)
+    now += 1
+    check(None, 10)
+    snapshot.message_handoffs["chat-a"] = NOW
+    check(None, 11)
+    snapshot.message_handoffs["other"] = NOW
+    check(None, 11)
+
+    from agentdeck import work_router
+    from agentdeck.db import Db
+    from agentdeck.review_pool import Pool
+
+    config.review.pool_account = "codex:test"
+    config.github_webhook = SimpleNamespace(path=tmp_path / "streams")
+
+    Db(tmp_path / "pool.db").close()
+    app.state.control_db = pool = Pool(tmp_path / "pool.db", config.review.pool_account)
+    verdict_path = ledger.with_name("design-verdicts.json")
+    pending_path = work_router.pending_path(config.github_webhook.path)
+
+    def verify(expected, *, unknown=False):
+        data = work_view.design_waits.read(app)
+        actual = work_view.design_waits.waits(data, now, lambda _: True)
+        assert actual == ({issue: datetime.fromtimestamp(expected, UTC)} if expected else {})
+        assert data.unknown == ({issue} if unknown else set())
+        assert work_view._design_waits(app, WORK.work_id) is (None if unknown else bool(expected))
+        if unknown:
+            asking, scheduled, _ = _asking_app(tmp_path, state)
+            ended = card(derived=status(ended_at=AT, asks=True))
+            held = {f"github_issue:{key}" for key in data.unknown}
+            assert work_view.ask_for_next_steps(asking, [ended], held=held) == 0
+            assert not scheduled
+
+    for bad_entry in ([], {}, {"since": "bad"}):
+        pending_path.write_text(json.dumps({"pending": {line["pull"]: bad_entry}}))
+        verify(None, unknown=True)
+    pending_path.unlink()
+    verdict_path.write_text(json.dumps({issue: {"7": "invalid"}}))
+    verify(None, unknown=True)
+    verdict_path.unlink()
+    verify(None)
+    pool.request(line["pull"], line["head"], "", {})
+    with pool.write() as c:
+        c.execute("UPDATE review_attempt SET status='stopped', started=?, stopped=?", (start, now))
+    for broken in (None, "invalid"):
+        verdict_path.write_text(json.dumps({issue: {"7": broken}}))
+        verify(None, unknown=True)
+    verdict_path.unlink()
+    dropped.write_text(json.dumps({"newest": {issue: "8"}}))
+    verify(None)
+    ledger.write_text(json.dumps([{**line, "started": now}]))
+    verify(None)
+    stale = {"astra_comment": "7", "since": now + 5}
+    pending_path.write_text(json.dumps({"pending": {line["pull"]: stale}}))
+    verify(None)
+    handoff = {"comment": "8", "chat": "c", "since": now - 1}
+    pending_path.write_text(json.dumps({"pending": {line["pull"]: handoff}}))
+    verify(now - 1)
+    pending_path.unlink()
+    ledger.write_text(json.dumps([{**line, "started": now, "head": "comment-8"}]))
+    verify(now)
+    ledger.write_text("[]")
+    next_line = {**line, "head": "comment-8", "started": now - 2}
+    notice = {"t": {"line": next_line, "since": now}}
+    dropped.write_text(json.dumps({"newest": {issue: "8"}, "unheard": notice}))
+    data = work_view.design_waits.read(app)
+    assert work_view.design_waits.waits(data, now, lambda _: False) == {
+        issue: datetime.fromtimestamp(now - 2, UTC)
+    }
+    dropped.write_text("{}")
+    assert work_view._design_waits(app, WORK.work_id)
+    for age in (115, 300, 610):
+        now = NOW.timestamp() + age
+        check(start, 12)
+    with pool.write() as c:
+        c.execute("UPDATE review_attempt SET status='retried'")
+        pool._waiting(c, line["pull"], line["head"], "", {})
+        c.execute("UPDATE review_attempt SET started=? WHERE status='waiting'", (start,))
+    check(start, 13)  # same start, different attempt
+    for count, attempt_status in enumerate(("exhausted", "done"), 14):
+        with pool.write() as c:
+            c.execute(
+                "UPDATE review_attempt SET status=? WHERE status!='retried'", (attempt_status,)
+            )
+        check(None, count, True)
+        assert snapshot.designs.unknown == {issue}
+        assert work_view._design_waits(app, WORK.work_id) is None
+    ledger.with_name("design-verdicts.json").write_text(json.dumps({issue: {"7": "pass"}}))
+    check(None, 16)
+    assert work_view._design_waits(app, WORK.work_id) is False
+    app.state.control_db = SimpleNamespace(path=tmp_path / "missing.db")
+    check(None, 17, True)
+    assert work_view._design_waits(app, WORK.work_id) is None
+
+
+@pytest.mark.parametrize("chat", ["", "timed-out"])
+def test_design_promotion_during_pass(tmp_path, monkeypatch, chat):
+    """#5470 A6. Move the queue entry into the ledger during the read."""
+    import json
+    from pathlib import Path
+
+    from agentdeck.web import design_waits
+
+    queue = tmp_path / "work-router-pending.json"
+    ledger = tmp_path / "ledger.json"
+    now = NOW.timestamp()
+    issue = WORK.work_id.split(":", 1)[1]
+    key = f"design:{issue}"
+    queue.write_text(json.dumps({"pending": {key: {"since": now - 600, "chat": chat}}}))
+    config = SimpleNamespace(
+        review=SimpleNamespace(ledger_path=ledger),
+        github_webhook=SimpleNamespace(path=tmp_path / "log"),
+    )
+    app = SimpleNamespace(state=SimpleNamespace(config=config))
+    read = Path.read_text
+
+    def promote(path):
+        old = read(path)
+        if path == queue:
+            ledger.write_text(
+                json.dumps([dict(token="t", pull=key, head="comment-7", started=now)])
+            )
+            queue.write_text('{"pending": {}}')
+        return old
+
+    monkeypatch.setattr(Path, "read_text", promote)
+    assert design_waits.waits(design_waits.read(app), now, lambda _: False) == {issue: NOW}
+
+
+def test_design_wait_only_extends_an_actionable_local_stop():
+    from agentdeck.web.design_waits import Evidence, waits
+
+    issue = WORK.work_id.split(":", 1)[1]
+    line = dict(token="t", head="comment-7", pull=f"design:{issue}", started=AT.timestamp())
+    notice = {"t": {"line": line, "since": AT.timestamp()}}
+
+    def waiting(**fields):
+        return waits(Evidence(**fields), NOW.timestamp(), lambda _: False)
+
+    assert waiting(starts=[{**line, "astra": {"model": "sample"}}]) == {issue: AT}
+    for other in ({"starting": True}, {"unconfirmed": True}, {"astra": {"managed": True}}):
+        assert waiting(starts=[{**line, **other}]) == {}
+    damaged = Evidence(notices={"t": {"line": line, "since": "bad"}}, starts=[line])
+    assert waits(damaged, NOW.timestamp(), lambda _: False) == {issue: AT}
+    assert damaged.unknown == {issue}
+    assert waiting(notices=notice, newest={issue: "8"}) == {}
+    assert waiting(notices=notice, verdicts={issue: {"7": "gap"}}) == {}
+    receipt = {WORK.work_id: {"told": ["design-dropped:7:t"]}}
+    assert waiting(notices=notice, starts=[line], receipts=receipt) == {}
+    retry = {**line, "token": "new", "started": JUST.timestamp()}
+    assert waiting(notices=notice, starts=[retry], receipts=receipt) == {issue: JUST}

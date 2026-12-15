@@ -2071,6 +2071,144 @@ async def test_open_questions_stack_and_are_answered_one_at_a_time(tmp_path):
     await host.stop()
 
 
+async def test_a_recommended_accept_as_is_is_picked_at_once(tmp_path):
+    # The owner picked a recommended "Accept as is" 26 times of 27 (#5246), so the runtime
+    # answers such a call itself, before it is ever shown (#5248).
+    from agentdeck.providers.claude_code.worker import AUTO_PICKED_NOTE
+
+    host, spawned = _host(tmp_path)
+    await host.deliver("issue-1", "start", cwd=str(tmp_path), delegated=False, role="work")
+    proc = spawned[0]["process"]
+
+    def ask(request_id, *questions, multi=False):
+        proc.stdout.emit(
+            {
+                "type": "control_request",
+                "request_id": request_id,
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_name": "AskUserQuestion",
+                    "input": {"questions": [
+                        {"question": q, "header": "h", "multiSelect": multi,
+                         "options": [{"label": label} for label in labels]}
+                        for q, labels in questions
+                    ]},
+                },
+            }
+        )
+
+    def view():
+        worker = host.snapshot()["workers"]["issue-1"]
+        box = worker["open_questions"]
+        return worker["pending_interaction"], [q["id"] for q in box["questions"]] if box else []
+
+    accept = ["Fix it now", "accept  as is (recommended)"]
+    other = ["Fix it now (Recommended)", "Accept as is"]
+    # A second recommended option is a real choice, so the owner is asked.
+    ask("r0", ("Two picks?", ["Fix it now (Recommended)", "Accept as is (Recommended)"]))
+    await _settle()
+    assert view()[1] == ["r0.0"]
+    await host.answer("issue-1", host.snapshot()["workers"]["issue-1"]["open_questions"]["id"],
+                      answers={}, decision="dismiss:r0.0")
+    # A mixed call stays whole for the owner, and so does a multi-select one.
+    ask("r1", ("Rare race?", accept), ("Which fix?", other))
+    await _settle()
+    await host.deliver("issue-1", "go on", cwd=str(tmp_path), delegated=False)
+    ask("r2", ("Odd flag?", accept), multi=True)
+    await _settle()
+    assert view()[1] == ["r2.0", "r1.0", "r1.1"]
+    await host.answer("issue-1", host.snapshot()["workers"]["issue-1"]["open_questions"]["id"],
+                      answers={}, decision="dismiss:r2.0")
+    lines = len(proc.stdin.lines)
+    # A held worker's read position is saved past the call before the answer is written,
+    # so a restarted runtime never reads it again and never answers it twice.
+    saved_at: list[tuple[int, object]] = []
+    live = host._live["issue-1"]
+    live.holder_key = "issue-1"
+    host._save_holder = lambda key, lv: saved_at.append(
+        (len(proc.stdin.lines), lv.pending_interaction)
+    )
+    on_disk: list[list[str]] = []
+    real_save = host._save_state
+
+    def snoop_save():
+        real_save()
+        workers = json.loads(host._state_path.read_text())["workers"]
+        record = next(w for w in workers if w["key"] == "issue-1")
+        on_disk.append([len(proc.stdin.lines), record["closed_question_requests"][-1],
+                        [i["id"] for i in record["open_questions"]]])
+
+    host._save_state = snoop_save
+    # Asked again alone, the eligible question is answered at once and its open copy
+    # from the mixed call closes; the other question of that call stays open.
+    ask("r3", ("Rare race?", accept))
+    await _settle()
+    assert saved_at[0] == (lines, None)
+    # Its record, and the older copy's retirement, are on disk before the answer is
+    # written, so a restart in between neither answers it again nor shows the copy.
+    assert on_disk[0] == [lines, "r3", ["r1.1"]]
+    host._save_state = real_save
+    live.holder_key = None
+    assert len(proc.stdin.lines) == lines + 1
+    written = proc.stdin.lines[-1]["response"]
+    assert written["request_id"] == "r3"
+    assert written["response"]["behavior"] == "allow"
+    assert written["response"]["updatedInput"]["answers"] == {
+        "Rare race?": "accept  as is (recommended)" + AUTO_PICKED_NOTE
+    }
+    assert view() == (None, ["r1.1"])
+    # Read again (a log re-read after a restart), it is not answered a second time.
+    ask("r3", ("Rare race?", accept))
+    await _settle()
+    assert len(proc.stdin.lines) == lines + 1 and view() == (None, ["r1.1"])
+    # A flush that may have reached the CLI is neither sent again nor shown.
+    proc.stdin = _DrainFails()
+    ask("r4", ("Another rare one?", accept))
+    await _settle()
+    assert len(proc.stdin.lines) == 1
+    assert view() == (None, ["r1.1"])
+    # Read again after that uncertain write, it is still not sent a second time.
+    ask("r4", ("Another rare one?", accept))
+    await _settle()
+    assert len(proc.stdin.lines) == 1 and view() == (None, ["r1.1"])
+    # A write that reached nothing leaves the question to the owner as before.
+    proc.stdin.write = lambda data: (_ for _ in ()).throw(BrokenPipeError("gone"))
+    ask("r5", ("Third rare one?", accept))
+    await _settle()
+    pending, ids = view()
+    assert pending["id"] == "r5" and ids == ["r5.0", "r1.1"]
+    # Read again once open for the owner, it stays theirs.
+    proc.stdin = FakeStdin()
+    ask("r5", ("Third rare one?", accept))
+    await _settle()
+    assert proc.stdin.lines == [] and view()[1] == ["r5.0", "r1.1"]
+    # When its record cannot be saved, nothing is written and the owner is asked.
+    real_save = host._save_state
+
+    def failing_save():
+        host._save_state = real_save  # only the auto-pick's record fails
+        raise OSError("disk full")
+
+    host._save_state = failing_save
+    ask("r6", ("Fourth rare one?", accept))
+    await _settle()
+    assert proc.stdin.lines == []
+    assert view()[0]["id"] == "r6" and "r6" not in host._records["issue-1"].closed_question_requests
+    await host.stop()
+
+    # A plain chat's owner is asked: the rule was measured on Work agents' questions.
+    host, spawned = _host(tmp_path / "plain")
+    await host.deliver("chat-1", "start", cwd=str(tmp_path), delegated=False)
+    proc = spawned[0]["process"]
+    proc.stdout.emit({"type": "control_request", "request_id": "p1", "request": {
+        "subtype": "can_use_tool", "tool_name": "AskUserQuestion",
+        "input": {"questions": [{"question": "Rare?", "header": "h", "options": [
+            {"label": "Accept as is (Recommended)"}]}]}}})
+    await _settle()
+    assert host.snapshot()["workers"]["chat-1"]["pending_interaction"]["id"] == "p1"
+    await host.stop()
+
+
 async def test_a_question_asked_again_replaces_its_open_copy(tmp_path):
     # A chat cut off while waiting asks again; the old copy closes, the rest of its ask
     # stays open, and copies left from before close when the host loads (#3637).

@@ -71,8 +71,8 @@ Work's own facts. Nothing here is stored and nothing here asks the agent to call
    question in rules 1 and 3 keeps the headline over it but carries its Merge
    (``DerivedStatus.ready_pr``), offered beside the Answer. A Work its agent handed to a person
    for testing (the project's ``[testing] marker`` on its issue) reads **In testing — Kuutti
-   since 09:12 · reviewed clean 13:26 (…)** instead, and offers no Merge, a question's included
-   (#5109): it is the tester's, not the owner's, until the hand-over is taken back;
+   since 09:12 · reviewed clean 13:26 (…)** instead (#5109): its own front-page group, out of
+   Needs you, whose row still offers Merge, a question's included (#5225);
 8. a wake-on or a queued test run is open: **Waiting on …, until 14:20**; a wake-on for
    the Work's own pull request merging is left out once rule 7 holds, since that merge is
    what Ready for merge asks a person for (#3003). When the agent's only wait is its own pull
@@ -150,6 +150,10 @@ REVIVING = "reviving"  # a restart cut the turn off; the runtime's revival answe
 CUT_OFF = "cut_off"  # the process died mid-turn and no revival is coming
 LOGIN_EXPIRED = "login_expired"  # the turn failed because its account's sign-in expired
 RETRY_CANCELLED = "retry_cancelled"  # a person cancelled the retry of a limit-stopped turn
+MODEL_REFUSED = "model_refused"  # the account cannot use the chat's model (#5358)
+# Its memory cap stopped the chat and the deck's wake is not coming: the hour's were used,
+# or the wake was cancelled (#5204).
+MEMORY_STOPPED = "memory_stopped"
 SCHEDULED = "scheduled"  # a schedule definition, open on purpose: no next step (#2998)
 PR_HELD = "pr_held"  # its own pull request is held by something only a person lifts (#3097)
 PR_STUCK = "pr_stuck"  # its own pull request's hold has not moved for ``PR_STALE`` (#3097)
@@ -164,7 +168,7 @@ TRY_WAIT = "try_wait"
 REVIEW_ESCALATED = "review_escalated"  # the reviewer handed the review to the owner (#3216)
 SPEC_WAIT = "spec_wait"  # a spec-only Work's spec is posted; a person approves it (#3247)
 PARKED = "parked"  # a person asked the agent to leave it until they write (#3560)
-TESTING = "testing"  # Ready for merge, but handed to a person for testing (#5109)
+TESTING = "testing"  # Ready for merge, handed to a person for testing (#5109); still mergeable
 #: The turn ended on a reply whose last paragraph asks the person something (#3887).
 ASKED_IN_CHAT = "asked_in_chat"
 
@@ -255,9 +259,16 @@ class DerivedInputs:
     #: The account a died turn failed to sign in to ("alt"), else "" (#3354): the CLI answered
     #: "Failed to authenticate: OAuth session expired", which a person's sign-in fixes.
     login_expired: str = ""
+    #: The provider's own words when it refused a died turn's model for the account, else ""
+    #: (#5358): every turn fails the same way, so only a person's restart on another model helps.
+    model_refused: str = ""
     #: A person cancelled that retry (#4074): the deck knows why the turn stopped, and nothing
     #: will start it again. A retry that failed to send stays a death, which is a bug.
     retry_cancelled: bool = False
+    #: The chat's worker was killed by its memory cap and nothing runs it now (#5204), and
+    #: whether the deck's own wake of it is still to be sent.
+    memory_stopped: bool = False
+    memory_wake: bool = False
     #: The turn's process died mid-turn with nothing running since (#3008), when the turn
     #: was last fed, and whether the runtime still owes it a revival.
     cut_off: bool = False
@@ -283,6 +294,8 @@ class DerivedInputs:
     # A person wrote to the Work's chats after a ``needs_person`` check, and the agent then
     # began a wait of its own (#4562): it went back to work, so that wait shows, not the try.
     live_superseded: bool = False
+    #: The epic branch this part merged into, while its epic's release has not merged (#5269).
+    release_wait: str = ""
     finished: bool = False  # a person finished the Work (D15)
     review_pr: int | None = None  # a ready pull request an open review chat is about
     review_since: datetime | None = None  # when that review chat opened
@@ -316,6 +329,9 @@ class DerivedInputs:
     escalated_chat: str = ""
     escalated_url: str = ""  # the escalation comment itself, where its question is
     waits: tuple[tuple[str, datetime | None], ...] = ()  # (what, until)
+    #: The chat registered for a runtime restart's nudge (#5495): held until then. Apart from
+    #: ``waits``: it fills a Work nothing else holds, never a person's decision or a PR's hold.
+    restart_until: datetime | None = None
     #: Wake-ons on the Work's own pull requests merging (#3097), apart from ``waits``: what the
     #: pull request itself waits for, as the release last said it (``hold``), whether only a
     #: person lifts that, a reviewer's findings since (when, and whether its chat heard them),
@@ -366,6 +382,11 @@ class DerivedInputs:
     #: comment since (#3247): when, and the comment. Rule 9 never applies; a person approves.
     spec_posted_at: datetime | None = None
     spec_url: str = ""
+    #: The spec's identity, its comment and body digest (``spec_approval.revision``, #5383):
+    #: what an Approve spec press names, so a press from an older card refuses.
+    spec_rev: str = ""
+    #: Why an approved or maybe-approved spec offers no press (#5383); "" while it asks.
+    spec_note: str = ""
     #: The issue carries ``PARKED_LABEL`` (#3560): rule 9 never applies, nor any rule in
     #: ``_PARKED_OVER``, whatever pull request is open (#3733, #3757); the next person's
     #: message starts the agent again.
@@ -402,6 +423,8 @@ class DerivedStatus:
     #: Where the line itself links, ahead of ``review_ref``'s chat: the reviewer's escalation
     #: comment, which holds its question and options (#3216).
     summary_url: str = ""
+    #: A spec wait's spec identity (#5383), carried by its Approve spec button.
+    spec_rev: str = ""
     #: Merged, and the agent checks it live (#3578): the line reads **Live checking — …** and
     #: the Work has a status and a front-page group of its own. ``kind`` stays the rule that
     #: matched, so the nudge and the bug report read the same Work as before.
@@ -409,15 +432,22 @@ class DerivedStatus:
     #: A question's Work whose pull request is also Ready for merge (#4294): the question keeps
     #: the headline, and the Merge it would otherwise hide is offered beside its Answer.
     ready_pr: int | None = None
+    #: The owning chat's open box's questions, each by its own id, on a ``QUESTION`` line
+    #: (#5341): what Later compares a put-off Work's questions against (``asked_now``).
+    question_ids: tuple[str, ...] = ()
     #: Something wakes the agent by itself, whatever the line says (#4631): a question in the
     #: chat outranks the agent's own waits and jobs, so ``kind`` alone does not tell.
     self_waking: bool = False
+    #: All it waits on is a runtime restart its chat registered for (#5495): no ping keeps its
+    #: cache warm for it (``keep_warm.waiting_chats``), as no restart may come.
+    restart_only: bool = False
     #: When the deck asks an ``ENDED`` Work for its next step (#4753): ``ENDING_SETTLE`` after
     #: the Work was first seen ended, which is later than the turn's end when something else
     #: held it until now. ``None`` reads as the turn's end plus ``ENDING_SETTLE``.
     ask_at: datetime | None = None
     #: Who tests the Work's pull request now (#5109), whatever the headline: a question or a
-    #: turn on the tester's fault hides **In testing**, and Merge when ready still waits.
+    #: turn on the tester's fault hides **In testing**, and Merge when ready still waits. A
+    #: ready pull request keeps its Merge under a question (#5225).
     tester: str = ""
 
 
@@ -554,13 +584,17 @@ def _live_over(inputs: DerivedInputs) -> frozenset[str]:
     nothing will wake (``UNFINISHED``) is never Live checking: ``derived_status`` makes it
     Needs you, told why.
     """
-    if inputs.pr_open:
+    if inputs.pr_open or _awaits_release(inputs):
         return frozenset()
     if inputs.live_pending or (inputs.merged and not inputs.live_result and not inputs.closed):
         return _LIVE_WORKING
     if not inputs.closed and inputs.live_result == "not_live":
         return _LIVE_WORKING - {WORKING}
     return frozenset()
+
+
+#: What a Work held for its chat's runtime-restart nudge waits on (#5495).
+RESTART_WAIT = "the runtime restart"
 
 
 def derived_status(
@@ -576,7 +610,7 @@ def derived_status(
     status = _first_rule(inputs, now=now, clock=clock)
     if inputs.tester:
         status = replace(status, tester=inputs.tester)
-    if inputs.waits:
+    if inputs.waits or inputs.release_wait or inputs.restart_until is not None:
         status = replace(status, self_waking=True)
     if inputs.handed_over and status.kind not in _HANDED_OVER_KEEPS:
         # Another deck works it now: this deck asks, reviews, retries and reports nothing.
@@ -585,7 +619,9 @@ def derived_status(
             PARKED, f"Parked — {summary}", summary=summary, chat_href=inputs.chat_href,
             tester=inputs.tester,
         )
-    elif inputs.parked and status.kind in _PARKED_OVER:
+    elif inputs.parked and (status.kind in _PARKED_OVER or status.restart_only):
+        # A restart nudge fills only an ended Work (#5495 review): a person's "leave it until
+        # I write" still stands over it, as over the ending it fills.
         summary = "waits for your message"
         status = DerivedStatus(
             PARKED, f"Parked — {summary}", summary=summary, chat_href=inputs.chat_href,
@@ -622,6 +658,13 @@ def derived_status(
     return status
 
 
+def _awaits_release(inputs: DerivedInputs) -> bool:
+    """A part merged into its epic's branch, which nothing deploys (#5269): the epic's release
+    is its next step, and the deck asks for the live check once that merged. A check asked
+    earlier, for another merge, reads first."""
+    return bool(inputs.release_wait) and not inputs.pr_open and not inputs.live_pending
+
+
 def _first_rule(
     inputs: DerivedInputs, *, now: datetime, clock: Callable[[datetime | None], str]
 ) -> DerivedStatus:
@@ -635,8 +678,8 @@ def _first_rule(
     closed = inputs.closed and not inputs.pr_open
     # A question keeps the headline over Ready for merge, but not its Merge (#4294); a question
     # asked while a turn runs or stalls offers none, as the release holds a running turn.
-    # Nor while a person tests it (#5109): the tester, not the Merge, is what it waits on.
-    ready_pr = None if inputs.running or inputs.tester else inputs.ready_pr
+    # A person testing it still may merge it (#5225), so a tester hides no Merge.
+    ready_pr = None if inputs.running else inputs.ready_pr
     if inputs.question:
         summary = question_sentence(inputs.question)
         return DerivedStatus(
@@ -665,6 +708,16 @@ def _first_rule(
             WORKING, f"Working — {summary}", summary=summary, deadline=inputs.handed_until,
             chat_href=href,
         )
+    if inputs.memory_stopped:
+        # Its memory cap killed it (#5204): the deck wakes it by itself, a few times an hour,
+        # and says why. It outranks the cut-off and the death, which it explains.
+        if inputs.memory_wake:
+            summary = "a restart after running out of memory"
+            return DerivedStatus(WAITING, f"Waiting on {summary}", summary=summary, chat_href=href)
+        summary = "stopped for using too much memory, and not restarted on its own"
+        return DerivedStatus(
+            MEMORY_STOPPED, f"Needs you — {summary}", summary=summary, chat_href=href
+        )
     if inputs.cut_off and not inputs.died:
         return _cut_off(inputs, clock=clock)
     if inputs.died and inputs.retry_at is not None:
@@ -683,6 +736,16 @@ def _first_rule(
         )
         return DerivedStatus(
             LOGIN_EXPIRED, f"Needs you — {summary}", at=inputs.died_at, summary=summary,
+            chat_href=href,
+        )
+    if inputs.died and inputs.model_refused:
+        # Codex refused the chat's model for this account (#5358): asking it for a next step
+        # fails the same way, and the deck did nothing wrong. A person starts it again on
+        # another model.
+        when = clock(inputs.died_at)
+        summary = "the account cannot use this chat's model" + (f" · {when}" if when else "")
+        return DerivedStatus(
+            MODEL_REFUSED, f"Needs you — {summary}", at=inputs.died_at, summary=summary,
             chat_href=href,
         )
     if inputs.died and inputs.retry_cancelled:
@@ -724,6 +787,10 @@ def _first_rule(
             ASKED_IN_CHAT, f"Needs you — {summary}", at=inputs.ended_at, summary=summary,
             chat_href=href, ready_pr=ready_pr,
         )
+    if _awaits_release(inputs):
+        # Ahead of a live check's older result and of a closed issue's Finish.
+        line = f"Waiting on the release of {inputs.release_wait}"
+        return DerivedStatus(WAITING, line, summary=line, chat_href=href)
     if (
         inputs.live_result == "failed"
         and not inputs.pr_open
@@ -734,17 +801,20 @@ def _first_rule(
         # request leads once open, and a new merge's live check once the deck asks for it.
         summary = inputs.live_line
         return DerivedStatus(LIVE_FAILED, f"Needs you — {summary}", summary=summary, chat_href=href)
-    if closed and (inputs.live_pending or inputs.live_result == "not_live") and inputs.waits:
+    live_waits = inputs.waits + (
+        ((RESTART_WAIT, inputs.restart_until),) if inputs.restart_until is not None else ()
+    )
+    if closed and (inputs.live_pending or inputs.live_result == "not_live") and live_waits:
         # The agent waits on the deploy to check its merge live (#3141, D6): its own words,
         # not a Finish nobody can judge yet. With no wait the rules below ask it for a step.
         # A ``not_live`` result with a wait it registered is the same wait, not a person's
         # (#3297): the deploy runs by itself and the wake-on brings the agent back.
-        timed = [(what, until) for what, until in inputs.waits if until is not None]
-        what, until = min(timed, key=lambda item: item[1]) if timed else inputs.waits[0]
+        timed = [(what, until) for what, until in live_waits if until is not None]
+        what, until = min(timed, key=lambda item: item[1]) if timed else live_waits[0]
         summary = f"waiting on {what}" + (f", until {clock(until)}" if until else "")
         return DerivedStatus(
             WAITING, f"Live checking — {summary}", deadline=until, summary=summary,
-            chat_href=href, live_checking=True,
+            chat_href=href, live_checking=True, restart_only=not inputs.waits,
         )
     if closed and inputs.live_result == "not_live":
         # Part of the merge runs nowhere yet and nothing will wake the agent (#3220): someone
@@ -869,9 +939,9 @@ def _first_rule(
                 f"also waiting on {what}" + (f", until {clock(deadline)}" if deadline else "")
             )
         if inputs.tester:
-            # Handed to a person for testing (#5109): not the owner's Merge until they are done,
-            # so it leaves Needs you, and turns Ready for merge again (one notice) once the
-            # hand-over is taken back.
+            # Handed to a person for testing (#5109): it leaves Needs you for its own In testing
+            # group, whose row still offers Merge (#5225), and turns Ready for merge again (one
+            # notice) once the hand-over is taken back.
             since = clock(inputs.tester_since)
             parts.insert(0, inputs.tester + (f" since {since}" if since else ""))
             summary = " · ".join(parts)
@@ -894,15 +964,22 @@ def _first_rule(
         return _pr_wait(inputs, now=now, clock=clock)
     if inputs.spec_posted_at is not None:
         when = clock(inputs.spec_posted_at)
-        summary = "approve the spec" + (f" · posted {when}" if when else "")
+        summary = (inputs.spec_note or "approve the spec") + (f" · posted {when}" if when else "")
         return DerivedStatus(
             SPEC_WAIT, f"Needs you — {summary}", at=inputs.spec_posted_at, summary=summary,
-            chat_href=href, summary_url=inputs.spec_url,
+            chat_href=href, summary_url=inputs.spec_url, spec_rev=inputs.spec_rev,
         )
     if inputs.scheduled:
         summary = "files a new card on its schedule"
         return DerivedStatus(
             SCHEDULED, f"Scheduled — {summary}", summary=summary, chat_href=href
+        )
+    if inputs.restart_until is not None:
+        # Only a Work nothing else holds (#5495 review): a pull request's hold or a spec to
+        # approve stays the person's line, and keep-warm pays for no restart that may not come.
+        line = f"Waiting on {RESTART_WAIT}, until {clock(inputs.restart_until)}"
+        return DerivedStatus(
+            WAITING, line, deadline=inputs.restart_until, summary=line, restart_only=True
         )
     ended = _aware(inputs.ended_at)
     if (

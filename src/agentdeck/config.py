@@ -184,8 +184,9 @@ class InjectConfig(BaseModel):
     # message, not just delegations, on the owner's explicit decision on #2677 (a
     # delegation-only limit was offered and declined); set a value to cap again.
     max_message_chars: int | None = None
-    # Kept under their original names for config compatibility. They cap images, which
-    # reach the model inline, and every file a New work form commits to GitHub.
+    # Kept under their original names for config compatibility. They cap images that reach
+    # the model inline, and every file of a New work form. A chat picture over
+    # ``max_image_bytes`` is sent as a file instead (#5308).
     max_image_bytes: int = 10 * 1024 * 1024
     max_image_total_bytes: int = 20 * 1024 * 1024
     max_images: int = 4
@@ -693,19 +694,22 @@ class ReviewConfig(BaseModel):
     ``chatgpt`` is a ChatGPT review chat (``[chat_board]``); an edition without review chats
     reads it as ``off``, where a person's Merge press stands for the review. ``claude`` and
     ``codex`` start a deck-owned review chat of that provider in a throwaway checkout of the
-    head (``agent_review``), on ``account`` (empty: the deck's first account of that provider),
-    at most ``max_reviewers`` at once host-wide.
+    head (``agent_review``), on ``account`` (empty: the deck's first account of that provider).
+    ``max_reviewers`` caps how many run at once host-wide; unset, none is capped (the owner's
+    decision on #5500: a cap of two left older queued reviews unstarted for hours).
     """
 
     reviewer: Literal["chatgpt", "claude", "codex", "off"] = "chatgpt"
     account: str = ""
-    max_reviewers: int = 2
+    astra_design: bool = False
+    pool_account: str = ""  # pool identity for managed Sol and Astra reviews
+    max_reviewers: int | None = None
     ledger_file: str = "~/.local/share/agentdeck/agent-reviews.json"
 
     @field_validator("max_reviewers")
     @classmethod
-    def _one_at_least(cls, value: int) -> int:
-        if value < 1:
+    def _one_at_least(cls, value: int | None) -> int | None:
+        if value is not None and value < 1:
             raise ValueError("review.max_reviewers must be at least one")
         return value
 
@@ -944,6 +948,21 @@ class ContainersConfig(BaseModel):
     keep: list[str] = []
 
 
+class EpicPreviewConfig(BaseModel):
+    """The preview branch of each epic, rebuilt by the deck (#5259, ``epic_preview``).
+
+    Off by default: only one deck may rebuild previews and post their notices, so the live
+    host's own config turns it on and the canary and staging leave it off. ``clone_dir``
+    holds one bare clone per code repository; ``settle_s`` is how long a rebuild waits for
+    more pushes to join it, ``sweep_s`` how often every epic is looked at anyway (a webhook
+    can be dropped)."""
+
+    enabled: bool = False
+    clone_dir: str = "~/.cache/agentdeck/epic-preview"
+    settle_s: float = Field(default=60.0, ge=0)
+    sweep_s: float = Field(default=900.0, ge=60)
+
+
 class AppConfig(BaseModel):
     server: ServerConfig = ServerConfig()
     polling: PollingConfig = PollingConfig()
@@ -959,6 +978,7 @@ class AppConfig(BaseModel):
     push: PushConfig = PushConfig()
     poller: PollerConfig = Field(default_factory=PollerConfig)
     github_webhook: GitHubWebhookConfig = Field(default_factory=GitHubWebhookConfig)
+    epic_preview: EpicPreviewConfig = Field(default_factory=EpicPreviewConfig)
     services: ServicesConfig = ServicesConfig()
     chat_board: ChatBoardConfig = ChatBoardConfig()
     review: ReviewConfig = ReviewConfig()

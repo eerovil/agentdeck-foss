@@ -186,8 +186,10 @@ LIVE_NOTHING = "nothing_to_check"
 # Merged, but some of it is not running yet, such as a repository this deck does not deploy
 # (#3220): the Work stays open rather than reading as verified.
 LIVE_NOT_LIVE = "not_live"
-# Live, but only a person can see whether it works, such as a page behind a production login
-# (#4210): the Work waits for a try outside Needs you, and its note says what to try.
+# Live, but only a person can judge it (#4210): their senses or phone, or a try that changes
+# real data or needs another person. A page behind a login the agent cannot open is
+# ``verified`` with a note instead (#5325). The Work waits for a try outside Needs you, and
+# its note says what to try.
 LIVE_NEEDS_PERSON = "needs_person"
 LIVE_RESULTS = (LIVE_VERIFIED, LIVE_FAILED, LIVE_NOTHING, LIVE_NOT_LIVE, LIVE_NEEDS_PERSON)
 # One line on a card; the details go on the issue.

@@ -44,6 +44,7 @@ from .work import WorkRef
 from .work_attention import (
     AGENT_REVIEW,
     ANSWER,
+    APPROVE_SPEC,
     CHATGPT_REVIEW,
     CLOSE,
     FINISH,
@@ -53,13 +54,14 @@ from .work_attention import (
     MERGE,
     OPEN,
     PAUSE,
+    RELEASE,
     RESUME,
     REVIEW,
     START,
     UNSTARTED,
     OperatorAttention,
 )
-from .work_hidden import UNHIDE
+from .work_hidden import LATER, UNHIDE
 
 # The actions the deck makes itself, in no particular order.
 # Merge when ready and its Withdraw (#3320).
@@ -72,19 +74,25 @@ SHIP_NOW = "ship_now"
 # Pressed again at once without the recent-press guard: Merge when ready and Withdraw refuse
 # a repeat themselves (#3320), and a second Ship now joins the press still running or answers
 # from the deck's record, so it never ships twice (#4558). Each press still has its own id.
-REPEAT_SAFE_ACTIONS = APPROVAL_ACTIONS | {SHIP_NOW}
+# Approve spec too: its message row, one per spec, refuses a repeat (#5383), and a new spec
+# posted within the window is not an old double tap.
+REPEAT_SAFE_ACTIONS = APPROVAL_ACTIONS | {SHIP_NOW, "release", APPROVE_SPEC}
 # Works, close on a Work waiting for a person to try it live (#4210): closes its issue, records
 # the live check as verified and finishes the Work, in one press with no confirm. Offered from
 # the Work's own state (``derived.kind == "try_wait"``), not from Needs you.
 TRIED_OK = "tried_ok"
+# Release an epic (#5261): on an ``epic-branch`` epic the deck releases, open the release pull
+# request in every code repository where ``epic/<n>`` is ahead; they merge as the Work's pull
+# requests, all once every one is ready, and the press is their Merge, which every release waits
+# for (#5260). A repeat is safe: it finds the open ones, and a released epic says so.
 # Doesn't work: only a link to the Work's message box; what the person types reaches the agent.
 TRIED_BAD = "tried_bad"
 #: The comment the issue gets when Works, close closes it.
 TRIED_COMMENT = "Tried live by a person and it works; closed from AgentDeck's Works, close."
 WRITES = frozenset(
     {
-        AGENT_REVIEW, APPROVE_MERGE, CHATGPT_REVIEW, CLOSE, MERGE, PAUSE, RESUME, SHIP_NOW,
-        START, TRIED_OK, WITHDRAW_MERGE,
+        AGENT_REVIEW, APPROVE_MERGE, APPROVE_SPEC, CHATGPT_REVIEW, CLOSE, MERGE, PAUSE,
+        RELEASE, RESUME, SHIP_NOW, START, TRIED_OK, WITHDRAW_MERGE,
     }
 )
 # A side chat started from the Work's page (#2388). Its press is reserved in the same store,
@@ -108,6 +116,8 @@ LABELS = {
     APPROVE_MERGE: "Merge when ready",
     WITHDRAW_MERGE: "Withdraw",
     SHIP_NOW: "Ship now",
+    RELEASE: "Release",
+    APPROVE_SPEC: "Approve spec",
     # The Poller's board commands, retired with its cards (#3025): only old presses name them.
     "resolve": "Resolve",
     "retry": "Retry",
@@ -125,6 +135,7 @@ LABELS = {
     TRIED_BAD: "Doesn't work",
     HIDE: "Hide",
     UNHIDE: "Bring back",
+    LATER: "Later",
     FINISH: "Finish",
     NEW_CHAT: "New chat",
     SIDE_CHAT: "Side chat",
@@ -135,11 +146,20 @@ LABELS = {
 
 # The presses that cannot be taken back ask first.
 CONFIRMS = {
+    # On a project that merges by itself this is the one time a person looks before code
+    # ships (#5383).
+    APPROVE_SPEC: "Approve this spec? Its agent starts building it.",
     CLOSE: "Close this Work's issue on GitHub?",
     MERGE: "Merge this Work? The deck checks its review and tests, then merges it.",
     APPROVE_MERGE: (
         "Approve merging this Work at its current diff? The deck merges once its review passes"
         " and its tests are green. Any change to the diff clears this."
+    ),
+    RELEASE: (
+        "Release this epic? The deck opens a release pull request in every repository where"
+        " its epic branch is ahead and none is open yet, and merges them one after another"
+        " once every one is reviewed and green. Pressed during the review, it approves the"
+        " diffs as they are now: a later fix needs a new press."
     ),
     SHIP_NOW: (
         "Ship this Work as it is? The deck merges it once its tests are green, with no new"
@@ -210,6 +230,14 @@ def plan(
     label = LABELS[action]
     if action in {PAUSE, RESUME}:
         return _plan_pause(action, card)
+    if action == RELEASE:
+        why = release_refusal(card, deck_release)
+        if why:
+            raise Refused(f"{label} is not offered for this Work now: {why} Nothing was sent.")
+        ref = WorkRef.from_work_id(card.work_id)
+        if ref is None:
+            raise Refused("This Work has no GitHub issue to act on.", 422)
+        return Step("epic_release", ref.repository, ref.number)
     if action == SHIP_NOW:
         why = ship_now_refusal(card, deck_release, shippable)
         if why:
@@ -239,6 +267,22 @@ def plan(
             # ``fresh``: refused by the release while a press already stands (#3320 review).
             return Step("deck_merge", ref.repository, ref.number, "fresh")
         return Step("deck_withdraw", ref.repository, ref.number)
+    if action == APPROVE_SPEC:
+        derived = getattr(card, "derived", None)
+        rev = getattr(derived, "spec_rev", "") if derived is not None else ""
+        if attention is None or APPROVE_SPEC not in attention.actions or not rev:
+            raise Refused(
+                f"{label} was not sent: this Work no longer waits for its spec's approval."
+            )
+        if confirmed.strip() != rev:
+            raise Refused(
+                f"{label} was not sent: a newer spec was posted since this card was drawn."
+                " Read it and press again."
+            )
+        ref = WorkRef.from_work_id(card.work_id)
+        if ref is None:
+            raise Refused("This Work has no GitHub issue to act on.", 422)
+        return Step("approve_spec", ref.repository, ref.number, rev)
     if action == TRIED_OK:
         if not tried_offered(card):
             raise Refused(f"{label} is not offered for this Work now; nothing was sent.")
@@ -246,7 +290,10 @@ def plan(
         if ref is None:
             raise Refused("This Work has no GitHub issue to act on.", 422)
         return Step("close", ref.repository, ref.number, "completed", comment=TRIED_COMMENT)
-    if attention is None or action not in attention.actions:
+    if action == MERGE and getattr(card, "epic_release", False):
+        raise Refused("An epic merges by Release, not Merge; nothing was sent.")
+    testing_merge = action == MERGE and testing_offered(card)
+    if not testing_merge and (attention is None or action not in attention.actions):
         raise Refused(f"{label} is not offered for this Work now; nothing was sent.")
     ref = WorkRef.from_work_id(card.work_id)
     if ref is None:
@@ -289,12 +336,18 @@ def approval_refusal(
         return "it has no open pull request."
     if action == WITHDRAW_MERGE:
         return "" if approval == MERGE_APPROVED else "no Merge approval stands."
+    if getattr(card, "epic_release", False):
+        return "it is an epic, so Release is offered instead."
     if approval == MERGE_APPROVED:
         return "Merge is already approved."
     if attention is not None and MERGE in attention.actions:
         return "it is ready, so Merge is offered instead."
+    if testing_offered(card):
+        # In testing (#5225): its pull request is ready, and its row offers Merge itself.
+        return "it is in testing, so Merge is offered instead."
     if getattr(getattr(card, "derived", None), "tester", ""):
-        # A person tests it (#5109), under any headline: Merge waits until it is taken back.
+        # A person tests it (#5109) and the agent works on what they found: Merge when ready
+        # would merge the fix before they see it, so it waits until it is In testing again.
         return "a person is testing it; Merge waits until the test is over."
     return ""
 
@@ -371,6 +424,29 @@ def ship_now_control(
         confirm=confirm,
         confirmed=" ".join(ship_targets(card, shippable)),
     )
+
+
+def release_refusal(card: Any, deck_release: bool) -> str:
+    """Why Release is not offered on this Work now, or "" when it is (#5261): only on an epic
+    labelled ``epic-branch`` that the deck releases, that has not finished and whose button is
+    not Merge for now (``WorkFacts.epic_merges``). Whether its parts are done and which
+    repositories are ahead is the press's own check, on GitHub."""
+    from .epic_branch import LABEL
+
+    if LABEL not in {str(label).casefold() for label in getattr(card, "labels", ())}:
+        return f"it is not labelled {LABEL}."
+    if not deck_release:
+        return "the deck does not release this Work."
+    if getattr(card, "finished_at", None) is not None:
+        return "it has finished."
+    return getattr(card, "epic_merges", "")
+
+
+def release_control(card: Any, deck_release: bool) -> ActionButton | None:
+    """The epic's Release beside the Work page's headline (#5261)."""
+    if release_refusal(card, deck_release):
+        return None
+    return ActionButton(RELEASE, LABELS[RELEASE], confirm=CONFIRMS[RELEASE])
 
 
 def pause_refusal(card: Any) -> str:
@@ -548,7 +624,7 @@ def finish_control(card: Any, attention: OperatorAttention | None) -> ActionButt
     A pull request still open reads first, so Finish is not among its actions; it stays
     reachable here, and asks before it finishes.
     """
-    if not getattr(card, "awaiting_finish", False):
+    if not getattr(card, "awaiting_finish", False) or getattr(card, "finish_held", ""):
         return None
     if attention is not None and FINISH in attention.actions:
         return None
@@ -565,12 +641,25 @@ def tried_offered(card: Any) -> bool:
     return getattr(getattr(card, "derived", None), "kind", "") == "try_wait"
 
 
+def testing_offered(card: Any) -> bool:
+    """Whether the Work is In testing now (#5225): ready for merge and handed to a person to
+    test, so it has its own front-page group whose row offers Merge. Not on a paused Work."""
+    if getattr(card, "paused", False):
+        return False
+    derived = getattr(card, "derived", None)
+    return getattr(derived, "kind", "") == "testing" and getattr(derived, "pr", None) is not None
+
+
 def tried_buttons(card: Any, *, page: bool = False) -> tuple[ActionButton, ...]:
-    """Works, close and Doesn't work, while the Work waits for a try (#4210); else none.
+    """Works, close and Doesn't work, while the Work waits for a try (#4210); Merge while it is
+    In testing (#5225); else none.
 
     Works, close asks nothing first, as the owner chose: a wrong close is undone by reopening
     the issue. Doesn't work opens the message box, whose message wakes the agent.
     """
+    if testing_offered(card):
+        merge = RELEASE if getattr(card, "epic_release", False) else MERGE
+        return (ActionButton(merge, LABELS[merge], confirm=CONFIRMS[merge]),)
     if not tried_offered(card):
         return ()
     href = "#work-message" if page else f"{card.href}#work-message"
@@ -612,7 +701,13 @@ def buttons(
                 # Its merges are done (#4631): reopening the issue undoes it. With nothing
                 # merged the work may be half done, so it asks first.
                 confirm = ""
-            found.append(ActionButton(action, LABELS[action], confirm=confirm))
+            confirmed = ""
+            if action == APPROVE_SPEC:
+                # The spec this card shows: a press from it refuses once a newer one is up.
+                confirmed = getattr(getattr(card, "derived", None), "spec_rev", "")
+            found.append(
+                ActionButton(action, LABELS[action], confirm=confirm, confirmed=confirmed)
+            )
         elif action == ANSWER:
             href = "#work-message" if page else f"{card.href}#work-message"
             # Only a question is answered; a deck-run Work's stopped, died, closed or merged

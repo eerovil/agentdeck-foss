@@ -28,6 +28,7 @@ from ...command_artifacts import (
 )
 from ...job_scratch import point_chat_temp_files
 from ...models import (
+    OPEN_QUESTIONS_PREFIX,
     Account,
     ForkFrom,
     InjectResult,
@@ -50,6 +51,7 @@ from . import (
     WRITABLE_ROOTS_CONFIG_OVERRIDE,
 )
 from .diagnostics import redact_diagnostic
+from .open_questions import OpenQuestions, answer_message, asked_questions
 from .web_only import (
     WEB_ONLY_CUT_OFF,
     WEB_ONLY_FORK_REFUSAL,
@@ -135,6 +137,35 @@ def _hook_config_overrides(states: Mapping[str, str] | None = None) -> tuple[str
     return (*events, f"hooks.state={{ {state_entries} }}")
 
 
+#: An answer the deck queued for Codex is tried again after this, doubling up to the
+#: most, and never sent once this old (#5400). Well inside the delivery fence's
+#: receipt horizon, so a delivered answer's receipt outlives any resend of it.
+ANSWER_RETRY_FIRST_S = 30.0
+ANSWER_RETRY_MAX_S = 300.0
+ANSWER_GIVE_UP_S = 12 * 3600.0
+
+#: ``(thread id, message, delivery id, send)``: how a box answer is handed to Codex.
+#: ``send`` takes the arm to call just before its write may begin (#5400).
+AnswerDelivery = Callable[
+    [str, str, str, Callable[[Callable[[], None]], Awaitable[InjectResult]]],
+    Awaitable[InjectResult],
+]
+
+
+async def _unfenced_answer(
+    _thread_id: str,
+    _message: str,
+    _delivery_id: str,
+    send: Callable[[Callable[[], None]], Awaitable[InjectResult]],
+) -> InjectResult:
+    """Without the runtime's fence: a failure after the arm may have landed, so it
+    counts as delivered, never sent twice."""
+    try:
+        return await send(lambda: None)
+    except Exception as exc:  # noqa: BLE001 - after the arm, unknown is delivered
+        return InjectResult(True, str(exc), write_uncertain=True)
+
+
 class AppServerError(RuntimeError):
     """The Codex app-server could not complete a request."""
 
@@ -204,6 +235,32 @@ def usage_limit_refusal(turn: dict[str, Any]) -> str:
     message = error.get("message")
     detail = f": {message}" if isinstance(message, str) and message else ""
     return f"usage_limit_exceeded{detail}"
+
+
+_MODEL_REFUSALS = frozenset({"modelNotFound", "model_not_found"})
+
+
+def model_refusal(turn: dict[str, Any]) -> str:
+    """Codex's own words when it refused this turn's model for the account, else ``""`` (#5358).
+
+    A chat started on a model the account cannot use (``model_not_found``: "The '<model>'
+    model is not supported when using Codex with a ChatGPT account.") fails every turn at
+    once, the deck's request for a next step included, because a thread keeps its creation
+    model. Only a person can fix that, by starting the work again on another model. Both
+    wires' spellings are read, as :func:`usage_limit_refusal` reads them.
+    """
+    if str(turn.get("status") or "") != "failed":
+        return ""
+    error = turn.get("error")
+    if not isinstance(error, dict):
+        return ""
+    info = error.get("codexErrorInfo", error.get("codex_error_info"))
+    if isinstance(info, dict):
+        info = next(iter(info), "")
+    if not isinstance(info, str) or info not in _MODEL_REFUSALS:
+        return ""
+    message = error.get("message")
+    return message.strip() if isinstance(message, str) and message.strip() else info
 
 
 def _turn_failure(turn: object, status: object) -> str:
@@ -369,6 +426,8 @@ class CodexAppServer:
         bypass_permissions_on: Callable[[str], bool] | None = None,
         web_only: Callable[[str], bool] | None = None,
         artifact_root: Path | None = None,
+        open_questions_path: Path | None = None,
+        deliver_answer: AnswerDelivery | None = None,
     ) -> None:
         self.account = account
         # Loopback base for AgentDeck's HTTP API, injected as AGENTDECK_URL so
@@ -417,6 +476,13 @@ class CodexAppServer:
         self._completed_turns: dict[str, dict[str, Any]] = {}
         self._last_results: dict[str, tuple[float, str, str]] = {}
         self._interactions: dict[str, _PendingRequest] = {}
+        # Questions asked with `request_user_input_async`, open until answered or
+        # dismissed in the deck's box (#5400). No JSON-RPC request backs them.
+        self._open_questions = OpenQuestions(open_questions_path)
+        self._open_questions.load()
+        # The runtime's delivery fence for those answers; unfenced when none is given.
+        self._deliver_answer: AnswerDelivery = deliver_answer or _unfenced_answer
+        self._answer_tasks: dict[str, asyncio.Task] = {}
         self._backend_env_stale = False
         self._artifact_hooks_trusted = False
         self._artifact_hooks_requested = False
@@ -1152,6 +1218,8 @@ class CodexAppServer:
                     waiter.set_result(turn)
                 else:
                     self._completed_turns[turn_id] = turn
+        elif method == "item/completed" and isinstance(thread_id, str):
+            self._note_async_questions(thread_id, params.get("item"))
         elif method == "serverRequest/resolved":
             resolved = params.get("requestId")
             for token, request in list(self._interactions.items()):
@@ -1237,6 +1305,19 @@ class CodexAppServer:
         self._interactions[token] = _PendingRequest(request_id, method, params, interaction)
         self._on_change(thread_id)
 
+    def _note_async_questions(self, thread_id: str, item: object) -> None:
+        """Open the questions an owned chat's async question call asks (#5400)."""
+        if thread_id not in self._owned:
+            return
+        asked = asked_questions(item)
+        if not asked or not self._open_questions.add(thread_id, asked, time.time()):
+            return
+        try:
+            self._open_questions.save()
+        except OSError as exc:
+            # Still shown until a restart; the chat's text lists the questions too.
+            log.warning("could not save Codex open questions: %s", exc)
+
     def owns(self, thread_id: str) -> bool:
         return thread_id in self._owned
 
@@ -1270,6 +1351,16 @@ class CodexAppServer:
         return _status_type(self._threads.get(thread_id, {}).get("status"))
 
     def interaction(self, thread_id: str) -> PendingInteraction | None:
+        """The box to show: a request Codex waits on first, else the open async questions."""
+        blocking = self.blocking_interaction(thread_id)
+        if blocking is not None:
+            return blocking
+        if thread_id not in self._owned:
+            return None
+        return self._open_questions.interaction(thread_id)
+
+    def blocking_interaction(self, thread_id: str) -> PendingInteraction | None:
+        """A server request the running turn waits on; async questions block nothing."""
         for request in reversed(tuple(self._interactions.values())):
             if request.interaction.thread_id == thread_id:
                 return request.interaction
@@ -1506,7 +1597,7 @@ class CodexAppServer:
             thread_id in self._owned
             and thread_id in self._loaded
             and self.thread_status(thread_id) != "active"
-            and self.interaction(thread_id) is None
+            and self.blocking_interaction(thread_id) is None
         )
 
     async def unload_idle(
@@ -1958,22 +2049,27 @@ class CodexAppServer:
             return InjectResult(False, WEB_ONLY_TURN_REFUSAL)
         target_turn_id = self.active_turn(thread_id)
         async with self._thread_operation_lock(thread_id):
-            turn_id = self.active_turn(thread_id)
-            if (
-                thread_id not in self._owned
-                or target_turn_id is None
-                or turn_id != target_turn_id
-            ):
-                return InjectResult(False, "there is no agentdeck-owned active turn")
-            await self._request(
-                "turn/steer",
-                {
-                    "threadId": thread_id,
-                    "expectedTurnId": turn_id,
-                    "input": _turn_input(message, images),
-                },
-            )
-            return InjectResult(True)
+            return await self._steer_unlocked(thread_id, target_turn_id, message, images)
+
+    async def _steer_unlocked(
+        self,
+        thread_id: str,
+        target_turn_id: str | None,
+        message: str,
+        images: list[Path] | None = None,
+    ) -> InjectResult:
+        turn_id = self.active_turn(thread_id)
+        if thread_id not in self._owned or target_turn_id is None or turn_id != target_turn_id:
+            return InjectResult(False, "there is no agentdeck-owned active turn")
+        await self._request(
+            "turn/steer",
+            {
+                "threadId": thread_id,
+                "expectedTurnId": turn_id,
+                "input": _turn_input(message, images),
+            },
+        )
+        return InjectResult(True)
 
     async def interrupt(self, thread_id: str) -> InjectResult:
         await self.start()
@@ -1992,6 +2088,8 @@ class CodexAppServer:
         decision: str | None = None,
     ) -> InjectResult:
         request = self._interactions.get(interaction_id)
+        if request is None and interaction_id.startswith(OPEN_QUESTIONS_PREFIX):
+            return await self._answer_open_questions(thread_id, answers, decision)
         if request is None or request.interaction.thread_id != thread_id:
             return InjectResult(False, "this interaction is no longer pending")
         method = request.method
@@ -2035,3 +2133,141 @@ class CodexAppServer:
         if decision == "cancel" and method == "item/permissions/requestApproval":
             await self.interrupt(thread_id)
         return InjectResult(True)
+
+    async def _answer_open_questions(
+        self, thread_id: str, answers: Mapping[str, list[str]], decision: str | None
+    ) -> InjectResult:
+        """Answer or dismiss open async questions; the answer goes as one message (#5400).
+
+        The questions close and the answer is kept for sending in one save, before
+        anything is sent, so a second answer finds them gone and a restart cannot lose
+        it. The answer then goes the way a typed message does: queued behind any
+        running turn (``_send_pending_answer``). The request does not wait for that.
+        """
+        if thread_id not in self._owned:
+            return InjectResult(False, "agentdeck does not own this Codex thread")
+        if decision == "accept":
+            # The box's Submit button sends ``decision=accept``: an answer, as no decision is.
+            decision = None
+        if decision is None and self._is_web_only(thread_id):
+            return InjectResult(False, WEB_ONLY_TURN_REFUSAL)
+        if decision is not None and decision.startswith("dismiss:"):
+            ids = {decision.removeprefix("dismiss:")}
+        elif decision is None:
+            ids = {key for key, values in answers.items() if values}
+        else:
+            return InjectResult(False, "invalid answer to an open question")
+        taken = self._open_questions.close(thread_id, ids)
+        if not taken:
+            return InjectResult(False, "this question is no longer open")
+        pending = None
+        if decision is None:
+            message = answer_message(taken, dict(answers))
+            pending = self._open_questions.hold_answer(
+                thread_id, {entry["id"] for entry in taken}, message, time.time()
+            )
+        try:
+            self._open_questions.save()
+        except OSError as exc:
+            self._open_questions.reopen(thread_id, taken)
+            if pending is not None:
+                self._open_questions.settle_answer(thread_id, pending["id"])
+            return InjectResult(False, f"the answer could not be recorded: {exc}")
+        self._on_change(thread_id)
+        if pending is not None:
+            self._send_pending_answer(thread_id, pending)
+        return InjectResult(True)
+
+    def resume_answers(self) -> None:
+        """Send again every answer a stopped runtime left pending (#5400)."""
+        for thread_id, entry in self._open_questions.pending():
+            self._send_pending_answer(thread_id, entry)
+
+    async def cancel_answers(self) -> None:
+        """Stop the answer sends; each stays pending on disk for ``resume_answers``."""
+        tasks = list(self._answer_tasks.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._answer_tasks.clear()
+
+    def _send_pending_answer(self, thread_id: str, entry: dict[str, Any]) -> None:
+        task = self._answer_tasks.get(entry["id"])
+        if task is not None and not task.done():
+            return
+        self._answer_tasks[entry["id"]] = asyncio.create_task(
+            self._drain_answer(thread_id, entry), name=f"codex-answer-{thread_id}"
+        )
+
+    async def _drain_answer(self, thread_id: str, entry: dict[str, Any]) -> None:
+        """Hand one answer to Codex, trying again while it is plainly refused.
+
+        Delivered or perhaps delivered, it is settled; a refusal wrote nothing, so the
+        same answer is tried again after a pause. It is never sent once older than
+        ``ANSWER_GIVE_UP_S``: the fence keeps a delivered receipt for longer than that,
+        so a pending entry left on disk by a failed settling save cannot send twice.
+        """
+        delay = ANSWER_RETRY_FIRST_S
+        try:
+            while True:
+                if time.time() - float(entry["since"]) > ANSWER_GIVE_UP_S:
+                    log.warning(
+                        "codex thread %s: an answer from the question box was not "
+                        "taken in time and is dropped",
+                        thread_id,
+                    )
+                    break
+                try:
+                    result = await self._deliver_answer(
+                        thread_id,
+                        entry["message"],
+                        entry["id"],
+                        lambda arm: self._queued_answer_send(thread_id, entry["message"], arm),
+                    )
+                except Exception as exc:  # noqa: BLE001 - the fence keeps what was sent
+                    result = InjectResult(False, str(exc))
+                if result.accepted:
+                    break
+                log.info("codex thread %s: answer not taken yet: %s", thread_id, result.reason)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, ANSWER_RETRY_MAX_S)
+            delay = ANSWER_RETRY_FIRST_S
+            while self._open_questions.settle_answer(thread_id, entry["id"]):
+                try:
+                    self._open_questions.save()
+                    break
+                except OSError as exc:
+                    # Kept until saved, so the file never says pending once it is not.
+                    self._open_questions.restore_answer(thread_id, entry)
+                    log.warning("could not save a settled Codex answer: %s", exc)
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, ANSWER_RETRY_MAX_S)
+        finally:
+            if self._answer_tasks.get(entry["id"]) is asyncio.current_task():
+                del self._answer_tasks[entry["id"]]
+
+    async def _queued_answer_send(
+        self, thread_id: str, message: str, arm: Callable[[], None]
+    ) -> InjectResult:
+        """The ordinary queued send, with ``arm`` called just before it may write.
+
+        Anything that fails before that, or a JSON-RPC error reply, wrote nothing and
+        comes back as a refusal; any other failure after it is raised as unknown.
+        """
+        armed = False
+
+        def before_start() -> None:
+            nonlocal armed
+            arm()  # a failed arm raises before any write: still unsent
+            armed = True
+
+        try:
+            return await self.queue_turn(thread_id, message, before_start=before_start)
+        except AppServerError as exc:
+            if armed and exc.rpc_error is None:
+                raise
+            return InjectResult(False, str(exc))
+        except Exception as exc:
+            if armed:
+                raise
+            return InjectResult(False, str(exc))

@@ -17,6 +17,7 @@ import pytest
 from test_work_router import comment, deliver
 
 from agentdeck import work_claims, work_signals, work_start
+from agentdeck.epic_branch import EpicBase
 from agentdeck.inject import InjectResult
 from agentdeck.poller_ops import work_accounts, work_start_labels
 from agentdeck.webhook_tailer import WebhookTailer
@@ -481,7 +482,9 @@ class FakeDb:
         self.settled[action_id] = (outcome, result)
 
     def work_action(self, action_id):
-        return self.actions.get(action_id)
+        if action_id in self.actions:
+            return SimpleNamespace(result=self.settled.get(action_id, ("", ""))[1])
+        return None
 
     def release_failed_work_action(self, action_id):
         if self.settled.get(action_id, ("",))[0] == "failed":
@@ -564,6 +567,7 @@ def fake_runtime(handler=claimed) -> tuple[httpx.AsyncClient, list[dict]]:
 def fake_app(tmp_path, *, result=ACCEPTED, answer=None, provider_id="claude_code", runtime=claimed):
     account = SimpleNamespace(key=f"{provider_id}:main", provider_id=provider_id)
     db = FakeDb()
+    db.path = tmp_path / "test.db"
     injector = FakeInjector(result, answer)
     config = SimpleNamespace(
         inject=SimpleNamespace(enabled=True, new_chat_default_cwd=""),
@@ -936,6 +940,86 @@ async def test_a_label_or_backstop_start_takes_a_matching_work_spare(
     ]
     await _settled()
     assert db.settled[action_id][0] == "done"
+
+
+@pytest.mark.parametrize(
+    ("epic", "base", "said"),
+    [
+        (EpicBase(branch="epic/5", epic=f"{ISSUE}#5"), "epic/5", "--base epic/5"),
+        (
+            EpicBase(branch="epic/5", epic=f"{ISSUE}#5", problem="`epic/5` could not be made"),
+            "master",
+            "(`epic/5` could not be made). Say so on the issue and stop before editing",
+        ),
+        (
+            EpicBase(problem="its parent issue could not be read (HTTP 502)"),
+            "master",
+            "(its parent issue could not be read (HTTP 502)). Say so on the issue and stop",
+        ),
+        (
+            EpicBase(epic="eerovil/other#5"),
+            "master",
+            "This issue's epic eerovil/other#5 is in another repository",
+        ),
+        # #5250: issues here, code in the project's code repositories; this worktree holds no
+        # code, so it starts from the default branch (and may take a spare).
+        (
+            EpicBase(branch="epic/5", epic=f"{ISSUE}#5", repositories=("o/web", "o/api")),
+            "master",
+            "on the branch `epic/5` in each of its code repositories: o/web, o/api. In each"
+            " of them, start your worktree from `origin/epic/5`",
+        ),
+    ],
+    ids=["epic branch", "branch not made", "parent unread", "epic elsewhere", "code elsewhere"],
+)
+async def test_a_part_of_an_epic_with_its_own_branch_starts_there_and_targets_it(
+    tmp_path, startable, monkeypatch, epic, base, said
+):
+    """#5237: the worktree starts from ``epic/<n>``, and the brief names it as the base; when
+    the deck could not settle the branch, the agent stops rather than recover by itself."""
+
+    reserved_then: list[object] = []
+
+    async def parent(repository, number, layout):
+        # Read before the start is reserved (#5250): a deck dying here has spent nothing.
+        reserved_then.append(_db.work_action(start_action_id(f"github_issue:{ISSUE}#7")))
+        return epic
+
+    monkeypatch.setattr(work_start, "epic_base", parent)
+    # The project's other code, as for a tracker: read at the epic's branch there (#5250).
+    from agentdeck import poller_ops
+
+    monkeypatch.setattr(poller_ops, "work_code_checkouts", lambda root: {ISSUE.lower(): ("~/web",)})
+    monkeypatch.setattr(poller_ops, "work_code_repositories", lambda root: set())
+    app, _db, injector = fake_app(tmp_path)
+    app.state.start_spares = FakeSpares(str(startable / ".worktrees" / "work-spare-1a2b3c4d"))
+
+    assert await start_work_agent(app, ISSUE, 7) == "started"
+
+    (ensure,) = app.state.runtime_asked
+    assert ensure["base_ref"] == base
+    # A spare sits at the default branch: only a part starting there may take it.
+    folder = "issue-7" if epic.start else "work-spare-1a2b3c4d"
+    assert ensure["path"] == str(startable / ".worktrees" / folder)
+    message = injector.calls[0]["message"]
+    assert said in message
+    assert reserved_then == [None]
+    read = "origin/epic/5" if epic.repositories else "origin/HEAD"
+    assert "Your project's other code is in `~/web`" in message
+    assert f"show {read}:<file>" in message and f"grep <text> {read}`" in message
+    if epic.repositories:
+        assert "origin/HEAD:<file>" not in message
+    # A part's merge into its branch goes without a press (#5260); a part with no branch of
+    # its own is not told so.
+    merges = "the deck merges it there by itself"
+    assert (merges in message) == bool(epic.branch and not epic.problem)
+    if epic.problem:
+        # A stopped part is resumed by asking the deck again, never by a second start.
+        assert f"POST $AGENTDECK_URL/api/works/{ISSUE}/7/epic-base" in message
+    # The agent never writes or resets a branch to get onto the epic's.
+    for word in ("git push", "gh api -X POST", "reset --hard", "switch -C"):
+        assert word not in message
+    await _settled()
 
 
 async def test_an_early_start_with_no_spare_makes_its_own_worktree(
@@ -1804,6 +1888,7 @@ async def test_the_first_message_says_whether_the_project_merges_on_its_own(
             paths="`~/store`, `~/robot`",
             # #5098: a Work from a code repository pairs with its own branch name.
             branch_rule=work_start.PAIRED_BRANCH_TEXT.format(branch="agent/issue-7"),
+            read="origin/HEAD",
         )
         wanted += " " + work_start.BIG_GUIDE_TEXT.format(
             files="`AGENTS.md`, `CLAUDE.md`", size=GUIDE_LIMIT + 1, limit=GUIDE_LIMIT
@@ -1878,6 +1963,15 @@ def test_a_work_from_an_issues_only_repository_names_its_own_sibling_branch(
     # Started in a clone the overlay does not name: still a code repository, still paired.
     told = work_start._other_checkouts_text(app, "acme/engine", 1826, str(elsewhere))
     assert told.endswith(paired) and "agent/engine-" not in told
+
+    # #5250: an epic of the issues-only repository gathers on ``epic/<n>`` in the same code
+    # repositories the brief names; a code repository's own epic may be claimed from there.
+    layout = work_start.epic_layout(app)
+    assert layout.code == {"acme/issues": ("acme/engine", "acme/shop")}
+    assert layout.trackers == {"acme/engine": ("acme/issues",), "acme/shop": ("acme/issues",)}
+    from agentdeck.epic_branch import NO_LAYOUT
+
+    assert work_start.epic_layout(SimpleNamespace(state=SimpleNamespace())) == NO_LAYOUT
 
 
 def test_a_deck_with_no_reviewer_tells_the_agent_to_wait_for_merge(monkeypatch):
@@ -1978,3 +2072,151 @@ async def test_the_start_sign_is_a_rocket_and_one_marked_comment(monkeypatch):
     del calls[:]
     assert not await work_signals.reopen_with_comment(ISSUE, 7, marker, "again")
     assert len(calls) == 1
+
+
+def test_an_epics_code_repositories_add_up_across_projects(tmp_path):
+    """Two projects naming one code repository: each tracker keeps its own targets, and the
+    code repository lists both trackers (#5250), not just the first project read."""
+    from agentdeck.poller_ops import work_epic_layout
+
+    for instance, tracker in (("one", "issues"), ("two", "tasks")):
+        _manifest(
+            tmp_path,
+            instance,
+            'contract = 1\n[board]\norg = "acme"\nproject_number = 1\n'
+            'ownership_label = ["agent"]\n'
+            f'[[repos]]\nid = "{tracker}"\nholds_issues = true\n'
+            '[[repos]]\nid = "web"\nholds_code = true\n',
+        )
+        (tmp_path / "instances" / instance / "overlay.toml").write_text(
+            '[checkouts]\nweb = "~/web"\n'
+        )
+
+    layout = work_epic_layout(tmp_path)
+
+    assert layout.code == {"acme/issues": ("acme/web",), "acme/tasks": ("acme/web",)}
+    assert layout.trackers == {"acme/web": ("acme/issues", "acme/tasks")}
+    assert work_epic_layout(tmp_path, strict=True) == layout
+    # A project whose manifest does not read is left out, but the strict read a merge with no
+    # press takes raises instead of losing its trackers (#5266 review); so does a lost root.
+    (tmp_path / "instances" / "three").mkdir()
+    (tmp_path / "instances" / "three" / "poller.toml").write_text("contract = [")
+    assert work_epic_layout(tmp_path) == layout
+    with pytest.raises(OSError):
+        work_epic_layout(tmp_path, strict=True)
+    # So does an installed project with no manifest, or one that names no organisation or no
+    # repositories (it parses, but cannot say who may claim a branch).
+    no_org = 'contract = 1\n[[repos]]\nid = "web"\n'
+    for text in (None, no_org, 'contract = 1\n[board]\norg = "acme"\n'):
+        manifest = tmp_path / "instances" / "three" / "poller.toml"
+        manifest.unlink(missing_ok=True)
+        if text is not None:
+            manifest.write_text(text)
+        assert work_epic_layout(tmp_path) == layout
+        with pytest.raises(OSError):
+            work_epic_layout(tmp_path, strict=True)
+    with pytest.raises(OSError):
+        work_epic_layout(tmp_path / "gone", strict=True)
+
+
+def test_a_tracker_in_two_projects_branches_where_its_brief_says_the_code_is(tmp_path):
+    """One tracker named by two projects with different code: the epic branch goes in the
+    same project's code repositories whose checkouts the brief lists (#5250)."""
+    from agentdeck.poller_ops import work_code_checkouts, work_epic_layout
+
+    for instance, repo in (("one", "web"), ("two", "api")):
+        _manifest(
+            tmp_path,
+            instance,
+            'contract = 1\n[board]\norg = "acme"\nproject_number = 1\n'
+            'ownership_label = ["agent"]\n'
+            '[[repos]]\nid = "issues"\nholds_issues = true\n'
+            f'[[repos]]\nid = "{repo}"\nholds_code = true\n',
+        )
+        (tmp_path / "instances" / instance / "overlay.toml").write_text(
+            f'[checkouts]\n{repo} = "~/{repo}"\n'
+        )
+
+    assert work_code_checkouts(tmp_path)["acme/issues"] == ("~/web",)
+    assert work_epic_layout(tmp_path).code["acme/issues"] == ("acme/web",)
+    # A first project that names no checkout leaves the choice to the next one, as the
+    # brief's list does.
+    (tmp_path / "instances" / "one" / "overlay.toml").write_text("")
+    assert work_code_checkouts(tmp_path)["acme/issues"] == ("~/api",)
+    assert work_epic_layout(tmp_path).code["acme/issues"] == ("acme/api",)
+
+
+@pytest.mark.parametrize("branch", ["", "epic/5"])
+async def test_opted_in_auto_uses_only_listed_accounts_and_waits_for_the_issue(
+    tmp_path, startable, monkeypatch, branch
+):
+    from agentdeck.db import StartChoice
+    from agentdeck.providers import PROVIDERS
+
+    app, db, injector = fake_app(tmp_path)
+    _accounts(app, "claude_code:main", "codex:allowed", "codex:other")
+    monkeypatch.setattr(PROVIDERS["codex"], "can_start_session", lambda account: True)
+    worker = '[worker]\naccount="codex:allowed"\ncodex_work=true\nmodel="gpt-6.3-astra"'
+    if branch:
+
+        async def parent(repository, number, layout):
+            return EpicBase(branch=branch, epic=f"{ISSUE}#5")
+
+        monkeypatch.setattr(work_start, "epic_base", parent)
+    _switched(tmp_path / "poller", "agentdeck", worker)
+    assert work_start.start_account(app, ISSUE).key == "codex:allowed"
+    for pick in (StartChoice(model="opus"), StartChoice(effort="high")):
+        assert work_start.chosen_account(app, ISSUE, pick) is None
+    assert await work_start.start_before_issue(app, ISSUE, request="labels", press="p") is None
+    assert not injector.calls
+    old_work = f"github_issue:{ISSUE}#8"
+    old = start_action_id(old_work)
+    db.reserve_work_action(old, old_work, "new_chat")
+    db.settle_work_action(old, "failed", "no early start")
+    assert await start_work_agent(app, ISSUE, 8) == "already started"
+    assert not injector.calls
+    declined = f"github_issue:{ISSUE}#9"
+    action = start_action_id(declined)
+    db.reserve_work_action(action, declined, "new_chat")
+    db.settle_work_action(action, "failed", "early start declined")
+    assert await start_work_agent(app, ISSUE, 9) == "started"
+    assert injector.calls[0]["account"] == "codex:allowed"
+    assert injector.calls[0]["model"] == "gpt-6.3-astra"
+    assert app.state.runtime_asked[0]["base_ref"] == (branch or "master")
+    if branch:
+        assert f"--base {branch}" in injector.calls[0]["message"]
+    assert await start_work_agent(app, ISSUE, 9) == "already started"
+    assert len(injector.calls) == 1
+    _switched(tmp_path / "poller", "agentdeck", worker.replace("true", '"yes"'))
+    assert work_start.start_account(app, ISSUE) is None
+    _switched(tmp_path / "poller", "agentdeck", "[worker]\ncodex_work=true")
+    assert work_start.start_account(app, ISSUE).key == "claude_code:main"
+
+
+@pytest.mark.parametrize("broken", ["inventory", "manifest"])
+async def test_unknown_policy_cannot_release_an_uncertain_press(
+    tmp_path, startable, monkeypatch, broken
+):
+    app, db, injector = fake_app(tmp_path)
+    root = tmp_path / "poller"
+    _switched(root, "agentdeck", '[worker]\naccount="codex:only"\ncodex_work=true')
+    if broken == "manifest":
+        (root / "instances/agentdeck/poller.toml").write_text("[broken")
+    else:
+        original = Path.iterdir
+
+        def unreadable(path):
+            if path == root / "instances":
+                raise PermissionError
+            return original(path)
+
+        monkeypatch.setattr(Path, "iterdir", unreadable)
+    work = f"github_issue:{ISSUE}#8"
+    action = start_action_id(work)
+    db.reserve_work_action(action, work, "new_chat")
+    db.settle_work_action(action, "failed", "no early start")
+    assert work_start.work_accounts(app, ISSUE) is None
+    assert work_start.work_accounts(app, ISSUE, providers=work_start.PICK_PROVIDERS) is None
+    assert await start_work_agent(app, ISSUE, 8) == "no account"
+    assert db.work_action(action).result == "no early start"
+    assert not injector.calls

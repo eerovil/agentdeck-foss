@@ -146,6 +146,19 @@ def test_a_verification_job_is_attached_to_the_deck_s_answer_for_the_chat(
     assert sent["session_key"] == "s:1"
 
 
+def test_foreground_verification_exits_with_the_unsaved_result_note(monkeypatch, tmp_path, capsys):
+    args = _Args(verification=True, session_token="tok-1", wait=True, cwd=str(tmp_path))
+    monkeypatch.setattr(
+        cli, "_resolve_session_token", lambda token: {"session_key": "s:1", "work_id": WORK}
+    )
+    job = {"id": "j", "log_path": str(tmp_path / "log"), "purpose": VERIFICATION}
+    monkeypatch.setattr(cli, "submit_job", lambda *a, **kw: job)
+    status = iter([dict(job, state="unresolved", note="Check storage and retry", exit_code=None)])
+    monkeypatch.setattr(cli, "get_job", lambda *a: next(status))
+    assert cli._job_submit(None, tmp_path / "runtime.sock", args) == 1
+    assert "unresolved: Check storage and retry" in capsys.readouterr().err
+
+
 def test_an_ordinary_job_from_a_run_s_chat_carries_its_run_but_no_purpose(
     monkeypatch, tmp_path
 ):
@@ -480,6 +493,54 @@ def test_credited_head_needs_a_run_to_credit():
 
     assert credited_head(row, run_id="") == ""
     assert credited_head(None, run_id="gen-1") == ""
+
+
+@pytest.mark.parametrize("result", ["green", "queued", "running", "405", "empty 405"])
+def test_conditional_submission_uses_the_work_and_returns_existing_id(monkeypatch, capsys, result):
+    from agentdeck import job_client
+
+    requests = []
+
+    def request(socket, method, path, *, json):
+        requests.append((method, path, json))
+        assert json["work_id"] == WORK and json["purpose"] == VERIFICATION
+        assert json["command"] == ["true"]
+        if path == "/jobs":
+            return httpx.Response(200, json={**json, "id": "fresh", "log_path": "/log"})
+        if result == "405":
+            return httpx.Response(
+                405, headers={"Allow": "GET"}, json={"detail": "Method Not Allowed"}
+            )
+        if result == "empty 405":
+            return httpx.Response(405)
+        return httpx.Response(200, json={"id": "existing", "reused": result})
+
+    monkeypatch.setattr(job_client, "_request", request)
+    monkeypatch.setattr(
+        cli,
+        "_resolve_session_token",
+        lambda token: {"session_key": "s:1", "work_id": WORK, "run_id": ""},
+    )
+    args = ["--verification", "--session-token", "private-token", "--cwd", "/", "--", "true"]
+    conditional = ["submit", "--if-needed", *args]
+    if result.endswith("405"):
+        with pytest.raises(SystemExit) as exit_info:
+            cli._job(conditional)
+        assert exit_info.value.code == 1
+        output = capsys.readouterr()
+        assert not output.out and "private-token" not in output.err
+        assert "agentdeck job: The runtime rejected --if-needed (HTTP 405)" in output.err
+        assert "job list" in output.err and "same commit" in output.err
+        assert "keeping --verification and removing only --if-needed" in output.err
+    else:
+        assert cli._job(conditional) == 0
+        assert f"existing already counts ({result})" in capsys.readouterr().out
+
+    assert len(requests) == 1 and requests[0][:2] == ("POST", "/jobs/if-needed")
+    if result.endswith("405"):
+        assert cli._job(["submit", *args]) == 0
+        assert requests[1:] == [("POST", "/jobs", requests[0][2])]
+        assert "queued job fresh" in capsys.readouterr().out
 
 
 def test_the_verification_submit_request_is_unchanged_for_ordinary_jobs(monkeypatch, tmp_path):
@@ -952,3 +1013,141 @@ async def test_a_chat_in_no_run_names_the_one_work_it_joined(tmp_path):
     body = await _by_token(app, "tok-1")
 
     assert (body["work_id"], body["run_id"]) == (WORK, "")
+
+
+def test_failed_job_points_only_to_its_current_direct_review(tmp_path, monkeypatch):
+    from agentdeck.db import Db
+    from agentdeck.github_cache import GitHubMetadata, GitHubMetadataCache
+    from agentdeck.jobs import FAILED, Job, job_message
+    from agentdeck.models import PullRequestRef
+    from agentdeck.runtime import job_review_pointer
+
+    db = Db(tmp_path / "control.db")
+    cache = GitHubMetadataCache(tmp_path / "github.sqlite3")
+    old, key = "claude_code:main:old", "claude_code:main:new"
+    db.append_chat_leg(old, key)
+    repo, head = "o/r", "a" * 40
+    workspace = dict(_clean(head), repository=repo, branch="topic")
+    job = Job(
+        id="red",
+        command=["pytest"],
+        cwd=str(tmp_path),
+        log_path=str(tmp_path / "log"),
+        submitted_at=0,
+        state=FAILED,
+        purpose=VERIFICATION,
+        session_key=key,
+        work_id=WORK,
+        tested_workspace=workspace,
+        verified_workspace=workspace,
+        failures=("test_example.py::test_red",),
+        exit_code=1,
+    )
+    original = job_message(job)
+    pull = "o/r#7"
+    ref = PullRequestRef(repo, 7, WORK)
+    db.record_session_pull_request(old, ref)
+    db.record_session_pull_request(key, PullRequestRef("o/other", 7, WORK))
+
+    def offer(number=7, sha=head, branch="topic", state="OPEN"):
+        row = dict(state=state, headRefName=branch, headRefOid=sha)
+        cache.offer(f"pr-ref:v1:{repo}:{number}", GitHubMetadata(row))
+
+    def notice(run=job):
+        return job_review_pointer(db, cache, run, original)
+
+    def event(kind, at, **data):
+        return db.append_review_event(pull, head, kind, str(at), at, data)
+
+    offer()
+    event("chat", 1, chat="o/reviews#1")
+    event("asked", 2, chat="o/reviews#1")
+    assert notice() == original  # failure first
+    link = "https://github.com/eerovil/agentdeck/issues/2154#issuecomment-1"
+    assert event("findings", 3, text="old detail", url=link)
+    assert not event("findings", 3, text="old detail", url=link)
+    pointed = notice()
+    assert pointed.startswith(original) and pointed.count(link) == 1
+    assert "o/r#7 at aaaaaaaaaaaa" in pointed and "old detail" not in pointed
+    event("changes", 4)
+    assert notice() == pointed  # review first, duplicate preparation
+    assert notice(replace(job, failures=())) == original
+    assert notice(replace(job, tested_workspace=None)) == original
+    dirty = dict(workspace, tracked_diff_sha256="changed")
+    assert notice(replace(job, tested_workspace=dirty)) == original
+    for after in (
+        None,
+        dirty,
+        dict(workspace, head="b" * 40),
+        dict(workspace, repository="o/other"),
+        dict(workspace, unprovable=["unreadable"]),
+    ):
+        assert notice(replace(job, verified_workspace=after)) == original
+    event("no_code", 4.5)
+    assert notice() == pointed
+    offer(sha="b" * 40)
+    assert notice() == original
+    offer(state="MERGED")
+    assert notice() == original
+    offer()
+    monkeypatch.setattr(cache, "OPEN_TTL_S", 0)
+    assert notice() == original
+    monkeypatch.setattr(cache, "OPEN_TTL_S", 300)
+    db.record_session_pull_request(key, PullRequestRef(repo, 8, WORK))
+    assert notice() == original  # unknown competitor
+    offer(8, branch="elsewhere")
+    assert notice() == pointed
+
+    event("accepted", 5)
+    assert notice() == original
+    event("asked", 6)
+    event("changes", 7)
+    assert notice() == original
+    event("no_code", 7.5)
+    assert notice() == original
+    event("findings", 8, text="new detail")
+    assert notice().endswith(link.split("#")[0])  # no previous round's URL
+    event("pass", 9)
+    assert notice() == original
+    event("waits", 10, on="b" * 40)
+    event("findings", 11, carried_from="b" * 40, text="borrowed")
+    assert notice() == original
+    event("asked", 12)
+    event("findings", 13, text="direct", url=link)
+    event("changes", 14, carried_from="b" * 40)
+    assert notice() == original
+    # A Work page press writes its ask before the chat, unlike the router above.
+    event("asked", 15, chat="o/reviews#2")
+    event("chat", 15.5, chat="o/reviews#2")
+    event("findings", 16, text="direct", url=link)
+    event("changes", 17)
+    assert notice() == pointed
+    event("chat", 18, chat="o/reviews#3")
+    assert notice() == original
+    event("asked", 19)
+    event("chat", 20, chat="o/reviews#4")
+    event("findings", 21, text="uncertain", url=link)
+    assert notice() == original
+    event("asked", 22, chat="o/reviews#5")
+    event("findings", 23, text="direct", url=link)
+    assert notice() == pointed
+
+    read = db.review_events
+
+    def change_during_read(name):
+        rows = read(name)
+        offer(8)
+        return rows
+
+    monkeypatch.setattr(db, "review_events", change_during_read)
+    assert notice() == original
+    offer(8, branch="elsewhere")
+
+    def move_during_read(name):
+        rows = read(name)
+        db.delete_session_pull_request(old, ref)
+        db.record_session_pull_request(old, replace(ref, work_id=WORK + "0"))
+        return rows
+
+    monkeypatch.setattr(db, "review_events", move_during_read)
+    assert notice() == original

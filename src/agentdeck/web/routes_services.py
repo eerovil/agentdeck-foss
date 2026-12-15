@@ -21,6 +21,7 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from .. import session_copy, work_services
+from ..epic_release import Note
 from ..services_process import KEY_HEADER, WEB_PREFIX, caller_key_path
 from ..work import WorkRef
 from . import services_hooks
@@ -85,6 +86,7 @@ async def review_chat(request: Request) -> dict:
             str(body.get("work") or ""),
             note=str(body.get("note") or ""),
             again=bool(body.get("again")),
+            epic=Note.from_dict(body.get("epic")),
         )
     except tuple(work_services.REVIEW_ERRORS.values()) as exc:
         return {"error": {"type": type(exc).__name__, "message": str(exc)}}
@@ -101,6 +103,7 @@ async def start_reviewer(request: Request) -> dict:
         str(body.get("cwd") or ""),
         str(body.get("text") or ""),
         str(body.get("token") or ""),
+        astra=body.get("astra"),
     )
     return {"started": started, "why": why}
 

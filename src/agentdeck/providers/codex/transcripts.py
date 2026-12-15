@@ -324,11 +324,25 @@ _PRIMARY_AGENT_PREAMBLE = re.compile(
     r"You are\s+`?/root`?,\s+the primary agent in a team of agents\b"
 )
 
+_DEVELOPER_PREAMBLES = (
+    "You are Codex, an agent based on GPT-6. You and the user share a workspace",
+    "You are running in an AgentDeck-owned session.\n\n"
+    "Complete the user's whole requested workflow",
+)
 
-def _is_internal_system(text: str | None) -> bool:
+
+def _is_internal_system(text: str | None, *, native_role: str) -> bool:
     if not text:
         return False
     stripped = text.lstrip()
+    if native_role == "developer":
+        if stripped.startswith(_DEVELOPER_PREAMBLES):
+            return True
+        if stripped.startswith("<multi_agent_role>"):
+            inner = stripped.removeprefix("<multi_agent_role>").lstrip()
+            return bool(_PRIMARY_AGENT_PREAMBLE.match(inner))
+    if re.fullmatch(r"<command_sessions>[^<]*</command_sessions>\s*", stripped):
+        return True
     return stripped.startswith(_INTERNAL_SYSTEM_PREFIXES) or bool(
         _PRIMARY_AGENT_PREAMBLE.match(stripped)
     )
@@ -632,7 +646,7 @@ def _event_from_line(seq: int, data: dict) -> TranscriptEvent | None:
         if (
             (text is None and not image_media_types)
             or (role == "user" and _is_noise_user(text))
-            or (role == "system" and _is_internal_system(text))
+            or (role == "system" and _is_internal_system(text, native_role=native_role))
         ):
             return None
         return TranscriptEvent(
@@ -641,6 +655,12 @@ def _event_from_line(seq: int, data: dict) -> TranscriptEvent | None:
             text=text,
             ts=timestamp,
             image_media_types=image_media_types,
+        )
+    if item_type == "function_call" and (questions := _async_questions(payload)):
+        # Codex waits for the answer as an ordinary message, so the call reads as one:
+        # every question and its choices, never a collapsed tool row (#5391).
+        return TranscriptEvent(
+            seq=seq, role="assistant", text=_async_question_message(questions), ts=timestamp
         )
     if item_type in ("custom_tool_call", "function_call"):
         name = payload.get("name")
@@ -862,23 +882,95 @@ def _newest_messages(path: Path) -> NewestMessages:
 ASYNC_QUESTION_TOOL = "request_user_input_async"
 
 
-def _async_question_text(payload: dict) -> str | None:
-    """The first question a ``request_user_input_async`` call asks, ending in ``?``.
+def async_question_list(questions: object) -> tuple[tuple[str, tuple[tuple[str, str], ...]], ...]:
+    """Each titled question in a ``request_user_input_async`` call's ``questions``, with its
+    choices as ``(label, description)`` (#5391, #5400).
+
+    A choice is a string, or an object with a string ``label`` (and an optional
+    ``description``); any other shape is skipped, as is a question with no text title.
+    The rollout's call arguments and the app-server's ``agentMessage`` item carry the same
+    list, so the chat's text and the deck's question box read it here alike.
+    """
+    if not isinstance(questions, list):
+        return ()
+    found = []
+    for question in questions:
+        if not isinstance(question, dict):
+            continue
+        title = question.get("title")
+        if not isinstance(title, str) or not title.strip():
+            continue
+        choices = []
+        options = question.get("options")
+        for option in options if isinstance(options, list) else ():
+            if isinstance(option, dict) and isinstance(option.get("label"), str):
+                label, about = option["label"], option.get("description")
+                about = " ".join(about.split()) if isinstance(about, str) else ""
+                label = " ".join(label.split())
+                if label or about:
+                    choices.append((label or about, about if label else ""))
+            elif isinstance(option, str) and option.strip():
+                choices.append((" ".join(option.split()), ""))
+        found.append((" ".join(title.split()), tuple(choices)))
+    return tuple(found)
+
+
+def _async_questions(payload: dict) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Each question a ``request_user_input_async`` call asks, with its choices (#5391).
 
     Codex 0.166 returns ``{"accepted": true}`` at once and expects the answer later as
-    an ordinary message, so no question box stays open (#4177).
+    an ordinary message, so no question box stays open (#4177). Empty when the call is
+    another tool, its arguments are not JSON, or no titled question is left.
     """
     if payload.get("name") != ASYNC_QUESTION_TOOL:
-        return None
+        return ()
     try:
-        arguments = json.loads(payload.get("arguments") or "")
-        title = arguments["questions"][0]["title"]
-    except (ValueError, TypeError, KeyError, IndexError):
+        questions = json.loads(payload.get("arguments") or "")["questions"]
+    except (ValueError, TypeError, KeyError):
+        return ()
+    return tuple(
+        (title, tuple(f"{label} — {about}" if about else label for label, about in choices))
+        for title, choices in async_question_list(questions)
+    )
+
+
+#: Markdown or quotes that can close a sentence after its ``?``, as in ``**Which one?**``.
+_ASKED_WRAP = "*_`~\"'”’)]}>"
+_ASKED_SPLIT = re.compile(
+    r"(?<=[.!?])\s+|(?<=[.!?][*_`~\"'”’)\]}>])\s+|(?<=[.!?][*_`~\"'”’)\]}>]{2})\s+"
+)
+
+
+def _asked_sentence(title: str) -> str:
+    """A question title's first sentence ending in ``?``, else the title as a question."""
+    for part in _ASKED_SPLIT.split(title):
+        if part.rstrip(_ASKED_WRAP).endswith("?"):
+            return part
+    return f"{title.rstrip('.!:')}?"
+
+
+def _async_question_message(questions: tuple[tuple[str, tuple[str, ...]], ...]) -> str:
+    """The chat message an async question call reads as: every question and its choices."""
+    sections = ["Questions for you:" if len(questions) > 1 else "A question for you:"]
+    for number, (title, choices) in enumerate(questions, start=1):
+        head = f"**{number}. {title}**" if len(questions) > 1 else f"**{title}**"
+        sections.append("\n".join([head, *(f"- {choice}" for choice in choices)]))
+    # Uncut, as any Codex message is: a cut could drop a question the Work counts.
+    return "\n\n".join(sections)
+
+
+def _async_question_text(payload: dict) -> str | None:
+    """The paragraph an async question call adds to the reply, or None (#4177, #5391).
+
+    The first question's first sentence ending in ``?``, then how many more the chat
+    shows: the suffix ends in no ``?``, so the Work and the chat both quote the first.
+    """
+    questions = _async_questions(payload)
+    if not questions:
         return None
-    if not isinstance(title, str) or not title.strip():
-        return None
-    title = " ".join(title.split())
-    return title if title.endswith("?") else f"{title}?"
+    asked = _asked_sentence(questions[0][0])
+    more = len(questions) - 1
+    return f"{asked} (and {more} more in the chat)" if more else asked
 
 
 def _accepted(output: object) -> bool:

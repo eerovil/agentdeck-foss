@@ -64,7 +64,7 @@ subject = ""                       # e.g. "mailto:you@example.com"
 # [review]
 # reviewer = "claude"
 # account = ""          # empty: the deck's first account of that provider
-# max_reviewers = 2     # host-wide; more wait their turn
+# max_reviewers = 2     # host-wide cap; unset (the default) runs every review at once
 
 [assistant]
 enabled = false
@@ -132,6 +132,16 @@ enabled = false
 #enabled = true
 #state_dir = "~/.local/share/agentdeck/github-webhooks"
 #secret_env = "AGENTDECK_WEBHOOK_SECRET"
+
+# Each `epic-branch` epic's staging branch, `epic/<n>-preview`: `epic/<n>` with
+# every open part's latest push merged on top, rebuilt and force-pushed by the
+# deck (#5259). Off unless set: only one deck may rebuild them and post their
+# notices, so turn it on in the live deck's config alone, never the canary's.
+#[epic_preview]
+#enabled = false
+#clone_dir = "~/.cache/agentdeck/epic-preview"
+#settle_s = 60
+#sweep_s = 900
 
 
 # One [[accounts]] block per agent-CLI config dir. Labels must be unique,

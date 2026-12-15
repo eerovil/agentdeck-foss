@@ -9,6 +9,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from agentdeck import containers
@@ -426,6 +427,27 @@ def _sweep(
 
 W1 = "github_issue:o/r#1"
 W2 = "github_issue:o/r#2"
+
+
+async def test_sweep_reads_verifications_without_requesting_release_proof(tmp_path, monkeypatch):
+    from agentdeck.web import work_view
+
+    sweep, _ = _sweep(tmp_path, [], _Projection({}))
+    inputs = await sweep._inputs()
+    monkeypatch.setattr(work_view, "_cached_issues", lambda *args, **kwargs: {})
+    monkeypatch.setattr(work_view, "signoff_inputs", lambda app: (NOW, {}))
+
+    def queue(request):
+        assert request.url.path == "/jobs" and not request.url.params
+        job = {"work_id": W1, "purpose": "verification", "state": "running"}
+        return httpx.Response(200, json={"jobs": [job], "heavy_slots": []})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(queue), base_url="http://rt"
+    ) as client:
+        sweep._app.state.runtime_http = client
+        await sweep._finish_facts(inputs, [W1, W2])
+    assert inputs.verifying == frozenset({W1})
 
 
 async def test_work_done_needs_the_issue_closed_now_and_a_finish_for_that_close(tmp_path):
