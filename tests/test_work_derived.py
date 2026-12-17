@@ -294,7 +294,22 @@ def card(**fields):
         # #4305: a failed live check on an open issue is the person's, unless the agent works
         # on it, its fix's pull request is open, or a new merge's live check is asked.
         ({"live_result": "failed", "live_line": "live check failed: 500",
-          "waits": (("a dead job", None),)}, "Needs you", "live check failed: 500"),
+          "last_text": "It broke.", "ended_at": AT, "asks": True},
+         "Needs you", "live check failed: 500"),
+        # #5745: nor while the agent waits on its own next run, open or closed.
+        ({"live_result": "failed", "live_line": "live check failed: disk full",
+          "waits": (("its tests", None), ("the cleanup's rerun", AT))},
+         "Live checking", "waiting on the cleanup's rerun, until 09:40"),
+        ({"closed": True, "live_result": "failed", "live_line": "live check failed: 500",
+          "waits": (("the rerun", None),)}, "Live checking", "waiting on the rerun"),
+        ({"live_result": "failed", "live_line": "live check failed: 500", "parked": True,
+          "waits": (("the rerun", None),)}, "Live checking", "waiting on the rerun"),
+        ({"live_result": "failed", "live_line": "live check failed: 500",
+          "restart_until": AT}, "Live checking", "waiting on the runtime restart, until 09:40"),
+        ({"live_result": "failed", "live_line": "live check failed: 500", "parked": True,
+          "restart_until": AT}, "Needs you", "live check failed: 500"),
+        ({"live_result": "failed", "question": "Run it again?",
+          "waits": (("the rerun", None),)}, "Needs you", "Run it again?"),
         ({"live_result": "failed", "running": True}, "Working", ""),
         ({"live_result": "failed", "pr_open": True, "review_pr": 9}, "In review", ""),
         ({"live_result": "failed", "live_pending": True, "waits": (("deploy", None),)},
@@ -387,9 +402,11 @@ def test_the_work_page_reads_the_derived_line(fields, headline, summary):
          ["Merge", "Open", "Hide"]),
         ({"closed": True, "live_result": "failed", "live_line": "live check failed: 500"},
          "needs_you", "needs_answer", ["Open", "Finish", "Hide"]),
+        ({"live_result": "failed", "live_line": "live check failed: 500"},
+         "needs_you", "needs_answer", ["Open", "Finish", "Hide"]),
+        # #5745: its agent waits on its own next run.
         ({"live_result": "failed", "live_line": "live check failed: 500",
-          "waits": (("a dead job", None),)}, "needs_you", "needs_answer",
-         ["Open", "Finish", "Hide"]),
+          "waits": (("the rerun", None),)}, "active", None, []),
         # #4126: nothing else moves it on, so a person may finish it unproven.
         ({"closed": True, "live_result": "not_live", "live_line": "not live yet: VPS connector"},
          "needs_you", "needs_answer", ["Open", "Finish", "Hide"]),
@@ -474,7 +491,9 @@ def test_a_turn_an_expired_sign_in_failed_asks_for_a_sign_in_and_is_not_a_bug():
         turn_failed=True, last_text=failed, account_key="claude_code:alt", key="chat-a"
     )
     snapshot = SimpleNamespace(state=_state(session))
-    assert derived_for(app, snapshot, WORK, card()).kind == LOGIN_EXPIRED
+    read = derived_for(app, snapshot, WORK, card())
+    # The status names the chat it was read from (#5535): it speaks for no other chat's question.
+    assert (read.kind, read.owner) == (LOGIN_EXPIRED, "chat-a")
     # Any other failure is still a death.
     session.last_text = "API Error: 500 Internal server error"
     assert derived_for(app, snapshot, WORK, card()).kind == DIED
@@ -1043,6 +1062,15 @@ def test_a_question_over_a_ready_pull_request_still_offers_its_merge():
         QUESTION, "Needs you — approve the Mac command", mac, 40
     )
     assert merge_labels(tap) == ["Open", "Merge", "Hide"]
+    held = dict(review_rev="rev", review_reason="two rounds", ready_pr=40)
+    for prompt in (
+        dict(question="Which day?"), dict(waiting_on_you="Allow?"), dict(approval_href=mac)
+    ):
+        waiting = status(**held, **prompt, ended_at=AT)
+        assert waiting.kind == QUESTION and merge_labels(waiting) == ["Open", "Hide"]
+    waiting = status(**held, last_text=ideas, ended_at=AT, asks=True)
+    assert merge_labels(waiting) == ["Answer", "Open", "Hide"]
+    assert status(**held).review_rev == "rev"
     # Not ready: the question offers no Merge, as before.
     assert merge_labels(status(question="Which day?")) == ["Open", "Hide"]
     assert merge_labels(status(last_text=ideas, ended_at=AT, asks=True)) == [
@@ -1058,15 +1086,60 @@ def test_a_question_over_a_ready_pull_request_still_offers_its_merge():
         assert merge_labels(asking) == ["Open", "Hide"], turn
 
 
+def test_a_final_review_shows_beside_an_open_question():
+    """#5683: the question keeps the headline and its buttons; the final review stands beside
+    it, in its own words, and is the only way to merge."""
+    ready = dict(offer="o", decision="", open=[1, 2], status="Ready", incomplete=False)
+    chat = dict(last_text="Done.\n\nShould I also tidy the docs?", ended_at=AT, asks=True)
+    for prompt in (dict(question="Which day?"), dict(waiting_on_you="Allow it?"), chat):
+        plain = status(**prompt)
+        for row, line in (
+            (ready, "Merge tested changes? · 2 open"),
+            (dict(ready, offer="", status="Final tests failed"), "Final tests failed"),
+            (dict(ready, decision="approve", status="Merge approved"), "Merge approved"),
+        ):
+            both = status(**prompt, final_reviews=(row,), ready_pr=40)
+            assert both == replace(plain, final_reviews=(row,), final_line=line)
+            assert merge_labels(both) == merge_labels(plain)
+        # An older stop's own card still decides, and a finished Work shows no choice.
+        assert not status(**prompt, final_reviews=(ready,), review_rev="r").final_reviews
+        # Handed to another deck, the choice is that deck's.
+        assert not status(**prompt, final_reviews=(ready,), handed_over=True).final_reviews
+    # A parked Work shows its final review with a question in the chat as it does without one.
+    for said in (chat, {}):
+        assert status(**said, parked=True, final_reviews=(ready,)).final_reviews
+    assert status(**chat, parked=True).kind == PARKED
+    assert not status(finished=True, final_reviews=(ready,)).final_reviews
+
+
+def test_all_final_findings_fixed_reads_as_after_a_passed_review():
+    """#5738: Ready for merge, In testing or the question, with Merge beside it. Never a choice
+    of its own, and it says that nobody reviewed the fixes."""
+    row = dict(ref="a/b#9", generation="g", offer="o", decision="", open=[], status="Ready")
+    clear = dict(final_reviews=(row,), final_clear=True, ready_pr=40)
+    found = status(**clear)
+    assert (found.kind, found.pr, found.final_clear) == (READY, 40, True)
+    assert "the fixes not reviewed" in found.line and "reviewed clean" not in found.line
+    assert "Merge" in merge_labels(found)
+    testing = status(**clear, tester="Maija")
+    assert testing.kind == TESTING and testing.final_clear
+    asked = status(**clear, question="Which day?")
+    assert (asked.kind, asked.ready_pr) == (QUESTION, 40) and "Merge" in merge_labels(asked)
+    # With no Merge on the headline, the final review keeps its own choices beside it.
+    for other, kind in (
+        (dict(running=True), WORKING),
+        (dict(died=True), DIED),
+        (dict(died=True, login_expired="main"), LOGIN_EXPIRED),
+    ):
+        found = status(**clear, **other)
+        assert found.kind == kind and "Merge" not in merge_labels(found)
+        assert found.final_reviews and not found.final_clear
+    assert status(**clear, handed_over=True).kind == PARKED
+
+
 def test_a_question_opens_the_chat_that_asked_it():
     row = front_row(card(derived=status(question="Which?", chat_href="/chats/a")), current=True)
     assert [(b.label, b.href) for b in row.buttons][0] == ("Open", "/chats/a")
-
-
-def test_a_paused_derived_work_is_listed_as_paused():
-    derived = card(derived=status(last_text="Noted.", ended_at=AT), paused=True, label_paused=True)
-    assert front_row(derived, current=True).section == "paused"
-    assert work_status(derived).headline == "Paused"
 
 
 def test_the_work_page_reads_the_same_status_as_its_row():
@@ -1668,7 +1741,7 @@ def test_a_deck_run_works_verification_job_is_a_wait(tmp_path):
     assert found.restart_only is True
     from agentdeck import keep_warm
 
-    held = SimpleNamespace(work_id=WORK.work_id, derived=found, paused=False)
+    held = SimpleNamespace(work_id=WORK.work_id, derived=found)
     assert keep_warm.waiting_chats([held], lambda work_id: "chat-a") == ()
     # The file is read again only once it changed (D5).
     assert _read_restart_nudges(app) == (("chat-a", registered),)
@@ -1877,6 +1950,10 @@ def _derived_with_reviews(
     policy=None,
     records=None,
     holds=None,
+    shared=None,
+    sibling=False,
+    text="Fixed it.",
+    epic=False,
 ):
     """``open_reviews`` (``(repository, number) -> (_open(...), ...)``) are review chats opened
     at their heads and still open; ``passes`` (``pull -> {"head", "at", "chat"}``) pass verdicts;
@@ -1938,13 +2015,15 @@ def _derived_with_reviews(
     history_by_pull: dict = {}
     for seq, event in enumerate(rows, 1):
         history_by_pull.setdefault(event.pull, []).append(replace(event, seq=seq))
-    session = _session(last_text="Fixed it.", last_message_at=ended)
+    session = _session(last_text=text, last_message_at=ended)
     snapshot = SimpleNamespace(
         state=_state(session),
         review_events={pull: tuple(events) for pull, events in history_by_pull.items()},
         review_chats=chats,
     )
-    return derived_for(app, snapshot, WORK, card(outputs=(output,)))
+    snapshot.work_reviews = {WORK.work_id: shared} if shared else {}
+    outputs = (output, replace(output, number=10)) if sibling else (output,)
+    return derived_for(app, snapshot, WORK, replace(card(outputs=outputs), epic_release=epic))
 
 
 def _open(head, *, chat=5, **fields):
@@ -2426,8 +2505,6 @@ def test_the_overview_pass_sends_one_request_and_forgets_a_work_that_rests_again
     assert testing.kind == TESTING
     ask_for_next_steps(app, [card(derived=testing)])
     assert ledger.get(ended.work_id) == (None, None)
-    # A paused Work is not asked.
-    assert ask_for_next_steps(app, [replace(ended, paused=True)]) == 0
 
 
 def test_a_review_stuck_after_the_decks_own_reviewer_tells_the_work_chat_once(tmp_path):
@@ -2453,7 +2530,6 @@ def test_a_review_stuck_after_the_decks_own_reviewer_tells_the_work_chat_once(tm
     assert scheduled[0].chat_id == "chat-a"
     assert "PR #9" in scheduled[0].text and "No reviewer said why." in scheduled[0].text
     assert "review-request" in scheduled[0].text
-    assert ask_for_next_steps(app, [replace(stuck, paused=True)]) == 0
     # Nobody came even after the deck's retry: failed too, told once for its own chat.
     quiet = dict(past_quiet, review_held=False, review_chat=6509)
     nobody = card(derived=status(**quiet))
@@ -2622,24 +2698,24 @@ async def test_an_ended_works_issue_is_reread_once_before_it_is_asked(tmp_path):
     assert await reread_ended_issues(app, [stuck]) == frozenset()
 
 
-async def test_a_resumed_work_is_asked_only_once_the_refresher_shows_it_resumed(
+async def test_a_work_is_asked_only_once_the_refresher_shows_its_ending(
     tmp_path, monkeypatch
 ):
-    """#3103: northwind/issues#530 was resumed and the pass asked it at once, but
-    delivery read the previous snapshot, where it was still paused, and refused the request.
-    The ledger counted it as asked, so the next ending was reported as a bug."""
+    """#3103: the pass asked northwind/issues#530 before it replaced the snapshot, so delivery
+    read the previous one and refused the request. The ledger counted it as asked, so the next
+    ending was reported as a bug."""
     from agentdeck.web import work_view
     from agentdeck.web.work_view import WorkOverview, WorkOverviewService
 
     app, scheduled, _ = _asking_app(tmp_path, _state(_session()))
     ended = card(derived=status(ended_at=AT, asks=True))
     service = WorkOverviewService(app)
-    service.overview = WorkOverview((replace(ended, paused=True),))
-    held: list[bool] = []
+    service.overview = WorkOverview(())
+    stale: list[bool] = []
     real_schedule = app.state.scheduled_messages.schedule
 
     def schedule(message):
-        held.append(any(c.paused for c in service.overview.cards))  # as ``paused_hold`` reads
+        stale.append(service.overview.cards != (ended,))
         return real_schedule(message)
 
     async def load(_app, *, now, changed_since=None):
@@ -2656,7 +2732,7 @@ async def test_a_resumed_work_is_asked_only_once_the_refresher_shows_it_resumed(
     assert scheduled == [], "a pass that failed a read still asks nothing"
     degraded = ()
     await service.refresh()
-    assert held == [False] and len(scheduled) == 1
+    assert stale == [False] and len(scheduled) == 1
     # #5136 review: a pass whose cards are equal but whose parents moved still replaces the
     # snapshot, so the owner-answer refusal never reads a stale closed-parent map.
     closed = {"github_issue:o/r#2": "github_issue:o/r#1"}
@@ -2725,9 +2801,8 @@ def test_a_work_whose_review_waits_on_its_checklist_is_asked_for_pre_review_done
     text = scheduled[0].text
     assert '{"pull_request": "eerovil/agentdeck#9"}' in text
     assert '{"pull_request": "eerovil/agentdeck#10"}' in text
-    # It says where a printed checklist went, so a cut `gh pr ready` output is no dead end.
-    assert "under `~/.local/share/agentdeck/pre-review/` if its file is there" in text
-    assert "else in this chat" in text
+    assert "checklist in this chat" in text
+    assert "prepare" in text and "Reuse that action" in text
     # While the Work's design review is asked and unanswered, pre-review-done would be
     # refused: the request says to wait for its verdict first (#4781).
     from agentdeck.web import work_view
@@ -2738,15 +2813,7 @@ def test_a_work_whose_review_waits_on_its_checklist_is_asked_for_pre_review_done
     assert ask_for_next_steps(app, [replace(ended, derived=later)]) == 1
     text = scheduled[0].text
     assert "waits on the Work's design review" in text and "it waits on you" not in text
-    assert "once it passes" in text and '{"pull_request": "eerovil/agentdeck#10"}' in text
-    # At the design-review series limit it says to ask the owner instead (#4800).
-    monkeypatch.setattr(work_view, "_design_limited", lambda app, work_id: True)
-    scheduled.clear()
-    later = status(ended_at=AT + timedelta(seconds=2), asks=True)
-    assert ask_for_next_steps(app, [replace(ended, derived=later)]) == 1
-    text = scheduled[0].text
-    assert "series limit" in text and "question box" in text and "it waits on you" not in text
-    assert '{"owner": "more"}' in text and '{"owner": "skip"}' in text and "`parked`" in text
+    assert "pass or correction" in text and '{"pull_request": "eerovil/agentdeck#10"}' in text
 
 
 def test_a_work_whose_verification_failed_is_not_asked_to_run_it_again(tmp_path):
@@ -2905,7 +2972,7 @@ def test_a_parked_work_waits_for_a_person_and_is_never_asked_for_a_next_step(tmp
     assert status(parked=True, pr_open=True, review_pr=9, review_since=AT).kind == REVIEW
 
 
-def test_a_posted_spec_waits_for_approval_and_is_never_asked_for_a_next_step(tmp_path):
+def test_a_posted_spec_waits_for_approval_and_is_never_asked_for_a_next_step(tmp_path, monkeypatch):
     """#3247: #3239 and #3185 posted their spec, ended the turn, and the deck asked each for
     a next step it could not give: building waits on a person's approval."""
     from agentdeck.db import ChatNote
@@ -2954,6 +3021,32 @@ def test_a_posted_spec_waits_for_approval_and_is_never_asked_for_a_next_step(tmp
     rev = spec_approval.revision(30, note(30).body)
     assert found.spec_rev == rev and row.attention.actions[0] == "approve_spec"
     assert [(b.action, b.confirmed) for b in row.buttons][:1] == [("approve_spec", rev)]
+    assert status(last_text="Approve this?", spec_posted_at=AT).kind == ASKED_IN_CHAT
+    # #5612: the original event, not the corrected display timestamp, determines edits.
+    from test_issue_latest_comment import repeat_row
+
+    repeat = note(32, body=repeat_row()["body"], created_at="2026-10-29T07:59:59Z",
+                  updated_at=repeat_row()["updated_at"])
+    delivery = spec_approval.new_row("chat-a", spec_approval.attempt_id(WORK.work_id, rev, 1), "")
+    monkeypatch.setattr(spec_approval, "owner_holds", lambda *_: True)
+    for notes_first in (True, False):
+        if notes_first:
+            notes.append(repeat)
+            assert not spec_approval.cached_revision(app, WORK, "chat-a")
+        cache.offer(key, GitHubMetadata({"id": 32, "seen": 32, "relevant": 30, "high": 30}))
+        if not notes_first:
+            assert spec_approval.cached_revision(app, WORK, "chat-a") == rev
+            notes.append(repeat)
+        assert spec_approval.cached_revision(app, WORK, "chat-a") == rev
+        assert spec_approval.still_wanted(app, delivery)
+        assert derived_for(app, snapshot, WORK, spec) == found
+        assert ask_for_next_steps(app, [replace(spec, derived=found)]) == 0 and not scheduled
+        cache.offer(key, GitHubMetadata({"id": 32, "seen": 32, "relevant": 31, "high": 31}))
+        assert not spec_approval.cached_revision(app, WORK, "chat-a")
+        assert not spec_approval.still_wanted(app, delivery)
+        assert derived_for(app, snapshot, WORK, spec).kind == ENDED
+        notes.pop()
+        cache.offer(key, GitHubMetadata({"id": 30, "seen": 30}))
     # Inside one pass the project's policy is read once: each read stats every manifest (#4639).
     reads: list[str] = []
     app.state.work_release.ports.policy = lambda repo: (reads.append(repo), policy)[1]
@@ -3643,44 +3736,6 @@ def test_merged_pull_requests_on_an_open_issue_are_the_agents_to_close():
     assert ended.kind == UNFINISHED and ended.pr == 37 and "#37" not in ended.line
 
 
-def test_a_handed_over_work_is_paused_by_its_issues_label():
-    """#2944: with no live card, the manifest's paused label on the cached issue pauses it."""
-    from agentdeck.work_overview import build_work_card
-
-    facts = replace(work_facts(WORK), record={"labels": ["Paused "]})
-    built = build_work_card(WORK, issue=None, title="t", facts=facts, paused_label="paused")
-    assert built.paused and built.label_paused and built.pause_label == "paused"
-    unlabelled = replace(facts, record={"labels": []})
-    assert not build_work_card(WORK, issue=None, title="t", facts=unlabelled,
-                               paused_label="paused").paused
-    assert not build_work_card(WORK, issue=None, title="t", facts=facts).paused
-
-
-def test_a_manifests_paused_label_is_part_of_the_cached_cards_key(monkeypatch):
-    """#2956: a manifest change to the paused label changes a card nothing else does."""
-    from agentdeck.web import work_view
-
-    label = {"value": "paused"}
-    monkeypatch.setattr(work_view, "_deck_paused_label", lambda app, repo: label["value"])
-    monkeypatch.setattr(work_view, "_derived_key", lambda app, snapshot, ref: ())
-    monkeypatch.setattr(work_view, "_can_send", lambda app: lambda key: False)
-    snapshot = SimpleNamespace(
-        state=SimpleNamespace(sessions={}, session_revision=None),
-        legs={}, owned={}, presentation=None, insight_states={}, titles={},
-        agent_titles={}, chat_titles={}, backlog=None, merges={}, board=None,
-        projection=SimpleNamespace(works_for_chat=lambda chat: ()),
-    )
-
-    def key():
-        return work_view._card_inputs(
-            _app(), snapshot, WORK, None, jobs=[], claims=None, facts=work_facts(WORK)
-        )[0]
-
-    before = key()
-    label["value"] = "on-hold"
-    assert key() != before
-
-
 def test_a_pass_reads_the_deck_wide_review_inputs_once_not_once_per_card():
     """#4014: every card's key read all 8,324 review chats' ``review_started``, about half
     the web loop's CPU. Once per pass now; a card's key holds the same values."""
@@ -3803,7 +3858,6 @@ async def test_a_quiet_review_gets_one_reviewer_started_by_the_deck(tmp_path, mo
     room["left"] = True
     assert await start_quiet_reviews(app, [stuck]) == 1
     assert await start_quiet_reviews(app, [stuck]) == 0, "once per chat"
-    assert await start_quiet_reviews(app, [replace(stuck, paused=True)]) == 0
     assert started == [5151]
 
 
@@ -4288,6 +4342,10 @@ def test_design_files_alone_move_the_cached_card(tmp_path, monkeypatch):
     handoff = {"comment": "8", "chat": "c", "since": now - 1}
     pending_path.write_text(json.dumps({"pending": {line["pull"]: handoff}}))
     verify(now - 1)
+    handoff["unknown"] = True
+    pending_path.write_text(json.dumps({"pending": {line["pull"]: handoff}}))
+    verify(None, unknown=True)
+    assert work_view._design_waits(app, WORK.work_id) is None
     pending_path.unlink()
     ledger.write_text(json.dumps([{**line, "started": now, "head": "comment-8"}]))
     verify(now)
@@ -4322,6 +4380,11 @@ def test_design_files_alone_move_the_cached_card(tmp_path, monkeypatch):
     assert work_view._design_waits(app, WORK.work_id) is False
     app.state.control_db = SimpleNamespace(path=tmp_path / "missing.db")
     check(None, 17, True)
+    assert work_view._design_waits(app, WORK.work_id) is None
+    from agentdeck.design_review import Verdicts
+
+    verdict_path.unlink()
+    Verdicts.beside(ledger).bind(issue, "7", "token", "action", "pass")
     assert work_view._design_waits(app, WORK.work_id) is None
 
 
@@ -4381,3 +4444,121 @@ def test_design_wait_only_extends_an_actionable_local_stop():
     assert waiting(notices=notice, starts=[line], receipts=receipt) == {}
     retry = {**line, "token": "new", "started": JUST.timestamp()}
     assert waiting(notices=notice, starts=[retry], receipts=receipt) == {issue: JUST}
+
+
+def test_reviews_not_passed_survives_a_new_commit():
+    history = [
+        _event(kind, head, AT + timedelta(seconds=i), text="Fix the row")
+        for i, head in enumerate(("a" * 40, "b" * 40))
+        for kind in ("asked", "changes")
+    ]
+    found = _derived_with_reviews({}, head="c" * 40, history=history)
+    assert found.kind == "reviews_not_passed"
+    assert found.review_rev.startswith("eerovil/agentdeck#9|")
+
+
+def test_a_pass_the_limit_does_not_count_is_no_review_of_the_final_fixes():
+    """#5738: it stands at the head, yet answers no review the deck asked for."""
+    from agentdeck import final_review, review_limit
+
+    head, pull = "a" * 40, "eerovil/agentdeck#9"
+    history = [
+        _event(kind, old * 40, AT + timedelta(seconds=i), request=str(i), text="Fix")
+        for i, old in enumerate("bc")
+        for kind in ("asked", "changes")
+    ]
+    limit = review_limit.decision(history, 0)
+    final = _event(
+        "final_review", head, AT + timedelta(seconds=9), request=limit.request,
+        work=WORK.work_id, grant=False, source=final_review.identity(history, limit),
+        offer="one", open=[], complete=True, members={pull: dict(head=head, state="OPEN")},
+    )
+    history += [final, _event("pass", head, AT + timedelta(seconds=20), request="z", chat="/c/5")]
+    found = _derived_with_reviews({}, history=history)
+    assert found.kind == READY and found.final_clear and not found.review_ref
+    assert "the fixes not reviewed" in found.line and "reviewed clean" not in found.line
+
+
+def test_shared_status_requires_current_membership_and_keeps_active_reviews():
+    import json
+
+    heads = {f"eerovil/agentdeck#{n}": "a" * 40 for n in (9, 10)}
+    inputs = {p: dict(state="OPEN", head=h) for p, h in heads.items()}
+    row = dict(
+        began=0,
+        inputs=json.dumps(dict(inputs=inputs)),
+        work=WORK.work_id, membership="stamp",
+        verdict="pass",
+        phase="done",
+        rounds=1,
+        request="id",
+        granted="",
+        findings="",
+        token="t",
+    )
+    history = [_event("pass", h, AT, p, request="t") for p, h in heads.items()]
+
+    def ready():
+        return (
+            _derived_with_reviews(
+                {}, awaiting=heads, passes={}, history=history, sibling=True, shared=row
+            ).kind
+            == READY
+        )
+
+    assert _derived_with_reviews({}, awaiting=heads, sibling=True).kind != READY
+    assert ready()
+    saved = row["inputs"]
+    row["inputs"] = "{}"
+    assert not ready()
+    row["inputs"] = saved
+    history[1].data.clear()
+    assert not ready()
+    history[1].data["request"] = "t"
+    row["stale"] = True
+    assert not ready()
+    reviewing = {("eerovil/agentdeck", 9): (_open("b" * 40),)}
+    assert _derived_with_reviews(reviewing, head="", sibling=True, shared=row).kind == REVIEW
+    row.update(rounds=2, verdict="changes", findings="Fix focus")
+    assert _derived_with_reviews({}, sibling=True, shared=row).review_rev
+    # #5670: the final reviews of both pull requests stand on the one shared stop.
+    from agentdeck import final_review, work_review
+
+    source = final_review.identity((), work_review.decision(row))
+    final = dict(request="id", work=WORK.work_id, grant=False, source=source, offer="one", open=[])
+    history += [_event("final_review", h, AT, p, **final) for p, h in heads.items()]
+    found = _derived_with_reviews({}, history=history, sibling=True, shared=row)
+    assert [r["offer"] for r in found.final_reviews] == ["one", "one"] and not found.review_rev
+    # #5738: with every finding fixed it is ready, but only at the very pull requests and heads
+    # the offer was made for, and not while the owner holds it.
+    fixed = dict(
+        final, complete=True, members={p: dict(head=h, state="OPEN") for p, h in heads.items()}
+    )
+
+    def settled(*, epic=False, **changes):
+        events = history[:-2] + [
+            _event("final_review", h, AT, p, **fixed | changes) for p, h in heads.items()
+        ]
+        return _derived_with_reviews({}, history=events, sibling=True, shared=row, epic=epic)
+
+    assert settled().kind == READY and settled().final_clear
+    # Each pull request's own pass at its head (``history``) lends the line no review.
+    assert history[0].kind == history[1].kind == "pass"
+    assert "reviewed clean" not in settled().line and not settled().review_ref
+    alone = {p: m for p, m in list(fixed["members"].items())[:1]}
+    moved = {p: dict(m, head="b" * 40) for p, m in fixed["members"].items()}
+    for changes in (dict(members=alone), dict(members=moved), dict(hold=True), dict(open=[1])):
+        assert settled(**changes).kind != READY, changes
+    release = settled(epic=True)  # an epic's release keeps the final review's own question
+    assert release.final_reviews and not release.final_clear and release.kind != READY
+    # #5683: a question asked in the chat, before the choice or after it, hides neither.
+    for minutes in (-10, 10):
+        asked = _derived_with_reviews(
+            {}, history=history, sibling=True, shared=row,
+            ended=AT + timedelta(minutes=minutes), text="Done.\n\nShould I also tidy the docs?",
+        )
+        assert asked.kind == ASKED_IN_CHAT and asked.final_reviews == found.final_reviews
+    # A stop joined from older ones says so where an open pull request's history is lost.
+    for lost, said in (([], False), (["eerovil/agentdeck#9"], True), (["a/b#1"], False)):
+        older = _derived_with_reviews({}, sibling=True, shared=dict(row, lost=lost))
+        assert ("its review history is lost" in repr(older)) == said

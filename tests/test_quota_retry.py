@@ -286,7 +286,6 @@ async def test_a_work_chat_the_limit_stopped_moves_once_to_the_next_listed_accou
     (move,) = started
     assert move.account.key == "claude_code:main"
     assert "The previous account (alt) reached its usage limit" in move.message
-    assert (move.model, move.effort) == (None, None)
     # The same stop never starts a second chat, not even after a restart.
     assert await service.reconcile(now=now) == 0
     again, started_again = _moves(tmp_path, session, accounts)
@@ -325,8 +324,8 @@ async def test_a_stopped_chat_waits_when_it_cannot_usefully_move(tmp_path, monke
     assert await service.reconcile(now=now) == 1
     service, started = _moves(tmp_path, far, both, repository=None)
     assert await service.reconcile(now=now) == 0
-    # #4181: an account picked in New work is waited for, never left; a picked model is
-    # carried to the new leg instead.
+    # #4181: an account picked in New work is waited for, never left; a picked model
+    # alone does not stop the move.
     from agentdeck.db import StartChoice
 
     service, started = _moves(tmp_path, far, both, choice=StartChoice("claude_code:alt"))
@@ -336,11 +335,7 @@ async def test_a_stopped_chat_waits_when_it_cannot_usefully_move(tmp_path, monke
     picked = StartChoice(model="opus", effort="high")
     service, started = _moves(tmp_path, later, both, choice=picked)
     assert await service.reconcile(now=now) == 1
-    assert (started[0].account.key, started[0].model, started[0].effort) == (
-        "claude_code:main",
-        "opus",
-        "high",
-    )
+    assert started[0].account.key == "claude_code:main"
     monkeypatch.setattr(
         github, "account_refusal_detail", lambda _cache, _account, **_: ("5h at 100%", None)
     )
@@ -388,8 +383,10 @@ async def test_a_moved_leg_starts_as_the_same_chat_with_the_work_role(tmp_path, 
     class _Db:
         marks = True
 
+        defaults = {}
+
         def load_account_new_chat_defaults(self, _key):
-            return {}
+            return self.defaults
 
         def planned_resets(self):
             return {}
@@ -417,12 +414,17 @@ async def test_a_moved_leg_starts_as_the_same_chat_with_the_work_role(tmp_path, 
     assert kwargs["session_token"] == token
     assert kwargs["source_session_key"] == session.key
     assert kwargs["model"] is None
-    # #4181: a model picked in New work goes with the chat, over the saved default.
+    # #5718: the new leg starts on the new account's saved defaults, whatever model the
+    # project sets for a Work's first chat (#4723).
     from dataclasses import replace
 
-    calls.clear()
-    assert await start_moved_leg(app, replace(move, model="opus", effort="high")) == STARTED
+    store.defaults = {"model": "opus", "effort": "high"}
+    with monkeypatch.context() as patch:
+        patch.setattr("agentdeck.poller_ops.work_models", lambda _root: {"o/repo": "sonnet"})
+        patch.setattr("agentdeck.work_start.work_accounts", lambda *args: [move.account])
+        assert await start_moved_leg(app, replace(move, repository="o/repo")) == STARTED
     assert (calls[-1][3]["model"], calls[-1][3]["effort"]) == ("opus", "high")
+    store.defaults = {}
     # A leg of the old keeper chat mode moves on as a Work chat (#4865, #5092).
     keeper = replace(move, session=replace(session, owned_role="keeper"))
     assert await start_moved_leg(app, keeper) == STARTED

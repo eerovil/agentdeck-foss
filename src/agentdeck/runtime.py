@@ -11,6 +11,7 @@ import uuid
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -65,7 +66,8 @@ from .providers.delivery import (
     SessionDeliveryFence,
     delivery_participated,
 )
-from .providers.instructions import SessionRole
+from .providers.instructions import SessionRole, stored_session_role
+from .providers.runtime_socket_client import SENDER_HEADER
 from .providers.usage import shared_cache_dir
 from .restart_nudge import (
     NUDGE_MESSAGE,
@@ -157,6 +159,17 @@ class _RefusedBootDelivery:
     late_message: str | None = None
 
 
+def _usable_inventory(host: CodexWorkerHost) -> bool:
+    if not host.inventory_complete:
+        return False
+    try:
+        snapshot = host.snapshot()
+    except Exception:
+        log.exception("revival: cannot verify Codex worker inventory")
+        return False
+    return isinstance(snapshot, Mapping) and isinstance(snapshot.get("workers"), Mapping)
+
+
 def _keyed_session_keys(
     snapshots: Mapping[tuple[str, str], Mapping[str, Any]],
 ) -> set[str]:
@@ -211,6 +224,7 @@ class VerificationRerunRequest(BaseModel):
     work_id: str
     repository: str
     head: str
+    branch: str = ""
     #: Run this instead of the last verification's command: only ``["bin/test.sh"]``, the
     #: green run a light pull request merges on (#4399), or the command the manifest names as
     #: the repository's ``test_command`` (#5068).
@@ -287,6 +301,12 @@ class PermissionPromptsRequest(ThreadRequest):
     enabled: bool
 
 
+class ModelRequest(ThreadRequest):
+    model: str | None = None
+    effort: str | None = None
+    expected_model: str | None = None
+
+
 class StartRequest(ActionRequest):
     cwd: str
     message: str
@@ -348,6 +368,8 @@ class DeliverRequest(ActionRequest):
     # Start the fresh session as a copy of this one, cut after ``fork_at`` (#2485).
     fork_session_id: str | None = Field(default=None, max_length=256)
     fork_at: str | None = Field(default=None, max_length=256)
+    # A Continue: it starts past the account's running-chat cap whatever its role (#5598).
+    past_cap: bool = False
     # Which Work and Run this delivery belongs to (#2142). Machine metadata: frozen onto the
     # delivery receipt before any provider write and echoed back, never put in the prompt.
     # Both or neither; half a correlation is ignored.
@@ -726,6 +748,17 @@ class ClaudeWorkerRuntime:
         self.hosts.clear()
 
 
+# Which process a request came from, for the line that says who sent a message (#5625).
+_SENDER: ContextVar[str] = ContextVar("agentdeck_sender", default="the runtime")
+
+
+def _log_send(action: str, account: str, session: str, delivery_id: str | None) -> None:
+    log.info(
+        "%s of %s to %s %s from %s",
+        action, delivery_id or "a message with no id", account, session, _SENDER.get(),
+    )
+
+
 async def _timed_action[ActionResult: (InjectResult, DeliverResult)](
     action: str,
     label: str,
@@ -831,6 +864,15 @@ class CodexRuntime:
             write_uncertain=result.action == "uncertain",
         )
 
+    def capture_shutdown(self, nudges: RestartNudges) -> None:
+        for label, client in tuple(self.clients.items()):
+
+            def drained(label=label, client=client) -> None:
+                if self.clients.get(label) is client:
+                    nudges.save_drained(label, client)
+
+            client.capture_shutdown(drained)
+
     def set_worker_change_callback(self, callback: Callable[[str, str], None]) -> None:
         self._worker_change = callback
 
@@ -866,6 +908,14 @@ class CodexRuntime:
                     ),
                     web_only=lambda thread_id, account=account: (
                         self._budget_db.web_only(f"{account.key}:{thread_id}")
+                    ),
+                    identity=lambda thread_id, account=account: (
+                        self._budget_db.token_of_session(f"{account.key}:{thread_id}"),
+                        stored_session_role(
+                            self._budget_db.session_role(
+                                f"{account.key}:{thread_id}", strict=True
+                            )
+                        ),
                     ),
                     artifact_root=self._artifact_root,
                     open_questions_path=self._open_questions_root / f"{label}.json",
@@ -1045,6 +1095,18 @@ class CodexRuntime:
             return await self.set_bypass_permissions(label, thread_id, True)
         return InjectResult(True)
 
+    async def set_model(self, label: str, body: ModelRequest) -> InjectResult:
+        """Switch the model and effort of a chat's next turns, in place (#5721)."""
+        locked = self.web_only_refusal(f"{self.accounts[label].key}:{body.thread_id}")
+        if locked is not None:
+            return locked
+        return await self.client(label).set_model(
+            body.thread_id,
+            model=body.model,
+            effort=body.effort,
+            expected_model=body.expected_model,
+        )
+
     def web_only_refusal(self, session_key: str) -> InjectResult | None:
         """A refusal when this chat is locked to web search; a failed read refuses (#4381)."""
         try:
@@ -1068,7 +1130,13 @@ class CodexRuntime:
         )
 
     async def nudge_session(
-        self, label: str, thread_id: str, delivery_id: str, message: str = NUDGE_MESSAGE
+        self,
+        label: str,
+        thread_id: str,
+        delivery_id: str,
+        message: str = NUDGE_MESSAGE,
+        *,
+        still_current: Callable[[], bool] | None = None,
     ) -> DeliverResult:
         """Queue one fenced message onto a runtime-owned Codex thread.
 
@@ -1077,9 +1145,7 @@ class CodexRuntime:
         """
         client = self.clients.get(label)
         if client is None:
-            return DeliverResult(
-                False, "rejected", reason=f"unknown Codex account {label!r}"
-            )
+            return DeliverResult(False, "rejected", reason=f"unknown Codex account {label!r}")
         return await self.deliver_to_session(
             label,
             thread_id,
@@ -1088,7 +1154,13 @@ class CodexRuntime:
             effort=None,
             operation="queue",
             delivery_id=delivery_id,
-            send=lambda: client.queue_turn(thread_id, message),
+            send=lambda: (
+                client.queue_turn(
+                    thread_id, message, require_idle=True, still_current=still_current
+                )
+                if still_current
+                else client.queue_turn(thread_id, message)
+            ),
         )
 
     def active_turn_count(self) -> int:
@@ -1260,6 +1332,8 @@ class RestartNudges:
         # None until begin_boot() reads the marker: unknown, which is reported as a
         # death rather than as a restart we cannot prove happened cleanly.
         self._previous_exit_clean: bool | None = None
+        self._shutdown_turns: dict[str, str] = {}
+        self._drained: dict[str, CodexAppServer] | None = {}
         self._budget_db = budget_db
         # One identity for every nudge this boot delivers, so the at-most-once
         # fence deduplicates a repeat inside this process without ever swallowing
@@ -1320,20 +1394,52 @@ class RestartNudges:
     def begin_boot(self) -> None:
         """Read how the last runtime exited and mark this one running (#1547)."""
         try:
-            self._previous_exit_clean = self.exit_marker.claim()
+            self._previous_exit_clean, self._shutdown_turns = self.exit_marker.claim_turns(
+                self.registry.ttl_s
+            )
         except Exception:  # noqa: BLE001 -- boot must survive an unusable marker
             log.exception("revival: could not claim the exit marker")
             self._previous_exit_clean = None
+            self._shutdown_turns = {}
 
-    def end_boot(self) -> None:
+    def save_drained(self, label: str, client: CodexAppServer) -> None:
+        """On the event loop, independent of HTTP drain. Never mark a clean exit here."""
+        if self._drained is None:
+            return
+        self._drained[label] = client
+        turns = self.shutdown_turns(self._drained)
+        self.exit_marker.mark_stopping(turns)
+
+    def shutdown_turns(self, clients: dict[str, CodexAppServer]) -> dict[str, str]:
+        """Read only after the child readers have drained, before the DB closes."""
+        turns = {}
+        owned = self._owned_session_keys()
+        for label, client in clients.items():
+            try:
+                candidates = client.shutdown_turns()
+                if not candidates:
+                    continue
+                host = self._workers["codex"].host(label)
+                if not _usable_inventory(host):
+                    continue
+                for thread, turn in candidates.items():
+                    key = f"codex:{label}:{thread}"
+                    if key in owned and host.find_key_by_session(thread) is None:
+                        turns[key] = turn
+            except Exception:
+                log.exception("revival: incomplete shutdown inventory for %s", label)
+        return turns
+
+    def end_boot(self, turns: dict[str, str] | None = None) -> None:
         """Record that this runtime is exiting cleanly, from the lifespan teardown.
 
         Only a graceful stop reaches here. An OOM ``SIGKILL`` skips the teardown
         entirely, which is exactly what leaves the marker saying "running" and
         tells the next boot it is looking at a crash.
         """
+        self._drained = None
         try:
-            self.exit_marker.mark_clean()
+            self.exit_marker.mark_clean(turns)
         except Exception:  # noqa: BLE001 -- shutdown must not fail on a marker
             log.exception("revival: could not mark a clean exit")
 
@@ -1451,6 +1557,7 @@ class RestartNudges:
                         session_key,
                         message=message,
                         delivery_id=pending.delivery_id,
+                        shutdown_turn=pending.survivor.shutdown_turn if pending.survivor else None,
                     )
                 except Exception:  # noqa: BLE001 -- one bad chat must not skip the rest
                     # It may have written before it failed: never again from here.
@@ -1554,7 +1661,7 @@ class RestartNudges:
         # excluded whatever the keyed scan decided about them: one chat is judged
         # by one rule, and a live or idle keyed worker is not a survivor twice.
         try:
-            candidates = await self._session_candidates()
+            candidates = await self._session_candidates(snapshots)
         except Exception:  # noqa: BLE001 -- boot must survive an unreadable provider
             log.exception("revival: could not scan sessions for survivors")
             candidates = []
@@ -1580,7 +1687,9 @@ class RestartNudges:
             if wrote:
                 already.add(survivor.session_key)
 
-    async def _session_candidates(self) -> list[SessionCandidate]:
+    async def _session_candidates(
+        self, snapshots: Mapping[tuple[str, str], dict[str, Any]]
+    ) -> list[SessionCandidate]:
         """Deck-owned chats with no worker key, read off the providers' transcripts.
 
         Only the providers with a session runtime are scanned: a chat this pass
@@ -1615,12 +1724,25 @@ class RestartNudges:
                     session_key = f"{provider_id}:{label}:{session.session_id}"
                     if session_key not in owned:
                         continue
+                    mid_turn = bool(session.thinking or session.stalled)
+                    turn = None
+                    if provider_id == "codex":
+                        # A newer turn can start during the scan. Never let a marked
+                        # session bypass the abort check via ordinary crash recovery.
+                        turn = self._shutdown_turns.get(session_key)
+                        snapshot = snapshots.get((provider_id, label))
+                        if turn and (
+                            not isinstance(snapshot, Mapping)
+                            or not isinstance(snapshot.get("workers"), Mapping)
+                        ):
+                            continue
                     candidates.append(
                         SessionCandidate(
+                            shutdown_turn=turn,
                             session_key=session_key,
                             provider_id=provider_id,
                             label=str(label),
-                            mid_turn=bool(session.thinking or session.stalled),
+                            mid_turn=mid_turn,
                             live=session_key in live,
                             last_activity=_epoch(session.last_activity),
                         )
@@ -1639,9 +1761,9 @@ class RestartNudges:
             return set()
 
     async def _revive(self, survivor: Survivor, previous: RevivalRecord | None) -> bool:
-        if revival_looped(
-            survivor, previous, previous_exit_clean=self._previous_exit_clean
-        ):
+        # A forced stop is still a crash for every other chat.
+        planned = True if survivor.shutdown_turn else self._previous_exit_clean
+        if revival_looped(survivor, previous, previous_exit_clean=planned):
             if survivor.reason == BACKGROUND:
                 # Nothing died on a revival here: the chat is still waiting on a
                 # background task we already told it about, which no restart will
@@ -1665,12 +1787,15 @@ class RestartNudges:
         dropped = self._unread_dropped(survivor)
         message = revival_message(
             survivor.reason,
-            previous_exit_clean=self._previous_exit_clean,
+            previous_exit_clean=planned,
             unread=unread,
             dropped=dropped,
         )
         outcome = await self.deliver_to_session(
-            survivor.session_key, message=message, delivery_id=delivery_id
+            survivor.session_key,
+            message=message,
+            delivery_id=delivery_id,
+            shutdown_turn=survivor.shutdown_turn,
         )
         log.info(
             "revival: %s (%s) -> %s",
@@ -1691,7 +1816,9 @@ class RestartNudges:
                     delivery_id=delivery_id,
                     kind="revival",
                     survivor=survivor,
-                    late_message=late_revival_message(
+                    late_message=None
+                    if survivor.shutdown_turn
+                    else late_revival_message(
                         survivor.reason,
                         previous_exit_clean=self._previous_exit_clean,
                         cut_off_at=self._boot_stamp,
@@ -1853,6 +1980,7 @@ class RestartNudges:
         *,
         message: str,
         delivery_id: str,
+        shutdown_turn: str | None = None,
     ) -> DeliverResult:
         """Write one fenced message into any owned chat, by session key.
 
@@ -1881,6 +2009,24 @@ class RestartNudges:
             host = runtime.host(label)
         except HTTPException as exc:
             return DeliverResult(False, "rejected", reason=str(exc.detail))
+        if shutdown_turn:
+            # Never reroute a dashboard continuation to a newly bound worker.
+            sessions = self._session_runtimes[provider_id]
+            client = sessions.clients.get(label)
+
+            def still_current() -> bool:
+                return (
+                    _usable_inventory(host)
+                    and host.find_key_by_session(session_id) is None
+                    and client is not None
+                    and client.shutdown_abort(session_id, shutdown_turn, self.registry.ttl_s)
+                )
+
+            if not still_current():
+                return DeliverResult(False, "rejected", reason="shutdown turn superseded")
+            return await sessions.nudge_session(
+                label, session_id, delivery_id, message, still_current=still_current
+            )
         key = host.find_key_by_session(session_id)
         if key is not None:
             role = host.worker_role(key)
@@ -2518,20 +2664,23 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
             change_feed.close()
             await slot_leases.stop()
             await jobs.stop()
+            clients = runtime.clients.copy()
             await runtime.stop()
+            turns = restart_nudges.shutdown_turns(clients)
             await claude_workers.stop()
             budget_db.close()
             if work_workspaces is not None:
                 work_workspaces.store.close()
             # Last, and only on a graceful stop: an OOM kill never reaches here,
             # which is what tells the next boot it is looking at a crash.
-            restart_nudges.end_boot()
+            restart_nudges.end_boot(turns)
 
     app = FastAPI(title="agentdeck-codex-runtime", lifespan=lifespan)
     app.state.change_feed = change_feed
 
     @app.middleware("http")
     async def mark_after_control(request, call_next):
+        _SENDER.set(request.headers.get(SENDER_HEADER, "unknown sender")[:300])
         response = await call_next(request)
         # A control request can change what the web reads without passing any of the
         # points ``_wire_change_feed`` hooks (an interrupt, an answer, a lease); the
@@ -2606,6 +2755,7 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
     async def enqueue(body: JobSubmitRequest, *, conditional: bool) -> dict:
         queue = _require_jobs()
         policy = None
+        repository = ""
         script = False
         # Where a verification's checkout is now says which head it will test, before it
         # starts (#5186): a queued run of a new head already supersedes the old one's.
@@ -2644,7 +2794,10 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
                     body.work_id, submitted_workspace or {}, body.cwd, body.command, script=script
                 )
                 if existing:
-                    return existing
+                    from . import final_review
+
+                    if not final_review.needs_fresh(budget_db, body.work_id, repository, existing):
+                        return existing
             job = queue.submit(
                 helper_binding=vars(binding) if binding else None,
                 command=body.command,
@@ -2724,7 +2877,12 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
                 )
         try:
             job = await _require_jobs().rerun_verification(
-                body.work_id, body.repository, body.head, command=body.command, allowed=allowed
+                body.work_id,
+                body.repository,
+                body.head,
+                command=body.command,
+                allowed=allowed,
+                branch=body.branch,
             )
         except JobError as exc:
             raise HTTPException(422, detail=str(exc)) from exc
@@ -3071,6 +3229,12 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
                 if body.expected_last_result_at is not None
                 else {}
             )
+            _log_send(
+                action,
+                f"{provider}:{label}",
+                body.expected_session_id or body.key,
+                body.delivery_id,
+            )
             result = await _timed_action(
                 action,
                 f"{provider}:{label}",
@@ -3100,6 +3264,7 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
                         else {}
                     ),
                     **({"correlation": correlation} if correlation is not None else {}),
+                    **({"past_cap": True} if body.past_cap else {}),
                     **(
                         {"fork_from": ForkFrom(body.fork_session_id, body.fork_at)}
                         if body.fork_session_id and body.fork_at
@@ -3510,6 +3675,7 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
         client = runtime.client(label)
         images, root = _preserve_images(client.account, body.images)
         cleanup_now = True
+        _log_send("queue", f"codex:{label}", body.thread_id, body.client_action_id)
         try:
             result = await _timed_action(
                 "send",
@@ -3563,8 +3729,18 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
             await runtime.set_bypass_permissions(label, body.thread_id, body.enabled)
         )
 
+    @app.post("/accounts/{label}/model")
+    async def switch_model(label: str, body: ModelRequest) -> dict[str, Any]:
+        if codex_workers.host(label).find_key_by_session(body.thread_id) is not None:
+            # Its worker record names the model its next thread starts on (#5721).
+            return _result(
+                InjectResult(False, "a managed worker's model cannot be switched")
+            )
+        return _result(await runtime.set_model(label, body))
+
     @app.post("/accounts/{label}/steer")
     async def steer(label: str, body: TurnRequest) -> dict[str, Any]:
+        _log_send("steer", f"codex:{label}", body.thread_id, body.client_action_id)
         return _deliver_result(
             await _timed_action(
                 "steer",

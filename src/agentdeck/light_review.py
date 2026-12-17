@@ -60,6 +60,9 @@ FETCH_TIMEOUT_S = 120.0
 FETCH_GRACE_S = 5.0
 #: Head entries kept per pull request.
 KEEP_HEADS = 20
+#: The longest ``checklist`` waits for its diff read (#5626): its caller answers a web request
+#: of ``services_link.CALL_TIMEOUT_S``. The read goes on, and a call again joins it.
+CHECKLIST_READ_S = 25.0
 DEFAULT_LIMIT = 15
 
 LIGHT = "light"
@@ -511,6 +514,21 @@ class BenchLine:
                 self._cond.notify_all()
 
 
+@dataclass
+class _DiffRead:
+    head: str
+    task: asyncio.Task[tuple[Decision, str]]
+
+
+@dataclass(frozen=True)
+class Checklist:
+    decision: Decision | None
+    store: bool = False
+    tip: str = ""
+    digest: str = ""
+    docs_only: bool | None = None
+
+
 class LightReview:
     """The rows, bench runs and messages of lighter review (#4399)."""
 
@@ -526,6 +544,8 @@ class LightReview:
         self._line = BenchLine()
         #: Every fetch into a checkout's ``refs/agentdeck/light/`` holds it (rule 7).
         self._fetch_lock = asyncio.Lock()
+        #: ``pull`` -> its last head read by ``_decide_once``, until ``checklist`` takes it.
+        self._reads: dict[str, _DiffRead] = {}
 
     # --- reads, synchronous and local ---
 
@@ -611,6 +631,13 @@ class LightReview:
         return self._locks.setdefault(pull, asyncio.Lock())
 
     def _put(self, pull: str, record: dict, *, merged: bool | None = None) -> bool:
+        self._trim(record)
+        return bool(
+            self.ports.store.put_light_review(pull, _repository(pull), record, merged=merged)
+        )
+
+    @staticmethod
+    def _trim(record: dict) -> None:
         heads = _heads(record)
         if len(heads) > KEEP_HEADS:
             keep = sorted(heads, key=lambda sha: float(heads[sha].get("seen_at") or 0))
@@ -623,9 +650,6 @@ class LightReview:
             }
             record["heads"] = {sha: heads[sha] for sha in heads if sha in kept}
         record["told"] = list(record.get("told") or [])[-200:]
-        return bool(
-            self.ports.store.put_light_review(pull, _repository(pull), record, merged=merged)
-        )
 
     def _alive(self, pull: str, head: str, running: dict) -> bool:
         task = self._runs.get(f"{pull}@{head}")
@@ -855,7 +879,7 @@ class LightReview:
 
     # --- the review point ---
 
-    async def _limit(self, pull: str, work_id: str) -> str:
+    async def _limit(self, pull: str, work_id: str | None) -> str:
         """The review point's rule when the limit is reached, else ""; files it then."""
         repository = _repository(pull)
         policy = self.ports.policy(repository)
@@ -865,7 +889,8 @@ class LightReview:
         count, pulls = await self._merged_light(repository)
         if count < limit:
             return ""
-        await self._file_point(repository, limit, pulls, work_id)
+        if work_id is not None:  # no issue filing before the checklist is accepted
+            await self._file_point(repository, limit, pulls, work_id)
         return f"the review point of {limit} light merges is reached"
 
     async def _merged_light(self, repository: str) -> tuple[int, list[str]]:
@@ -925,12 +950,40 @@ class LightReview:
 
     # --- decisions ---
 
-    async def _decision(self, pull: str, head: str, work_id: str) -> tuple[Decision, str, str]:
-        """A new decision for ``head``: ``(decision, base tip, digest)``."""
-        rule = await self._limit(pull, work_id)
+    async def _decide_once(self, pull: str, head: str) -> tuple[Decision, str]:
+        """Join a previous checklist's unfinished or unconsumed read (#5626)."""
+        kept = self._reads.get(pull)
+        if kept is None or kept.head != head:
+            kept = _DiffRead(head, asyncio.ensure_future(self._decide_git(pull, head)))
+            self._reads[pull] = kept
+        try:
+            decision, tip = await asyncio.wait_for(asyncio.shield(kept.task), CHECKLIST_READ_S)
+        except TimeoutError:
+            why = f"git is still reading it after {CHECKLIST_READ_S:g} s"
+            raise LightError(
+                f"{pull}'s diff at {_short(head)} could not be read ({why}), so"
+                " no review started; call pre-review-done again"
+            ) from None
+        if self._reads.get(pull) is kept:
+            del self._reads[pull]
+        if decision.unread:
+            raise LightError(
+                f"{pull}'s diff at {_short(head)} could not be read ({decision.rule}), so"
+                " no review started; call pre-review-done again"
+            )
+        return decision, tip
+
+    async def _decision(
+        self, pull: str, head: str, work_id: str, *, once: bool = False
+    ) -> tuple[Decision, str, str]:
+        """A new decision for ``head``. Only the checklist shares reads across retries."""
+        rule = await self._limit(pull, None if once else work_id)
         if rule:
             return Decision(False, rule, kind=LIMIT), "", ""
-        decision, tip = await self._decide_git(pull, head)
+        if once:
+            decision, tip = await self._decide_once(pull, head)
+        else:
+            decision, tip = await self._decide_git(pull, head)
         digest = ""
         if decision.light:
             with contextlib.suppress(Exception):
@@ -959,18 +1012,15 @@ class LightReview:
             entry["digest"] = digest
         return decision
 
-    async def checklist(self, pull: str, head: str, work_id: str) -> Decision | None:
-        """``pre-review-done``'s decision for ``head``: ``None`` where lighter review is off.
-
-        Raises ``LightError`` when git could not be read (nothing is written, no review
-        starts) or the decision could not be stored. A light head with no verdict and no bench
-        running starts its bench; one with a pass is told it again."""
+    async def prepare_checklist(self, pull: str, head: str, work_id: str) -> Checklist:
+        """Resolve the diff before evidence checks and before clearing the hold (#5626).
+        No bench starts until the caller accepts this decision."""
         pull = pull.lower()
         if not self.handles(_repository(pull)):
-            return None
+            return Checklist(None)
         why = self.full_why(pull)
         if why:
-            return Decision(False, f"it takes a full review: {why}")
+            return Checklist(Decision(False, f"it takes a full review: {why}"))
         entry = self._load(pull)["heads"].get(head) or {}
         tip = digest = ""
         docs_only = None
@@ -979,23 +1029,38 @@ class LightReview:
             if decision.light:
                 # Decided light before the review point was reached: it stays written,
                 # and the limit sends the pull request to full review for good.
-                rule = await self._limit(pull, work_id)
+                rule = await self._limit(pull, None)
                 if rule:
-                    await self._overtaken(pull, rule)
-                    return Decision(False, f"it takes a full review: {rule}", kind=LIMIT)
+                    return Checklist(Decision(False, rule, kind=LIMIT))
                 if "docs_only" not in entry and not entry.get("verdict"):
                     # A light head decided before #5179: read once whether it is docs only,
-                    # so it passes with no bench. An unread diff leaves it to the bench.
-                    again, _tip = await self._decide_git(pull, head)
-                    if not again.unread:
-                        docs_only = again.light and again.docs_only
+                    # so it passes with no bench.
+                    again, _tip = await self._decide_once(pull, head)
+                    docs_only = again.light and again.docs_only
         else:
-            decision, tip, digest = await self._decision(pull, head, work_id)
-            if decision.unread:
-                raise LightError(
-                    f"{pull}'s diff at {_short(head)} could not be read ({decision.rule}), so"
-                    " nothing was decided and no review started; call pre-review-done again"
-                )
+            decision, tip, digest = await self._decision(pull, head, work_id, once=True)
+        return Checklist(decision, True, tip, digest, docs_only)
+
+    async def checklist(
+        self,
+        pull: str,
+        head: str,
+        work_id: str,
+        prepared: Checklist | None = None,
+        *,
+        accept_light: Callable[[dict], None] | None = None,
+    ) -> Decision | None:
+        """Apply the accepted decision, starting a light bench only after the hold clears."""
+        pull = pull.lower()
+        plan = prepared or await self.prepare_checklist(pull, head, work_id)
+        decision = plan.decision
+        if decision and decision.kind == LIMIT:
+            await self._limit(pull, work_id)
+            if not plan.store:
+                await self._overtaken(pull, decision.rule)
+        if not plan.store or decision is None:
+            return decision
+        tip, digest, docs_only = plan.tip, plan.digest, plan.docs_only
         start = None
         async with self._lock(pull):
             record = self._load(pull)
@@ -1006,6 +1071,10 @@ class LightReview:
                 entry["docs_only"] = docs_only
             decision = self._write_decision(entry, decision, tip, digest)
             why = full_for_good(record, self._reviewed(pull))
+            if plan.decision.light and (why or not decision.light):
+                # Full won during the read, lock wait or history retry. Leave the
+                # record alone until the router has checked the evidence.
+                return Decision(False, f"it takes a full review: {why}") if why else decision
             if decision.light and not why:
                 round_ = int(record.get("round") or 0) + 1
                 record["round"] = round_
@@ -1017,10 +1086,17 @@ class LightReview:
                     self._owe(record, f"light-review:{pull}@{head}:pass:r{round_}", head, text)
                 elif not entry.get("verdict") and not entry.get("running"):
                     # Pending and could not run rerun here only (rule 1).
-                    self._cancel_retry(pull, head, entry)
+                    entry.pop("retry_at", None)
                     start = self._mark_running(entry, round_, first=False)
-            if not self._put(pull, record):
+            if decision.light and not why and accept_light is not None:
+                # Save the entire round and the checklist event together. A failed
+                # transaction leaves even a pending retry timer untouched.
+                self._trim(record)
+                accept_light(record)
+            elif not self._put(pull, record):
                 raise LightError(f"the decision for {pull} at {_short(head)} could not be stored")
+            if start is not None:
+                self._cancel_retry(pull, head, entry)
         if start is not None:
             self._start(pull, head, start)
         await self._send_owed(pull)

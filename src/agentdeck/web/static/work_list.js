@@ -206,8 +206,9 @@
   // What was done here, on the card and on the line that shows it (CSS reads it there).
   function markDid(node, did) {
     node.setAttribute('data-fr-did', did);
-    var age = node.querySelector('.ib-age');
-    if (age) age.setAttribute('data-fr-did', did);
+    // An open card says it on its source line, a shut one on its age (#5592).
+    Array.prototype.forEach.call(node.querySelectorAll('.ib-age, .ib-line'),
+      function (line) { line.setAttribute('data-fr-did', did); });
   }
   window.agentdeckMarkDid = markDid;
 
@@ -620,7 +621,7 @@
     var form = e.detail && e.detail.elt;
     if (!form || !form.matches || !form.matches('form[data-work-action]')) return;
     // The front page and a Work can sit side by side, each with its own slot (#2290).
-    var scope = form.closest('.work-main, .session-sidebar, .session-work-actions') || document;
+    var scope = form.closest('.work-main, .session-sidebar, .session-work-actions, .session-final-review') || document;
     var result = scope.querySelector('.work-action-result');
     if (!result || !uncertain(e.detail.xhr)) return;
     result.innerHTML = '';

@@ -880,16 +880,6 @@ def _provision_steps(loaded, adapter, paths) -> list:
             )
             for repo in loaded.manifest.issue_repos()
         ]
-    if board.paused_label:
-        steps += [
-            ensure_label(
-                repo,
-                board.paused_label,
-                "Paused: the Poller starts, restarts and merges nothing here until it is removed",
-                "paused-label",
-            )
-            for repo in loaded.manifest.issue_repos()
-        ]
     # Every board can hold scheduled tasks (#2517), so every issue repository gets the label a
     # worker or a person puts on one.
     from .schedules import LABEL as SCHEDULED_LABEL

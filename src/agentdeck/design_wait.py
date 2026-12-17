@@ -13,8 +13,8 @@ OWNER_WAIT = (
     " question box decide what you build, not this verdict: while any question there (the"
     " redesign or a mechanism check) is unanswered, write no code for that problem (fix other"
     " findings as usual); once all are answered, do what they picked, whether that is the"
-    " redesign, a narrow fix, simplifying, accepting it as is, rethinking it together, shipping"
-    " now or a pause."
+    " redesign, a narrow fix, simplifying, accepting it as is, rethinking it together or"
+    " shipping now."
 )
 
 #: What an agent does with a design whose change the owner dropped (#5145): it withdraws it with
@@ -23,9 +23,17 @@ OWNER_WAIT = (
 DROPPED_MARK = "**Design (withdrawn, the owner dropped it):**"
 DROPPED_ASK = (
     "If the owner dropped the change this design describes (they picked, in your question box,"
-    " not to make it, or to make only a change with no shared row, lock or retry; a pause or"
+    " not to make it, or to make only a change with no shared row, lock or retry;"
     " a simplified design is no drop), withdraw the design instead: edit its comment so its"
     " first line opens"
     f" `{DROPPED_MARK}`. A withdrawn design holds no code review, and work left with no"
     " shared row, lock or retry needs no new design."
+)
+
+CORRECTION = (
+    "This Work gets one design review. Do not resubmit. Before coding, record the correction"
+    " and any amendments on the issue and in the linked acceptance snapshot. Follow the"
+    " corrected design and test each case for code review. Resolve incomplete findings."
+    " Ask the owner in your question box for any missing decision, wait for their answer"
+    " and record it before dependent code. Owner decisions override suggestions. " + OWNER_WAIT
 )

@@ -319,11 +319,15 @@ async def _hear(
         }
     parts = heard.get("segments") if isinstance(heard.get("segments"), list) else []
     speech_s = heard.get("speech_s")
+    others = heard.get("dropped_voice") if isinstance(heard.get("dropped_voice"), list) else []
     return {
         "text": str(heard.get("text") or ""),
         "language": language if language in LANGUAGES else "en",
         # Seconds of speech in it: voice mode drops a fragment of junk (#3934).
         "speech_s": speech_s if type(speech_s) in (int, float) else None,
+        # Speech was let go of as another person's by its voice (#5628): voice mode beeps,
+        # as it can be the owner's own short word. Judged by loudness alone has no score.
+        "other_voice": any(isinstance(o, dict) and o.get("score") is not None for o in others),
         # How long the speech service took over it, for voice mode's timings (#4360).
         "ms": round(took * 1000),
         "segments": [

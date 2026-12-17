@@ -31,8 +31,8 @@ from .github_cache import GitHubMetadata, GitHubMetadataCache, Offer
 from .issue_latest_comment import LatestCommentService, _comment_id, _default_cache
 from .poller_engine.github import BOT_MARKER, _is_review_comment
 from .poller_engine.intake import parse_verdicts
+from .spec_comments import is_spec
 from .webhook_tailer import Delivery
-from .work_signals import SPEC_MARKER
 
 log = logging.getLogger(__name__)
 
@@ -88,7 +88,7 @@ def classify(body: object) -> dict[str, str]:
     no head is no verdict."""
     if not isinstance(body, str):
         return {}
-    if SPEC_MARKER in body:
+    if is_spec(body):
         return {SPEC: ""}
     found: dict[str, str] = {}
     for verdict in parse_verdicts(body, bot_marker=BOT_MARKER) or ():
@@ -106,6 +106,16 @@ def classify(body: object) -> dict[str, str]:
 
 def _held_id(value: object) -> int:
     return (_comment_id(value.get("id")) or 0) if isinstance(value, dict) else 0
+
+
+def spec_version(comment: dict, action: str) -> list:
+    """A marker removal wins a same-time edit tie. Redelivery cannot undo it."""
+    return [
+        comment["id"],
+        {"created": 0, "edited": 1, "deleted": 2}[action],
+        str(comment.get("updated_at") or ""),
+        not is_spec(comment.get("body")),
+    ]
 
 
 class IssueMarksService(LatestCommentService):
@@ -145,8 +155,23 @@ class IssueMarksService(LatestCommentService):
             nonlocal changed, holds_spec
             held = held if isinstance(held, dict) else {}
             value = self._marked(held, comment, comment_id, found)
+            version = spec_version(comment, action)
+            # Replay records the strongest version at the repair boundary. Keep
+            # independent edits too, so another comment cannot displace a removal.
+            versions = dict(held.get("spec_edits", {}))
+            boundary = held.get("spec_version", [])
+            if boundary:
+                versions[str(boundary[0])] = boundary
+            key = str(comment_id)
+            if version < versions.get(key, []):
+                value[SPEC] = held.get(SPEC)
+            elif action != "created":
+                versions[key] = version
+            if versions:
+                value["spec_edits"] = versions
+                value["spec_version"] = max(versions.values())
             holds_spec = value[SPEC] is not None
-            changed = value != {SPEC: held.get(SPEC), "heads": held.get("heads") or {}}
+            changed = value != {**held, SPEC: held.get(SPEC), "heads": held.get("heads") or {}}
             # Terminal: nothing ages this out, and no fetch exists to refresh it.
             return Offer(GitHubMetadata(value, terminal=True)) if changed else None
 

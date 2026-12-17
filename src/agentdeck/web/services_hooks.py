@@ -3,7 +3,7 @@
 The Work router, the merge release and the missed-start backstop run in the services process
 (``services_process``), but a few of their acts need what only the web holds: the injector
 that spaces starts on one account, the warm spare checkouts, the chat board, the collector
-that reads a let-go chat's transcripts, the Work overview the paused-chat hold reads. Each is
+that reads a let-go chat's transcripts. Each is
 one function of ``app`` here. The web's internal routes (``routes_services``) call them for
 the services process; the in-process stand-in (``in_process_hooks``) calls them directly.
 """
@@ -137,13 +137,6 @@ async def load_work(app: Any, repository: str, number: int) -> tuple[str, ...]:
     return tuple(leg for leg in legs if leg in state.sessions)
 
 
-async def refresh_overview(app: Any) -> None:
-    """Rebuild the Work overview: the injector holds a paused Work's chats by it (#2956)."""
-    service = getattr(app.state, "work_overview", None)
-    if service is not None:
-        await service.refresh()
-
-
 async def register_pull(app: Any, leg: str, ref: Any) -> bool:
     return register_pulls(app, leg, (ref,))
 
@@ -236,7 +229,6 @@ def in_process_hooks(app: Any, *, scheduled_messages, chat_board, collector) -> 
         reviewer=reviewer,
         interrupt=lambda chat_id: interrupt(app, chat_id),
         load_work=lambda repository, number: load_work(app, repository, number),
-        refresh_overview=lambda: refresh_overview(app),
         schedule=scheduled_messages.schedule,
         exists=scheduled_messages.exists,
         board_row=board_row,
@@ -246,4 +238,5 @@ def in_process_hooks(app: Any, *, scheduled_messages, chat_board, collector) -> 
         if getattr(app.state, "wake_on", None) is not None
         else wake_registry_for(app.state.config),
         register_pull=lambda leg, ref: register_pull(app, leg, ref),
+        message_stored=lambda _: scheduled_messages.note_stored(),
     )

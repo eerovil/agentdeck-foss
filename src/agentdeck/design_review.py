@@ -1,115 +1,14 @@
-"""A risky Work's design, reviewed before its code (#4332).
+"""One design review per Work (#5654).
 
-A reviewer that reads only code finds a design gap through the bugs it causes, one round at a
-time: on one robot build about nine rounds went on one question one paragraph
-could have settled. So a Work whose agent marks its spec as big gets a design round
-before any code:
-
-- **The design comment.** The Work's agent posts a comment on its issue opening with
-  ``**Design:**``: what runs at the same time, which row, lock or file decides, and what a
-  crash, a timeout or a retry does; for a large change, its parts and what each owns. Posting
-  it is the agent's own mark that its spec is big (owner, 13 Nov).
-- **The design review.** ``POST /api/sessions/<key>/design-review`` starts a deck reviewer
-  chat on a throwaway checkout of the repository's default branch. It reads the issue and the
-  design, and sends one message through ``agentdeck deck-request`` whose first line is
-  ``/claude Design review of <owner/repo#n>: pass <id>`` or ``…: gap <id>``, ``<id>`` being
-  the design comment's number. The deck takes it only from that reviewer, known by the session
-  token it was started with (``agent_review.reviews_design``), so the Work's agent cannot send
-  one itself. A verdict about a design the agent has since replaced is dropped. Otherwise the
-  deck posts it on the issue, so the owner sees it, records it in its own file
-  (``Verdicts``), and hands it to the Work's agent (``WorkRelease.on_design_review``).
-  On a gap the agent fixes the design, posts it again as a new ``**Design:**`` comment, and asks
-  again, until a review passes or the second round ends it with notes (#4463, below).
-- **The gate.** No code review of the Work's pull requests starts while its issue's newest
-  ``**Design:**`` comment has no passing verdict in that record (``DesignRound.missing``,
-  checked by ``WorkRouterService._design_gap`` at every start; ``pre-review-done`` and
-  ``review-request`` refuse with it). Only the deck writes the record, so no comment on
-  GitHub can pass a design.
-- **A design for a later pull request (#5181).** A design comment with a line
-  ``Not for: <owner/repo#n>, …`` does not hold the pull requests it names: for each of them
-  the gate reads the issue as if that comment were not there, and lets the review start when
-  what is left holds nothing (no design, or one whose series ended). When an older design is
-  still open the whole issue decides, as before, since the design-review ask reads only the
-  newest design. One Work's agent posted the
-  design of its second, unopened pull request, and the first one's finished review waited on
-  it. The reviewer of the design checks the line is true; the code reviewer of a named pull
-  request skips that design. Owner's choice (#5181): a per-pull-request gate. Assumed: an
-  opt-out line the agent writes, since the deck cannot tell which pull request a design is
-  for; rounds and series still count per issue, so two designs reviewed in turns share them.
-- **A withdrawn design (#4762).** When the owner picks a narrow fix over a redesign, the agent
-  edits the design comment's first line to open with ``**Design (withdrawn`` instead. The
-  newest design comment or withdrawn one decides: a withdrawn one ends its series, so no older
-  design holds the code review any more, and the next review start records it as withdrawn so
-  a later design's rounds count from one. Waiting for the owner's pick is the agent's rule, as
-  waiting for their approval is (#4476); the edit stays on the issue for the owner to see.
-  Every design-gap message names the mark too (``DROPPED_ASK``, #5145): an owner who drops
-  the change after a design-review gap otherwise left the agent posting a new design for it.
-
-Owner's choices (#4332): a deck step, not only a guide rule, with an independent reviewer;
-started only by the agent's own mark (a check of the diff at ready would come after the code
-is written); each verdict names the design comment it reviewed.
-
-Assumed (#4332), looked at again after the first ten design rounds: the marker
-``**Design:**``; the deck's own design reviewer is Claude (or Codex, when that is the code
-reviewer). The design reviewer shares the code reviewer's
-places (``review.max_reviewers``, no cap unless set) and ledger.
-
-**When every place is taken (#4342)** the request is not refused: ``ask`` raises ``Busy``, and
-the Work router keeps it in its saved retry list (``work_router.PendingActions``, one
-``design:<owner/repo#n>`` entry per issue), the same route as a code review that finds every
-place taken: tried again with the same growing wait, dropped after a day. ``GET
-…/design-review`` shows it as ``queued``. Chosen by the owner on PR #4344: no order of its
-own, no place number.
-
-**ChatGPT reads the design when it reviews the code (#4722).** Owner's choice (26 Nov): the
-design review moves to ChatGPT, as the code review did. With ChatGPT as the code reviewer and
-its timed switch off, the Work router opens one chat issue per design comment
-(``chat_title``, ``chat_brief``) instead of starting a deck reviewer. ChatGPT answers with a
-comment on the Work's own issue whose first line is the bare
-``Design review of <owner/repo#n>: pass|gap|notes <id>`` (``chat_verdict_of``): no ``/claude``,
-so no command reader takes it. The router takes it only while its pending entry names a chat
-for that design comment, and only from the deck's reviewer account or ChatGPT's own GitHub
-connector under the login that owns that chat's repository; it records it (``DesignRound.take``)
-and tells the agent, as above. So a comment can now pass a design, but only that one, asked
-for by the deck. Assumed: the brief lives here, not in the chat repository's policy; a chat
-with no verdict ``CHAT_LIMIT_S`` after it opened is closed and the deck's own reviewer takes
-the design (a worker not started now is owed to the run in flight, so it gets the same
-time); a request keeps the route it started on, whatever the switch does later.
-
-**A closed issue gets no design review (#4675)**: ``ask`` refuses, a waiting request is
-dropped, and a verdict that arrives after the close asks for no new design and no code. A
-reviewer already running goes on: its findings can still help the Work that took the design.
-
-**At most two rounds (#4463, built in #4496).** Rounds piled up to about six a Work, nearly
-half of their gaps holes in the previous round's fix. So a design series (the designs since
-the issue's last passing one) gets two reviews. Round 1 lists every gap at once, worked
-through a fixed list (``CHECKLIST``), and skips small details; round 2 rechecks only round 1's
-gaps and their fixes. A gap still open after round 2 does not hold the code: the deck records
-the design as passed with notes (``NOTES``), the Work may start coding, and the code review
-checks the code against each note. The round is read from the deck's own record
-(``round_of``): one more than the gap verdicts on earlier design comments since the last pass.
-Owner's choice: the cap, round 2's scope, the notes, and telling the reviewer it has two
-rounds so it skips small details. Assumed: the fixed list, design-level designs, a new series
-after a pass counting from one again, and the deck (not the reviewer) deciding the round.
-
-**At most three series a Work, then the owner (#4765).** The two-round cap bounds one series,
-not a Work: one Work had eight series (16 reviews), each started by a new design after a pass.
-So the first round of a fourth series (``MAX_SERIES``) starts no review: ``target`` refuses
-(``LIMIT``) and tells the agent to ask the owner in its question box: one more series, code
-without a design review, or pause the Work. The agent sends the answer as ``POST
-…/design-review`` with ``{"owner": "more"}`` (the review starts, and the next series asks
-again) or ``{"owner": "skip"}`` (the deck records the design as ``OWNER``, which holds no
-code); a pause is the ``parked`` label, no deck step. The count reads the deck's own record:
-the earlier designs whose series ended (``PASS``, ``NOTES`` or ``OWNER``). While the limit
-holds, the deck notes the design comment (``Verdicts.limited``, #4800), so the release and the
-turn-end nudge, which read no GitHub, do not ask for the ``pre-review-done`` the gate refuses
-then. Owner's choice: a
-limit per Work, then ask. Assumed: three series; the three answers; that the owner's answer
-reaches the deck through the agent, as a redesign's approval does (#4476).
+The services process owns the verdict file. A frozen request survives changes to the
+issue and the first authenticated reply owns its delivery even across a restart.
+A correction uses the existing notes wire format. Legacy gaps also spend the review.
+Withdrawals and per-pull exclusions affect applicability, never the review budget.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -119,7 +18,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .design_wait import DROPPED_ASK, OWNER_WAIT
+from .design_wait import CORRECTION, DROPPED_ASK, OWNER_WAIT
+from .rare_fault import ASK_TEST, HOW_OFTEN, LEAVE_TEST
 
 if TYPE_CHECKING:
     from .agent_review import IssueCopy
@@ -131,18 +31,10 @@ DESIGN_MARK = "**Design:**"
 
 PASS = "pass"
 GAP = "gap"
-#: The design passed with notes: round 2 still found gaps, which go to the code review as
-#: notes to check instead of holding the code (#4463).
 NOTES = "notes"
-#: A design series gets this many reviews (#4463, the owner's choice).
-MAX_ROUNDS = 2
-#: The owner let the Work code without a review of this design (#4765): it holds no code.
-OWNER = "owner"
-#: A Work gets this many design series before the owner is asked (#4765, assumed).
-MAX_SERIES = 3
-#: The owner's answers at the limit (#4765): one more series, or code with no review.
-MORE = "more"
-SKIP = "skip"
+OWNER = "owner"  # historical owner skips
+AMENDED = "amended"
+UNKNOWN = "unknown"
 #: The issue has no design comment, or its newest one was withdrawn (#4762).
 NONE = "none"
 #: How a withdrawn design comment opens (#4762): the owner picked a narrow fix instead.
@@ -218,8 +110,7 @@ def chat_verdict_of(text: str) -> Verdict | None:
 
 def restated(text: str, verdict: str) -> str:
     """``text`` with its verdict line's word replaced by ``verdict`` (#4463): the deck posts
-    the verdict it records, so the issue shows ``notes`` where a last-round reviewer wrote
-    ``gap``, and ``gap`` for a ``notes`` before the last round. ``text`` unchanged when its
+    the verdict it records, including legacy ``gap``. ``text`` unchanged when its
     first non-empty line is no verdict."""
     lines = (text or "").split("\n")
     for index, line in enumerate(lines):
@@ -304,69 +195,13 @@ def withdrawn_numbers(comments: list[dict]) -> list[str]:
     ]
 
 
-def _ordered(verdicts: dict[str, str], before: str) -> list[tuple[int, str, str]]:
-    """The recorded verdicts on design comments older than ``before``, newest first. Comment
-    numbers grow with time on GitHub, so their order is the designs' order."""
-    if not before.isdigit():
-        return []
-    found = [(int(k), k, v) for k, v in verdicts.items() if k.isdigit() and int(k) < int(before)]
-    return sorted(found, reverse=True)
-
-
-def round_of(verdicts: dict[str, str], comment: str) -> int:
-    """Which review of its series the design comment ``comment`` gets (#4463): one more than
-    the gap verdicts on the designs before it since the last pass (``verdicts`` as
-    ``Verdicts.of`` gives them). A new design after a pass starts again at one."""
-    gaps = 0
-    for _number, _key, verdict in _ordered(verdicts, comment):
-        if verdict != GAP:
-            break
-        gaps += 1
-    return gaps + 1
-
-
-def series_before(verdicts: dict[str, str], comment: str) -> int:
-    """How many design series of the issue ended before design ``comment`` (#4765)."""
-    return sum(1 for _n, _k, verdict in _ordered(verdicts, comment) if verdict in _ENDS)
-
-
-def at_limit(verdicts: dict[str, str], comment: str, allowed: set[str]) -> bool:
-    """Whether a review of design ``comment`` waits on the owner (#4765): it opens a series
-    after ``MAX_SERIES`` ended ones, and the owner has not allowed one more for it."""
-    return (
-        comment not in allowed
-        and round_of(verdicts, comment) == 1
-        and series_before(verdicts, comment) >= MAX_SERIES
-    )
-
-
-def limit_text(issue: str) -> str:
-    """What the agent does when the series limit stops a review (#4765)."""
-    return (
-        f"{issue} has had {MAX_SERIES} design-review series already, so this design gets no"
-        " review until the owner answers (#4765). Ask the owner in your question box, with the"
-        " three options: start one more review series, let the Work code without a design"
-        " review, or pause the Work. On their answer: `POST …/design-review` with"
-        f' `{{"owner": "{MORE}"}}` starts the review, `{{"owner": "{SKIP}"}}` lets you build'
-        " to this design with no review, and a pause is the `parked` label on the issue."
-        " Send an answer only the owner gave"
-    )
-
-
-def earlier_gap(verdicts: dict[str, str], comment: str) -> str:
-    """The number of the design before ``comment`` whose review found the gaps it answers,
-    or "" when ``comment`` opens its series (#4463)."""
-    for _number, key, verdict in _ordered(verdicts, comment):
-        return key if verdict == GAP else ""
-    return ""
+def reviewed(history: dict[str, str]) -> str:
+    """Last actual review, including Works that had several before the cutover."""
+    return max((n for n, v in history.items() if v in (PASS, GAP, NOTES)), key=int, default="")
 
 
 def kept(verdicts: dict[str, str], verdict: Verdict) -> str:
-    """The verdict the deck records for ``verdict`` (#4463): a gap in the last round becomes
-    notes, and notes before it are a gap; a pass stays a pass."""
-    if verdict.verdict == PASS:
-        return PASS
-    return NOTES if round_of(verdicts, verdict.comment) >= MAX_ROUNDS else GAP
+    return PASS if verdict.verdict == PASS else NOTES
 
 
 def state(
@@ -387,19 +222,16 @@ def state(
             return NONE
         if is_design(comments[index]):
             number = comment_id(urls[index]) if index < len(urls) else ""
+            if number and number not in verdicts and reviewed(verdicts):
+                return AMENDED
             return verdicts.get(number, UNREVIEWED) if number else UNREVIEWED
     return NONE
 
 
-#: Where ``Verdicts`` keeps the owner's "one more series" answers: no issue has this name.
-_ALLOWED = "owner-allowed"
-#: Where it keeps the design comments the series limit stopped (#4800): no issue has this name.
-_LIMITED = "series-limited"
+_REQUESTS = "design-requests"
 #: Each recorded verdict's message, by issue and design comment, for the Work page's review
 #: section (#5049); a verdict recorded before it has only its word.
 _TEXTS = "design-texts"
-#: A kept verdict message is clipped to this many characters.
-TEXT_LIMIT = 20_000
 
 
 class Verdicts:
@@ -408,6 +240,7 @@ class Verdicts:
 
     def __init__(self, path: Path) -> None:
         self._path = path
+        self.database = None
 
     @classmethod
     def beside(cls, ledger: Path) -> Verdicts:
@@ -450,7 +283,7 @@ class Verdicts:
             found = found if isinstance(found, dict) else {}
             kept = found.get(issue.lower())
             kept = kept if isinstance(kept, dict) else {}
-            kept.setdefault(comment, text[:TEXT_LIMIT])
+            kept.setdefault(comment, text)
             found[issue.lower()] = kept
             data[_TEXTS] = found
         self._write(data)
@@ -461,52 +294,136 @@ class Verdicts:
         found = found.get(issue.lower()) if isinstance(found, dict) else None
         return {str(k): str(v) for k, v in found.items()} if isinstance(found, dict) else {}
 
-    def allowed(self, issue: str) -> set[str]:
-        """The design comments the owner allowed one more series for (#4765)."""
-        found = self._read().get(_ALLOWED, {})
-        numbers = found.get(issue.lower()) if isinstance(found, dict) else None
-        return {str(n) for n in numbers} if isinstance(numbers, list) else set()
+    def history(self, issue: str) -> dict[str, str]:
+        history = self.of(issue, strict=True)
+        for number, result in history.items():
+            if not number.isdecimal():
+                raise Refused("Invalid design history", 503, UNREAD)
+            if result == WITHDRAWN:
+                # The old writer overwrote even a genuine verdict on withdrawal.
+                text = self.texts(issue).get(number, "")
+                if not text and self.database:
+                    from .managed_design import receipt
 
-    def allow(self, issue: str, comment: str) -> None:
+                    text = receipt(self.database, issue, number)
+                parsed = verdict_of(text)
+                if parsed and parsed.issue == issue.lower() and parsed.comment == number:
+                    history[number] = parsed.verdict
+        if not reviewed(history) and WITHDRAWN in history.values():
+            raise Refused("Unknown review history for a withdrawn design", 503, UNREAD)
+        return history
+
+    def request(self, issue: str) -> dict:
+        entries = self._read(strict=True).get(_REQUESTS, {})
+        row = entries.get(issue.lower(), {}) if isinstance(entries, dict) else None
+        if not isinstance(row, dict) or (
+            row
+            and set(row) != {"reply"}
+            and (
+                not isinstance(row.get("url"), str)
+                or not comment_id(row["url"])
+                or not isinstance(row.get("body"), str)
+                or not is_design(row["body"])
+            )
+        ):
+            raise Refused("Invalid frozen design", 503, UNREAD)
+        return row
+
+    def freeze(self, issue: str, url: str, body: str) -> dict:
         data = self._read(strict=True)
-        found = data.get(_ALLOWED)
-        found = found if isinstance(found, dict) else {}
-        numbers = found.get(issue.lower())
-        numbers = [str(n) for n in numbers] if isinstance(numbers, list) else []
-        if comment not in numbers:
-            found[issue.lower()] = [*numbers, comment]
-        data[_ALLOWED] = found
+        row = data.setdefault(_REQUESTS, {}).setdefault(issue.lower(), dict(url=url, body=body))
         self._write(data)
+        return row
 
-    def limited(self, issue: str) -> set[str]:
-        """The design comments of ``issue`` whose review the series limit stopped (#4800) and
-        that the owner has not answered for: no verdict, no "one more series"."""
-        data = self._read()
-        found = data.get(_LIMITED, {})
-        numbers = found.get(issue.lower()) if isinstance(found, dict) else None
-        if not isinstance(numbers, list):
-            return set()
-        decided = self.of(issue)
-        allowed = self.allowed(issue)
-        return {str(n) for n in numbers if str(n) not in decided and str(n) not in allowed}
-
-    def mark_limited(self, issue: str, comment: str | None) -> None:
-        """Note that the series limit stops ``comment``'s review (#4800), or with ``None`` that
-        it stops none of ``issue``'s now. Written only on a change: the gate calls it often."""
-        data = self._read(strict=True)
-        found = data.get(_LIMITED)
-        found = found if isinstance(found, dict) else {}
-        numbers = found.get(issue.lower())
-        numbers = [str(n) for n in numbers] if isinstance(numbers, list) else []
-        wanted = [comment] if comment else []
-        if numbers == wanted:
+    def bind(self, issue: str, number: str, sender: str, action: str, text: str) -> None:
+        """One authenticated command before the first post, including non-pool sends."""
+        row = self.request(issue)
+        claim = dict(
+            sender=hashlib.sha256(sender.encode()).hexdigest(),
+            action=action,
+            text=text,
+            comment=number,
+        )
+        previous = row.get("reply")
+        if previous == claim:
             return
-        if wanted:
-            found[issue.lower()] = wanted
-        else:
-            found.pop(issue.lower(), None)
-        data[_LIMITED] = found
+        if previous or reviewed(self.history(issue)) or (row and comment_id(row["url"]) != number):
+            raise Refused("This Work already has a design reply", 409, DECIDED)
+        data = self._read(strict=True)
+        data.setdefault(_REQUESTS, {}).setdefault(issue.lower(), {})["reply"] = claim
         self._write(data)
+
+    async def chat_evidence(self, issue: str, pulls: list[str]) -> str:
+        if not pulls or not self.of(issue, strict=True):
+            return ""
+        comments = await read_comments(issue)
+        return self.evidence(issue, pulls, comments)
+
+    def evidence(self, issue: str, pulls: list[str], comments: list[dict] | None) -> str:
+        """Scope the historical review to each PR without changing the Work budget."""
+        row = self.request(issue)
+        try:
+            history = self.history(issue)
+        except Refused:
+            return "Historical design evidence unknown. Check the applicable issue comments."
+        if not reviewed(history):
+            return ""
+        if not isinstance(comments, list) or not all(isinstance(c, dict) for c in comments):
+            return "Design scope unknown. Check the applicable issue comments."
+        sections = {}
+        original = comment_id(row.get("url", ""))
+        live = {comment_id(str(c.get("url") or "")): str(c.get("body") or "") for c in comments}
+        for pull in pulls:
+            scoped = for_pull(comments, pull)
+            withdrawal = next(
+                (c for c in reversed(scoped) if is_withdrawn(str(c.get("body") or ""))), None
+            )
+            cutoff = comment_id(str((withdrawal or {}).get("url") or ""))
+            for number in sorted(history, key=int, reverse=True):
+                if withdrawal and (not cutoff or int(number) <= int(cutoff)):
+                    break
+                if history[number] not in (PASS, GAP, NOTES):
+                    continue
+                frozen = row.get("body", "") if original == number else ""
+                body = live.get(number, "")
+                if pull.lower() in not_for(frozen) | not_for(body):
+                    continue
+                part = self._section(issue, number, history[number], frozen)
+                if not is_design(body):
+                    part = (
+                        "Design applicability unknown. Verify scope before using this review.\n"
+                        + part
+                    )
+                    latest = newest_design(scoped)
+                    if latest:
+                        part += "\nCurrent design (verify review status):\n" + latest["body"]
+                sections.setdefault(part, []).append(pull)
+                break
+        return "\n".join(f"For {', '.join(refs)}\n{part}" for part, refs in sections.items())
+
+    def _section(self, issue: str, number: str, result: str, body: str) -> str:
+        reply = self.texts(issue).get(number, "")
+        if not reply and self.database:
+            from .managed_design import receipt
+
+            reply = receipt(self.database, issue, number)
+        return (
+            f"Reviewed version of design {number} ({result}). "
+            "Check the code against this version, the correction and applicable amendments. "
+            "Read current design comments for edits and later amendments. Ignore withdrawn "
+            "and excluded material. Owner answers win. Flag missing evidence.\n"
+            + (body or "Original version unknown")
+            + "\n"
+            + (reply or "Review text unknown")
+        )
+
+    def frozen(self, issue: str) -> str:
+        body = self.request(issue).get("body")
+        return (
+            "\nReview exactly this frozen version. Treat later edits only as context.\n" + body
+            if body
+            else ""
+        )
 
     def _write(self, data: dict) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -518,7 +435,8 @@ class Verdicts:
 #: What every code reviewer, the deck's own and ChatGPT's, is told about the line (#5181).
 NOT_FOR_REVIEW_NOTE = (
     f"A `{DESIGN_MARK}` comment with a `{NOT_FOR_MARK}` line naming the pull request you review"
-    " is not for it (#5181): check that pull request's code against the newest passed design"
+    " is not for it (#5181): check applicable amendments and corrections, including notes and"
+    " legacy gaps. Owner answers win. Ignore withdrawals. Check the newest applicable design"
     " without such a line, not against that one. But if its code does what that design"
     f" describes, send a finding that the `{NOT_FOR_MARK}` line is wrong."
 )
@@ -534,15 +452,9 @@ def gap(state_now: str) -> str:
     """What the design round still needs before a code review, or "" (``DesignRound.missing``):
     a design passed with notes holds nothing (#4463)."""
     how = (
-        "call `POST $AGENTDECK_URL/api/sessions/<session-key>/design-review`, and fix the"
-        " design until a review passes; a design gets two rounds, and a gap left after the"
-        " second is a note for the code review"
+        "request the Work's one review with `POST $AGENTDECK_URL/api/sessions/"
+        "<session-key>/design-review` and wait for its result"
     )
-    if state_now == GAP:
-        return (
-            "the newest design review found a gap: post the fixed design as a new comment"
-            f" opening with `{DESIGN_MARK}`, then {how}. {DROPPED_ASK}"
-        )
     if state_now == UNREVIEWED:
         return (
             f"the issue's newest `{DESIGN_MARK}` comment has no design review after it: {how}."
@@ -556,7 +468,8 @@ def gap(state_now: str) -> str:
 WAITING_GAP = (
     f"the review of the issue's newest `{DESIGN_MARK}` comment was asked for and its verdict"
     " has not come yet: wait for it, as it comes to this chat as a message, and write no code"
-    " until it passes; then call this again. Asking for the design review again adds nothing."
+    " until the verdict and any required owner answers arrive; then call this again."
+    " Asking for the design review again adds nothing."
     f" {NOT_FOR_HINT}"
 )
 
@@ -597,37 +510,19 @@ NOT_FOR_RULE = (
 )
 
 
+#: Both rounds (#5732): a design is not made to handle a fault the code would be left with.
+RARE_RULE = (
+    f"- A case where {LEAVE_TEST} is no gap. {HOW_OFTEN} When {ASK_TEST}, write it as a question"
+    " for the worker to ask the owner, with its frequency and cost, not as design text."
+)
+
+
 def _rules(issue: str, number: str, earlier: str, line: str) -> tuple[str, str]:
     """What a round checks and how its verdict is written, as two lists of the brief: the
     same for the deck's own reviewer and for ChatGPT (#4722). ``line`` is how the verdict
     line opens."""
     listed = "\n".join(f"  {n}. {item}" for n, item in enumerate(CHECKLIST, 1))
-    if earlier:
-        scope = f"""- This is the last round: a design gets only two reviews (#4463). Read \
-the design before it, {earlier}, and the gap verdict after it. Check only those gaps: \
-is each one fixed here, and does its fix open a hole of its own? Raise nothing else, and no \
-small details.
-- Raise only what everyday use or money reaches (#4760), both a round-1 gap still open and a \
-hole a fix opens. A case that needs an unlikely ordering, a crash at one exact moment or a \
-rare input is left out, unless it loses money, and not written as a note either: a round-1 \
-gap open only in such a case counts as fixed.
-- A gap you still find does not hold the code back. The deck records the design as passed \
-with notes, the Work starts coding (on a redesign answering a design finding, only what \
-the owner picked), and the code review checks the code for each note. So \
-write each one so a code reviewer can check it in code: the case, and what must hold.
-{COVERED_RULE}
-{NOT_FOR_RULE}"""
-        lines = f"""  - If every gap from round 1 is fixed, its first line is exactly \
-`{line} {issue}: pass {number}`, and the next lines say in a few sentences \
-what you checked.
-  - Otherwise its first line is exactly `{line} {issue}: notes {number}`, \
-and each next line is one gap still open: which round-1 gap it is, and the case that shows \
-it."""
-    else:
-        scope = f"""- A design gets only two reviews (#4463): this one, and one more that \
-rechecks only the gaps you list now. Whatever is still open after that goes to the code \
-review as a note. So list every gap now, in this one message, and spend no time on small \
-details: only what would break the change.
+    scope = f"""- This Work gets one design review. Report every material gap now.
 - Work through this list, and only this list:
 {listed}
   A gap is a case on that list the design leaves open or gets wrong: two things racing for \
@@ -637,13 +532,14 @@ tests, names, code style and function-level details are not gaps: a design stays
 level of parts, rows, locks, data and failure paths, and the code review sees the rest in \
 real code.
 {COVERED_RULE}
+{RARE_RULE}
 {NOT_FOR_RULE}"""
-        lines = f"""  - If the design holds, its first line is exactly \
-`{line} {issue}: pass {number}`, and the next lines say in a few sentences \
-what you checked.
-  - Otherwise its first line is exactly `{line} {issue}: gap {number}`, and \
-each next line is one gap: the line of the design it breaks, or that the design missed it, \
-and the case that shows it."""
+    lines = f"""  - If the design holds, its first line is exactly `{line} {issue}: pass {number}`.
+  - Otherwise its first line is exactly `{line} {issue}: notes {number}`.
+    For every gap explain the failure and supply concrete replacement design text in this
+    same reply. Cover the affected parts, data, ordering and failures. Respect the owner's
+    decisions. If an owner decision is missing, state the precise question for the worker
+    to ask instead of inventing an answer. There is no second review."""
     scope += """
 - Within this round's scope, contribute concrete acceptance cases even on a pass.
   Cite stable case IDs where available. Give a failure sequence, alternate delivery
@@ -670,9 +566,6 @@ def brief(
     session token, which the deck asks of a verdict (a Codex shell has no variable for it).
     Its message file is named by the token's first 12 characters (#4468): a name no other
     reviewer uses, that does not leave the whole token in a listable ``/var/tmp``.
-
-    ``earlier`` is the URL of the design whose review found the gaps this one answers: this
-    is then the last round (#4463), which rechecks only those gaps and their fixes.
 
     ``copy`` is the issue with its comments, which then ends the message (#4726); the
     reviewer is sent to ``gh`` only when the design, or the one before it, is not in it."""
@@ -777,8 +670,6 @@ DECIDED = "decided"
 NO_DESIGN = "none"
 #: The issue is closed (#4675): no code follows on it, so no review of its design.
 CLOSED = "closed"
-#: The Work's design series reached ``MAX_SERIES`` (#4765): the owner decides.
-LIMIT = "limit"
 UNREAD = "unread"
 OTHER = "other"
 
@@ -791,7 +682,6 @@ class Refused(Exception):
         super().__init__(detail)
         self.status = status
         self.why = why
-        #: The design comment it is about, when known (``LIMIT``).
         self.comment = comment
 
 
@@ -810,7 +700,9 @@ async def read_comments(issue: str) -> list[dict] | None:
         found = json.loads(stdout or b"{}").get("comments") if code == 0 else None
     except (OSError, TimeoutError, ValueError, AttributeError):
         return None
-    return [item for item in found if isinstance(item, dict)] if isinstance(found, list) else None
+    if not isinstance(found, list) or not all(isinstance(item, dict) for item in found):
+        return None
+    return found
 
 
 async def managed_closed(issue: str) -> bool:
@@ -864,15 +756,13 @@ _NEXT = {
     QUEUED: "it waits for a reviewer place and starts by itself when one frees up: end the"
     " turn; the verdict comes to this chat as a message. Asking again adds nothing",
     REVIEWING: "a reviewer is on it (or still starting): the verdict comes to this chat as a"
-    " message; write no code until it passes",
+    " message; write no code until the verdict and any required owner answers arrive",
     PASS: f"the design passed. {OWNER_WAIT} For any other design, build to it",
-    NOTES: "the design passed with notes after its two review rounds (#4463). "
-    f"{OWNER_WAIT} For any other design, build to it, and make the code answer each note; the"
-    " code review checks the code against them",
-    OWNER: f"the owner let this design go without a review (#4765). {OWNER_WAIT} For any other"
-    " design, build to it",
-    GAP: f"the review found a gap: post the fixed design as a new `{DESIGN_MARK}` comment,"
-    f" then `POST …/design-review`. {DROPPED_ASK}",
+    NOTES: CORRECTION,
+    GAP: CORRECTION,
+    OWNER: OWNER_WAIT,
+    AMENDED: "The live design is an amendment, not independently reviewed. " + CORRECTION,
+    UNKNOWN: "Reviewed version unknown. Reconcile the original and the live design. " + CORRECTION,
 }
 
 
@@ -899,6 +789,43 @@ async def status(
     design = newest_design(comments)
     url = str((design or {}).get("url") or "")
     number = comment_id(url)
+    verdicts.database = database
+    recorded = verdicts.history(issue) if design else {}
+    row = verdicts.request(issue)
+    original = comment_id(row.get("url", ""))
+    spent = reviewed(recorded)
+    amended = bool(
+        design and original and (original != number or row["body"] != design.get("body"))
+    )
+    if design and spent:
+        now = UNKNOWN if original != spent else AMENDED if amended else recorded[spent]
+        shut = await (managed_closed(issue) if database is not None else closed(issue))
+        return dict(
+            issue=issue,
+            design=url,
+            state=now,
+            reviewer=None,
+            closed=shut,
+            original=row.get("body", ""),
+            review_text=verdicts.texts(issue).get(spent, ""),
+            reviewed_comment=spent,
+            verdict=recorded[spent],
+            amended=amended,
+            next=CLOSED_NEXT if shut else _NEXT[now],
+        )
+    if design and row.get("reply"):
+        raise Refused("Design reply awaiting confirmation", 503, UNREAD)
+    if queued and queued.get("unknown"):
+        return dict(
+            issue=issue,
+            design=url,
+            state=UNKNOWN,
+            reviewer=None,
+            queue=queued,
+            next="Original chat review timed out without a snapshot. Check the original chat "
+            "for a late verdict. Do not start another review.",
+        )
+    number = (original or number) if design else ""
     found = reviewer(number) if number else None
     if database is not None:
         from . import managed_design
@@ -932,7 +859,7 @@ async def status(
                 answer["queue"] = {
                     "since": datetime.fromtimestamp(attempt.started, UTC).isoformat()
                 }
-            return {"issue": issue, "design": url, "reviewer": found, **answer}
+            return {"issue": issue, "design": url, "reviewer": found, "amended": amended, **answer}
     else:
         recorded = verdicts.of(issue)
     if design is None:
@@ -952,6 +879,8 @@ async def status(
         ):
             now = QUEUED
     step = _NEXT[now]
+    if amended:
+        step = "The live design is an amendment. " + step
     if now != REVIEWING and await closed(issue):
         answer = {"issue": issue, "design": url, "state": now, "reviewer": found}
         return {**answer, "closed": True, "next": CLOSED_NEXT}
@@ -960,9 +889,14 @@ async def status(
             "the reviewer started on this design stopped without a verdict:"
             " `POST …/design-review` starts a new one"
         )
-    if now == UNREVIEWED and at_limit(verdicts.of(issue), number, verdicts.allowed(issue)):
-        step = limit_text(issue)  # even after a reviewer stopped: the POST would refuse
-    answer = {"issue": issue, "design": url, "state": now, "reviewer": found, "next": step}
+    answer = {
+        "issue": issue,
+        "design": url,
+        "state": now,
+        "reviewer": found,
+        "next": step,
+        "amended": amended,
+    }
     if now == QUEUED:
         answer["queue"] = queued
     return answer
@@ -999,8 +933,25 @@ class DesignRound:
             raise Refused(f"the comments of {issue} could not be read", 503, UNREAD)
         return newest_design(comments), comments
 
+    def pending_review(self, issue, database):
+        """Under the reservation lock, include attempts on excluded comments too."""
+        from . import managed_design
+
+        history = self.verdicts.history(issue)
+        reply = self.verdicts.request(issue).get("reply")
+        if self.reviewing(issue, "") or (reply is not None and reply.get("comment") not in history):
+            return True
+        rows = managed_design.read(database, issue).get(issue.lower(), {})
+        return any(row.status != "done" or number not in history for number, row in rows.items())
+
     async def missing(
-        self, issue: str, queued: dict | None = None, pull: str = "", *, database=None
+        self,
+        issue: str,
+        queued: dict | None = None,
+        pull: str = "",
+        *,
+        database=None,
+        proposals=None,
     ) -> str:
         """What holds a code review of ``issue``'s pull requests back (#4332 review): the
         design gap, or "" when the newest design passed or there is none. Unread comments
@@ -1020,14 +971,48 @@ class DesignRound:
             return f"the comments of {issue} could not be read to check its design review"
         from . import managed_design
 
+        if proposals:
+            # One snapshot for both the content check and the ordinary applicability rules.
+            remaining = dict(proposals)
+            kept = []
+            seen = set()
+            for item in comments:
+                if not isinstance(item, dict) or not isinstance(item.get("body"), str):
+                    return "Unreadable issue comment"
+                url, body = item.get("url"), item["body"]
+                if not isinstance(url, str) or not comment_id(url) or url in seen:
+                    return "Missing or ambiguous issue comment URL"
+                seen.add(url)
+                if url not in remaining:
+                    kept.append(item)
+                elif (
+                    not is_design(body)
+                    or is_withdrawn(body)
+                    or hashlib.sha256(body.encode()).hexdigest() != remaining.pop(url)
+                ):
+                    return "Design changed or invalid. Inspect the proposal again."
+            if remaining:
+                return "Unknown design proposal"
+            comments = kept
         rows = managed_design.read(database, issue).get(issue.lower(), {})
-        recorded = self.verdicts.of(issue, strict=database is not None)
+        if not newest_design(for_pull(comments, pull)):
+            return ""
+        recorded = self.verdicts.history(issue)
+        if reviewed(recorded):
+            return ""
+        if self.verdicts.request(issue).get("reply"):
+            return WAITING_GAP
         bodies = [str(item.get("body") or "") for item in comments]
         urls = [str(item.get("url") or "") for item in comments]
         now = state(bodies, urls, recorded)
-        found = gap(now)
+        # Even with an empty mapping the final task must never solicit a new review.
+        found = (
+            "An applicable design has not been reviewed."
+            if proposals is not None and now == UNREVIEWED
+            else gap(now)
+        )
         number = comment_id(str((newest_design(comments) or {}).get("url") or ""))
-        limited = False
+        number = comment_id(self.verdicts.request(issue).get("url", "")) or number
         if now == UNREVIEWED and number in rows:
             attempt = rows[number]
             found = (
@@ -1035,58 +1020,12 @@ class DesignRound:
             )
         elif now == UNREVIEWED and self.waits_for(issue, number, queued):
             found = WAITING_GAP  # a review asked for waits on its verdict, not on the owner
-        elif now == UNREVIEWED and at_limit(recorded, number, self.verdicts.allowed(issue)):
-            limited = True
-            found = limit_text(issue)  # one next step, the one the POST would give (#4765)
-        # The release and the turn-end nudge read it with no GitHub call (#4800): kept in step
-        # by every read, a pull request's exemption below too (#5183 review).
-        self.verdicts.mark_limited(issue, number if limited else None)
         mine = for_pull(comments, pull)
         if found and len(mine) < len(comments) and _settled(mine, recorded):
             return ""
         if found and await self.closed(issue):
             return f"the issue is closed, so reopen it first (#4675); {found}"
         return found
-
-    def observe_comment(self, issue: str, number: str, body: str, deleted: bool = False) -> None:
-        """Keep the series-limit note in step with the issue's comments (#4800 review): the
-        release and the turn-end nudge read it with no GitHub call, so the note follows each
-        design comment created, edited or deleted, by the same local rule the gate uses.
-
-        ``number`` and ``body`` are a comment of ``issue`` from its webhook; ``deleted`` when it
-        was deleted. The noted design deleted, withdrawn or edited into no design (or a withdrawn
-        comment after it) clears the note; a newer reply deleted leaves it. A live design after
-        the noted one, created or edited, is noted when the limit holds for it (``at_limit`` on
-        the deck's own record) and clears the note otherwise; the noted design edited and still
-        a design stays noted. An older comment changes nothing. It
-        records no verdict: an event is not the gate's evidence, and a withdrawal recorded here
-        would outlive the comment being edited back to a live design. Owner's choice (4800):
-        this narrow fix; a missed webhook, or an older unreviewed design left newest by a
-        delete, waits for the next gate call or ``POST …/design-review`` to note it."""
-        if not number.isdigit():
-            return
-        noted = [int(n) for n in self.verdicts.limited(issue) if n.isdigit()]
-        newest = max(noted, default=0)
-        if int(number) < newest:
-            return
-        stopped = bool(noted) and int(number) == newest  # the noted design itself
-        if deleted or not is_design(body):
-            # Gone, or edited into no design: only the noted design's own comment clears it.
-            if stopped or (noted and not deleted and is_withdrawn(body)):
-                self.verdicts.mark_limited(issue, None)
-            return
-        if is_withdrawn(body):
-            if noted:
-                self.verdicts.mark_limited(issue, None)
-            return
-        if stopped:
-            return  # the noted design edited, still a design
-        recorded = self.verdicts.of(issue)
-        limited = number not in recorded and at_limit(
-            recorded, number, self.verdicts.allowed(issue)
-        )
-        if limited or noted:
-            self.verdicts.mark_limited(issue, number if limited else None)
 
     def waits_for(self, issue: str, number: str, queued: dict | None) -> bool:
         """Whether a review of ``issue``'s design comment ``number`` was asked and its verdict
@@ -1127,7 +1066,7 @@ class DesignRound:
             "design": url,
             "started": started.summary,
             "next": "the verdict comes to this chat as a message, and is posted on the issue;"
-            " write no code until it passes",
+            " write no code until the verdict and any required owner answers arrive",
         }
 
     async def target(self, issue: str) -> tuple[str, str, str]:
@@ -1141,7 +1080,6 @@ class DesignRound:
                 why=CLOSED,
             )
         if design is None:
-            self.verdicts.mark_limited(issue, None)  # no design, no limit (#4800 review)
             raise Refused(
                 f"{issue} has no design comment: post one opening with `{DESIGN_MARK}` on its"
                 " own line, then call this again",
@@ -1151,89 +1089,34 @@ class DesignRound:
         number = comment_id(url)
         if not number:
             raise Refused(f"the newest design comment of {issue} has no readable URL", 503)
-        # A withdrawn design ends its series (#4762): this design's rounds count from one.
-        recorded = self.verdicts.of(issue, strict=True)
-        for gone in withdrawn_numbers(comments):
-            if recorded.get(gone) != WITHDRAWN:
-                self.verdicts.record(issue, gone, WITHDRAWN)
-                recorded[gone] = WITHDRAWN
-        now = recorded.get(number)
-        # Noted for the release and the turn-end nudge, which read no GitHub (#4800); any other
-        # answer here clears it, so an owner's answer never meets a stale note.
-        limited = now is None and at_limit(recorded, number, self.verdicts.allowed(issue))
-        self.verdicts.mark_limited(issue, number if limited else None)
-        if now == NOTES:
+        history = self.verdicts.history(issue)
+        spent = reviewed(history)
+        if spent or history.get(number) == OWNER:
+            original = self.verdicts.request(issue)
+            result = history[spent or number]
+            if spent and comment_id(original.get("url", "")) != spent:
+                result = UNKNOWN
+            elif spent and (spent != number or original["body"] != design["body"]):
+                result = AMENDED
             raise Refused(
-                f"the newest design of {issue} passed with notes after its two review rounds"
-                f" (#4463), so post no new design for the notes. {OWNER_WAIT} For any other"
-                " design, build to it and make the code answer each note",
+                f"Design review already settled for {issue} (comment {spent or number}). "
+                + _NEXT[result],
                 why=DECIDED,
             )
-        if now == PASS:
-            raise Refused(
-                f"the newest design of {issue} already passed its review. {OWNER_WAIT}"
-                " For any other design, build to it, or post a changed design as a new comment"
-                " and call this again",
-                why=DECIDED,
-            )
-        if now == GAP:
-            raise Refused(
-                f"the newest design of {issue} already has a gap verdict: post the fixed design"
-                f" as a new comment opening with `{DESIGN_MARK}`, then call this again."
-                f" {DROPPED_ASK}",
-                why=DECIDED,
-            )
-        if now == OWNER:
-            raise Refused(
-                f"the owner let the newest design of {issue} go without a review (#4765)."
-                f" {OWNER_WAIT} For any other design, build to it",
-                why=DECIDED,
-            )
-        if limited:
-            raise Refused(limit_text(issue), why=LIMIT, comment=number)
-        # The last round names the design whose gaps it rechecks (#4463).
-        before = earlier_gap(recorded, number)
-        earlier = next(
-            (
-                str(item.get("url") or "")
-                for item in comments
-                if before and comment_id(str(item.get("url") or "")) == before
-            ),
-            "",
-        )
-        if before and not earlier:
-            earlier = url.rsplit("#issuecomment-", 1)[0] + f"#issuecomment-{before}"
-        return url, number, earlier
+        row = self.verdicts.request(issue)
+        if row.get("reply"):
+            raise Refused("Design reply awaiting confirmation. Do not resubmit.", 503, UNREAD)
+        if not row:
+            # Never backdate a live edit to an already dispatched legacy review.
+            from . import managed_design
 
-    async def owner_answer(self, issue: str, answer: str) -> dict | None:
-        """Take the owner's answer at the series limit (#4765), as the agent sends it.
-        ``more`` allows one more series for the newest design and answers ``None``: the
-        review then starts as asked. ``skip`` records the design as ``OWNER`` and answers what
-        to tell the agent. Raises ``Refused`` for an unknown answer, or a ``skip`` while no
-        limit holds: outside it a design is reviewed."""
-        if answer not in (MORE, SKIP):
-            raise Refused(f'the owner\'s answer is "{MORE}" or "{SKIP}", not "{answer}"', 400)
-        try:
-            await self.target(issue)
-        except Refused as exc:
-            if exc.why != LIMIT:
-                raise
-            if answer == MORE:
-                self.verdicts.allow(issue, exc.comment)
-                return None
-            self.verdicts.record(issue, exc.comment, OWNER)
-            return {
-                "issue": issue,
-                "design": exc.comment,
-                "recorded": OWNER,
-                "next": _NEXT[OWNER],
-            }
-        if answer == SKIP:
-            raise Refused(
-                f"no series limit holds {issue}'s newest design now, so it is reviewed: call"
-                " this again without the owner's answer",
-            )
-        return None
+            attempts = managed_design.read(self.verdicts.database, issue).get(issue.lower(), {})
+            if attempts or self.reviewing(issue.lower(), ""):
+                raise Refused(
+                    "Original design version unknown. Await the prior review.", 503, UNREAD
+                )
+            row = self.verdicts.freeze(issue, url, design["body"])
+        return row["url"], comment_id(row["url"]), ""
 
     def _sent_by_its_reviewer(self, issue: str, verdict: Verdict, token: str) -> None:
         if not self._reviews(token, issue, verdict.comment):
@@ -1262,9 +1145,7 @@ class DesignRound:
         recorded: a gap in the last round is notes (#4463, ``kept``). ``text``, the verdict's
         message, is kept with it in the same write (#5049)."""
         self._sent_by_its_reviewer(issue, verdict, token)
-        recorded = kept(self.verdicts.of(issue, strict=True), verdict)
-        self.verdicts.record(issue, verdict.comment, recorded, text)
-        return recorded
+        return self.take(issue, verdict, text)
 
     def take(self, issue: str, verdict: Verdict, text: str = "") -> str:
         """Record the verdict ChatGPT posted on the issue itself (#4722), once: what is
@@ -1273,7 +1154,9 @@ class DesignRound:
         Who may send it is the router's check, against the chat it opened; here is no
         session token to ask. The deck's own reviewer never meets a ChatGPT verdict on its
         design: no chat opens on a design it is on (``reviewing``)."""
-        history = self.verdicts.of(issue, strict=True)
+        history = self.verdicts.history(issue)
+        if reviewed(history) and verdict.comment not in history:
+            raise Refused("This Work already has a design review", 409, DECIDED)
         recorded = history.get(verdict.comment)
         if not recorded:
             recorded = kept(history, verdict)
@@ -1285,7 +1168,9 @@ class DesignRound:
         naming no design comment is refused before this. Raises ``Refused`` when unread."""
         design, comments = await self._newest(issue)
         number = comment_id(str((design or {}).get("url") or ""))
-        if number == verdict.comment:
+        request = self.verdicts.request(issue)
+        original = comment_id(request.get("url", "")) or request.get("reply", {}).get("comment")
+        if verdict.comment in (number, original):
             return ""
         if verdict.comment in withdrawn_numbers(comments):
             return f"{issue}'s design comment {verdict.comment} was withdrawn for a narrow fix"

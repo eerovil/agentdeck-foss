@@ -72,6 +72,9 @@ asyncio_mode = "auto"
 # the shared browser hung. Setting the documented default is the supported way.
 asyncio_default_test_loop_scope = "session"
 testpaths = ["tests"]
+# A passed test's files go; a failed one's stay (#5676). tests/conftest.py applies it to the
+# suite's own `tmp_path`. Keeping them all filled a test pod's 2 GiB of in-memory /tmp.
+tmp_path_retention_policy = "failed"
 # The suite is browser-heavy: ~120 Playwright tests are ~4% of the count and ~88%
 # of the wall clock, so a serial full run took 8:42. Parallel is the default
 # because the slow command is the one everyone types (`uv run pytest -q`, and CI

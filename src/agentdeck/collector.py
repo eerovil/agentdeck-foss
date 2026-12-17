@@ -50,7 +50,7 @@ from .deployment import (
     deploy_state_dir,
     refresh_deployment_status,
 )
-from .host_stats import DiskUsage, HostStatsSampler
+from .host_stats import DiskUsage, HostStats, HostStatsSampler
 from .job_view import read_job_queue
 from .models import Account, Session, SessionStatus
 from .poller_engine import github_authority
@@ -759,9 +759,24 @@ class Collector:
                 self.state.set_host_stats(
                     dataclasses.replace(sample, disks=disks, disks_stale=stale)
                 )
+                await self._record_memory(sample)
             except Exception as exc:  # noqa: BLE001 -- host stats are optional UI data
                 log.debug("host stats sample failed: %s", exc)
             await asyncio.sleep(self.config.polling.host_interval_s)
+
+    async def _record_memory(self, sample: HostStats) -> None:
+        """Keep the minute's memory use beside how many chats ran (#5598), so a limit on
+        chats can be set from what they were seen to use."""
+        if self.state.db is None:
+            return
+        chats = {
+            account.key: running(account)
+            for account in self.accounts
+            # Duck-typed: only a provider with a process per chat counts them.
+            if (running := getattr(self._provider(account), "running_chats", None)) is not None
+        }
+        # Off the event loop: the write may wait for another process's.
+        await asyncio.to_thread(self.state.db.record_host_memory, sample, chats)
 
     def _chat_use_readings(self, now: float) -> dict[str, chat_use.ChatUse]:
         """Each loaded chat's reading (#4168), with what chats active in the last day added

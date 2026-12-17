@@ -549,7 +549,7 @@ class IssueResolver:
         """Each issue's last cached record (``kanban._ISSUE_JQ``'s shape), keyed by the
         ``(repository, number)`` asked for, in one cache read and never a GitHub call. An
         issue the deck has never resolved is absent (#2219). A failed read raises: the Work
-        overview reads a missing record as an open, unpaused issue (#3553). Read in a worker
+        overview reads a missing record as an open, unlabelled issue (#3553). Read in a worker
         thread (the Work pages' reads, #4845), it waits out a writer as long as thread work does
         (``THREAD_WAIT_S``): two seconds lost the read on this host's busy disk (#4144)."""
         keys = {
@@ -558,6 +558,24 @@ class IssueResolver:
         }
         values = self._metadata.peek_values(keys, strict=True, wait_s=self._wait_s())
         return {keys[key]: value for key, value in values.items() if isinstance(value, dict)}
+
+    def cached_parents(
+        self, repositories: Iterable[str], *, label: str
+    ) -> dict[tuple[str, int], dict]:
+        """Every cached issue record of ``repositories`` that names sub-issue counts or holds
+        ``label``, keyed ``(repository, number)``; local reads only (#5594). The text match is
+        wide: the caller judges the record. A failed read raises."""
+        found: dict[tuple[str, int], dict] = {}
+        for repository in repositories:
+            prefix = f"issue:v1:{repository.lower()}#"
+            rows = self._metadata.peek_prefix(
+                prefix, holding=('"subIssues":{', json.dumps(label)), wait_s=self._wait_s()
+            )
+            for key, value in rows.items():
+                number = key.removeprefix(prefix)
+                if number.isdecimal() and isinstance(value, dict):
+                    found[(repository, int(number))] = value
+        return found
 
     async def refresh_issue_records(
         self, refs: Iterable[tuple[str, int]], *, limit: int

@@ -518,6 +518,9 @@ class FakeDb:
     def load_manual_new_chat_cwd(self):
         return ""
 
+    def load_account_new_chat_defaults(self, account_key):
+        return getattr(self, "defaults", {}).get(account_key, {})
+
 
 class FakeInjector:
     def __init__(self, result: InjectResult, answer: InjectResult | None = None) -> None:
@@ -585,6 +588,9 @@ def fake_app(tmp_path, *, result=ACCEPTED, answer=None, provider_id="claude_code
     if runtime is not None:
         state.runtime_http, state.runtime_asked = fake_runtime(runtime)
     return SimpleNamespace(state=state), db, injector
+
+
+EPIC_COUNTS = {"completed": 0, "percent_completed": 0, "total": 2}
 
 
 @pytest.fixture(autouse=True)
@@ -661,6 +667,14 @@ async def test_a_work_starts_one_claude_chat_with_the_work_role(
     assert announced == [
         (ISSUE, 7, action_id, "https://deck.example/works/github_issue:eerovil%2Fagentdeck%237")
     ]
+    # #5594: the epics in use are named in the brief, before the issue; not here, having none.
+    assert "under no epic" not in call["message"]
+    epics = {(ISSUE, 5): {"title": "Epic", "state": "open", "subIssues": EPIC_COUNTS}}
+    app.state.issues = SimpleNamespace(cached_parents=lambda repositories, label: epics)
+    assert await start_work_agent(app, ISSUE, 6) == "started"
+    assert f"The epics in use here: {ISSUE}#5." in injector.calls.pop()["message"]
+    app.state.issues = None
+    await _settled()
     # #4254: the issue as read at the start follows the brief, so the agent need not read it.
     async def read(repository, number):
         return f"<issue>{repository}#{number}</issue>" + (" Stuck?" if number == 9 else "")
@@ -873,6 +887,8 @@ async def test_an_early_start_takes_the_work_spare_and_becomes_the_work_once_fil
 
     work_id = "github_issue:eerovil/agentdeck#7"
     url = "https://github.com/eerovil/agentdeck/issues/7"
+    epics = {(ISSUE, 5): {"title": "Epic", "state": "open", "subIssues": EPIC_COUNTS}}
+    app.state.issues = SimpleNamespace(cached_parents=lambda repositories, label: epics)
     # The press names the repository as typed; the router's start is lower-cased (#3629).
     bound = await work_start.bind_before_issue(
         app, early, WorkRef("EeroVil/AgentDeck", 7), url=url, labels=["agent"]
@@ -893,6 +909,7 @@ async def test_an_early_start_takes_the_work_spare_and_becomes_the_work_once_fil
     opening = f"Context: Work for eerovil/agentdeck#7.\n\nYour issue is filed: {url}."
     assert message.startswith(opening)
     assert f"own worktree `{spare}`" in message
+    assert f"The epics in use here: {ISSUE}#5." in message  # #5594
     caplog.set_level("INFO", logger="agentdeck.work_start")
     await _settled()
     assert db.settled[action_id][0] == "done"
@@ -1582,17 +1599,20 @@ def test_a_projects_own_model_holds_between_its_two_dates(tmp_path, caplog):
 async def test_a_work_starts_on_its_projects_model_unless_the_press_picked_one(
     tmp_path, startable, monkeypatch, caplog
 ):
-    """#4723: the project's model fills a start that picked none, and is saved under the Work
-    so a later leg of its chat keeps it; a picked model, and a Codex account, are left alone."""
+    """#4723: the project's model fills a start that picked none, and is saved under the Work; a
+    picked model, and a Codex account, are left alone."""
     from agentdeck import poller_ops
     from agentdeck.db import StartChoice
     models = {"eerovil/agentdeck": "sonnet"}
     monkeypatch.setattr(poller_ops, "work_models", lambda root: models)
     app, db, injector = fake_app(tmp_path)
     work = "github_issue:eerovil/agentdeck#7"
+    # #5735: the account's saved model loses to the project's; its effort fills the blank one,
+    # and neither is saved as the Work's pick.
+    db.defaults = {"claude_code:main": {"model": "opus", "effort": "low"}}
 
     assert await start_work_agent(app, "eerovil/AgentDeck", 7) == "started"
-    assert injector.calls[-1]["model"] == "sonnet"
+    assert (injector.calls[-1]["model"], injector.calls[-1]["effort"]) == ("sonnet", "low")
     assert db.choices[work] == StartChoice(model="sonnet")
     # A replayed start is spent: it saves nothing over the Work's own record.
     db.choices = {}
@@ -1657,10 +1677,11 @@ async def test_the_work_starts_on_the_account_its_project_chose(tmp_path, monkey
 async def test_a_work_starts_on_the_account_and_model_picked_in_new_work(tmp_path, startable):
     """#4181: the press's pick, saved under the Work, is what every start of it runs on."""
     from agentdeck.db import StartChoice
-    from agentdeck.providers import PROVIDERS
 
     app, db, injector = fake_app(tmp_path)
     _accounts(app, "claude_code:main", "claude_code:alt")
+    # The picked model and effort win over the account's saved ones (#5735).
+    db.defaults = {"claude_code:alt": {"model": "sonnet", "effort": "low"}}
     spare = str(startable / ".worktrees" / "work-spare-1a2b3c4d")
     app.state.start_spares = FakeSpares(spare)
     db.choices = {
@@ -1683,13 +1704,70 @@ async def test_a_work_starts_on_the_account_and_model_picked_in_new_work(tmp_pat
     )
     assert early is not None
     last = injector.calls[-1]
-    assert (last["model"], last["effort"]) == ("sonnet", None)
     assert last["account"] in {"claude_code:main", "claude_code:alt"}
+    saved_effort = "low" if last["account"] == "claude_code:alt" else None
+    assert (last["model"], last["effort"]) == ("sonnet", saved_effort)
     # An unknown model (an old pick, a renamed one) is the account's default, never sent.
-    assert work_start.chosen_options(StartChoice(model="gpt-9"), PROVIDERS["claude_code"]) == {
-        "model": None,
-        "effort": None,
-    }
+    main, alt = app.state.accounts
+    old = StartChoice(model="gpt-9")
+    assert work_start.chosen_options(app, main, old) == {"model": None, "effort": None}
+    assert work_start.chosen_options(app, alt, old) == {"model": "sonnet", "effort": "low"}
+    # So is a saved default its provider no longer offers.
+    db.defaults = {"claude_code:alt": {"model": "gpt-9", "effort": "gone"}}
+    assert work_start.chosen_options(app, alt) == {"model": None, "effort": None}
+
+
+@pytest.mark.parametrize(
+    ("provider_id", "model", "effort"),
+    [("claude_code", "sonnet", "high"), ("codex", "gpt-6.2-sol", "medium")],
+)
+async def test_a_work_with_no_pick_starts_on_its_accounts_saved_model_and_effort(
+    tmp_path, startable, monkeypatch, provider_id, model, effort
+):
+    """#5735: the saved default is sent, so the CLI's own setting never decides."""
+    from agentdeck.models import Account
+    from agentdeck.providers import PROVIDERS
+
+    provider = PROVIDERS[provider_id]
+    monkeypatch.setattr(provider, "can_start_session", lambda account: True)
+    app, db, injector = fake_app(tmp_path)
+    account = Account(f"{provider_id}:main", provider_id, "main", tmp_path / "cli")
+    app.state.accounts = [account]
+    if provider_id == "codex":
+        _switched(
+            tmp_path / "poller",
+            "agentdeck",
+            '[worker]\naccount = "codex:main"\ncodex_work = true\n',
+        )
+        account.root.mkdir()
+        (account.root / "config.toml").write_text(
+            'model = "gpt-6.3-astra"\nmodel_reasoning_effort = "high"\n'
+        )
+        assert provider.new_session_defaults(account) == ("gpt-6.3-astra", "high")
+    db.defaults = {account.key: {"model": model, "effort": effort}}
+
+    # A label, the start API and the backstop all start here.
+    assert await start_work_agent(app, ISSUE, 7) == "started"
+    (call,) = injector.calls
+    assert (call["account"], call["model"], call["effort"]) == (account.key, model, effort)
+    # No one picked it, so a later move uses the new account's own default.
+    assert getattr(db, "choices", {}) == {}
+    await _settled()
+
+    # A start that was refused and is tried again reads the default as it is then.
+    injector.result = InjectResult(False, "no room")
+    assert await start_work_agent(app, ISSUE, 8) == "refused: no room"
+    injector.result = ACCEPTED
+    db.defaults = {account.key: {"model": model, "effort": "low"}}
+    assert await start_work_agent(app, ISSUE, 8) == "started"
+    assert (injector.calls[-1]["model"], injector.calls[-1]["effort"]) == (model, "low")
+
+    # The form's early start, which only Claude has, asks for a spare with the same two.
+    if provider_id == "claude_code":
+        app.state.start_spares = FakeSpares(str(startable / ".worktrees" / "work-spare-1a2b3c4d"))
+        assert await work_start.start_before_issue(app, ISSUE, request="Labels", press="p")
+        assert (injector.calls[-1]["model"], injector.calls[-1]["effort"]) == (model, "low")
+        assert app.state.start_spares.events[0] == f"claim {ISSUE} {account.key} {model} low"
 
 
 async def test_a_codex_pick_starts_the_work_on_codex_after_its_issue_exists(
@@ -1704,6 +1782,7 @@ async def test_a_codex_pick_starts_the_work_on_codex_after_its_issue_exists(
     monkeypatch.setattr(PROVIDERS["codex"], "can_start_session", lambda account: True)
     app, db, injector = fake_app(tmp_path)
     _accounts(app, "codex:codex", "claude_code:main")
+    codex = app.state.accounts[0]
     app.state.start_spares = FakeSpares(str(startable / ".worktrees" / "work-spare-1a2b3c4d"))
     pick = StartChoice("codex:codex", "gpt-6-sol", "ultra")
     db.choices = {"github_issue:eerovil/agentdeck#9": pick}
@@ -1711,7 +1790,7 @@ async def test_a_codex_pick_starts_the_work_on_codex_after_its_issue_exists(
     # Auto never lands on Codex, and a Claude model is not sent to it.
     assert [a.key for a in work_start.work_accounts(app, ISSUE)] == ["claude_code:main"]
     assert work_start.start_account(app, ISSUE).key == "claude_code:main"
-    assert work_start.chosen_options(StartChoice(model="opus"), PROVIDERS["codex"])["model"] is None
+    assert work_start.chosen_options(app, codex, StartChoice(model="opus"))["model"] is None
     early = await work_start.start_before_issue(
         app, ISSUE, request="Chart labels", press="press-9", choice=pick
     )
@@ -1723,7 +1802,7 @@ async def test_a_codex_pick_starts_the_work_on_codex_after_its_issue_exists(
 
 
 def test_a_chats_pick_is_its_one_works_pick(tmp_path):
-    """#4181: a usage move and Continue read the pick through the chat's one Work."""
+    """#4181: a usage move reads the pick through the chat's one Work."""
     from agentdeck.db import StartChoice
 
     app, db, _injector = fake_app(tmp_path)

@@ -1698,7 +1698,7 @@ async def test_session_sse_honors_native_eventsource_resume_header(monkeypatch):
 
     seen = []
 
-    async def fake_stream(request, session_key, *, after_seq=None):
+    async def fake_stream(request, session_key, *, after_seq=None, work=""):
         seen.append((session_key, after_seq))
         yield "event: transcript\ndata: resumed\n\n"
 
@@ -1722,7 +1722,7 @@ async def test_a_resume_header_naming_a_later_leg_is_carried_through(monkeypatch
 
     seen = []
 
-    async def fake_stream(request, session_key, *, after_seq=None):
+    async def fake_stream(request, session_key, *, after_seq=None, work=""):
         seen.append(after_seq)
         yield "event: transcript\ndata: resumed\n\n"
 
@@ -1742,7 +1742,7 @@ async def test_an_unreadable_resume_header_falls_back_to_the_query_cursor(monkey
 
     seen = []
 
-    async def fake_stream(request, session_key, *, after_seq=None):
+    async def fake_stream(request, session_key, *, after_seq=None, work=""):
         seen.append(after_seq)
         yield "event: transcript\ndata: resumed\n\n"
 
@@ -2546,6 +2546,7 @@ async def test_continue_chat_starts_cross_provider_with_transcript_fetch_prompt(
         model=None,
         allow_over_budget=False,
         session_token=None,
+        past_cap=False,
     ):
         received.update(
             account=account,
@@ -2553,6 +2554,7 @@ async def test_continue_chat_starts_cross_provider_with_transcript_fetch_prompt(
             message=message,
             model=model,
             allow_over_budget=allow_over_budget,
+            past_cap=past_cap,
         )
         return InjectResult(True, session_id="new-sid")
 
@@ -2581,6 +2583,9 @@ async def test_continue_chat_starts_cross_provider_with_transcript_fetch_prompt(
         detail = await client.get("/sessions/codex:test:sid")
         assert detail.status_code == 200
         assert 'hx-post="/sessions/codex:test:sid/continue"' in detail.text
+        # One element holds both of its buttons while a press goes (#5592).
+        assert 'hx-disabled-elt="find .continue-actions"' in detail.text
+        assert '<fieldset class="continue-actions">' in detail.text
         assert '<option value="claude_code:alt" data-provider="claude_code"' in detail.text
         assert 'data-default-model="Opus"' in detail.text
         assert (
@@ -2627,6 +2632,8 @@ async def test_continue_chat_starts_cross_provider_with_transcript_fetch_prompt(
         assert received["account"].key == "claude_code:alt"
         assert received["cwd"] == tmp_path
         assert received["allow_over_budget"] is True
+        # No browser header here, as an agent's press has none: it passes the cap too (#5598).
+        assert received["past_cap"] is True
         assert received["model"] == selected_model
         # The new chat starts small and is told how to read the old one in parts,
         # instead of being sent to read it all (#4169).
@@ -3002,14 +3009,7 @@ async def test_the_cold_chat_bar_asks_on_a_phone_and_starts_a_new_chat(tmp_path,
         await expect(page.locator("#inject-message")).to_have_attribute(
             "placeholder", "What should the new chat do?"
         )
-        # The effort picked in the box carries to the new chat; the blank choice is the
-        # new-chat default, not this chat's effort, and says so.
-        await expect(page.locator(".effort-menu")).to_be_visible()
-        await expect(page.locator('#inject-effort option[value=""]')).to_have_text(
-            "New-chat default"
-        )
-        await page.locator(".effort-menu summary").click()
-        await page.locator("#inject-effort").select_option("high")
+        await expect(page.locator(".inject-form select[name=effort]")).to_have_count(0)
         posts = []
         page.on("request", lambda r: posts.append(r.url) if r.method == "POST" else None)
         await page.locator("#inject-message").fill("Fix the button.")
@@ -3027,7 +3027,7 @@ async def test_the_cold_chat_bar_asks_on_a_phone_and_starts_a_new_chat(tmp_path,
             if received:
                 break
             await asyncio.sleep(0.02)
-        assert received[0].startswith("Fix the button.\n\n") and efforts == ["high"]
+        assert received[0].startswith("Fix the button.\n\n") and efforts == [None]
         # The box closes once the new chat runs: a second send starts nothing and wakes
         # nothing.
         await expect(page.locator("#inject-message")).to_be_hidden()
@@ -3239,8 +3239,39 @@ async def test_continue_chat_can_ask_the_old_chat_to_write_the_new_context(
         PROVIDERS["claude_code"], "can_start_session", lambda account: True
     )
     monkeypatch.setattr(PROVIDERS["claude_code"], "start_session", fake_start)
+    # #5718: New work's pick for the Work's first chat reaches neither the handoff request
+    # nor the call that finishes it.
+    from agentdeck import work_start
+    from agentdeck.db import StartChoice
+
+    monkeypatch.setattr(
+        work_start,
+        "session_start_choice",
+        lambda app_, key: StartChoice(model="opus", effort="high"),
+    )
+    app.state.db.record_account_new_chat_defaults(
+        "claude_code:alt", model="sonnet", effort="medium"
+    )
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # A pick made in the Continue form itself is what the old chat is told to send back.
+        await client.post(
+            "/sessions/codex:test:sid/continue",
+            data={
+                "account_key": "claude_code:alt",
+                "mode": "handoff",
+                "model": "opus",
+                "effort": "high",
+            },
+            headers={"origin": "http://test"},
+        )
+        for _ in range(20):
+            await asyncio.sleep(0)
+            if handoff_request:
+                break
+        assert "model='opus', effort='high'" in handoff_request["message"]
+        handoff_request.clear()
+
         requested = await client.post(
             "/sessions/codex:test:sid/continue",
             data={"account_key": "claude_code:alt", "mode": "handoff"},
@@ -3258,6 +3289,7 @@ async def test_continue_chat_can_ask_the_old_chat_to_write_the_new_context(
         assert "assume no transcript access" in prompt
         assert "mode=handoff-complete" in prompt
         assert "account_key='claude_code:alt'" in prompt
+        assert "model='sonnet', effort='medium'" in prompt
         token = prompt.split("session_token=", 1)[1].split(".", 1)[0]
         assert len(token) == 32
         assert f"[Continue in new chat](http://test/sessions/starting/{token})" in prompt
@@ -3281,6 +3313,7 @@ async def test_continue_chat_can_ask_the_old_chat_to_write_the_new_context(
     assert completed.text.startswith("/sessions/starting/")
     assert started["account"].key == "claude_code:alt"
     assert started["cwd"] == tmp_path
+    assert (started["kwargs"]["model"], started["kwargs"]["effort"]) == ("sonnet", "medium")
     assert "Goal: finish the feature." in started["message"]
     assert "Do not fetch the old chat transcript" in started["message"]
     assert "/sessions/codex:test:sid/transcript.json" not in started["message"]
@@ -3485,11 +3518,15 @@ async def test_continue_chat_uses_repository_once_the_source_worktree_is_gone(
         PROVIDERS["claude_code"], "can_start_session", lambda account: True
     )
     monkeypatch.setattr(PROVIDERS["claude_code"], "start_session", fake_start)
-    # #4181: the chat's Work picked a model and effort in New work; nothing is picked here.
+    # #5718: what New work picked for the Work's first chat stays with that chat; nothing is
+    # picked here, so the destination account's saved defaults are used.
     monkeypatch.setattr(
         work_start,
         "session_start_choice",
         lambda app_, key: StartChoice(model="opus", effort="high"),
+    )
+    app.state.db.record_account_new_chat_defaults(
+        "claude_code:alt", model="sonnet", effort="medium"
     )
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -3515,7 +3552,7 @@ async def test_continue_chat_uses_repository_once_the_source_worktree_is_gone(
 
     assert continued.status_code == 202
     assert started["cwd"] == repository
-    assert (started["kwargs"].get("model"), started["kwargs"].get("effort")) == ("opus", "high")
+    assert (started["kwargs"].get("model"), started["kwargs"].get("effort")) == ("sonnet", "medium")
     # The new agent is told its ground moved; the reader still points home.
     assert f"That chat ran in {gone_worktree}, which no longer exists" in started["message"]
     assert f"you are starting in {repository} instead" in started["message"]
@@ -5062,7 +5099,8 @@ async def test_owned_codex_followup_forwards_selected_effort(tmp_path, monkeypat
     monkeypatch.setattr(PROVIDERS["codex"], "inject", fake_inject)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         detail = await client.get("/sessions/codex:test:sid")
-        assert 'id="inject-effort"' in detail.text
+        assert 'id="inject-effort"' not in detail.text
+        assert 'id="session-model-preference"' not in detail.text
         response = await client.post(
             "/sessions/codex:test:sid/inject",
             data={"message": "continue", "effort": "xhigh"},
@@ -7117,6 +7155,7 @@ async def test_owned_session_question_shows_stop_beside_send(tmp_path, monkeypat
         from types import SimpleNamespace
 
         from agentdeck.work_overview import WorkAttention
+        from agentdeck.work_story import FrontSections
 
         asks = [
             WorkAttention("codex:test:sid", "Worker", "waiting", "/chats/w", asks=True,
@@ -7128,7 +7167,7 @@ async def test_owned_session_question_shows_stop_beside_send(tmp_path, monkeypat
 
         class Overview:
             async def current(self):
-                return SimpleNamespace(cards=[card])
+                return SimpleNamespace(cards=[card], front=FrontSections())
 
         app.state.work_overview = Overview()
         # #3503: the owning chat's box is listed once, Deckhand card or not.
@@ -11244,11 +11283,13 @@ async def test_an_open_new_work_form_keeps_a_work_spare_in_its_own_worktree(
     app = create_app(config)
     claude = PROVIDERS["claude_code"]
     asked: list[tuple] = []
+    booted: list[tuple] = []
     made: list[str] = []
     removed: list[str] = []
 
     async def prepare_spare(account, shape, key, **kwargs):
         asked.append((shape, kwargs["cwd"], kwargs.get("role")))
+        booted.append((kwargs["model"], kwargs["effort"]))
         return "booted"
 
     async def drop_spare(account, shape):
@@ -11289,6 +11330,23 @@ async def test_an_open_new_work_form_keeps_a_work_spare_in_its_own_worktree(
     spares.release(start_spares.WORK)
     await spares.refresh()
     assert made[-1] == "/src/deck/.worktrees/work-spare-1"
+    # #5735: it boots on what a press that picks nothing is sent: the account's saved model
+    # and effort, or the project's own model with that effort. A start then takes it warm.
+    for project_model, model in (("", "sonnet"), ("opus", "opus")):
+        app.state.db.record_account_new_chat_defaults("claude_code:main", "sonnet", "high")
+        monkeypatch.setattr(
+            "agentdeck.poller_ops.work_models",
+            lambda root, found=project_model: {"eerovil/agentdeck": found},
+        )
+        await spares.refresh()
+        assert booted[-1] == (model, "high")
+        assert spares.claim_work("eerovil/agentdeck", **picked) is None
+        choice = work_start.with_project_model(app, "eerovil/agentdeck")
+        options = work_start.chosen_options(app, account, choice)
+        assert spares.claim_work("eerovil/agentdeck", **picked, **options) is not None
+        spares.release(start_spares.WORK)
+    await spares.refresh()
+    removed.clear()
     # Ten minutes after the form last asked, the untaken spare and its worktree go.
     spares._work_wanted = ("eerovil/agentdeck", 0.0)
     await spares.refresh()

@@ -720,7 +720,7 @@ class WebhookStatusCacheService:
             "updatedAt": updated_at,
             # When GitHub closed it; ``updatedAt`` also moves on a later comment (#2219).
             "closedAt": issue.get("closed_at") if state == "closed" else None,
-            # Its label names (#2548: a paused Work); a payload without them leaves them out.
+            # Its label names (#4305: a parked Work); a payload without them leaves them out.
             **(
                 {
                     "labels": [

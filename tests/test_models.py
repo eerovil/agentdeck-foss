@@ -172,6 +172,7 @@ def test_active_turn_and_interaction_together():
         Capability.CONTEXT_COMPACT,
         Capability.CONTEXT_ROLLOVER,
         Capability.RESUME_ELSEWHERE,
+        Capability.MODEL_SWITCH,
     }
 
 
@@ -240,6 +241,7 @@ def test_control_set_excludes_read_only_capabilities():
             Capability.CONTEXT_COMPACT,
             Capability.CONTEXT_ROLLOVER,
             Capability.RESUME_ELSEWHERE,
+            Capability.MODEL_SWITCH,
         }
     )
 

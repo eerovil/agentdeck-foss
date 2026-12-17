@@ -23,15 +23,18 @@ class _Store:
             if row.state in ("scheduled", "dispatching") and row.due_at <= now
         )
 
-    def claim_scheduled_message(self, identity):
+    def claim_scheduled_message(self, identity, leg=None, owner=None, **_seen):
         row = self.rows[identity]
         if row.state not in ("scheduled", "dispatching"):
             return False
-        self.rows[identity] = replace(row, state="dispatching")
+        self.rows[identity] = replace(
+            row, state="dispatching", sent_leg=leg, sent_by=owner
+        )
         return True
 
-    def settle_scheduled_message(self, identity, state, reason=None):
+    def settle_scheduled_message(self, identity, state, reason=None, *, seen=None):
         self.rows[identity] = replace(self.rows[identity], state=state, reason=reason)
+        return True
 
 
 class _Injector:
@@ -57,6 +60,9 @@ class _Injector:
         self.current = SimpleNamespace(client_action_id=identity, state="queued", reason=None)
         self.items.append(self.current)
         return SimpleNamespace(accepted=True, reason=None)
+
+    def can_queue(self, _key):
+        return False
 
     async def wait_for_delivery(self, _key):
         self.waits += 1

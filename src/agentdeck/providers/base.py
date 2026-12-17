@@ -174,6 +174,8 @@ class SessionProvider(ABC):
     # arg. The UI currently chooses models only at spawn; provider-specific turn
     # settings such as Codex effort use their own capability-gated controls.
     selectable_models: ClassVar[tuple[ModelChoice, ...]] = ()
+    # Whether any chat of this provider can change model in place (``set_model``, #5721).
+    can_switch_models: ClassVar[bool] = False
     # Whether ``chat_use``'s weights were fitted to this provider's tokens (#4163). Without
     # them its chats show no cost dot rather than a guess.
     fitted_weights: ClassVar[bool] = False
@@ -568,6 +570,7 @@ class SessionProvider(ABC):
         fork_from: ForkFrom | None = None,
         role: str | None = None,
         web_only: bool = False,
+        past_cap: bool = False,
     ) -> InjectResult:
         """Start one persisted session with its first turn.
 
@@ -581,6 +584,9 @@ class SessionProvider(ABC):
         ``web_only`` starts a chat that can only search and read the web, locked by
         the provider's own configuration (#4381); a provider that cannot lock one
         refuses rather than start an open chat.
+
+        ``past_cap`` is a Continue (#5598): a provider that limits running chats starts it
+        past that limit whatever its role. One with no limit ignores it.
         """
         return InjectResult(False, "this provider cannot start sessions")
 
@@ -695,6 +701,18 @@ class SessionProvider(ABC):
         self, account: Account, session: Session, enabled: bool
     ) -> InjectResult:
         return InjectResult(False, "this provider cannot bypass permissions")
+
+    async def set_model(
+        self,
+        account: Account,
+        session: Session,
+        *,
+        model: str | None,
+        effort: str | None,
+        expected_model: str | None = None,
+    ) -> InjectResult:
+        """Switch the model and effort of this chat's next turns in place (#5721)."""
+        return InjectResult(False, "this provider cannot switch an open chat's model")
 
     def permission_prompts_next_turn(self, account: Account, session: Session) -> bool:
         """Whether a change only reaches the agent on its next turn.

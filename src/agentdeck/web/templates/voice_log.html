@@ -56,9 +56,10 @@
     <p><span class="voice-log-label">Heard</span> {% if phrase.dropped %}{{ phrase.dropped }}{% else %}<em>no words</em>{% endif %}</p>
   </section>
   {% elif phrase.press is defined %}
-  {# An AirPods press record (#5003): the app's view of the key, or what the page did. #}
+  {# An AirPods press record (#5003): the app's view of the key, or what the page did.
+     Or a beep that says whether it listens (#5628), from "mic". #}
   <section class="voice-log-phrase voice-log-press" data-outcome="press">
-    <div class="voice-log-when">{{ phrase.when }} · <strong>press</strong>
+    <div class="voice-log-when">{{ phrase.when }} · <strong>{{ "beep" if phrase.source == "mic" else "press" }}</strong>
       {%- if phrase.n is defined %} {{ phrase.n }}{% endif %} · {{ phrase.source or "app" }}: {{ phrase.press }}</div>
     {%- if phrase.audio or phrase.route %}
     <p><span class="voice-log-label">Audio</span> {{ phrase.audio }}{% if phrase.route %} · {{ phrase.route }}{% endif %}</p>

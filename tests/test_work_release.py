@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -91,7 +92,6 @@ class Fake:
         self.green: set[str] = {HEAD}
         self.policy = Policy(auto_release=True)
         self.switched = True
-        self.paused = False
         self.merged: list[tuple[str, str]] = []
         self.merge_heads: list[str] = []
         self.merge_epic: list[str] = []
@@ -131,7 +131,6 @@ class Fake:
             ReleaseStore(tmp_path / "work-release.json"),
             Ports(
                 switched=lambda repository: self.switched and repository == "eerovil/agentdeck",
-                paused=lambda work_id: self.paused,
                 policy=lambda repository: self.policy,
                 pulls=lambda work_id: tuple(self.pulls),
                 chat=lambda work_id: "chat-a",
@@ -172,6 +171,7 @@ class Fake:
         if all(event.key != key for event in self.events):
             seq = len(self.events) + 1
             self.events.append(ReviewEvent(pull, head.lower(), at, kind, key, data or {}, seq))
+        return True
 
     def passed(self, ref=PR):
         """The newest verdict on ``ref`` at any head when it is a pass, else ``None`` (#3956)."""
@@ -1510,12 +1510,6 @@ def test_release_policies_come_from_switched_manifests(tmp_path):
     assert policy.tests_checked == set()
     path.write_text(path.read_text().replace('id = "site"\n', 'id = "site"\ncheck_tests = true\n'))
     assert release_policies(tmp_path)["eerovil/agentdeck"].tests_checked == {"eerovil/site"}
-    # Its first code reviews may run as one package (#5553), as the reviewer reads it.
-    assert policy.review_package == set()
-    path.write_text(
-        path.read_text().replace('id = "site"\n', 'id = "site"\nreview_package = true\n')
-    )
-    assert release_policies(tmp_path)["eerovil/agentdeck"].review_package == {"eerovil/site"}
     # Lighter review (#4399): the path, the limit (15 by default) and the overlay's checkout.
     assert policy.light_review == () and policy.light("eerovil/site") is None
     path.write_text(
@@ -1678,7 +1672,7 @@ async def test_the_router_hands_a_reviewer_verdict_and_pull_events_to_the_releas
     dated = []  # each verdict's history key and time (#3957)
 
     class Release:
-        async def on_verdict(self, *args, by=None, source="", at=None, stamp=""):
+        async def on_verdict(self, *args, by=None, source="", at=None, stamp="", command=""):
             calls.append(("verdict", *args, by))
             dated.append((source, at))
             return "ok"
@@ -1754,7 +1748,7 @@ async def test_the_router_hands_a_reviewer_verdict_and_pull_events_to_the_releas
     # A finished run too (#3911), but not one just created.
     deliver("d3b", "check_run", action="completed", check_run={"pull_requests": [{"number": 9}]})
     deliver("d3c", "check_run", action="created", check_run={"pull_requests": [{"number": 9}]})
-    deliver("d4", "issues", action="labeled", issue={"number": 7}, label={"name": "paused"})
+    deliver("d4", "issues", action="labeled", issue={"number": 7}, label={"name": "spec-only"})
     deliver("d5", "status", sha=OTHER, state="pending")
     deliver("d6", "status", sha=HEAD.upper(), state="success")
     service = WorkRouterService(
@@ -1786,7 +1780,7 @@ async def test_the_router_hands_a_reviewer_verdict_and_pull_events_to_the_releas
     # Keyed and dated by the comment itself, so a late delivery is not the newest (#3957).
     assert dated[-1] == ("comment:31", 1793527200.0)
     assert [call for call in calls if call[0] == "checks"] == [("checks", WORK)] * 2
-    assert ("label", WORK, "paused", True) in calls
+    assert ("label", WORK, "spec-only", True) in calls
     assert [call for call in calls if call[0] == "status"] == [
         ("status", "eerovil/agentdeck", HEAD)
     ], "a finished status is looked at; a pending one is not"
@@ -1915,8 +1909,9 @@ async def test_findings_the_chats_cli_would_drop_are_sent_as_a_link(fake):
     # Self-contained: some messages carry the sweep without the design or rare-case asks.
     assert "not for a design finding, however it is marked" in SIBLING_SWEEP_ASK
     # Review of 674e42ff: the sweep reaches messages without EDGE_CASE_ASK, so it carries the
-    # whole rare-case test: a rare security, data, money, person or owner's-call case is fixed.
+    # whole rare-case test: a costly, security or personal-data case is asked about first (#5732).
     assert f"nor for a rare case, one where {EDGE_CASE_TEST} (list it" in SIBLING_SWEEP_ASK
+    assert "says to ask the user about is not fixed before they answer" in SIBLING_SWEEP_ASK
     assert "below" not in SIBLING_SWEEP_ASK.split("Before you push")[0]
     assert SIBLING_SWEEP_ASK in text  # #4499: and still asks for the sweep and the defaults
 
@@ -1957,7 +1952,7 @@ async def test_the_mechanism_check_goes_with_a_changes_needed_verdict_only(
     fake, verdict, digest, asked, before
 ):
     """#4596: the reviewer sends its findings before its verdict, so a third round citing one
-    file asks the owner in the ``changes-needed`` verdict's message, read back from the
+    file carries the mechanism check in the ``changes-needed`` verdict's message, read back from the
     findings row, and never after a ``minor`` or ``no-code`` verdict, even one the diff turned
     into changes, whose row says the reviewer's word."""
 
@@ -2007,26 +2002,25 @@ async def test_a_design_verdict_reaches_the_works_chat_once(fake):
         assert await fake.service.on_design_review(WORK, "abcdefgh15", gap, url, gap=True)
     ((chat, message_id, text),) = fake.told
     assert chat == "chat-a" and message_id == f"work-release:{WORK}:design:abcdefgh15"
-    assert "found a gap" in text and "race for row 4" in text and "/design-review" in text
+    assert "found a gap" in text and "race for row 4" in text and "POST" not in text
     # #4802: an existing guard is named, not duplicated.
-    assert "already covered: <file:line>, <test>" in text and "instead of adding" in text
+    assert "already covered: <file:line>, <test>" in text
     assert "**Design (withdrawn, the owner dropped it):**" in text  # #5145
     passed = "/claude Design review of eerovil/agentdeck#7: pass 4\nok"
     assert await fake.service.on_design_review(WORK, "abcdefgh16", passed, url, gap=False)
     assert "passed" in fake.told[1][2] and "build to it" in fake.told[1][2]
-    # Passed with notes after the last round (#4463): start coding, no new design.
     assert await fake.service.on_design_review(WORK, "abcdefgh18", gap, url, gap=False, notes=True)
-    assert "passed with notes" in fake.told[2][2] and "start coding" in fake.told[2][2]
-    assert "do not post another design" in fake.told[2][2]
+    assert "record the correction" in fake.told[2][2] and "Do not resubmit" in fake.told[2][2]
+    assert "wait for their answer" in fake.told[2][2]
     assert "look for one the code already has" in fake.told[2][2]  # #4802 helpers
     # #4476, #4807: on a redesign the owner's answers decide, answered or not; the build
     # instruction is only for any other design, never an "otherwise" a redesign falls into.
     told = fake.told
     for said in (told[1][2], told[2][2]):
         assert OWNER_WAIT in said and "Otherwise" not in said
-        assert "For any other design, " in said.split(OWNER_WAIT, 1)[1]
+        assert "owner" in said
     assert "unanswered, write no code" in OWNER_WAIT and "once all are answered" in OWNER_WAIT
-    assert "accepting it as is, rethinking it together, shipping now or a pause" in OWNER_WAIT
+    assert "accepting it as is, rethinking it together or shipping now" in OWNER_WAIT
     # On a closed issue each verdict asks for nothing more here (#4675).
     for n, asks in enumerate(({"gap": True}, {"gap": False, "notes": True}, {"gap": False})):
         key = f"abcdefgh3{n}"
@@ -2075,16 +2069,16 @@ async def test_a_design_reviewer_that_stopped_with_no_verdict_is_told_once_per_s
     assert await tell_design_dropped(fake.service, verdicts, {**line, "token": "t5"}, running)
     # A verdict on this or a newer design, pass or gap, makes the stopped one obsolete (review).
     verdicts.record("eerovil/agentdeck#7", "4", "gap")
-    assert await tell_design_dropped(fake.service, verdicts, {**line, "token": "t6"}, [])
+    assert await tell_design_dropped(fake.service, verdicts, {**line, "token": "t6"}, []) is None
     for comment, verdict in (("6", "gap"), ("6", "pass"), ("5", "pass")):
         other = Verdicts(tmp_path / f"v-{comment}-{verdict}.json")
         other.record("eerovil/agentdeck#7", comment, verdict)
         assert await tell_design_dropped(fake.service, other, {**line, "token": "t3"}, []) is None
     assert await tell_design_dropped(fake.service, verdicts, {"pull": "owner/repo#7"}, []) is None
-    assert len(fake.told) == 4
+    assert len(fake.told) == 3
     for _ in range(2):
         await fake.service.on_design_dropped(WORK, "5", "t7", unconfirmed=True)
-    assert len(fake.told) == 5 and "Do not retry" in fake.told[-1][2]
+    assert len(fake.told) == 4 and "Do not retry" in fake.told[-1][2]
     assert await fake.service.on_design_dropped(WORK, "5", "t7")
 
 
@@ -2929,7 +2923,21 @@ async def test_a_joint_round_fixed_on_two_pull_requests_says_what_holds_and_then
         assert "the design review needs attention" in hold_line(fake.entry["hold"])
         assert PRE_REVIEW_IDLE not in fake.entry
         assert not any(":pre-review:" in t[1] for t in fake.told)
+    # Even with no ledger line, an uncertain post still holds the reminder.
+    from agentdeck.design_review import Verdicts
+
     pending.unlink()
+    store = Verdicts.beside(tmp_path / "ledger.json")
+    issue = WORK.split(":", 1)[1]
+    store.bind(issue, "70", "token", "action", "pass")
+    for path in (database, None):
+        database = path
+        fake.now += PRE_REVIEW_GRACE_S + 1
+        await fake.service.evaluate(WORK)
+        assert "its review waits on the Work's design review" in hold_line(fake.entry["hold"])
+        assert PRE_REVIEW_IDLE not in fake.entry
+        assert not any(":pre-review:" in t[1] for t in fake.told)
+    store.record(issue, "70", "pass")
     # A box opened and answered between two looks, inside a running grace (#5203 review): the
     # chat move that shows it open drops that grace, so the grace's own timer tells nothing.
     await fake.service.evaluate(WORK)
@@ -2985,12 +2993,11 @@ async def test_a_joint_round_fixed_on_two_pull_requests_says_what_holds_and_then
     assert len(told) == 1, "once per head"
     text = told[0][2]
     assert f"the review of {second} at {fixed[:12]} has not started" in text
-    assert f'`{{"pull_request": "{second}"}}`' in text and "/pre-review-done" in text
+    assert (
+        f'`{{"pull_request": "{second}", "prepare": true}}`' in text and "/pre-review-done" in text
+    )
     assert "not `review-request`" in text
-    # Where the checklist went, and its saved copy (#5360).
-    copy = f"~/.local/share/agentdeck/pre-review/{second.split('#')[0]}/{second.split('#')[1]}"
-    assert f"checklist at `{copy}@{fixed[:12]}.md` if that file exists" in text
-    assert "else in this chat" in text
+    assert "checklist in this chat" in text and "Reuse that action" in text
     assert f"so {PR} waits for it too, though it is reviewed" in text
     hold = fake.entry["hold"]
     assert hold["words"] == "its review waits on its agent's pre-review-done"
@@ -3171,8 +3178,7 @@ def test_the_nudge_is_sent_when_the_real_review_table_is_unread(tmp_path, monkey
     assert not pre_review_notice_wanted(db.review_events_or_raise, row, pooled=False)
 
 
-@pytest.mark.parametrize("label", ["paused", "spec-only"])
-async def test_a_labelled_work_is_not_told_it_owes_pre_review_done(fake, label):
+async def test_a_labelled_work_is_not_told_it_owes_pre_review_done(fake):
     """#4589 review: a holding label keeps the Work quiet, as the hold itself stops there; so
     does its agent's turn. Once neither holds, the owed call is said; not within
     ``PRE_REVIEW_GRACE_S`` of the first look that read the chat idle, which a look can do
@@ -3180,11 +3186,11 @@ async def test_a_labelled_work_is_not_told_it_owes_pre_review_done(fake, label):
     grace is over. The grace runs from that look, not the checklist's note: a checklist
     queued behind a long turn reaches the chat only as it ends."""
     tick, timers = timed(fake)
-    fake.policy = Policy(auto_release=True, paused_label="paused", spec_only_label="spec-only")
+    fake.policy = Policy(auto_release=True, spec_only_label="spec-only")
     fake.green = {HEAD}
     fake.note(PR, HEAD, "checklist", f"work-event:pre-review:{PR}@{HEAD}", fake.now, {})
     fake.now += 10 * PRE_REVIEW_GRACE_S
-    fake.labels = {"agent", label}
+    fake.labels = {"agent", "spec-only"}
     await fake.service.evaluate(WORK)
     fake.busy = True
     await fake.service.evaluate(WORK)
@@ -3384,13 +3390,6 @@ async def test_a_work_whose_agent_is_mid_turn_waits_for_the_turn_to_end(fake):
     assert fake.merged == [(PR, "merge")] and "waiting_turn" not in fake.entry
 
 
-async def test_a_paused_label_on_the_issue_holds_and_calls_off(fake):
-    fake.policy = Policy(auto_release=True, paused_label="paused")
-    fake.labels = {"paused"}
-    assert "carries paused" in (await passed(fake) and await fake.service.evaluate(WORK))
-    assert fake.merged == []
-
-
 def test_busy_reads_the_live_sessions_of_the_works_chats():
     from agentdeck.work_router import work_asking, work_busy
 
@@ -3412,17 +3411,6 @@ def test_busy_reads_the_live_sessions_of_the_works_chats():
     assert work_busy(state, WORK) is True
     session.thinking, session.stalled = False, True
     assert work_busy(state, WORK) is True
-
-
-async def test_a_deck_pause_press_wakes_the_release(fake):
-    from agentdeck.web.routes_works import _wake_release
-
-    fake.paused = True
-    assert "paused" in (await passed(fake) and await fake.service.evaluate(WORK))
-    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(work_release=fake.service)))
-    fake.paused = False
-    await _wake_release(request, WORK)
-    assert fake.merged == [(PR, "merge")], "a resume looks again"
 
 
 # --- the conditions are plain, read on every wake (review round 7) ---
@@ -3543,6 +3531,32 @@ async def test_a_reviewed_head_gone_back_to_draft_or_closed_asks_for_no_verifica
     assert "needs_verify" not in fake.entry
 
 
+@pytest.mark.parametrize("route", ["ordinary", "named", "light"])
+@pytest.mark.parametrize("cross", [False, True])
+async def test_release_reruns_identify_only_the_target_repository_branch(fake, route, cross):
+    fake.set(PR, head_branch="target", cross=cross)
+    fake.green = set()
+    if route == "named":
+        fake.policy = replace(
+            fake.policy, test_commands=(("eerovil/agentdeck", ("bin/test.sh", "--fast")),)
+        )
+    if route == "light":
+        _, script, _ = _light(fake)
+        script.clear()
+    calls = []
+
+    async def rerun(work_id, repository, head, command=None, branch=""):
+        calls.append((work_id, repository, head, branch))
+        return True
+
+    fake.service.ports.rerun_verification = rerun
+    if route == "light":
+        await fake.service.evaluate(WORK)
+    else:
+        await passed(fake)
+    assert calls == [(WORK, "eerovil/agentdeck", HEAD, "" if cross else "target")]
+
+
 async def test_a_head_nothing_tests_runs_the_repositorys_own_test_command(fake):
     """#5068: where the repository names ``test_command``, the deck's own run at an untested
     reviewed head (a base update) is that command, and the chat hears nothing."""
@@ -3612,12 +3626,13 @@ async def test_a_busy_agent_is_told_to_verify_once_its_turn_ends(fake):
 
 
 async def test_a_repeat_pass_at_a_head_told_while_held_still_tells_the_agent_to_verify(fake):
-    """#3001 review: the first pass was told while paused, so it carried no call to verify."""
+    """#3001 review: the first pass was told while held, so it carried no call to verify."""
     fake.green = set()
-    fake.paused = True
+    fake.policy = replace(fake.policy, spec_only_label="spec-only")
+    fake.labels = {"spec-only"}
     await passed(fake)
-    assert fake.told == []  # held by the pause: nothing to tell yet (#4253)
-    fake.paused = False
+    assert fake.told == []  # held by its label: nothing to tell yet (#4253)
+    fake.labels = set()
     await passed(fake)
     assert [m for _c, m, _t in fake.told] == [_verify()]
     await passed(fake)
@@ -3674,9 +3689,10 @@ async def test_only_the_hold_that_stops_it_now_leaves_its_mark(fake):
     fake.green = set()
     await passed(fake)
     assert fake.entry["waiting_tests"] is True
-    fake.paused = True
+    fake.policy = replace(fake.policy, spec_only_label="spec-only")
+    fake.labels = {"spec-only"}
     await fake.service.evaluate(WORK)
-    assert "waiting_tests" not in fake.entry, "a pause stops it now, not its tests"
+    assert "waiting_tests" not in fake.entry, "its label stops it now, not its tests"
 
 
 @pytest.mark.parametrize("light", [False, True])
@@ -3801,12 +3817,9 @@ async def test_the_watch_tells_jobs_from_chats_even_when_the_queue_overflowed(fa
 # --- drafts and a partly read board (review round 9) ---
 
 
-async def test_a_paused_work_merges_nothing_and_a_lone_draft_waits(fake):
-    fake.paused = True
-    await passed(fake)
-    assert fake.merged == []
-    fake.paused = False
+async def test_a_lone_draft_waits(fake):
     fake.set(PR, draft=True)
+    await passed(fake)
     assert await fake.service.evaluate(WORK) == "only drafts are open"
     assert fake.merged == []
 
@@ -4466,6 +4479,7 @@ async def test_open_pull_findings_still_ask_for_a_push(fake):
     assert "say in your reply which cause that was" in told
     # A repeat marked as a design finding keeps its redesign rule (#4497 helper checks).
     picks = f'"{DESIGN_FINDING_MARK}" is not fixed this way: the owner picks how it is answered'
+    assert "first, unless it is a rare case left as it is." in told
     assert picks in told
     # Within it, the outside call's defaults are looked up before a fix relies on them (#4499).
     assert "look up that call's defaults first (timeouts, retries, caching" in told
@@ -4753,12 +4767,6 @@ async def test_changes_needed_and_a_refused_pass_are_told(fake):
     # #5539: the questions these messages ask price each option with its review rounds.
     assert REVIEW_ROUND_COST in ACCEPT_OPTION_ASK and REVIEW_ROUND_COST in NO_CODE_TEXT
     assert REVIEW_ROUND_COST in MINOR_TEXT and REVIEW_ROUND_COST in OWNER_CALL_ASK
-    # The agent cannot read its project's level, so the message names it (#5539 helpers).
-    assert fake.told[0][2].endswith("This Work's project reviews at `strict` strictness.")
-    fake.policy = replace(fake.policy, review_strictness="light")
-    light = fake.service._with_level(WORK, "x")
-    assert light == "x This Work's project reviews at `light` strictness."
-    fake.policy = replace(fake.policy, review_strictness="strict")
     # Findings the store would not keep leave the wait, and are told again next time.
     ports = fake.service.ports
     fake.service.ports = replace(ports, tell=lambda chat, message_id, text: False)
@@ -6661,7 +6669,7 @@ async def test_unreadable_labels_are_looked_at_again_after_a_back_off(fake):
     from agentdeck.work_release import AWAITING_MERGE
 
     tick, _timers = timed(fake)
-    fake.policy = Policy(auto_release=False, paused_label="paused")
+    fake.policy = Policy(auto_release=False, spec_only_label="spec-only")
     fake.labels = None
     await passed(fake)
     assert fake.entry["retry"] == {"since": 1000.0, "delay": 60.0}
@@ -6712,7 +6720,7 @@ async def test_an_unreadable_pull_request_is_looked_at_again_only_once_reviewed(
 async def test_a_changes_needed_verdict_during_a_failed_read_drops_the_retry(fake):
     """#3024 review: a mark left on a Work with no pass kept it being looked at."""
     tick, timers = timed(fake)
-    fake.policy = Policy(auto_release=False, paused_label="paused")
+    fake.policy = Policy(auto_release=False, spec_only_label="spec-only")
     fake.labels = None
     await passed(fake)
     assert "retry" in fake.entry
@@ -8024,3 +8032,2490 @@ async def test_managed_release_waits_for_live_diff(fake):
     fake.note(PR, HEAD, "accepted", "owner-accepted", fake.now, {})
     await fake.service.evaluate(WORK)
     assert fake.merged
+
+
+@pytest.mark.parametrize("before", [True, False])
+async def test_second_findings_after_manual_merge_ask_for_one_follow_up(fake, before):
+    opened(fake, OTHER, 1, "r1")
+    fake.note(PR, OTHER, "changes", "a")
+    opened(fake, HEAD, 2, "r2")
+    text = f"Review of {PR} at {HEAD[:12]}: fix x"
+    if before:
+        fake.set(PR, state="MERGED")
+    assert await fake.service.stale_findings(WORK, text, "", "r2") == ""
+    fake.set(PR, state="MERGED")
+    for _ in range(2):
+        assert await fake.service.on_findings(WORK, "r2", text, "https://x/1")
+    (message,) = fake.told
+    assert "follow-up pull request" in message[2]
+    assert "mark the pull request ready again" not in message[2]
+
+
+async def test_second_findings_wait_for_the_owner_before_a_fix(fake):
+    opened(fake, OTHER, 1, "r1")
+    fake.note(PR, OTHER, "changes", "a")
+    opened(fake, HEAD, 2, "r2")
+    text = f"Review of {PR} at {HEAD[:12]}: fix x"
+    assert await fake.service.stale_findings(WORK, text, "", "r2") == ""
+    assert await fake.service.on_findings(WORK, "r2", text, "https://x/1")
+    assert not fake.told
+    await fake.service.on_verdict(WORK, "changes-needed", HEAD[:12], "", (), source="unique")
+    limit = fake.service.review_decision(WORK, PR)
+    assert limit.stopped and not fake.told
+    fake.note(PR, HEAD, "review_allow", "grant", data={"revision": limit.revision})
+    for _ in range(2):
+        await fake.service.evaluate(WORK)
+    assert len(fake.told) == 1 and "fix x" in fake.told[0][2]
+
+
+@pytest.mark.parametrize("first", [True, False])
+async def test_second_minor_sends_one_fix_in_either_order(fake, first):
+    async def files(_pull):
+        return {"src/a.py"}
+
+    fake.service.ports.pull_files = files
+    opened(fake, OTHER, 1, "r1")
+    fake.note(PR, OTHER, "changes", "a")
+    opened(fake, HEAD, 2, "r2")
+    text = f"Review of {PR} at {HEAD[:12]}: fix x"
+    assert await fake.service.stale_findings(WORK, text, "", "r2") == ""
+    if first:
+        await fake.service.on_findings(WORK, "r2", text, "https://x/1")
+        assert not fake.told
+    for _ in range(2):
+        await fake.service.on_verdict(WORK, "minor", HEAD[:12], DIGEST)
+        await fake.service.on_findings(WORK, "r2", text, "https://x/1")
+    assert len(fake.told) == 1 and "minor fixes" in fake.told[0][2]
+    assert not fake.service.review_decision(WORK, PR).stopped
+
+
+@pytest.mark.parametrize("stamp", ["", "earlier"])
+async def test_late_answer_cannot_settle_a_repeat_on_the_same_commit(fake, stamp):
+    opened(fake, HEAD, 1, "earlier")
+    fake.note(PR, HEAD, "changes", "failed")
+    fake.note(PR, HEAD, "asked", "second", data={"request": "new", "again": "repeat"})
+    opened(fake, HEAD, 2, "current", ask=False)
+    for verdict in ("pass", "changes-needed"):
+        await fake.service.on_verdict(WORK, verdict, HEAD[:12], DIGEST, stamp=stamp)
+    assert not fake.passed() and not fake.told and not fake.merged
+    assert fake.service.review_decision(WORK, PR).holds_merge
+    await fake.service.on_verdict(WORK, "changes-needed", HEAD[:12], DIGEST, stamp="current")
+    state = fake.service.review_decision(WORK, PR)
+    assert state.stopped and state.request == "new" and not fake.told
+
+
+@pytest.fixture
+def capped(tmp_path, fake):
+    from unittest.mock import AsyncMock
+
+    from agentdeck import final_review
+    from agentdeck.db import Db
+    from agentdeck.review_pool import Admission
+
+    db = Db(tmp_path / "reviews.db")
+    s = fake.service
+    pool = Admission(db.path, s.ports.pulls)
+    from agentdeck.models import PullRequestRef
+
+    def register(ref):
+        repo, _, number = ref.partition("#")
+        db.register_chat_pull_requests(
+            "worker", ["worker"], [PullRequestRef(repo, int(number), WORK)]
+        )
+
+    fake.register = register
+    register(PR)
+    s.admission = s.final_pool = pool
+    s.final_router = SimpleNamespace(
+        _owner_of_pull=lambda *_: ("worker", WORK.split(":")[1]),
+        _paperwork=AsyncMock(return_value=[]),
+        _evidence_gaps=AsyncMock(return_value=[]),
+        _design_gap=AsyncMock(return_value=""),
+    )
+    s.final_jobs = AsyncMock(return_value=[])
+
+    async def merge(ref, method, head, *, guard):
+        from agentdeck.work_release import _claim
+
+        assert await _claim(guard, ref, head, dict(sha=head, base="", draft=False, open="open"))
+        return await fake.merge(ref, method, head)
+
+    s.ports = replace(
+        s.ports,
+        reviews=db.review_events,
+        strict_reviews=db.review_events_or_raise,
+        review_event=lambda *a, **kw: db.append_review_event(*a, **kw) or db.has_review_event(a[3]),
+        merge=merge,
+    )
+
+    def stop(ref=PR, round=2, text="Fix focus"):
+        request = ref + str(round)
+        for kind in ("asked", "changes"):
+            db.append_review_event(
+                ref,
+                "c" * 40 if round == 1 else HEAD,
+                kind,
+                kind + request,
+                round * 100 + (kind == "changes"),
+                dict(request=request, text=text),
+            )
+
+    fake.stop = stop
+    stop(round=1)
+    stop()
+
+    def state(ref=PR):
+        with pool.write() as c:
+            return final_review.read(c, WORK, ref)[1]
+
+    fake.state = state
+    fake.db = db
+    yield fake
+    db.close()
+
+
+@pytest.mark.parametrize("changed", [True, False])
+async def test_final_candidate(capped, changed):
+    f = capped
+    s = f.service
+    await s.evaluate(WORK)
+    await s.evaluate(WORK)
+    assert len(f.told) == 1
+    generation = f.state()["generation"]
+    head = OTHER if changed else HEAD
+    f.set(PR, head=head)
+    f.digests[PR, head] = DIGEST
+    args = dict(generation=generation, head=head)
+    report = await s.final_action(
+        WORK,
+        PR,
+        dict(
+            args,
+            action="report",
+            fixed=[dict(id="3", description="Fixed focus")] if changed else [],
+            open=[]
+            if changed
+            else [
+                dict(id="1", description="Focus moves", reason="Needs redesign", risk="Lost input")
+            ],
+        ),
+    )
+    assert report["report"]
+    checked = dict(args, action="checked", report=report["report"])
+    await s.final_action(WORK, PR, checked)
+    assert not f.state()["offer"]
+    job = final_job(head, 1, id="new")
+    s.final_jobs.return_value = [job]
+    await s.evaluate(WORK)
+    assert not f.state()["offer"]
+    job["submitted_at"] = report["after"] + 1
+    await s.evaluate(WORK)
+    assert f.state()["offer"], f.state()["status"]
+    assert not f.merged
+    decision = dict(args, offer=f.state()["offer"], action="approve")
+    job["id"] = "replacement"
+    assert "error" in await s.final_action(WORK, PR, decision, owner=True)
+    assert not f.merged
+    decision["offer"] = f.state()["offer"]
+    assert await s.final_action(WORK, PR, decision, owner=True) == {"ok": True}
+    assert f.merge_heads == [head]
+    await s.final_action(WORK, PR, decision, owner=True)
+    assert f.merge_heads == [head]
+
+
+def final_job(head, at, *, id="job", state="done", ref=PR):
+    """A verification job's row for this Work at ``head``, as the queue lists it."""
+    import hashlib
+
+    empty = hashlib.sha256(b"").hexdigest()
+    snapshot = dict(
+        root="/w",
+        repository=ref.split("#")[0],
+        head=head,
+        staged_sha256=empty,
+        tracked_diff_sha256=empty,
+        untracked_sha256=empty,
+        untracked_count=0,
+    )
+    return dict(
+        id=id,
+        purpose="verification",
+        work_id=WORK,
+        run_id="",
+        state=state,
+        result_class={"done": "success", "failed": "failure"}.get(state, ""),
+        tested_workspace=snapshot,
+        verified_workspace=snapshot,
+        tested_workspaces={"r": snapshot},
+        verified_workspaces={"r": snapshot},
+        submitted_at=at,
+    )
+
+
+def first_task(f):
+    return min(e.at for e in f.db.review_events(PR) if e.kind == "final_review")
+
+
+@pytest.mark.parametrize("order", ["tests first", "report first", "before the task", "other head"])
+async def test_final_tests_count_from_the_task_not_the_report(capped, order):
+    f, s = capped, capped.service
+    await s.evaluate(WORK)
+    started = {"before the task": -1, "report first": 1000}.get(order, 0.0001)
+    job = final_job(OTHER if order == "other head" else HEAD, first_task(f) + started)
+    s.final_jobs.return_value = [dict(job, state="running", result_class="")]
+    row = await final_report(f)
+    if order == "tests first":
+        assert job["submitted_at"] < row["after"]
+    await s.evaluate(WORK)
+    assert not f.state()["offer"]
+    f.told.clear()
+    s.final_jobs.return_value = [job]
+    await s.evaluate(WORK)
+    await s.evaluate(WORK)
+    counts = order in ("tests first", "report first")
+    assert bool(f.state()["offer"]) == counts, f.state()["status"]
+    assert not f.merged
+
+
+async def test_final_tests_survive_a_new_task_for_the_same_findings(capped):
+    """The tests of a base merge start before the deck has seen its commit and renewed the task."""
+    f, s = capped, capped.service
+    old = await final_report(f)
+    s.final_jobs.return_value = [final_job(OTHER, time.time())]
+    f.set(PR, head=OTHER)
+    f.digests[PR, OTHER] = DIGEST
+    row = await final_report(f, head=OTHER)
+    assert row["generation"] != old["generation"] and row["offer"]
+    # Other findings need a run of their own.
+    f.stop(round=3, text="Another problem")
+    await s.evaluate(WORK)
+    row = await final_report(f, head=OTHER)
+    assert row["source"] != old["source"] and not row["offer"]
+
+
+@pytest.mark.parametrize("between", ["other findings", "one more review"])
+async def test_final_tests_from_an_earlier_round_of_the_same_findings_do_not_count(capped, between):
+    from agentdeck import final_review as fr
+
+    f, s = capped, capped.service
+    first = await final_report(f)
+    job = final_job(HEAD, time.time())
+    s.final_jobs.return_value = [job]
+    await s.evaluate(WORK)
+    assert f.state()["offer"]
+    if between == "other findings":
+        f.stop(round=3, text="Another problem")
+    else:
+        with s.final_pool.write() as c:
+            revision = fr.read(c, WORK, PR)[0].revision
+            fr.save(c, PR, HEAD, dict(revision=revision, work=WORK), "review_allow")
+    await s.evaluate(WORK)
+    f.stop(round=4)
+    f.told.clear()
+    row = await final_report(f)
+    assert row["source"] == first["source"] and row["generation"] != first["generation"]
+    assert not row["offer"] and any("still lacks" in text for _, _, text in f.told)
+    # The queue agrees, so ``--if-needed`` starts a new run instead of naming the old one.
+    assert fr.needs_fresh(f.db, WORK, PR.split("#")[0], job)
+    s.final_jobs.return_value = [job, final_job(HEAD, time.time(), id="again")]
+    await s.evaluate(WORK)
+    assert f.state()["offer"]
+
+
+@pytest.mark.parametrize("unclean", [False, True])
+async def test_final_report_without_a_counting_run_tells_its_agent_once(capped, unclean):
+    f, s = capped, capped.service
+    await s.evaluate(WORK)
+    if unclean:
+        # A red run of edited files proves nothing about the commit, so it is not "failed".
+        job = final_job(HEAD, time.time(), state="failed")
+        dirty = dict(job["tested_workspace"], untracked_count=1, untracked_sha256="1" * 64)
+        s.final_jobs.return_value = [dict(job, tested_workspace=dirty)]
+    f.told.clear()
+    row = await final_report(f, check=False)
+    assert not f.told  # Its checklist is still to come.
+    f.busy = True
+    checked = dict(generation=row["generation"], head=HEAD, action="checked", report=row["report"])
+    await s.final_action(WORK, PR, checked)
+    assert not f.told  # Mid-turn it may be about to start them.
+    f.busy = False
+    # An evaluation for a pass announcement tells it too: that message has no call to test.
+    for flag in (False, True):
+        await s.evaluate(WORK, tell_untested=flag)
+    [(_, _, text)] = f.told
+    assert "still lacks a verification job on a clean checkout" in text
+    assert "--if-needed" in text and HEAD[:12] in text
+    # The owner decides after a final report: no merge by itself is promised.
+    assert "merges" not in text and "GitHub checks" not in text
+    assert "asked once every open pull request" in text
+
+
+@pytest.mark.parametrize(
+    ("ci", "job", "asks"),
+    [
+        ("old", None, ["GitHub", "job"]),
+        ("old", "done", ["GitHub"]),
+        ("old", "running", ["GitHub"]),
+        ("old", "failed", []),
+        ("new", None, ["job"]),
+        ("pending", None, ["job"]),
+        ("red", None, []),
+    ],
+)
+async def test_final_message_names_only_the_missing_tests(capped, ci, job, asks):
+    f, s = capped, capped.service
+    f.policy = Policy(auto_release=False, checks_required=frozenset([PR.split("#")[0]]))
+    await s.evaluate(WORK)
+    since = first_task(f) + (-1 if ci == "old" else 0.0001)
+    checks = ci if ci in ("pending", "red") else "green"
+    f.set(PR, ci_since=since, ci_id="one", checks=checks)
+    s.final_jobs.return_value = [final_job(HEAD, time.time(), state=job)] if job else []
+    f.told.clear()
+    await final_report(f)
+    for _ in range(2):
+        await s.evaluate(WORK)
+    texts = [text for _, _, text in f.told if "still lacks" in text]
+    assert len(texts) == bool(asks)
+    for text in texts:
+        assert ("Rerun its GitHub checks" in text) == ("GitHub" in asks)
+        assert ("job submit" in text) == ("job" in asks)
+    if ci == "old" and not job:
+        # One kind arriving does not repeat the call for the other.
+        f.set(PR, ci_since=since + 2)
+        await s.evaluate(WORK)
+        assert len([t for _, _, t in f.told if "still lacks" in t]) == 1
+
+
+@pytest.mark.parametrize("first", ["missing", "failed", "red", "behind", "conflict", "unchecked"])
+@pytest.mark.parametrize("swap", [False, True])
+async def test_final_message_reaches_each_pull_request_of_a_work(capped, first, swap):
+    """Whatever holds one pull request, the other one's missing tests are named at once."""
+    f, s = capped, capped.service
+    f.register(CHAT_PR)
+    f.pulls[CHAT_PR] = replace(f.pulls[PR], ref=CHAT_PR)
+    f.digests[CHAT_PR, HEAD] = DIGEST
+    f.stop(CHAT_PR, 1)
+    f.stop(CHAT_PR, text="Fix the client")
+    held, other = (CHAT_PR, PR) if swap else (PR, CHAT_PR)
+    await s.evaluate(WORK)
+    if first == "failed":
+        s.final_jobs.return_value = [final_job(HEAD, time.time(), state="failed", ref=held)]
+    f.busy = True
+    await final_report(f, held, check=first != "unchecked")
+    await final_report(f, other)
+    change = dict(red=dict(checks="red"), behind=dict(behind_by=1))
+    change["conflict"] = dict(mergeable="CONFLICTING")
+    f.set(held, **change.get(first, {}))
+    f.told.clear()
+    f.busy = False
+    for _ in range(2):
+        await s.evaluate(WORK)
+    texts = [text for _, _, text in f.told if "still lacks" in text]
+    named = sorted(ref for ref in (PR, CHAT_PR) for text in texts if ref in text)
+    assert named == sorted([PR, CHAT_PR] if first == "missing" else [other])
+    # The same for a green one whose checklist is open (#5731).
+    if first in ("red", "behind", "conflict"):
+        s.final_jobs.return_value = [final_job(HEAD, time.time(), ref=other)]
+        f.busy = True
+        row = f.state(other)
+        args = dict(generation=row["generation"], head=HEAD, report=row["report"])
+        await s.final_action(WORK, other, dict(args, action="report", fixed=row["fixed"], open=[]))
+        f.busy = False
+        await s.evaluate(WORK)
+        [text] = reminders(f)
+        assert other in text
+
+
+@pytest.mark.parametrize("state", ["running", "failed"])
+async def test_final_run_under_way_or_red_is_not_called_missing(capped, state):
+    f, s = capped, capped.service
+    await s.evaluate(WORK)
+    s.final_jobs.return_value = [final_job(HEAD, time.time(), state=state)]
+    f.told.clear()
+    row = await final_report(f)
+    assert "Final tests" in row["status"] and not row["offer"]
+    assert not any("still lacks" in text for _, _, text in f.told)
+
+
+def reminders(f):
+    return [text for _, _, text in f.told if "checklist is not confirmed" in text]
+
+
+@pytest.mark.parametrize("tests", ["checks", "job", "review only"])
+async def test_green_final_tests_with_an_open_checklist_tell_the_agent_once(capped, tests):
+    f, s = capped, capped.service
+    repo = frozenset([PR.split("#")[0]])
+    if tests != "job":
+        kind = "github_checks" if tests == "checks" else "review_only"
+        f.policy = Policy(auto_release=False, **{kind: repo})
+    await s.evaluate(WORK)
+    f.set(PR, ci_since=first_task(f) + 0.0001, ci_id="one", checks="pending")
+    if tests == "job":
+        s.final_jobs.return_value = [final_job(HEAD, time.time(), state="running")]
+    f.busy = True
+    row = await final_report(f, check=False)
+    f.busy = tests == "review only"  # It needs no tests, so only the turn holds its message.
+    await s.evaluate(WORK)
+    assert not reminders(f)
+    f.set(PR, checks="green")
+    if tests == "job":
+        s.final_jobs.return_value = [final_job(HEAD, time.time())]
+    f.busy = True
+    await s.evaluate(WORK)
+    assert not reminders(f)  # Mid-turn it may be about to confirm.
+    f.busy = False
+    ports = s.ports
+    s.ports = replace(ports, tell=lambda *_: False)  # Not stored: the next look sends it.
+    await s.evaluate(WORK)
+    s.ports = ports
+    for _ in range(2):
+        await s.evaluate(WORK)
+    [text] = reminders(f)
+    assert PR in text and HEAD[:12] in text and "action=checked" in text
+    assert "green" not in text  # A review-only repository ran no tests.
+    assert not f.state()["offer"]
+    # A revised report has a checklist of its own.
+    args = dict(generation=row["generation"], head=HEAD)
+    revised = dict(args, action="report", report=row["report"], fixed=row["fixed"], open=[])
+    revised = await s.final_action(WORK, PR, revised)
+    assert revised["report"] != row["report"] and len(reminders(f)) == 2
+    await s.final_action(WORK, PR, dict(args, action="checked", report=revised["report"]))
+    assert f.state()["offer"] and len(reminders(f)) == 2
+
+
+@pytest.mark.parametrize(
+    "hold", ["running", "failed", "missing", "red", "behind", "conflict", "draft", "diff", "unread"]
+)
+async def test_open_final_checklist_is_not_called_while_something_else_is_missing(capped, hold):
+    f, s = capped, capped.service
+    await s.evaluate(WORK)
+    f.busy = True
+    await final_report(f, check=False)
+    state = hold if hold in ("running", "failed") else "done"
+    s.final_jobs.return_value = [final_job(HEAD, time.time(), state=state)]
+    if hold == "missing":
+        s.final_jobs.return_value = []
+    change = dict(red=dict(checks="red"), behind=dict(behind_by=1), draft=dict(draft=True))
+    change["conflict"] = dict(mergeable="CONFLICTING")
+    before = f.pulls[PR]
+    f.set(PR, **change.get(hold, {}))
+    digest = f.digests[PR, HEAD]
+    if hold in ("diff", "unread"):
+        f.digests[PR, HEAD] = "other" if hold == "diff" else ""
+    f.busy = False
+    for _ in range(2):
+        await s.evaluate(WORK)
+    assert not reminders(f)
+    f.pulls[PR], f.digests[PR, HEAD] = before, digest
+    s.final_jobs.return_value = [final_job(HEAD, time.time())]
+    await s.evaluate(WORK)
+    assert len(reminders(f)) == 1
+
+
+@pytest.mark.parametrize("tests", ["checks", "job"])
+@pytest.mark.parametrize(
+    "sibling", ["draft", "no report", "draft with a report", "no final task", "draft, no stop"]
+)
+@pytest.mark.parametrize("swap", [False, True])
+async def test_open_final_checklist_is_called_beside_an_unready_sibling(
+    capped, monkeypatch, tests, sibling, swap
+):
+    """#5731 review: a sibling that ends the look early holds neither the message nor its wake."""
+    f, s = capped, capped.service
+    f.register(CHAT_PR)
+    f.pulls[CHAT_PR] = replace(f.pulls[PR], ref=CHAT_PR)
+    f.digests[CHAT_PR, HEAD] = DIGEST
+    held, other = (CHAT_PR, PR) if swap else (PR, CHAT_PR)
+    f.stop(CHAT_PR, 1)
+    f.stop(CHAT_PR, text="Fix the client")
+    if tests == "checks":
+        repos = frozenset(ref.split("#")[0] for ref in (PR, CHAT_PR))
+        f.policy = Policy(auto_release=False, github_checks=repos)
+    await s.evaluate(WORK)
+    f.busy = True
+    if sibling == "draft with a report":
+        await final_report(f, held)
+    await final_report(f, other, check=False)
+    f.set(other, ci_id="one", ci_since=time.time(), checks="pending")
+    running = [final_job(HEAD, time.time(), state="running", ref=other)]
+    s.final_jobs.return_value = running if tests == "job" else []
+    if sibling.startswith("draft"):
+        f.set(held, draft=True)
+    if sibling in ("no final task", "draft, no stop"):
+        # One shared stop gives every open pull request a task today; a later rule may not.
+        from agentdeck import final_review as fr
+
+        prepare, decide = fr.prepare, s.review_decision
+        monkeypatch.setattr(
+            fr, "prepare", lambda p, w, at, *a: {} if at.ref == held else prepare(p, w, at, *a)
+        )
+        if sibling == "draft, no stop":
+            free = replace(decide(WORK, held), count=0, pending=0)
+            monkeypatch.setattr(
+                s, "review_decision", lambda w, ref: free if ref == held else decide(w, ref)
+            )
+        stop = "ready" if sibling == "draft, no stop" else "Waiting for the owner"
+        assert stop in await s.evaluate(WORK)
+    reads = []
+    ports, digest = s.ports, s.ports.digest
+
+    async def counted(ref, head):
+        reads.append(ref)
+        return await digest(ref, head)
+
+    s.ports = replace(ports, digest=counted)
+    f.busy = False
+    await s.on_tests(jobs=False)  # The turn that sent the report ends.
+    assert not reminders(f) and other not in reads  # No read of the diff while tests run.
+    if tests == "checks":
+        assert s.store.works[WORK]["waiting_checks"]  # GitHub's rollup may lag its event.
+        f.set(other, checks="green")
+        await s.on_checks_done(WORK)
+    else:
+        s.final_jobs.return_value = [final_job(HEAD, time.time(), ref=other)]
+        await s.on_tests(chats=False)
+    [text] = reminders(f)
+    assert other in text and reads.count(other) == 1
+    entry = s.store.works[WORK]
+    assert not any(entry.get(k) for k in ("waiting_turn", "waiting_tests", "waiting_checks"))
+    await s.evaluate(WORK)
+    assert len(reminders(f)) == 1 and reads.count(other) == 1
+
+
+@pytest.mark.parametrize("report", ["open checklist", "no tests"])
+@pytest.mark.parametrize("hold", ["spec-only", "labels unread", "ship"])
+async def test_message_beside_an_unready_sibling_keeps_the_same_holds(capped, report, hold):
+    f, s = capped, capped.service
+    f.register(CHAT_PR)
+    f.pulls[CHAT_PR] = replace(f.pulls[PR], ref=CHAT_PR, draft=True)
+    f.policy = replace(f.policy, spec_only_label="spec-only")
+    await s.evaluate(WORK)
+    f.busy = True
+    await final_report(f, check=report == "no tests")
+    if report == "open checklist":
+        s.final_jobs.return_value = [final_job(HEAD, time.time())]
+    f.told.clear()
+    if hold == "ship":
+        s.ports.ship_running_head = lambda pull: HEAD
+    else:
+        f.labels = {"spec-only"} if hold == "spec-only" else None
+    f.busy = False
+    await s.evaluate(WORK)
+    assert not f.told
+    s.ports.ship_running_head, f.labels = lambda pull: "", set()
+    for _ in range(2):
+        await s.evaluate(WORK)
+    [(_, _, text)] = f.told
+    assert PR in text and ("still lacks" in text) == (report == "no tests")
+
+
+async def test_final_task_says_the_checklist_does_not_wait_for_the_tests(capped):
+    f, s = capped, capped.service
+    await s.evaluate(WORK)
+    task = dict(action="read", generation=f.state()["generation"])
+    text = json.dumps(await s.final_action(WORK, PR, task))
+    assert "tests may still be running" in text and "The deck waits for them itself" in text
+    assert "once the tests are green and the checklist is confirmed" in text
+
+
+async def final_report(f, ref=PR, head=HEAD, *, check=True, left=(1, 2, 4, 7), **more):
+    s = f.service
+    await s.evaluate(WORK)
+    task = f.state(ref)
+    args = dict(generation=task["generation"], head=head)
+    # An agent that confirms its checklist does so in the turn that sent the report.
+    before, f.busy = f.busy, f.busy or check
+    report = await s.final_action(
+        WORK,
+        ref,
+        dict(
+            args,
+            action="report",
+            fixed=[dict(id=str(n), description="Small fix") for n in (3, 5, 6)],
+            open=[
+                dict(
+                    id=str(n), description="Focus moves", reason="Needs redesign", risk="Lost input"
+                )
+                for n in left
+            ],
+            **more,
+        ),
+    )
+    f.busy = before
+    if check:
+        await s.final_action(WORK, ref, dict(args, action="checked", report=report["report"]))
+    return f.state(ref)
+
+
+@pytest.mark.parametrize("managed", [True, False])
+async def test_final_grant_replaces_only_its_task(capped, managed):
+    from agentdeck import final_review as fr
+    from agentdeck.review_pool import Pool
+
+    f = capped
+    s = f.service
+    if managed:
+        s.final_pool = Pool(f.db.path, "codex:test")
+        s.final_pool.work_pulls = s.ports.pulls
+    pool = s.final_pool
+    await s.evaluate(WORK)
+    before = f.state()
+    assert len(f.told) == 1
+    grant = dict(action="grant", generation=before["generation"])
+    # No longer offered (#5670); one allowed before is still carried through.
+    assert "error" in await s.final_action(WORK, PR, grant, owner=True)
+    with pool.write() as c:
+        revision = fr.read(c, WORK, PR)[0].revision
+        fr.save(c, PR, HEAD, dict(revision=revision, work=WORK), "review_allow")
+    late = f"Review of {PR} at {HEAD}: spent"
+    assert not await s.stale_findings(WORK, late, "", "spent")
+    assert await s.on_findings(WORK, "spent", late, "")
+    assert not any(e.data.get("full_text") == late for e in s._history(PR))
+    await s.evaluate(WORK)
+    assert len(f.told) == 2
+    assert "error" in await s.final_action(WORK, PR, dict(grant, action="read"))
+    assert "error" in await s.final_action(
+        WORK, PR, dict(grant, action="report", head=HEAD, fixed=[], open=[])
+    )
+    with pool.write() as c:
+        assert pool.blocked(c, PR, WORK, starting=True, head=HEAD)
+    task = f.state()
+    ack = dict(action="acknowledge", generation=task["generation"], head=HEAD)
+    assert "error" not in await s.final_action(WORK, PR, ack)
+    with pool.write() as c:
+        generation = "grant-" + task["generation"]
+        assert pool.blocked(c, PR, WORK, starting=True, head=HEAD)
+        assert not pool.blocked(c, PR, WORK, starting=True, head=HEAD, generation=generation)
+        assert pool.blocked(c, PR, WORK, starting=True, head=OTHER)
+        assert pool.blocked(c, PR, WORK)
+    if managed:
+        pool.activate()
+        choice = {"route": "package"}
+
+        def prepare(again):
+            token = pool.request(PR, HEAD, again, dict(work=WORK, since=301, seq=0))["token"]
+            pool.checkout(token, "/work", "/root")
+            pool.bind(token, choice, "prompt")
+            pool.reserve(token, choice, "/work", "prompt")
+            return token
+
+        old = prepare("older")
+        assert not pool.dispatch(old, choice)
+        assert pool.settle(old, False, "obsolete", expected="prepared")
+        token = prepare(generation)
+        assert pool.dispatch(token, choice)
+        assert not pool.dispatch(token, choice)
+        assert pool.settle(token, False, "test")
+    else:
+        assert not pool.reserve_direct(WORK, PR, HEAD, "older", 300)
+        token = pool.reserve_direct(WORK, PR, HEAD, generation, 300)
+        assert token and not pool.reserve_direct(WORK, PR, HEAD, generation, 301)
+        pool.settle_direct(PR, token)
+    f.stop(round=3)
+    await s.evaluate(WORK)
+    await s.evaluate(WORK)
+    assert len(f.told) == 3 and not f.merged
+    assert f.state()["request"] == PR + "3"
+    f.db.drop_review_events(PR)
+    assert not pool.reserve_direct(WORK, PR, HEAD, generation, 400)
+
+
+@pytest.mark.parametrize("auto", [False, True])
+async def test_final_late_evidence_revokes_consent(capped, auto):
+    from agentdeck import final_review as fr
+
+    f = capped
+    s = f.service
+    f.policy = Policy(auto_release=auto, review_only=frozenset([PR.split("#")[0]]))
+    f.set(PR, head=OTHER)
+    f.digests[PR, OTHER] = "e" * 64
+    report = await final_report(f, head=OTHER)
+    assert report["offer"]
+    assert fr.decide(s.final_pool, WORK, PR, report["generation"], report["offer"], "approve")
+    approval = fr.Approval(report["offer"], report["members"], None)
+    for count, risk in enumerate(("lost edit", "lost draft"), 2):
+        text = f"Review of {PR} at {HEAD[:12]}: " + ("x line\n" * 10001) + risk
+        for _ in range(2):
+            assert not await s.stale_findings(WORK, text, "", "direct")
+            assert await s.on_findings(WORK, "direct", text, "")
+            assert not s.final_pool.claim_merge(PR, OTHER, "", approval, False, WORK, [PR])
+            await s.evaluate(WORK)
+        assert len(f.told) == count and not f.merged
+        state = f.state()
+        assert not state.get("report")
+        task = await s.final_action(WORK, PR, dict(action="read", generation=state["generation"]))
+        assert task["findings"][-1].endswith(risk)
+
+
+async def test_final_sibling_proof_replacement(capped):
+    from agentdeck import final_review as fr
+
+    f = capped
+    s = f.service
+    q = CHAT_PR
+    f.pulls[q] = replace(f.pulls[PR], ref=q, ci_id="first")
+    f.digests[q, HEAD] = DIGEST
+    f.db.append_review_event(q, HEAD, "pass", "pass-q", 202, dict(digest=DIGEST))
+    f.policy = Policy(
+        auto_release=False,
+        review_only={f.pulls[PR].repository},
+        github_checks={f.pulls[q].repository},
+    )
+    # Recheck the proof on an earlier multi-pull offer even though new
+    # multi-pull Works now use the shared review path.
+    pull = f.pulls[q]
+    proof, reason = await fr.proof(s, WORK, f.policy, pull)
+    assert proof and not reason
+    member = dict(head=HEAD, base=pull.base, state="OPEN", proof=proof)
+    original = fr.Approval("prior", {q: member}, None)
+    assert await fr.proofs_current(s, WORK, f.policy, original)
+    f.set(q, ci_id="second")
+    assert not await fr.proofs_current(s, WORK, f.policy, original)
+    assert not f.merged
+
+
+@pytest.fixture
+async def proposal(capped, tmp_path):
+    import hashlib
+    from unittest.mock import AsyncMock, Mock
+
+    from agentdeck import design_review as dr
+    from agentdeck.work_router import PendingActions, WorkRouterService
+
+    f = capped
+    s = f.service
+    row = await final_report(f, check=False)
+    router = WorkRouterService.__new__(WorkRouterService)
+    router._owner_of_pull = s.final_router._owner_of_pull
+    router._paperwork = s.final_router._paperwork
+    router._evidence = AsyncMock(return_value=[])
+    router._design_locks = {}
+    router.pending = PendingActions(tmp_path / "pending.json")
+    router.managed_reviews = False
+    router.review_pool = s.final_pool
+    s.final_router = router
+    url = "https://github.com/eerovil/agentdeck/issues/7#issuecomment-42"
+    body = "**Design:** possible fix for 1.\nÖ\n"
+    comments = [dict(url=url, body=body)]
+    design = dr.DesignRound(
+        AsyncMock(), dr.Verdicts(tmp_path / "verdicts"), read=AsyncMock(return_value=comments)
+    )
+    router._design = design
+    issue = WORK.split(":")[1]
+    lock = router.final_design_lock(issue)
+    design.reviewing = Mock(side_effect=lambda *_: False)
+    item = dict(id="1", sha256=hashlib.sha256(body.encode()).hexdigest())
+    post = dict(
+        generation=row["generation"],
+        head=HEAD,
+        action="checked",
+        report=row["report"],
+        unimplemented={url: item},
+    )
+    yield SimpleNamespace(
+        f=f,
+        s=s,
+        router=router,
+        row=row,
+        design=design,
+        issue=issue,
+        comments=comments,
+        url=url,
+        item=item,
+        post=post,
+        lock=lock,
+    )
+    design._start.assert_not_called()
+
+
+async def test_final_proposal_decision(proposal):
+    p = proposal
+    f, s = p.f, p.s
+    f.policy = Policy(auto_release=True, github_checks=frozenset([PR.split("#")[0]]))
+    task = await s.final_action(WORK, PR, dict(p.post, action="read"))
+    assert "sha256sum" in task["instructions"]
+    assert (await s.final_action(WORK, PR, p.post))["checked"]
+    assert not f.state()["offer"]
+    f.set(PR, ci_since=p.row["after"] + 1, ci_id="green")
+    await s.evaluate(WORK)
+    offer = f.state()["offer"]
+    assert offer and not f.merged
+    assert (await s.final_action(WORK, PR, p.post))["checked"]
+    await s.evaluate(WORK)
+    assert f.state()["offer"] == offer and not f.merged
+    assert f.state()["open"][0] == dict(
+        id="1", description="Focus moves", reason="Needs redesign", risk="Lost input"
+    )
+    decision = dict(action="decline", offer=offer, generation=p.row["generation"])
+    assert await s.final_action(WORK, PR, decision, owner=True) == {"ok": True}
+    assert f.state()["status"] == "Held by owner" and not f.merged
+
+
+@pytest.mark.parametrize("mapped", [True, False])
+@pytest.mark.parametrize("missing", [None, "_evidence", "_paperwork", "_design"])
+async def test_final_evidence_failure_blocks_even_with_fresh_checks(proposal, mapped, missing):
+    p = proposal
+    f, s = p.f, p.s
+    if not mapped:
+        p.post.pop("unimplemented")
+        p.comments.clear()
+    f.policy = Policy(auto_release=True, github_checks=frozenset([PR.split("#")[0]]))
+    f.set(PR, ci_since=p.row["after"] + 1, ci_id="green")
+    if missing:
+        checker = getattr(p.router, missing)
+        setattr(p.router, missing, None)
+    else:
+        p.router._evidence.side_effect = OSError("git is down")
+    result = await s.final_action(WORK, PR, p.post)
+    assert (missing or "_evidence")[1:] in result["error"].lower()
+    await s.evaluate(WORK)
+    assert not f.state()["checked"] and not f.state()["offer"] and not f.merged
+    if missing:
+        owner = ("chat", p.issue)
+        if missing == "_evidence":
+            assert not await p.router._evidence_gaps(owner, PR, HEAD)
+        elif missing == "_paperwork":
+            assert not await p.router._paperwork_gaps("eerovil/agentdeck", 9, p.issue)
+        else:
+            assert not await p.router._design_gap(owner, PR)
+        setattr(p.router, missing, checker)
+    else:
+        p.router._evidence.assert_awaited_once_with(PR, HEAD, p.issue, final=True)
+        p.router._paperwork.assert_awaited_once_with(
+            "eerovil/agentdeck", 9, p.issue, first=True, final=True
+        )
+        p.router._evidence.side_effect = None
+    assert (await s.final_action(WORK, PR, p.post))["checked"]
+    assert f.state()["offer"] and not f.merged
+
+
+async def test_final_proposal_scope(proposal):
+    p = proposal
+    ordinary = {k: v for k, v in p.post.items() if k != "unimplemented"}
+    error = await p.s.final_action(WORK, PR, ordinary)
+    assert "sha256sum" in error["error"] and "/design-review" not in error["error"]
+    earlier = dict(url=p.url[:-2] + "41", body="**Design:** implemented")
+    p.comments.insert(0, earlier)
+    assert "error" in await p.s.final_action(WORK, PR, p.post)
+    assert not p.f.state()["checked"]
+    earlier["body"] += "\nNot for: " + PR
+    assert (await p.s.final_action(WORK, PR, p.post))["checked"]
+    assert await p.design.missing(p.issue, pull=PR)
+    assert await p.design.missing(p.issue, pull="o/r#2")
+    earlier["body"] = "**Design (withdrawn)**"
+    assert (await p.s.final_action(WORK, PR, p.post))["checked"]
+    p.design.verdicts.record(p.issue, "42", "pass")
+    assert (await p.s.final_action(WORK, PR, ordinary))["checked"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "fixed",
+        "unknown",
+        "bad_hash",
+        "edited",
+        "missing",
+        "malformed",
+        "unread",
+        "disabled",
+        "walkthrough",
+        "stale",
+        "push",
+        "large",
+        "queue",
+        "ledger",
+        "broken",
+        "reply",
+        "managed",
+    ],
+)
+async def test_final_proposal_holds(proposal, case):
+    from agentdeck import review_pool
+
+    p = proposal
+    f, s = p.f, p.s
+    if case == "fixed":
+        p.item["id"] = "3"
+    elif case == "unknown":
+        p.item["id"] = "99"
+    elif case == "bad_hash":
+        del p.item["sha256"]
+    elif case == "edited":
+        p.comments[0]["body"] += "Implemented too"
+    elif case == "missing":
+        p.comments.clear()
+    elif case == "malformed":
+        p.comments.insert(0, dict(url=p.url[:-2] + "41"))
+    elif case == "unread":
+        p.design._read.return_value = None
+    elif case == "disabled":
+        p.router._design = None
+    elif case == "walkthrough":
+        p.router._paperwork.return_value = ["Missing walkthrough"]
+    elif case == "stale":
+        assert (await s.final_action(WORK, PR, p.post))["checked"]
+        revised = dict(p.post, action="report", fixed=[], open=p.row["open"])
+        assert (await s.final_action(WORK, PR, revised))["report"] != p.row["report"]
+    elif case in ("push", "large", "queue"):
+
+        async def changed(issue):
+            async with p.lock:
+                if case == "queue":
+                    p.router.pending.put("design:" + issue, {}, 1)
+                else:
+                    f.set(PR, head=OTHER)
+            return p.comments
+
+        p.design._read.side_effect = changed
+        if case == "large":
+            # Use the same head-only fallback before and after the push.
+            digest = head_digest(PR.split("#")[0], 9, HEAD)
+            f.digests[PR, HEAD] = digest
+            revised = dict(p.post, action="report", fixed=p.row["fixed"], open=p.row["open"])
+            p.post["report"] = (await s.final_action(WORK, PR, revised))["report"]
+    elif case == "ledger":
+        p.design.reviewing.side_effect = lambda issue, number: p.lock.locked() and not number
+    elif case == "broken":
+        p.router.pending.path.write_text("invalid")
+    elif case == "reply":
+        p.design.verdicts.bind(p.issue, "42", "sender", "action", "reply")
+    elif case == "managed":
+        p.router.managed_reviews = True
+        with s.final_pool.write() as c:
+            c.executescript(review_pool.SCHEMA)
+            c.execute(
+                "INSERT INTO review_attempt(token,target,head,status,started) "
+                "VALUES ('t',?,'comment-42','running',1)",
+                ("design:" + p.issue,),
+            )
+    assert "error" in await s.final_action(WORK, PR, p.post)
+    assert not f.state()["checked"] and not f.state()["offer"] and not f.merged
+    if case == "reply":
+        p.design.verdicts.record(p.issue, "42", "pass")
+        assert (await s.final_action(WORK, PR, p.post))["checked"]
+
+
+async def test_final_ci_decline(capped):
+    f = capped
+    s = f.service
+    f.policy = Policy(auto_release=False, github_checks=frozenset([PR.split("#")[0]]))
+    await s.evaluate(WORK)
+    f.set(PR, ci_since=first_task(f) - 1, ci_id="old")
+    f.told.clear()
+    row = await final_report(f)
+    assert not row["offer"]
+    await s.evaluate(WORK)
+    assert [t for _, _, t in f.told if "Rerun its GitHub checks" in t and "job submit" not in t]
+    # The push starts them, before the report (#5724).
+    f.set(PR, ci_since=first_task(f) + 0.0001, ci_id="one")
+    assert f.pulls[PR].ci_since < row["after"]
+    f.set(PR, checks="pending")
+    await s.evaluate(WORK)
+    assert "pending" in f.state()["status"] and len(f.told) == 1
+    f.set(PR, checks="green")
+    await s.evaluate(WORK)
+    stale = f.state()["offer"]
+    assert stale
+    f.set(PR, checks="red")
+    await s.evaluate(WORK)
+    assert "red" in f.state()["status"]
+    f.set(PR, checks="green", ci_id="two")
+    await s.evaluate(WORK)
+    offer = f.state()["offer"]
+    assert offer and offer != stale
+    args = dict(action="approve", generation=row["generation"], offer=stale)
+    assert "error" in await s.final_action(WORK, PR, args, owner=True)
+    args.update(action="decline", offer=offer)
+    assert await s.final_action(WORK, PR, args, owner=True) == {"ok": True}
+    await s.evaluate(WORK)
+    held = f.state()
+    assert held["decision"] == "decline" and not f.merged
+    assert held["status"] == "Held by owner" and held["offer"] not in ("", offer)
+    await s.evaluate(WORK)
+    assert f.state() == held  # One fresh offer, not one a look.
+    assert "error" in await s.final_action(WORK, PR, dict(args, action="approve"), owner=True)
+    args["offer"] = held["offer"]
+    assert "error" in await s.final_action(WORK, PR, args, owner=True)
+    # New proof keeps the hold; a red test hides its offer.
+    f.set(PR, checks="red")
+    await s.evaluate(WORK)
+    assert f.state()["decision"] == "decline" and not f.state()["offer"]
+    f.set(PR, checks="green", ci_id="three")
+    await s.evaluate(WORK)
+    args.update(action="approve", offer=f.state()["offer"])
+    assert await s.final_action(WORK, PR, args, owner=True) == {"ok": True}
+    assert f.merge_heads == [HEAD]
+
+
+def shipping(f):
+    """The ship record the release reads, as production wires it."""
+    f.policy = Policy(auto_release=False, review_only=frozenset(r.split("#")[0] for r in f.pulls))
+    f.service.ports.shipped_findings = lambda work: [
+        (r.pull, r.fix) for r in f.db.shipped_by_work(work.removeprefix("github_issue:"))
+    ]
+    return lambda: [(r.pull, r.head) for r in f.db.shipped_by_work(WORK.split(":")[1])]
+
+
+@pytest.mark.parametrize("action", ["approve", "ship"])
+async def test_final_choice_settles_what_the_work_still_owes(capped, action):
+    """#5670: both merge the tested commit; only Ship now, fix later keeps the issue open."""
+    f = capped
+    s = f.service
+    # What GitHub says of every pull request where a rule limits who updates the base.
+    f.set(PR, merge_state="BLOCKED", behind_by=0)
+    shipped = shipping(f)
+    f.service.ports.asking = lambda work_id: True  # a question box open holds no press (#5683)
+    row = await final_report(f)
+    args = dict(action=action, generation=row["generation"], offer=row["offer"])
+    assert "error" in await s.final_action(WORK, PR, dict(args, offer="old"), owner=True)
+    assert await s.final_action(WORK, PR, args, owner=True) == {"ok": True}
+    assert f.merge_heads == [HEAD]
+    assert "error" in await s.final_action(WORK, PR, args, owner=True)
+    await s.evaluate(WORK)
+    assert f.merge_heads == [HEAD]
+    [check] = live_checks(f)
+    assert (f"But {PR} shipped with Ship now" in check) == (action == "ship")
+    assert shipped() == ([(PR, HEAD)] if action == "ship" else [])
+
+
+@pytest.mark.parametrize("then", ["ship", "approve", "decline"])
+async def test_ship_intent_counts_only_for_the_newest_decision_and_its_head(capped, then):
+    """#5670: an intent counts for nothing before its head merged, and a newer decision
+    replaces it."""
+    from agentdeck import final_review as fr
+
+    f = capped
+    s = f.service
+    shipped = shipping(f)
+    row = await final_report(f)
+    pool = s.final_pool
+    # A Ship now press cut off earlier at this very commit does not swallow the new one.
+    assert f.db.claim_shipped(PR, HEAD, 1, WORK.split(":")[1])
+    assert fr.decide(pool, WORK, PR, row["generation"], row["offer"], "ship")
+    assert not shipped() and f.db.shipped(PR, HEAD) is None
+    # New proof withdraws the consent, so the owner is asked again.
+    states, members = {PR: f.state()}, dict(row["members"])
+    members[PR] = dict(members[PR], proof="newer")
+    assert not fr.publish(pool, WORK, states, members, "")
+    again = f.state()
+    assert again["decision"] == "" and again["offer"] != row["offer"]
+    assert fr.decide(pool, WORK, PR, again["generation"], again["offer"], then)
+    assert fr.confirm_shipped(pool, WORK, PR, "") == (then != "ship")
+    assert not shipped()
+    assert fr.confirm_shipped(pool, WORK, PR, OTHER) and not shipped()
+    assert fr.confirm_shipped(pool, WORK, PR, HEAD.upper())
+    assert shipped() == ([(PR, HEAD)] if then == "ship" else [])
+
+
+async def test_ship_needs_an_open_finding(capped):
+    from agentdeck import final_review as fr
+
+    f = capped
+    s = f.service
+    shipping(f)
+    await s.evaluate(WORK)
+    args = dict(generation=f.state()["generation"], head=HEAD)
+    report = dict(args, action="report", fixed=[dict(id="1", description="Small fix")], open=[])
+    digest = (await s.final_action(WORK, PR, report))["report"]
+    await s.final_action(WORK, PR, dict(args, action="checked", report=digest))
+    row = f.state()
+    assert row["offer"], row["status"]
+    for wrong in ("ship", "grant", "other"):
+        assert not fr.decide(s.final_pool, WORK, PR, row["generation"], row["offer"], wrong)
+    assert fr.decide(s.final_pool, WORK, PR, row["generation"], row["offer"], "approve")
+
+
+async def test_a_hand_merge_of_the_shipped_commit_keeps_the_fixes(capped):
+    """#5670: whoever merges it, the live check names what the owner left for later; an
+    unread ship record says so instead of letting the issue close."""
+    from agentdeck import final_review as fr
+
+    f = capped
+    s = f.service
+    shipped = shipping(f)
+    row = await final_report(f)
+    assert fr.decide(s.final_pool, WORK, PR, row["generation"], row["offer"], "ship")
+    assert not s._confirm_shipped(WORK, PR, "")
+    f.set(PR, state="MERGED")
+    await s.evaluate(WORK)
+    assert shipped() == [(PR, HEAD)] and not f.merge_heads
+    with s.final_pool.write() as c:
+        c.execute("ALTER TABLE shipped_heads RENAME TO gone")
+    assert not s._confirm_shipped(WORK, PR, HEAD)
+
+
+@pytest.mark.parametrize("stop", ["escalated", "incomplete", "final", "unknown"])
+async def test_an_older_stop_is_accepted_only_at_its_head(capped, stop):
+    """#5670: a stop that can get no final decision keeps Ship now; any other is refused."""
+    f = capped
+    s = f.service
+    if stop == "escalated":
+        f.db.append_review_event(PR, HEAD, "escalated", "esc", 206, dict(request=PR + "2"))
+    elif stop == "incomplete":
+        from agentdeck import review_history as rh
+
+        data = dict(request=PR + "2", text=rh.clip_findings("abc" * 25000))
+        f.db.append_review_event(PR, HEAD, "findings", "cut", 205, data)
+        await s.evaluate(WORK)
+        assert f.state()["incomplete"]
+    elif stop == "unknown":
+        f.db.drop_review_events(PR)
+        with f.db._lock, f.db._conn:
+            f.db._conn.execute("DELETE FROM review_limit_archive")
+        f.db.restore_review_limit(PR)
+    else:
+        await s.evaluate(WORK)
+    older = stop == "escalated"
+    assert s.older_stop(WORK, PR) == s.older_stop(WORK, PR, HEAD) == older
+    assert not s.older_stop(WORK, PR, OTHER)
+    f.set(PR, head=OTHER)
+    assert "final review decision" in await s.owner_accepted(WORK, PR, OTHER, "take it")
+    f.set(PR, head=HEAD)
+    answer = await s.owner_accepted(WORK, PR, HEAD, "take it")
+    assert verdict_settled(answer) == older, answer
+    assert s.review_decision(WORK, PR).stopped != older
+
+
+@pytest.mark.parametrize("change", ["stop", "final", "allowed"])
+async def test_an_acceptance_is_checked_again_in_its_own_write(capped, change):
+    """#5670: what arrives while the pull request is read decides, not the acceptance."""
+    from agentdeck import final_review as fr
+
+    f = capped
+    s = f.service
+    f.db.append_review_event(PR, HEAD, "escalated", "esc", 206, dict(request=PR + "2"))
+    limit = s.review_decision(WORK, PR)
+    assert s.older_stop(WORK, PR, HEAD)
+    read = s.ports.digest
+
+    async def digest(ref, head):
+        if change == "stop":
+            f.stop(round=3)
+        else:
+            with s.final_pool.write() as c:
+                data = dict(revision=limit.revision, work=WORK, request=limit.request)
+                fr.save(c, PR, HEAD, data, "review_allow" if change == "allowed" else fr.STATE)
+        return await read(ref, head)
+
+    s.ports = replace(s.ports, digest=digest)
+    assert "final review decision" in await s.owner_accepted(WORK, PR, HEAD, "take it")
+    assert not [e for e in f.db.review_events(PR) if e.kind == "accepted"]
+
+
+@pytest.mark.parametrize("head", [HEAD, OTHER])
+async def test_a_stop_from_before_final_reviews_gets_its_final_task(capped, head):
+    """#5678: its answers carry no request id, and its pull request may have moved since."""
+    from agentdeck import final_review as fr
+    from agentdeck import review_history as rh
+
+    f = capped
+    s = f.service
+    full = "Fix the draft. " + "abc" * 25000
+    for at, text in ((210, "Fix the menu"), (211, rh.clip_findings(full))):
+        data = dict(text=text, full_text=full) if at == 211 else dict(text=text)
+        f.db.append_review_event(PR, HEAD, "findings", f"late{at}", at, data)
+    with s.final_pool.write() as c:
+        c.execute("UPDATE review_events SET data=json_remove(data,'$.request')")
+        limit, _, events = fr.read(c, WORK, PR)
+        # Every answer of the round, each whole: not only the last one (#5678).
+        assert limit.stopped
+        assert fr.source(events, limit) == ["Fix focus", "Fix the menu", full]
+    f.set(PR, head=head)
+    f.digests[PR, head] = DIGEST
+    shipping(f)
+    await s.look_at_reviewed()
+    assert len(f.told) == 1 and PR.replace("#", "%23") in f.told[0][2]
+    row = await final_report(f, head=head)
+    assert len(f.told) == 1
+    args = dict(action="approve", generation=row["generation"], offer=row["offer"])
+    assert await s.final_action(WORK, PR, args, owner=True) == {"ok": True}
+    assert f.merge_heads == [head]
+
+
+@pytest.mark.parametrize(
+    ("change", "status"),
+    [
+        (dict(mergeable="CONFLICTING"), "conflicts with its base"),
+        (dict(merge_state="DIRTY"), "conflicts with its base"),
+        (dict(mergeable="UNKNOWN"), "needs a current, mergeable branch"),
+        (dict(behind_by=1), "needs a current, mergeable branch"),
+        (dict(behind_by=None), "needs a current, mergeable branch"),
+        (dict(checks="red"), "checks are red"),
+        (dict(draft=True), ""),
+        ("cut", "Full review text unavailable"),
+    ],
+)
+async def test_blocked_hides_no_real_reason_to_hold_the_choice(capped, change, status):
+    """#5678: ``BLOCKED`` alone holds no choice back; what else is wrong still does."""
+    from agentdeck import review_history as rh
+
+    f = capped
+    s = f.service
+    f.set(PR, merge_state="BLOCKED", behind_by=0)
+    shipping(f)
+    if change == "cut":
+        text = rh.clip_findings("abc" * 25000)
+        f.db.append_review_event(PR, HEAD, "findings", "cut", 210, dict(text=text))
+        with s.final_pool.write() as c:
+            c.execute("UPDATE review_events SET data=json_remove(data,'$.request')")
+        await s.evaluate(WORK)
+        assert f.state()["incomplete"] and not f.told
+    else:
+        assert (await final_report(f))["offer"]
+        f.set(PR, **change)
+        await s.evaluate(WORK)
+    row = f.state()
+    if change != dict(draft=True):  # The page itself shows no choice on a draft.
+        assert not row.get("offer") and status in row["status"], row["status"]
+    assert not f.merged
+
+
+@pytest.mark.parametrize("archived", [True, False, "only"])
+async def test_a_restart_recovers_a_new_stop_once(capped, archived):
+    f = capped
+    s = f.service
+    if archived:
+        f.db.drop_review_events(PR)
+        f.db.restore_review_limit(PR)
+    if archived != "only":
+        f.stop(round=3)
+    await s.look_at_reviewed()
+    await s.look_at_reviewed()
+    assert len(f.told) == 1 and PR.replace("#", "%23") in f.told[0][2]
+    assert f.state()["request"] == PR + ("2" if archived == "only" else "3")
+
+
+def test_existing_final_claim_survives_upgrade():
+    import sqlite3
+
+    from agentdeck.db_migrations import apply_ordered_migrations
+
+    c = sqlite3.connect(":memory:")
+    c.execute("""CREATE TABLE final_claim (
+        work TEXT, pull TEXT, offer TEXT, members TEXT, started REAL,
+        PRIMARY KEY(work,pull,offer))""")
+    c.execute("INSERT INTO final_claim VALUES('w','p','o','{}',1)")
+    apply_ordered_migrations(c)
+    apply_ordered_migrations(c)
+    c.execute("INSERT OR IGNORE INTO final_claim VALUES('w','p','o','{}',2,'retry')")
+    c.execute("INSERT INTO final_claim VALUES('w','q','o','{}',3,'new')")
+    assert c.execute("SELECT pull, action FROM final_claim ORDER BY pull").fetchall() == [
+        ("p", None),
+        ("q", "new"),
+    ]
+    c.close()
+
+
+async def test_final_single_approval_cannot_cross_into_shared_review(capped):
+    from agentdeck import final_review as fr
+    from agentdeck import work_review
+
+    f = capped
+    s = f.service
+    f.policy = Policy(auto_release=False, review_only=frozenset([PR.split("#")[0]]))
+    row = await final_report(f)
+    assert row["offer"]
+    with s.final_pool.write() as c:
+        expected = work_review.Members(*work_review.membership(c, WORK))
+    approval = fr.Approval(row["offer"], row["members"], None)
+    f.register(CHAT_PR)
+    f.pulls[CHAT_PR] = replace(f.pulls[PR], ref=CHAT_PR)
+    f.stop(CHAT_PR, 1)
+    f.stop(CHAT_PR)
+    assert not fr.decide(s.final_pool, WORK, PR, row["generation"], row["offer"], "grant")
+    assert not fr.decide(s.final_pool, WORK, PR, row["generation"], row["offer"], "approve")
+    assert not s.final_pool.claim_merge(PR, HEAD, "", approval, False, WORK, expected)
+    await s.evaluate(WORK)
+    # The two stops are one now: new reports for both, and nothing of the old approval.
+    assert f.state()["generation"] != row["generation"] and f.state(CHAT_PR)
+    assert not f.state().get("report") and not f.merged
+    assert not fr.partial(s.final_pool, WORK, f.pulls)
+
+
+async def joint(f, **report):
+    """Two pull requests stopped by one review, each with its final report checked."""
+    s = f.service
+    f.register(CHAT_PR)
+    f.pulls[CHAT_PR] = replace(f.pulls[PR], ref=CHAT_PR)
+    f.digests[CHAT_PR, HEAD] = DIGEST
+    f.stop(CHAT_PR, 1)
+    f.stop(CHAT_PR, text="Fix the client")
+    shipped = shipping(f)
+    await final_report(f, **report)
+    assert not f.state()["offer"]
+    args = dict(generation=f.state(CHAT_PR)["generation"], head=HEAD)
+    empty = dict(args, action="report", fixed=[], open=[], complete=bool(report))
+    f.busy = True  # One turn sends the report and confirms its checklist.
+    report = await s.final_action(WORK, CHAT_PR, empty)
+    f.busy = False
+    await s.final_action(WORK, CHAT_PR, dict(args, action="checked", report=report["report"]))
+    row = f.state()
+    assert row["offer"] and row["offer"] == f.state(CHAT_PR)["offer"], row["status"]
+    return row, shipped
+
+
+ALL_FIXED = dict(left=(), complete=True)
+
+
+def alone(auto, **changes):
+    """The project's own rule, with the review alone as proof."""
+    return Policy(auto_release=auto, review_only=frozenset([PR.split("#")[0]]), **changes)
+
+
+@pytest.mark.parametrize("auto", [True, False])
+@pytest.mark.parametrize("case", ["fixed", "open", "unconfirmed", "red"])
+async def test_a_final_report_with_all_fixed_follows_the_projects_release_rule(capped, auto, case):
+    """#5738: like a passed review. Anything open, or a report that does not say it covers every
+    finding (also each one from before this rule), is still the owner's to decide."""
+    from agentdeck import final_review as fr
+
+    f, s = capped, capped.service
+    f.policy = alone(auto)
+    if case == "red":
+        f.set(PR, checks="red")
+    report = {"open": {"complete": True}, "unconfirmed": {"left": ()}}.get(case, ALL_FIXED)
+    row = await final_report(f, **report)
+    if case == "red":
+        assert "red" in row["status"] and not row["offer"] and not f.merged
+        return
+    assert fr.clear([row]) == (case == "fixed" and not auto)
+    if case == "fixed" and auto:
+        assert f.merge_heads == [HEAD] and row["by"] == fr.DECK
+        assert row["status"] == "All findings fixed, merging"
+    else:
+        assert not f.merged and await s.evaluate(WORK) == fr.WAITING
+        approve = dict(generation=row["generation"], offer=row["offer"], action="approve")
+        assert await s.final_action(WORK, PR, approve, owner=True) == {"ok": True}
+        assert "error" in await s.final_action(WORK, PR, approve, owner=True)
+    await s.evaluate(WORK)
+    assert f.merge_heads == [HEAD]
+
+
+async def test_a_press_from_before_the_final_report_does_not_merge_it(capped):
+    """#5738: that press was for what stood then, not for the fixes nobody reviewed."""
+    from agentdeck import final_review as fr
+
+    f, s = capped, capped.service
+    f.policy = alone(False)
+    await s.request_merge(WORK)
+    row = await final_report(f, **ALL_FIXED)
+    assert await s.evaluate(WORK) == fr.WAITING
+    assert fr.clear([row]) and not f.merged
+
+
+@pytest.mark.parametrize("auto", [True, False])
+async def test_one_decision_covers_every_pull_request_all_fixed(capped, auto):
+    from agentdeck import final_review as fr
+
+    f, s = capped, capped.service
+    f.policy = alone(False, auto_release_repos=frozenset())
+    row, _ = await joint(f, **ALL_FIXED)
+    assert fr.clear([row, f.state(CHAT_PR)]) and not f.merged
+    if auto:
+        f.policy = replace(f.policy, auto_release=True)
+        await s.evaluate(WORK)
+        await s.evaluate(WORK)
+        assert sorted(ref for ref, _ in f.merged) == sorted([PR, CHAT_PR])
+    # An open finding on one of them keeps the choice for both.
+    assert not fr.clear([row, dict(f.state(CHAT_PR), open=[1], decision="", offer=row["offer"])])
+
+
+@pytest.mark.parametrize("then", ["new commit", "corrected report"])
+async def test_the_owners_hold_outlives_the_agents_next_report(capped, then):
+    """#5738: only the owner ends it, though the project merges on its own and all is fixed."""
+    from agentdeck import final_review as fr
+
+    f, s = capped, capped.service
+    f.policy = alone(True)
+    row = await final_report(f)
+    decline = dict(generation=row["generation"], offer=row["offer"], action="decline")
+    assert await s.final_action(WORK, PR, decline, owner=True) == {"ok": True}
+    head, more = HEAD, dict(report=row["report"])
+    if then == "new commit":
+        head, more = OTHER, {}
+        f.set(PR, head=OTHER)
+        f.digests[PR, OTHER] = "e" * 64
+    row = await final_report(f, head=head, **ALL_FIXED, **more)
+    await s.evaluate(WORK)
+    row = f.state()
+    assert row["report"] and not row["open"] and row["offer"] and row["status"] == fr.HELD
+    assert not fr.clear([row]) and not f.merged
+    approve = dict(generation=row["generation"], offer=row["offer"], action="approve")
+    assert await s.final_action(WORK, PR, approve, owner=True) == {"ok": True}
+    assert f.merge_heads == [head]
+
+
+@pytest.mark.parametrize("by", ["deck", ""])
+async def test_the_decks_own_approval_ends_with_the_rule_that_gave_it(capped, by):
+    """#5738: approved, then stopped before the merge; on the next look a press is needed."""
+    from agentdeck import final_review as fr
+
+    f, s = capped, capped.service
+    f.policy = alone(False)
+    row = await final_report(f, **ALL_FIXED)
+    if by:
+        assert fr.release(s.final_pool, WORK, {PR: row})
+    else:
+        assert fr.decide(s.final_pool, WORK, PR, row["generation"], row["offer"], "approve")
+    assert f.state()["decision"] == "approve"
+    answer = await s.evaluate(WORK)
+    if not by:
+        assert f.merge_heads == [HEAD]  # the owner's press stands
+        return
+    assert answer == fr.WAITING and not f.merged
+    new = f.state()
+    assert fr.clear([new]) and new["offer"] != row["offer"]
+    with s.final_pool.write() as c:
+        assert not c.execute("SELECT 1 FROM final_claim").fetchone()
+    # The rule back, it merges again by itself; a press on the old offer does nothing.
+    old = dict(generation=row["generation"], offer=row["offer"], action="approve")
+    assert "error" in await s.final_action(WORK, PR, old, owner=True)
+    f.policy = alone(True)
+    await s.evaluate(WORK)
+    assert f.merge_heads == [HEAD]
+
+
+async def test_a_merge_sent_with_no_clear_answer_is_not_sent_again(capped):
+    """The claim each write takes is refused the second time, so the write is never made."""
+    from agentdeck.work_release import _claim
+
+    f, s = capped, capped.service
+    claims = []
+
+    async def merge(ref, method, head, *, guard):
+        facts = dict(sha=head, base="", draft=False, open="open")
+        claims.append(bool(await _claim(guard, ref, head, facts)))
+        return FAILED, "HTTP 502" if claims[-1] else "awaiting merge confirmation"
+
+    s.ports = replace(s.ports, merge=merge)
+    f.policy = alone(True)
+    await final_report(f, **ALL_FIXED)
+    await s.evaluate(WORK)
+    await s.evaluate(WORK)
+    # Nor under a new offer: the project stops merging by itself, then the owner presses.
+    first, f.policy = f.state()["offer"], alone(False)
+    await s.evaluate(WORK)
+    row = f.state()
+    assert row["offer"] and row["offer"] != first
+    press = dict(generation=row["generation"], offer=row["offer"], action="approve")
+    tried = len(claims)
+    assert await s.final_action(WORK, PR, press, owner=True) == {"ok": True}
+    assert len(claims) > tried
+    f.policy = alone(True)
+    await s.evaluate(WORK)
+    assert claims[0] and not any(claims[1:])
+
+
+@pytest.mark.parametrize("epic", ["", "unreadable"])
+async def test_an_epic_part_with_all_findings_fixed_needs_no_press(capped, epic):
+    """#5738: the final approval stands in for the pass a part needs (#5260), while its epic
+    can be read."""
+    from agentdeck import final_review as fr
+
+    f, s = capped, capped.service
+
+    async def merge(ref, method, head, *, guard, part=""):
+        from agentdeck.work_release import _claim
+
+        facts = dict(sha=head, base=part, draft=False, open="open")
+        assert await _claim(guard, ref, head, facts)
+        return await f.merge(ref, method, head, part=part)
+
+    s.ports = replace(s.ports, merge=merge)
+    _part(f)
+    f.policy = replace(PART_POLICY, review_only=frozenset([PR.split("#")[0]]))
+    f.epic_answers = [epic]
+    row = await final_report(f, **ALL_FIXED)
+    if epic:
+        assert not f.merged and fr.clear([row])
+    else:
+        assert f.merged == [(PR, "merge")] and f.merge_part == ["epic/5"]
+
+
+async def test_the_final_task_says_what_nothing_open_means(capped):
+    f, s = capped, capped.service
+    await s.evaluate(WORK)
+    read = dict(action="read", generation=f.state()["generation"])
+    text = (await s.final_action(WORK, PR, read))["instructions"]
+    assert "complete=true" in text and "normal release rules" in text
+    assert "list as open whatever you are unsure of" in text
+
+
+@pytest.mark.parametrize("state", ["MERGED", "CLOSED", "unread", "unsaved"])
+@pytest.mark.parametrize("history", ["live", "archived", "unknown", "removed"])
+async def test_a_merged_siblings_old_stop_holds_nothing(capped, monkeypatch, state, history):
+    """#5671: merged into any branch, it no longer stops the open one; closed, unread or a
+    merge the deck failed to write down does. One taken off the Work is read for this alone."""
+    f = capped
+    s = f.service
+    f.register(CHAT_PR)
+    f.pulls[CHAT_PR] = replace(f.pulls[PR], ref=CHAT_PR, base="epic/9")
+    f.digests[CHAT_PR, HEAD] = DIGEST
+    for at, kind in enumerate(("asked", "pass"), 300):
+        f.db.append_review_event(CHAT_PR, HEAD, kind, kind, at, dict(request="passed"))
+    if history != "live":
+        f.db.drop_review_events(PR)
+    if history == "unknown":
+        with f.db._lock, f.db._conn:
+            f.db._conn.execute("DELETE FROM review_limit_archive")
+    if history == "removed":
+        take_off(f, PR)
+        s.final_pool.work_pulls = lambda work: (CHAT_PR,)
+        s.ports = replace(s.ports, pulls=s.final_pool.work_pulls)
+        f.policy = Policy(auto_release=False)
+    assert s.review_decision(WORK, CHAT_PR).stopped
+    if state == "unread":
+        f.pulls[PR] = None
+    else:
+        f.set(PR, state="MERGED" if state == "unsaved" else state, base="epic/9")
+    if state == "unsaved":
+        # A missing argument stands in for any failed write.
+        monkeypatch.setattr("agentdeck.review_limit.note_landed", lambda c: None)
+    for _ in range(2):
+        answer = await s.evaluate(WORK)
+    free = state == "MERGED"
+    assert s.review_decision(WORK, CHAT_PR).stopped == (not free)
+    assert (WORK.lower() in f.db.work_reviews()) == (not free)
+    assert PR not in f.merged
+    if history == "removed":
+        return  # Alone in the Work now, the open one goes by its own pass.
+    assert not f.merged and not f.told
+    if free:
+        assert answer == "Waiting for one review of the current Work"
+        with s.final_pool.write() as c:
+            assert not s.final_pool.blocked(c, CHAT_PR, WORK)
+
+
+@pytest.mark.parametrize("stopped", [True, False])
+async def test_red_checks_on_any_open_pull_request_withdraw_the_choice(capped, stopped):
+    """#5678: also on one with no stop of its own, as the deck merges nothing red."""
+    f = capped
+    await joint(f)
+    if not stopped:
+        f.set(PR, state="MERGED")
+    f.set(CHAT_PR, checks="red")
+    await f.service.evaluate(WORK)
+    assert not f.state(CHAT_PR)["offer"] and "checks are red" in f.state(CHAT_PR)["status"]
+    assert "Follow the final review task" in f.told[-1][2] and not f.merged
+
+
+@pytest.mark.parametrize("action", ["approve", "ship", "decline"])
+async def test_one_choice_decides_every_pull_request_reviewed_together(capped, action):
+    """#5670: one offer, one press, and each merges at its tested commit."""
+    from agentdeck import final_review as fr
+
+    f = capped
+    s = f.service
+    row, shipped = await joint(f)
+    assert len(f.told) == 1 and f.told[0][2].count("generation=") == 2
+    with s.final_pool.write() as c:
+        [findings] = fr.task(c, WORK, PR, row["generation"])["findings"]
+    assert "Fix focus" in findings and "Fix the client" in findings
+    args = dict(action=action, generation=row["generation"], offer=row["offer"])
+    assert "error" in await s.final_action(WORK, PR, dict(args, offer="old"), owner=True)
+    assert await s.final_action(WORK, PR, args, owner=True) == {"ok": True}
+    for _ in range(2):
+        await s.evaluate(WORK)
+    both = action != "decline"
+    assert f.merge_heads == [HEAD] * 2 * both
+    assert shipped() == [(PR, HEAD)] * (action == "ship")
+
+
+@pytest.mark.parametrize("findings", [True, False])
+async def test_an_older_stop_by_a_closed_pull_request_asks_only_about_open_findings(
+    capped, findings
+):
+    """#5670: an older stop the open pull request has no part in asks its agent nothing."""
+    f = capped
+    f.register(CHAT_PR)
+    f.pulls[CHAT_PR] = replace(f.pulls[PR], ref=CHAT_PR)
+    f.digests[CHAT_PR, HEAD] = DIGEST
+    f.set(PR, state="CLOSED")  # A merged one stops nothing (#5671).
+    if findings:
+        f.stop(CHAT_PR, 1)
+    await f.service.evaluate(WORK)
+    assert bool(f.state(CHAT_PR)) == findings and not f.merged
+    assert bool([t for t in f.told if "current review task" in t[2]]) == findings
+
+
+async def test_an_empty_joint_review_offers_no_choice(capped):
+    """#5670: a stop stored without findings is one nobody could read, not one without any."""
+    f = capped
+    await joint(f)
+    with f.service.final_pool.write() as c:
+        c.execute("UPDATE work_review SET findings='',request='empty'")
+    f.told.clear()
+    await f.service.evaluate(WORK)
+    for ref in (PR, CHAT_PR):
+        assert f.state(ref)["incomplete"] and not f.state(ref).get("offer")
+    assert not f.told
+
+
+async def test_a_cut_review_text_offers_no_joint_choice(capped):
+    from agentdeck import review_history as rh
+
+    f = capped
+    f.register(CHAT_PR)
+    f.pulls[CHAT_PR] = replace(f.pulls[PR], ref=CHAT_PR)
+    f.stop(CHAT_PR, 1)
+    f.stop(CHAT_PR, text=rh.clip_findings("abc" * 25000))
+    await f.service.evaluate(WORK)
+    assert f.state()["incomplete"] and f.state(CHAT_PR)["incomplete"] and not f.told
+
+
+@pytest.mark.parametrize("last", ["MERGED", "OPEN", "CLOSED"])
+async def test_an_old_count_is_let_go_when_the_whole_work_merged(capped, last):
+    """#5671: a count stored before the deck kept whose it is, as production has."""
+    f = capped
+    f.register(CHAT_PR)
+    f.pulls[CHAT_PR] = replace(f.pulls[PR], ref=CHAT_PR, state=last)
+    f.set(PR, state="MERGED")
+    with f.db._lock, f.db._conn:
+        f.db._conn.execute(
+            """INSERT INTO work_review
+            (work,membership,inputs,request,token,phase,rounds,granted,verdict,findings,began)
+            VALUES(?,'','{"inputs": {}}',?,'','obsolete',2,'','','',0)""",
+            (WORK.lower(), "a" * 32),
+        )
+    await f.service.evaluate(WORK)
+    assert (WORK.lower() in f.db.work_reviews()) == (last != "MERGED")
+
+
+def take_off(f, ref):
+    from agentdeck.models import PullRequestRef
+
+    repo, _, number = ref.partition("#")
+    f.db.edit_chat_pulls("worker", ["worker"], [PullRequestRef(repo, int(number), WORK)], "remove")
+
+
+def registered_again(f, ref):
+    """``ref`` leaves the Work and comes back: the same set, under another revision."""
+    take_off(f, ref)
+    f.register(ref)
+
+
+@pytest.mark.parametrize("pressed", [False, True])
+@pytest.mark.parametrize("several", [False, True])
+@pytest.mark.parametrize("stored", ["anew", "before"])
+async def test_a_registration_made_anew_ends_the_offer_and_its_approval(
+    capped, several, pressed, stored
+):
+    """#5670: the same pull requests registered again are another Work to decide on, and an
+    offer kept before offers named their registration cannot tell, so it is made again."""
+    from agentdeck import final_review as fr
+
+    f = capped
+    s = f.service
+    if several:
+        row, _ = await joint(f)
+    else:
+        shipping(f)
+        row = await final_report(f)
+    args = dict(action="approve", generation=row["generation"], offer=row["offer"])
+    if pressed:
+        assert fr.decide(s.final_pool, WORK, PR, row["generation"], row["offer"], "approve")
+    if stored == "anew":
+        registered_again(f, CHAT_PR if several else PR)
+    else:
+        with s.final_pool.write() as c:
+            for ref in row["members"]:
+                kept = fr.read(c, WORK, ref)[1]
+                kept = {k: v for k, v in kept.items() if k != "stamp"}
+                fr.save(c, ref, HEAD, kept)
+    if not pressed:
+        assert not fr.decide(s.final_pool, WORK, PR, row["generation"], row["offer"], "approve")
+    with s.final_pool.write() as c:
+        approval = fr.Approval(row["offer"], row["members"], None)
+        assert not fr.authorized(c, WORK, approval, row["members"])
+    await s.evaluate(WORK)
+    assert not f.merged
+    assert "error" in await s.final_action(WORK, PR, args, owner=True)
+    fresh = f.state()
+    assert fresh.get("offer") != row["offer"] and not fresh.get("decision")
+
+
+@pytest.mark.parametrize("change", ["wait", "red", "unread", "new_run"])
+async def test_the_rest_of_a_half_merged_choice_stands_only_on_its_proof(capped, change):
+    """#5670: one landed; a passing wait keeps the choice, a failed or unread check ends it."""
+    from agentdeck import final_review as fr
+
+    f = capped
+    s = f.service
+    row, _ = await joint(f)
+    f.policy = Policy(
+        auto_release=False, github_checks=frozenset(r.split("#")[0] for r in f.pulls)
+    )
+    for ref in (PR, CHAT_PR):
+        f.set(ref, ci_since=time.time() + 9, ci_id="one")
+    await s.evaluate(WORK)
+    row = f.state()
+    assert row["offer"], row["status"]
+    assert fr.decide(s.final_pool, WORK, PR, row["generation"], row["offer"], "approve")
+    f.set(PR, state="MERGED")
+    f.set(CHAT_PR, mergeable="UNKNOWN")
+    if change == "red":
+        f.set(CHAT_PR, checks="red")
+    elif change == "unread":
+        del f.digests[CHAT_PR, HEAD]
+    elif change == "new_run":
+        f.set(CHAT_PR, ci_id="two")
+    await s.evaluate(WORK)
+    assert not f.merged
+    kept = change == "wait"
+    assert (f.state(CHAT_PR)["decision"] == "approve") == kept
+    # Back as it was: only the choice that never lost its proof merges without a new press.
+    f.digests[CHAT_PR, HEAD] = DIGEST
+    f.set(CHAT_PR, mergeable="MERGEABLE", checks="green", ci_id="one")
+    await s.evaluate(WORK)
+    assert (f.pulls[CHAT_PR].state == "MERGED") == kept
+    if not kept:
+        again = f.state(CHAT_PR)
+        assert again["offer"], again["status"]
+        assert again["offer"] != row["offer"]
+
+
+@pytest.mark.parametrize("pressed", [True, False])
+@pytest.mark.parametrize("mergeable", ["MERGEABLE", "UNKNOWN"])
+async def test_red_checks_after_a_half_merge_end_the_choice_without_a_check_policy(
+    capped, mergeable, pressed
+):
+    """#5678: the repository asks for no checks, and still nothing red is merged or offered."""
+    from agentdeck import final_review as fr
+
+    f = capped
+    s = f.service
+    row, _ = await joint(f)
+    if pressed:
+        assert fr.decide(s.final_pool, WORK, PR, row["generation"], row["offer"], "approve")
+    f.set(PR, state="MERGED")
+    f.set(CHAT_PR, checks="red", mergeable=mergeable)
+    for _ in range(2):
+        await s.evaluate(WORK)
+    held = f.state(CHAT_PR)
+    assert not f.merged and not held.get("offer") and not held.get("decision")
+    if pressed:
+        assert "checks are red" in held["status"]
+        f.set(CHAT_PR, checks="green", mergeable="MERGEABLE")
+        await s.evaluate(WORK)
+        again = f.state(CHAT_PR)
+        assert not f.merged and again["offer"] and again["offer"] != row["offer"]
+        assert fr.decide(
+            s.final_pool, WORK, CHAT_PR, again["generation"], again["offer"], "approve"
+        )
+        await s.evaluate(WORK)
+        assert f.pulls[CHAT_PR].state == "MERGED"
+
+
+@pytest.mark.parametrize(
+    "after",
+    ["both", "left", "other_head", "one_other_head", "closed", "pushed", "granted", "withdrawn"],
+)
+async def test_hand_merges_after_a_choice_settle_it_once_all_have_landed(capped, after):
+    """#5670: the follow-up starts over only when no pull request of the choice is open."""
+    from agentdeck import final_review as fr
+    from agentdeck import work_review
+
+    f = capped
+    s = f.service
+    row, _ = await joint(f)
+    if after != "withdrawn":
+        assert fr.decide(s.final_pool, WORK, PR, row["generation"], row["offer"], "approve")
+
+    def landed(ref, head=HEAD):
+        f.set(ref, state="MERGED", head=head)
+        f.db.drop_review_events(ref)  # As the merge event does, before the deck looks.
+
+    if after == "pushed":
+        landed(PR)
+        f.set(CHAT_PR, head=OTHER)
+    elif after == "left":
+        landed(PR)
+        f.set(CHAT_PR, mergeable="UNKNOWN")
+    else:
+        landed(PR, OTHER if after == "other_head" else HEAD)
+        landed(CHAT_PR, OTHER if "other_head" in after else HEAD)
+        if after == "closed":
+            f.set(CHAT_PR, state="CLOSED")
+    if after == "granted":
+        with s.final_pool.write() as c:
+            live = {r: ["MERGED", HEAD] for r in (PR, CHAT_PR)}
+            c.execute(
+                "UPDATE work_review SET granted=request,inputs=?",
+                (json.dumps(dict(inputs={}, granted_for=live)),),
+            )
+    await s.evaluate(WORK)
+    with s.final_pool.write() as c:
+        stored = work_review.state(c, WORK)
+        assert (stored["rounds"] == 0) == (after == "both")
+        assert bool(stored["granted"]) == (after == "granted")
+        assert set(work_review.settled(c, WORK)) == {
+            "both": {PR, CHAT_PR},
+            "granted": {PR, CHAT_PR},
+            "left": {PR},
+            "pushed": {PR},
+            "one_other_head": {PR},
+            "closed": {PR},
+        }.get(after, set())
+
+
+@pytest.mark.parametrize("change", ["", "head", "merged"])
+async def test_an_older_permission_ends_with_the_commits_it_covered(capped, change):
+    """#5670: a push after it brings back the stop with its choices, from the next look."""
+    f = capped
+    s = f.service
+    await joint(f)
+    live = {r: ["OPEN", HEAD] for r in (PR, CHAT_PR)}
+    with s.final_pool.write() as c:
+        c.execute(
+            "UPDATE work_review SET request='allowed',granted='allowed',phase='waiting',"
+            "verdict='',inputs=?",
+            (json.dumps(dict(inputs={}, granted_for=live)),),
+        )
+    if change == "head":
+        f.digests[CHAT_PR, OTHER] = DIGEST
+        f.set(CHAT_PR, head=OTHER)
+    elif change == "merged":
+        f.set(PR, state="MERGED")
+    await s.evaluate(WORK)
+    assert s.review_decision(WORK, CHAT_PR).granted == (not change)
+    task = f.state(CHAT_PR)
+    assert bool(task) == bool(change) == ("current review task" in f.told[-1][2])
+    assert not f.merged
+    if change:
+        with s.final_pool.write() as c:
+            from agentdeck import final_review as fr
+
+            [findings] = fr.task(c, WORK, CHAT_PR, task["generation"])["findings"]
+        assert "Fix the client" in findings
+
+
+@pytest.mark.parametrize("gap", ["lost", "no_text", "merged"])
+async def test_a_lost_review_offers_no_joint_choice(capped, gap):
+    """#5670: a readable sibling says nothing about what a lost review asked for."""
+    f = capped
+    s = f.service
+    f.register(CHAT_PR)
+    f.pulls[CHAT_PR] = replace(f.pulls[PR], ref=CHAT_PR)
+    if gap == "no_text":
+        for n in (1, 2):
+            f.stop(CHAT_PR, n, text="")
+    else:
+        f.stop(CHAT_PR, 1)
+        f.db.drop_review_events(CHAT_PR)
+        with f.db._lock, f.db._conn:
+            f.db._conn.execute("DELETE FROM review_limit_archive")
+        f.db.restore_review_limit(CHAT_PR)
+    if gap == "merged":
+        f.set(CHAT_PR, state="MERGED")  # Nothing of it is left to decide on.
+    answer = await s.evaluate(WORK)
+    assert bool(f.state()) == bool(f.told) == (gap == "merged")
+    assert not f.state(CHAT_PR) and not f.merged
+    if gap != "merged":
+        assert "Waiting for the owner" in answer
+        # Replacing a third pull request does not store the stop as one with no findings.
+        third = PR.split("#")[0] + "#77"
+        f.register(third)
+        f.pulls[third] = replace(f.pulls[PR], ref=third)
+        registered_again(f, third)
+        await s.evaluate(WORK)
+        assert not f.state() and not f.told
+
+
+@pytest.mark.parametrize("change", ["head", "member", "second_head"])
+async def test_a_changed_work_refuses_the_joint_choice(capped, change):
+    f = capped
+    s = f.service
+    row, _ = await joint(f)
+    if change == "member":
+        third = PR.split("#")[0] + "#77"
+        f.register(third)
+        f.pulls[third] = replace(f.pulls[PR], ref=third)
+    else:
+        f.set(PR if change == "head" else CHAT_PR, head=OTHER)
+    args = dict(action="approve", generation=row["generation"], offer=row["offer"])
+    assert "error" in await s.final_action(WORK, PR, args, owner=True)
+    await s.evaluate(WORK)
+    assert not f.merged
+
+
+@pytest.mark.parametrize("action", ["approve", "ship"])
+async def test_a_refused_second_merge_keeps_the_choice_and_the_fix_gets_two_reviews(
+    capped, action
+):
+    """#5670: one lands, the other stays approved; only after both does a new one start over."""
+    from agentdeck import work_review
+
+    f = capped
+    s = f.service
+    row, _ = await joint(f)
+    args = dict(action=action, generation=row["generation"], offer=row["offer"])
+    merge, refused = s.ports.merge, []
+
+    async def once(ref, method, head, *, guard):
+        if ref != CHAT_PR or refused:
+            return await merge(ref, method, head, guard=guard)
+        from agentdeck.work_release import _claim
+
+        assert await _claim(guard, ref, head, dict(sha=head, base="", draft=False, open="open"))
+        with s.final_pool.write() as c:
+            [key] = c.execute("SELECT action FROM final_claim WHERE pull=?", (ref,)).fetchone()
+        s.final_pool.merge_failed(ref, key, "HTTP 405")
+        refused.append(ref)
+        return "refused", "HTTP 405"
+
+    s.ports = replace(s.ports, merge=once)
+
+    def joined():
+        with s.final_pool.write() as c:
+            return work_review.state(c, WORK)
+
+    await s.final_action(WORK, PR, args, owner=True)
+    assert refused and f.pulls[PR].state == "MERGED" and f.pulls[CHAT_PR].state == "OPEN"
+    assert joined()["rounds"] == 2  # One is still to land, so nothing starts over.
+    f.set(CHAT_PR, mergeable="UNKNOWN")  # As GitHub answers for a while after a merge.
+    await s.evaluate(WORK)
+    f.set(CHAT_PR, mergeable="MERGEABLE")
+    for _ in range(2):
+        await s.evaluate(WORK)
+    assert f.pulls[CHAT_PR].state == "MERGED" and f.merge_heads == [HEAD] * 2
+
+    fix = PR.split("#")[0] + "#77"
+    f.register(fix)
+    f.pulls[fix] = Pull(fix, "OPEN", False, OTHER, "MERGEABLE", "CLEAN", "green")
+    f.digests[fix, OTHER] = DIGEST
+    told = len(f.told)
+    await s.evaluate(WORK)
+    assert not f.state(fix) and fix not in f.merged
+    assert not [t for t in f.told[told:] if "final review" in t[2]]
+    with s.final_pool.write() as c:
+        row = work_review.state(c, WORK)
+        assert not row["rounds"] and not work_review.decision(row).stopped
+    from agentdeck import work_review_inputs
+    from agentdeck.review_pool import Pool
+
+    Pool(f.db.path, "codex:test")  # Creates the runner tables the review launch reads.
+    confirmation = dict(scope=f.db.checklist_scope(fix), work=WORK, chat="worker")
+    f.db.append_review_event(fix, OTHER, "checklist_done", "check", f.now, confirmation)
+    inputs = {
+        r: dict(state=p.state, head=p.head, base=p.base, digest=DIGEST) for r, p in f.pulls.items()
+    }
+    for n in (1, 2):
+        assert not f.state(fix)
+        with s.final_pool.write() as c:
+            stamp = work_review_inputs.snapshot(c, WORK, inputs)
+            group, _ = work_review_inputs.prepare(c, WORK, stamp, inputs, "strict", repeat=True)
+            assert work_review.dispatch(c, group, f"fix{n}", fix, time.time())
+            report = dict(verdict="changes", findings=f"Still wrong {n}")
+            work_review.complete(c, group, f"fix{n}", report, True, time.time())
+        await s.evaluate(WORK)
+    # Its own two reviews are spent, so it stops and asks again, for itself alone.
+    assert f.state(fix)["generation"] and fix not in f.merged
+
+
+@pytest.mark.parametrize("managed", [False, True])
+async def test_final_retry_after_definitive_rejection(capped, managed):
+    from agentdeck import final_review as fr
+    from agentdeck import work_review
+
+    f = capped
+    s = f.service
+    f.policy = Policy(auto_release=False, review_only=frozenset([PR.split("#")[0]]))
+    row = await final_report(f)
+    assert row["offer"]
+    with s.final_pool.write() as c:
+        expected = work_review.Members(*work_review.membership(c, WORK))
+    approval = fr.Approval(row["offer"], row["members"], None)
+    assert fr.decide(s.final_pool, WORK, PR, row["generation"], row["offer"], "approve")
+    pool = s.final_pool
+    if managed:
+        from agentdeck.review_pool import Pool
+
+        pool = Pool(f.db.path, "codex:test")
+        pool.work_pulls = s.ports.pulls
+
+    def claim():
+        return pool.claim_merge(PR, HEAD, "", approval, False, WORK, expected)
+
+    first = claim()
+    assert first and not claim()
+    pool.merge_failed(PR, first, "HTTP 405")
+    retry = claim()
+    assert retry and retry != first
+    pool.merge_failed(PR, first, "HTTP 403")
+    pool.merge_failed(PR, retry, "HTTP 502")
+    pool.merge_failed(PR, retry, "timeout")
+    assert not claim()
+    pool.merged(PR)
+    pool.merge_failed(PR, retry, "HTTP 405")  # Late: the merge is already confirmed.
+    with s.final_pool.write() as c:
+        assert PR in work_review.settled(c, WORK)
+
+
+async def test_clipped_review_blocks_a_report(capped):
+    from agentdeck import review_history as rh
+
+    f = capped
+    s = f.service
+    f.db.append_review_event(
+        PR,
+        HEAD,
+        "findings",
+        "cut",
+        205,
+        dict(request=PR + "2", text=rh.clip_findings("abc" * 25000)),
+    )
+    await s.evaluate(WORK)
+    assert f.state()["incomplete"] and not f.told
+    assert "error" in await s.final_action(
+        WORK,
+        PR,
+        dict(
+            action="report",
+            generation=f.state()["generation"],
+            head=HEAD,
+            fixed=[dict(id="1", description="Fixed")],
+            open=[],
+        ),
+    )
+
+
+@pytest.mark.parametrize("newer", ["asked", "dispatch", "dispatching", "running", "stopped"])
+async def test_final_receipt_requires_the_latest_request_only_for_capped_evidence(capped, newer):
+    from agentdeck.review_pool import Pool
+
+    f = capped
+    pool = Pool(f.db.path, "codex:test")
+    data = dict(request=PR + "2", text="risk", full_text="risk", final_evidence=WORK)
+    with pool.write() as c:
+        c.execute(
+            "INSERT INTO review_attempt(token,target,head,status) VALUES(?,?,?,?)",
+            (PR + "2", PR, HEAD, "stopped"),
+        )
+    assert f.db.append_review_event(PR, HEAD, "findings", "same", 210, data)
+    if newer in ("asked", "dispatch"):
+        f.db.append_review_event(PR, OTHER, newer, "later", 215)
+    else:
+        with pool.write() as c:
+            c.execute(
+                "INSERT INTO review_attempt(token,target,head,status) VALUES(?,?,?,?)",
+                ("later", PR, OTHER, newer),
+            )
+    assert not f.db.append_review_event(PR, HEAD, "findings", "stale", 220, data)
+    assert not f.db.has_review_event("stale")
+    del data["final_evidence"]
+    assert f.db.append_review_event(PR, HEAD, "findings", "ordinary", 221, data)
+
+
+@pytest.mark.parametrize("verdict", [False, True])
+@pytest.mark.parametrize("first", ["direct", "recovery"])
+async def test_final_recovered_before_ready_head(capped, verdict, first):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from agentdeck import final_review as fr
+    from agentdeck import review_pool, review_recovery
+
+    f = capped
+    s = f.service
+    f.policy = Policy(auto_release=False, review_only=frozenset([PR.split("#")[0]]))
+    f.set(PR, head=OTHER)
+    f.digests[PR, OTHER] = "e" * 64
+    report = await final_report(f, head=OTHER)
+    assert fr.decide(s.final_pool, WORK, PR, report["generation"], report["offer"], "approve")
+    approval = fr.Approval(report["offer"], report["members"], None)
+    pool = review_pool.Pool(f.db.path, "codex:test")
+    token = PR + "2"
+    with pool.write() as c:
+        c.execute(
+            "INSERT INTO review_attempt(token,target,head,status,context) VALUES(?,?,?,?,?)",
+            (token, PR, HEAD, "done", json.dumps(dict(work=WORK, digest=DIGEST))),
+        )
+    router = SimpleNamespace(
+        _history=s._history,
+        _managed_owner=AsyncMock(return_value=("worker", WORK.split(":")[1])),
+        _review_owner=lambda *_: ("worker", WORK.split(":")[1]),
+        _live_ready_head=AsyncMock(return_value=""),
+    )
+    recovery = review_recovery.Recovery(SimpleNamespace(pool=pool), router, None, f.db, None, s)
+    for count, risk in enumerate(("edit", "draft"), 2):
+        text = f"Review of {PR} at {HEAD}\n" + "x line " * 9000 + risk
+        command = (
+            f"/reviewed changes-needed {HEAD} {PR}\n<!-- {text} -->"
+            if verdict
+            else "/claude " + text
+        )
+        assert pool.save_answer(PR, token, risk, command)
+        if verdict and count == 2:
+            f.db.append_review_event(
+                PR, HEAD, "changes", f"request:{risk}:{PR}", 210, dict(request=token)
+            )
+
+        async def direct(command=command, risk=risk, text=text):
+            if verdict:
+                from agentdeck.web.routes_works import _deck_released_verdict
+
+                req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(work_release=s)))
+                result = await _deck_released_verdict(req, PR.split("#")[0], 7, command)
+                assert "Evidence recorded" in result
+            else:
+                assert not await s.stale_findings(WORK, text, "", risk)
+                assert await s.on_findings(WORK, risk, text, "")
+
+        before, after = (
+            (direct, recovery.answers) if first == "direct" else (recovery.answers, direct)
+        )
+        await before()
+        assert not s.final_pool.claim_merge(PR, OTHER, "", approval, False, WORK, [PR])
+        await after()
+        with pool.write() as c:
+            row = c.execute("SELECT processed FROM review_answer WHERE action=?", (risk,))
+            assert row.fetchone()[0] == 1
+            c.execute("UPDATE review_answer SET processed=0 WHERE action=?", (risk,))
+        await recovery.answers()
+        router._live_ready_head.assert_not_awaited()
+        await s.look_at_reviewed()
+        await s.evaluate(WORK)
+        assert not f.merged and len(f.told) == count
+        state = f.state()
+        task = await s.final_action(WORK, PR, dict(action="read", generation=state["generation"]))
+        assert len(task["findings"]) == count and risk in task["findings"][-1]
+        assert len([e for e in s._history(PR) if e.key.startswith("final-evidence:")]) == count - 1
+
+
+@pytest.mark.parametrize("managed", [False, True])
+async def test_final_diff_changes_at_admission(capped, managed):
+    from agentdeck import final_review as fr
+    from agentdeck.review_pool import Pool
+    from agentdeck.work_release import _claim
+
+    f = capped
+    s = f.service
+    f.policy = Policy(auto_release=False, review_only={f.pulls[PR].repository})
+    row = await final_report(f)
+    assert fr.decide(s.final_pool, WORK, PR, row["generation"], row["offer"], "approve")
+    if managed:
+        s.review_pool = Pool(f.db.path, "codex:test")
+        s.review_pool.work_pulls = s.ports.pulls
+    attempted = []
+
+    async def merge(ref, method, head, *, guard):
+        attempted.append(ref)
+        f.digests[ref, head] = "f" * 64
+        if await _claim(guard, ref, head, dict(sha=head, base="", draft=False, open="open")):
+            return await f.merge(ref, method, head)
+        return False, "Held"
+
+    s.ports = replace(s.ports, merge=merge)
+    await s.evaluate(WORK)
+    assert attempted == [PR] and not f.merged
+    with s.final_pool.write() as c:
+        assert not c.execute("SELECT 1 FROM final_claim WHERE action!='approved'").fetchall()
+
+
+def pooled_final_answers(capped):
+    from unittest.mock import AsyncMock
+
+    from agentdeck import review_pool, review_recovery
+
+    f = capped
+    s = f.service
+    pool = review_pool.Pool(f.db.path, "codex:test")
+    token = PR + "2"
+    with pool.write() as c:
+        c.execute(
+            "INSERT INTO review_attempt(token,target,head,status,context) VALUES(?,?,?,?,?)",
+            (token, PR, HEAD, "done", json.dumps(dict(work=WORK, digest=DIGEST))),
+        )
+    router = SimpleNamespace(
+        _history=s._history,
+        _managed_owner=AsyncMock(return_value=("worker", WORK.split(":")[1])),
+        _review_owner=lambda *_: ("worker", WORK.split(":")[1]),
+        _live_ready_head=AsyncMock(return_value=HEAD),
+        _digest=AsyncMock(return_value=DIGEST),
+    )
+    recovery = review_recovery.Recovery(SimpleNamespace(pool=pool), router, None, f.db, None, s)
+    return pool, token, recovery
+
+
+async def test_final_recovery_waits_out_a_failed_write(capped):
+    f = capped
+    s = f.service
+    pool, token, recovery = pooled_final_answers(f)
+    for action in ("first", "later"):
+        assert pool.save_answer(PR, token, action, f"/reviewed changes-needed {HEAD} {PR}")
+        f.db.append_review_event(
+            PR, HEAD, "changes", f"request:{action}:{PR}", 210, dict(request=token)
+        )
+    s.ports = replace(s.ports, review_event=lambda *a, **kw: False)
+    await recovery.answers()
+    await recovery.answers()
+    rows = pool.rows("SELECT processed FROM review_answer ORDER BY rowid")
+    assert [r[0] for r in rows] == [0, 0]
+    assert not any(e.data.get("final_evidence") for e in s._history(PR))
+    assert not f.told
+
+
+@pytest.mark.parametrize(
+    "word,kind",
+    [("pass", "pass"), ("minor", "no_code"), ("no-code", "no_code"), ("changes-needed", "changes")],
+)
+@pytest.mark.parametrize("pooled", [False, True])
+async def test_first_verdict_after_preparation(capped, word, kind, pooled):
+    f = capped
+    s = f.service
+    with s.final_pool.write() as c:
+        c.execute("UPDATE review_events SET kind='findings' WHERE key=?", ("changes" + PR + "2",))
+    await s.evaluate(WORK)
+    assert f.state()["generation"]
+    command = f"/reviewed {word} {HEAD} {DIGEST} {PR}"
+    if pooled:
+        pool, token, recovery = pooled_final_answers(f)
+        assert pool.save_answer(PR, token, "final", command)
+        await recovery.answers()
+        await recovery.answers()
+        assert pool.rows("SELECT processed FROM review_answer")[0][0] == 1
+    else:
+        await s.on_verdict(WORK, word, HEAD, DIGEST, [PR], source="request:final", command=command)
+    assert s.review_decision(WORK, PR).kind == kind
+    assert len([e for e in s._history(PR) if e.head == HEAD and e.kind == kind]) == 1
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+@pytest.mark.parametrize(
+    "word,kind",
+    [("pass", "pass"), ("minor", "no_code"), ("no-code", "no_code"), ("changes-needed", "changes")],
+)
+async def test_original_verdict_during_draft(capped, prepared, word, kind):
+    f = capped
+    s = f.service
+    token = PR + "2"
+    with s.final_pool.write() as c:
+        c.execute("UPDATE review_events SET kind='findings' WHERE key=?", ("changes" + token,))
+        c.execute(
+            "UPDATE review_events SET data=json_set(data,'$.digest',?) WHERE key=?",
+            (DIGEST, "asked" + token),
+        )
+    if prepared:
+        await s.evaluate(WORK)
+        assert f.state()["generation"]
+    f.set(PR, head=OTHER, draft=True)
+    f.digests[PR, OTHER] = "e" * 64
+    pool, _, recovery = pooled_final_answers(f)
+    recovery.router._live_ready_head.return_value = ""
+    digest = "" if word == "changes-needed" else DIGEST
+    command = f"/reviewed {word} {HEAD} {digest} {PR}"
+    assert pool.save_answer(PR, token, "final", command)
+    if prepared:
+        await s.on_verdict(WORK, word, HEAD, digest, [PR], source="comment:42", command=command)
+        assert s.review_decision(WORK, PR).kind == kind
+    else:
+        # A crash after evidence storage must not count as verdict delivery.
+        assert s.capture_final(WORK, PR, HEAD, token, command)
+    await recovery.answers()
+    await recovery.answers()
+    assert pool.rows("SELECT processed FROM review_answer")[0][0] == 1
+    recovery.router._live_ready_head.assert_not_awaited()
+    assert s.review_decision(WORK, PR).kind == kind
+    assert len([e for e in s._history(PR) if e.head == HEAD and e.kind == kind]) == 1
+    assert not s._verdict_at(PR, OTHER)
+    assert not f.merged
+
+
+@pytest.mark.parametrize("case", ["missing", "changed", "design", "ready_design", "offline"])
+async def test_original_verdict_requires_proof(capped, case):
+    f = capped
+    s = f.service
+    pool, token, recovery = pooled_final_answers(f)
+    with pool.write() as c:
+        c.execute("UPDATE review_events SET kind='findings' WHERE key=?", ("changes" + token,))
+        if case == "missing":
+            c.execute("UPDATE review_attempt SET context=json_remove(context,'$.digest')")
+        if case in ("design", "ready_design"):
+            c.execute(
+                "UPDATE review_events SET data=json_set(data,'$.text',?) WHERE key=?",
+                ("1. **Design finding: Fix the race**", "changes" + token),
+            )
+    if case == "offline":
+        f.pulls.pop(PR)
+    elif case != "ready_design":
+        f.set(PR, draft=True)
+    if case == "changed":
+        f.digests[PR, HEAD] = "e" * 64
+    recovery.router._live_ready_head.return_value = ""
+    assert pool.save_answer(PR, token, "final", f"/reviewed minor {HEAD} {DIGEST} {PR}")
+    await recovery.answers()
+    assert pool.rows("SELECT processed FROM review_answer")[0][0] == int(
+        case in ("offline", "design", "ready_design")
+    )
+    assert s.review_decision(WORK, PR).kind == dict(
+        design="changes", ready_design="changes", offline="no_code"
+    ).get(case, "findings")
+    assert not f.merged
+
+
+@pytest.mark.parametrize("word", ["pass", "no-code", "minor", "wrong"])
+async def test_final_recovery_tracks_each_body(capped, word):
+    from agentdeck import final_review
+
+    f = capped
+    s = f.service
+    pool, token, recovery = pooled_final_answers(f)
+    with pool.write() as c:
+        c.execute("UPDATE review_events SET kind='findings' WHERE key=?", ("changes" + token,))
+    f.set(PR, draft=True)
+    recovery.router._live_ready_head.return_value = ""
+    head = OTHER if word == "wrong" else HEAD
+    verdict = "pass" if word == "wrong" else word
+    for risk in ("first", "later"):
+        command = f"/reviewed {verdict} {head} {DIGEST} {PR}\n<!-- {risk} -->"
+        assert pool.save_answer(PR, token, risk, command)
+        await recovery.answers()
+        await recovery.answers()
+        history = s._history(PR)
+        limit = s.review_decision(WORK, PR)
+        assert final_review.source(history, limit).count(command) == 1
+        assert limit.kind == {"wrong": "findings", "pass": "pass"}.get(word, "no_code")
+        assert not s._verdict_at(PR, OTHER)
+        assert not f.merged
+    assert len([e for e in history if e.key.startswith("final-verdict:")]) == int(word != "wrong")
+    assert [r[0] for r in pool.rows("SELECT processed FROM review_answer")] == [1, 1]
+
+
+@pytest.mark.parametrize("route", ["release", "launch"])
+@pytest.mark.parametrize(
+    "conflict",
+    [
+        "none",
+        "open",
+        "base",
+        "head",
+        "missing",
+        "late",
+        "report",
+        "merge",
+        "grant",
+        "push",
+        "readd",
+        "replace",
+        "legacy",
+        "empty",
+        "unread",
+    ],
+)
+async def test_recover_inherited_stop_on_archived_minor_fix(capped, route, conflict):
+    from unittest.mock import AsyncMock
+
+    from agentdeck import final_review
+    from agentdeck import work_review as wr
+    from agentdeck import work_review_inputs as wi
+    from agentdeck.review_refs import ReviewBusy
+
+    f = capped
+    s = f.service
+    pool = s.final_pool
+    db = f.db
+    db.append_review_event(PR, HEAD, "no_code", "minor", 202, dict(minor=True))
+    db.append_review_event(
+        PR, OTHER, "pass", "minor-fixed:" + HEAD, 203, dict(carried_from=HEAD, minor=True)
+    )
+    db.drop_review_events(PR)
+    if conflict in ("readd", "replace"):
+        old = CHAT_PR if conflict == "readd" else "o/new#5"
+        f.register(old)
+        take_off(f, old)
+    if conflict != "late":
+        db.note_merged_pull(WORK, PR, "main")
+    f.register(CHAT_PR)
+    if conflict == "late":
+        db.note_merged_pull(WORK, PR, "main")
+    f.pulls[CHAT_PR] = replace(f.pulls[PR], ref=CHAT_PR, base="main")
+    f.digests[CHAT_PR, HEAD] = DIGEST
+    confirmation = dict(scope=db.checklist_scope(CHAT_PR), work=WORK, chat="worker")
+    db.append_review_event(CHAT_PR, HEAD, "checklist_done", "done", 300, confirmation)
+    f.set(PR, state="MERGED", head=OTHER, base="main")
+    with pool.write() as c:
+        inputs = {
+            ref: dict(state=p.state, head=p.head, base=p.base, digest=DIGEST)
+            for ref, p in f.pulls.items()
+        }
+        group, _ = wi.prepare(c, WORK, wi.snapshot(c, WORK, inputs), inputs, "strict")
+        c.execute("UPDATE work_review SET rounds=2")
+        if conflict in ("legacy", "empty"):
+            payload = "{}" if conflict == "legacy" else '{"inputs":{}}'
+            c.execute("UPDATE work_review SET inputs=?", (payload,))
+            assert not wr.matches(c, group)
+            assert not wr.granted_for(wr.state(c, WORK))
+            assert not wr.allows_merge(c, WORK, CHAT_PR, HEAD, None, False)
+        assert wr.legacy_limit(c, PR, 0).passed_head == OTHER
+        if conflict == "missing":
+            c.execute("DELETE FROM review_limit_archive")
+        if conflict == "merge":
+            c.execute("INSERT INTO review_merge(pull) VALUES(?)", (PR,))
+        if conflict == "grant":
+            c.execute("UPDATE work_review SET granted=request")
+    if conflict != "grant":
+        task = final_review.prepare(pool, WORK, f.pulls[CHAT_PR])
+        assert task["incomplete"]
+        if conflict == "report":
+            with pool.write() as c:
+                final_review.save(c, CHAT_PR, HEAD, dict(task, report="reported"))
+    if conflict == "open":
+        f.set(PR, state="OPEN")
+        s.store.works.setdefault(WORK, {})["reread"] = [PR]
+    if conflict == "head":
+        f.set(PR, head=HEAD)
+    if conflict == "base":
+        f.set(PR, base="other")
+    if conflict == "push":
+        f.set(CHAT_PR, head=OTHER)
+    if conflict == "unread":
+        f.pulls[PR] = None
+
+    async def read(repo, n):
+        p = f.pulls[f"{repo}#{n}"]
+        return p and dict(state=p.state, headRefOid=p.head, baseRefName=p.base, isDraft=False)
+
+    manager = SimpleNamespace(
+        pool=pool, _read_pull=read, _digest=AsyncMock(return_value=(DIGEST, ""))
+    )
+
+    async def run():
+        if route == "release":
+            await s.evaluate(WORK)
+        else:
+            return await wi.collect(manager, WORK, CHAT_PR, HEAD, DIGEST, "strict", False)
+
+    if conflict == "push" and route == "release":
+        original = s.ports.read_pull
+
+        async def change_while_reading(ref):
+            if ref == CHAT_PR:
+                f.register("o/new#5")
+            return await original(ref)
+
+        s.ports = replace(s.ports, read_pull=change_while_reading)
+    if conflict != "none" and route == "launch" and conflict != "grant":
+        with pytest.raises(ReviewBusy):
+            await run()
+    else:
+        await run()
+    if conflict != "none":
+        with pool.write() as c:
+            assert wr.state(c, WORK)["rounds"] == 2
+            if conflict in ("legacy", "empty"):
+                assert wr.state(c, WORK)["request"] == group["request"]
+                assert final_review.read(c, WORK, CHAT_PR)[1]["incomplete"]
+                assert not f.merged
+        if conflict != "open":
+            return
+        f.set(PR, state="MERGED")
+    await run()
+    with pool.write() as c:
+        row = wr.state(c, WORK)
+        assert row["rounds"] == 0 and row["request"] != group["request"]
+        assert not final_review.read(c, WORK, CHAT_PR)[1]
+        assert not wr.matches(c, group)
+        wr.complete(c, group, "old", dict(verdict="pass"), True, 400)
+        assert wr.state(c, WORK) == row
+    assert not f.merged

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import re
 import subprocess
 import sys
@@ -151,8 +152,41 @@ def test_a_second_run_that_raises_anything_never_fails_the_test() -> None:
         pytest.xfail.Exception("xfailed"),
     ):
         assert conftest.retimed(raising(exc)) is None
-    wall, waited = conftest.retimed(lambda: None)
+
+    def with_a_deploy() -> None:
+        with conftest.deploy_off_the_clock():
+            time.sleep(0.02)
+
+    (wall, waited), (whole, _) = conftest.retimed(with_a_deploy)
     assert wall >= 0.0 and waited >= 0.0
+    assert whole >= wall + 0.02
+
+
+def test_the_slow_list_does_not_count_the_time_of_reading_the_clock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Every reading of this clock costs a second, and the body none: one reading after it
+    # gives both times, in the first run and in the second.
+    class Item:
+        stash = pytest.Stash()
+
+        def runtest(self) -> None:
+            pass
+
+    class Passed:
+        excinfo = None
+
+    monkeypatch.setenv(TIME_CAP_ENV, "0.5")
+    with monkeypatch.context() as patched:
+        reads = itertools.count()
+        patched.setattr(conftest, "_clock", lambda: (float(next(reads)), 0.0, 0.0, 0.0, 0.0, 0.0))
+        patched.setattr(conftest, "_deploys", None)  # Put back for this test's own body.
+        hook = conftest.pytest_runtest_call(Item())
+        next(hook)
+        with pytest.raises(StopIteration):
+            hook.send(Passed())
+    assert Item.stash[conftest._TIMINGS] == [(1.0, 0.0), (1.0, 0.0)]
+    assert Item.stash[conftest._WHOLE] == [(1.0, 0.0), (1.0, 0.0)]
 
 
 pytest_plugins = ["pytester"]
@@ -184,6 +218,161 @@ def test_a_capsys_test_slow_twice_fails_on_time_not_on_its_output(
     result = pytester.runpytest_inprocess("-p", "no:xdist", "-p", "no:cacheprovider")
     result.assert_outcomes(failed=1)
     result.stdout.fnmatch_lines(["*took *, then *, over the 0.01 s per-test cap each time*"])
+
+
+def test_a_deploy_is_counted_and_listed_but_not_timed(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Owner's decision on #5600: a body's deploys are off the cap, at most five of them;
+    the rest of the body is still timed, and the slow list shows the whole time."""
+    pytester.makeini("[pytest]\nasyncio_default_fixture_loop_scope = function\n")
+    pytester.makeconftest(
+        "from conftest_under_test import (\n"
+        "    note_slow_test, pytest_runtest_call, pytest_runtest_makereport,\n"
+        "    pytest_terminal_summary,\n"
+        ")\n\n"
+        "pytest_runtest_logreport = lambda report: note_slow_test(report)\n"
+    )
+    (pytester.path / "conftest_under_test.py").write_text(
+        Path(conftest.__file__).read_text(encoding="utf-8")
+    )
+    pytester.makepyfile(
+        """
+        import time
+
+        import pytest
+        from conftest_under_test import deploy_off_the_clock
+
+        def deploy(seconds=0.0):
+            with deploy_off_the_clock():
+                time.sleep(seconds)
+
+        @pytest.fixture
+        def deployed_often():
+            for _ in range(6):
+                deploy()
+
+        def test_slow_deploy():
+            deploy(0.07)
+
+        def test_slow_beside_a_deploy():
+            deploy(0.01)
+            time.sleep(0.07)
+
+        def test_five(deployed_often):
+            for _ in range(5):
+                deploy()
+
+        def test_six():
+            for _ in range(6):
+                deploy()
+        """
+    )
+    args = ("-p", "no:xdist", "-p", "no:cacheprovider")
+    monkeypatch.setenv(TIME_CAP_ENV, "0.05")
+    monkeypatch.setenv(TIME_WARN_ENV, "0.05")
+    result = pytester.runpytest_inprocess(*args)
+    result.assert_outcomes(passed=2, failed=2)
+    result.stdout.fnmatch_lines(
+        [
+            "*::test_slow_beside_a_deploy took *, then *, over the 0.05 s per-test cap each time*",
+            "*more than 5 deploys in one test*",
+            "*took over 0.05 s*",
+            "* s  *::test_slow_deploy",
+        ]
+    )
+    # The count holds where nothing is timed, so a sixth deploy fails before a pod sees it.
+    monkeypatch.delenv(TIME_CAP_ENV)
+    monkeypatch.delenv(TIME_WARN_ENV)
+    pytester.runpytest_inprocess(*args, "-k", "five or six").assert_outcomes(passed=1, failed=1)
+
+
+def test_a_sixth_deploy_fails_the_test_however_its_error_is_lost(
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The count holds on every run (#5600 review), also where pytest ignores the error the
+    sixth deploy raises, or reports the test as skipped or as an expected failure."""
+    pytester.makeini("[pytest]\nasyncio_default_fixture_loop_scope = function\n")
+    pytester.makeconftest(
+        "from conftest_under_test import pytest_runtest_call, pytest_runtest_makereport\n"
+    )
+    (pytester.path / "conftest_under_test.py").write_text(
+        Path(conftest.__file__).read_text(encoding="utf-8")
+    )
+    pytester.makepyfile(
+        """
+        import time
+
+        import pytest
+        from conftest_under_test import deploy_off_the_clock
+
+        @pytest.fixture
+        def runs():
+            return []
+
+        def deploy(times):
+            for _ in range(times):
+                with deploy_off_the_clock():
+                    pass
+
+        def slow_then(runs, second):
+            runs.append(1)
+            time.sleep(0.02)
+            deploy(5 if len(runs) == 1 else second)
+
+        def test_second_run(runs):
+            slow_then(runs, 6)
+
+        def test_second_run_behind_another_error(runs):
+            try:
+                slow_then(runs, 6)
+            finally:
+                assert len(runs) == 1
+
+        def test_hidden_in_the_body():
+            try:
+                deploy(6)
+            except BaseException:
+                pass
+
+        def test_hidden_by_a_skip():
+            try:
+                deploy(6)
+            finally:
+                pytest.skip()
+
+        def test_hidden_by_an_expected_failure():
+            try:
+                deploy(6)
+            finally:
+                pytest.xfail()
+
+        @pytest.mark.xfail
+        def test_hidden_by_a_marker():
+            deploy(6)
+
+        @pytest.mark.xfail
+        def test_expected_failure():
+            deploy(5)
+            assert False
+
+        def test_skip():
+            deploy(5)
+            pytest.skip()
+
+        def test_second_run_five_then_an_error(runs):
+            slow_then(runs, 5)
+            assert len(runs) == 1
+        """
+    )
+    args = ("-p", "no:xdist", "-p", "no:cacheprovider")
+    monkeypatch.setenv(TIME_CAP_ENV, "0.01")
+    result = pytester.runpytest_inprocess(*args)
+    result.assert_outcomes(passed=1, skipped=1, xfailed=1, failed=6)
+    result.stdout.fnmatch_lines(["more than 5 deploys in one test*"] * 6)
+    monkeypatch.delenv(TIME_CAP_ENV)
+    result = pytester.runpytest_inprocess(*args, "-k", "hidden")
+    result.assert_outcomes(failed=4)
 
 
 def test_every_skip_list_entry_names_a_test_that_exists() -> None:

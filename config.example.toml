@@ -61,8 +61,15 @@ subject = ""                       # e.g. "mailto:you@example.com"
 # review to a person's Merge press. "claude" or "codex" starts a deck-owned review chat in a
 # throwaway checkout of the head, beside the Work chat's checkout, and its verdict and
 # findings reach the Work through `agentdeck deck-request`.
+# "codex" with `pool_account` runs every code review as one prepared call with no tools, in
+# every repository. Without a pool a code review can only be a chat, and none starts while
+# `chat_reviews` is false, whatever `reviewer` names. Setting it to true deliberately turns on
+# review chats without a pool; one can use many times the tokens of a prepared call.
+# Design reviews, and a review a person starts by hand, are chats with or without it.
 # [review]
 # reviewer = "claude"
+# chat_reviews = false  # true deliberately allows review chats without a pool (see above)
+# pool_account = ""     # e.g. "codex:main": the pool's account, with reviewer = "codex"
 # account = ""          # empty: the deck's first account of that provider
 # max_reviewers = 2     # host-wide cap; unset (the default) runs every review at once
 

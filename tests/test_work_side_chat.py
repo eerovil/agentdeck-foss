@@ -906,8 +906,8 @@ async def test_side_chat_copies_the_working_chat_and_is_carried_on_while_fresh(
     class Messages:
         rows: dict = {}
 
-        def exists(self, key):
-            return key in self.rows
+        def load_scheduled_message(self, key):
+            return self.rows.get(key)
 
         def schedule(self, message):
             self.rows[message.id] = message
@@ -1192,6 +1192,8 @@ async def test_an_epics_chat_picks_for_its_parts_question_and_its_page_points_th
         token = "tok-epic"
         keeper_leg = WORKER
         state.bind_session_token(token, keeper_leg)
+        # What the runtime restates to a reloaded Codex chat is the token taken here (#5703).
+        assert app.state.db.token_of_session(keeper_leg) == token
         step_leg = _scanned(app, "step20", cwd=tmp_path)
         state.set_issues(step_leg, (IssueRef(WORK.repository, 20),))
         key = step_questions.question_key(box, box.questions[0])

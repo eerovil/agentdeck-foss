@@ -176,8 +176,8 @@ def format_title(ref: KanbanRef, issue_title: str | None) -> str:
 
 # One jq expression pulls the title and everything needed to derive the state
 # badge, so a single gh call per ref covers both. ``comments`` is the comment count a
-# hidden Work is brought back by (#2238), and ``labels`` say whether a Work is paused
-# (#2548). ``updatedAt`` is not read here: it
+# hidden Work is brought back by (#2238), and ``labels`` say whether a Work is parked
+# (#4305). ``updatedAt`` is not read here: it
 # is carried so the webhook write-through in `webhook_status_cache` can compare a
 # delivery against a polled row and lose when it is the older snapshot (#1681).
 _ISSUE_JQ = (

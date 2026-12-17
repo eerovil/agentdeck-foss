@@ -12,7 +12,7 @@
 {# One line of counts, then every starred Work (#4121), then the rest by how much they need the
    owner (#3818, replacing #3578's order of a Work's life): Needs answer, Ready for merge, Needs review and Release blocked,
    Needs retry and Work error, Working now, the quick tidy-ups (Issue closed, Not started),
-   Waiting, Live checking, Waiting for a try (#4210), Recently finished, Paused, then Recently stopped. A Work is in exactly one of them (a starred one in Starred as well, #4745), picked from the
+   Waiting, Live checking, Waiting for a try (#4210), Recently finished, Parked, then Recently stopped. A Work is in exactly one of them (a starred one in Starred as well, #4745), picked from the
    same status the Work page shows (`work_story.front_row`); Recently stopped is a shortcut to
    where each landed. Each part draws its own header, so an empty one takes no height, and the
    page's order is the DOM's, so keyboard and screen-reader order match it. #}
@@ -76,7 +76,7 @@
 </section>
 {{ place("cleanup", "cleanup", "Clean-up") }}
 {%- for part, label in (("testing", "In testing"), ("waiting", "Waiting"), ("live", "Live checking"),
-                        ("try", "Waiting for a try"), ("finished", "Recently finished"), ("paused", "Paused"),
+                        ("try", "Waiting for a try"), ("finished", "Recently finished"),
                         ("parked", "Parked")) %}
 <section class="front-sec front-{{ part }}" id="front-{{ part }}" aria-label="{{ label }}">
   <div class="front-rows" id="works-{{ part }}" sse-swap="works-{{ part }}" hx-swap="keyed-works">

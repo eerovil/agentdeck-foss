@@ -68,7 +68,7 @@ def waiting_chats(cards: Iterable[Any], owner: Callable[[str], str | None]) -> t
     """The chats that wait on the deck and on nothing else, in card order.
 
     ``owner`` names the chat that owns a Work. A chat owning several is pinged only when one
-    of them waits on the deck and none waits on a person: a paused Work, a question, a
+    of them waits on the deck and none waits on a person: a question, a
     review handed to the owner or a turn that just ended is a person's, and so is every state
     not named here.
     """
@@ -81,11 +81,7 @@ def waiting_chats(cards: Iterable[Any], owner: Callable[[str], str | None]) -> t
         if not chat:
             continue
         # A wait only on a runtime restart may see none come (#5495 review): no paid ping.
-        on_deck = (
-            kind in DECK_WAIT_KINDS
-            and not getattr(card, "paused", False)
-            and not getattr(card.derived, "restart_only", False)
-        )
+        on_deck = kind in DECK_WAIT_KINDS and not getattr(card.derived, "restart_only", False)
         waits[chat] = waits.get(chat, True) and on_deck
     return tuple(chat for chat, on_deck in waits.items() if on_deck)
 

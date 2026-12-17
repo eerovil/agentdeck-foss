@@ -90,6 +90,8 @@ SNAPSHOT_REWIND_V1 = "rewind_v1"
 # through a runtime without it would wake a CLI in a directory that no longer exists and
 # never hear back, so the deck lets the send through only when the runtime says it can.
 SNAPSHOT_RELOCATE_V1 = "relocate_v1"
+# The runtime can switch the model and effort of an existing Codex chat (#5721).
+SNAPSHOT_MODEL_SWITCH_V1 = "model_switch_v1"
 # The runtime keeps a booted Claude CLI waiting for a new chat when asked (#3420), so the
 # web asks only a runtime that says it can.
 SNAPSHOT_SPARE_V1 = "spare_v1"
@@ -292,6 +294,8 @@ class Capability(StrEnum):
     EFFORT = "effort"
     PERMISSION_PROMPTS = "permission_prompts"
     BYPASS_PERMISSIONS = "bypass_permissions"
+    # The chat's next turns can be moved to another model in place (#5721).
+    MODEL_SWITCH = "model_switch"
     CONTEXT_COMPACT = "context_compact"
     CONTEXT_ROLLOVER = "context_rollover"
     # The owning runtime resumes this chat in its repository when its own directory is
@@ -312,6 +316,7 @@ CONTROL_CAPABILITIES = frozenset(
         Capability.INTERACT,
         Capability.PERMISSION_PROMPTS,
         Capability.BYPASS_PERMISSIONS,
+        Capability.MODEL_SWITCH,
         Capability.CONTEXT_COMPACT,
         Capability.CONTEXT_ROLLOVER,
         Capability.RESUME_ELSEWHERE,
@@ -606,6 +611,8 @@ class Session:
     parent_session_key: str | None = None  # set on a subagent session: the parent it nests under
     #  (kept out of the top-level list and shown as a compact row under the parent)
     model: str | None = None  # last assistant line's model (v0.2)
+    # The model the next turn runs on, where the provider's log says it (#5721).
+    saved_model: str | None = None
     kind: str | None = None  # "interactive" | "sdk-cli" | RC worker …
     worker_type: str | None = None  # "kanban" | "cloud" | "you"
     # Broad background/child-work marker used for Deckhand exclusion; recorded

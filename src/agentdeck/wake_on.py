@@ -334,6 +334,7 @@ class WakeRequest:
     #: When the agent asked for the review this wait is on (``review-request``, #3453); 0 when
     #: it only waits. A review chat opened before then was not asked for by it.
     asked_at: float = 0.0
+    renewed_at: float = 0.0
     #: A needs-you wait's category filter, a key of ``NEEDS_YOU_CATEGORIES``; "" for both.
     only: str = ""
     #: A needs-you wait's stops already told (``NeedsYouStop.key``), so a pass repeats none.
@@ -1858,6 +1859,15 @@ class NeedsYouStop:
     #: How the Work asks the person (#5060): ``"box"`` a question box waits, ``"chat"`` the
     #: chat's last reply ends on an open question, "" anything else (an approval, a failure).
     asks: str = ""
+    #: Which question asks (``WorkAttention.question_key``, #5341), "" when not known: an
+    #: epic relay is told once per question, not once per stop (#5535).
+    question_key: str = ""
+    #: The durable chat that asks it (``identity``): where its answer goes, and not surely the
+    #: Work's owning chat (#5535 review 12).
+    asker: str = ""
+    #: The Work's other questions, each as this stop with its own words and name: an epic is
+    #: told each (#5535); a needs-you wait is told the Work once.
+    also_asking: tuple[NeedsYouStop, ...] = ()
 
     @property
     def key(self) -> str:
@@ -2277,12 +2287,16 @@ class WakeOnRegistry:
         thread. Raises OSError or ValueError when the file cannot be read, where `all` and
         `read_fresh` answer "no waits": a stop must take that as every chat waiting
         (#4926). Changes nothing here."""
+        return frozenset(item.chat_id for item in self.read_requests())
+
+    def read_requests(self) -> tuple[WakeRequest, ...]:
+        """Read a request snapshot without treating a registry error as an empty list."""
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             raw = None
         requests, _unknown, _answered = self._parse(raw)
-        return frozenset(item.chat_id for item in requests)
+        return tuple(requests)
 
     def adopt(self, fresh: tuple | None) -> tuple[WakeRequest, ...]:
         """Every wait, after taking what `read_fresh` read when nothing changed here since:
@@ -2320,6 +2334,7 @@ class WakeOnRegistry:
                         stopped="",
                         cut_from=0.0,
                         asked_at=max(held.asked_at, request.asked_at),
+                        renewed_at=request.registered_at,
                         extra_s=request.extra_s,
                         # The deck's live-check request rides on whichever wait it lands on
                         # (#4253): a chat that registered the same deploy wait still gets it.
@@ -2359,7 +2374,9 @@ class WakeOnRegistry:
                     return True
         return False
 
-    def answer_reviews(self, chat_id: str, pulls: Iterable[str] | None = None) -> int:
+    def answer_reviews(
+        self, chat_id: str, pulls: Iterable[str] | None = None, *, request_ids=None, answer_at=None
+    ) -> int:
         """End this chat's review waits without a message: the deck just sent it a verdict.
 
         ``pulls`` are the ``owner/repo#n`` the verdict is about, matched case-blind, and only
@@ -2384,10 +2401,17 @@ class WakeOnRegistry:
                 item
                 for item in current
                 if item.kind == KIND_REVIEW
+                and (request_ids is None or item.id in request_ids)
+                and (
+                    answer_at is None
+                    or max(item.registered_at, item.asked_at, item.renewed_at) <= answer_at
+                )
                 and item.chat_id == chat_id
                 and not item.pending_text
                 and about(item)
             ]
+            if request_ids is not None or answer_at is not None:
+                wanted = {f"{item.repository}#{item.number}".casefold() for item in active}
             if wanted is None and len(active) > 1:
                 return 0
             now = self.clock()
@@ -2827,7 +2851,7 @@ class WakeOnService:
         present: Callable[[WakeRequest], bool] = lambda request: True,
         skills_sha: Callable[[], str | None] = lambda: None,
         reviewer_down: Callable[[], str] = lambda: "",
-        review_progress: Callable[[WakeRequest], str | None] | None = None,
+        review_progress: Callable[[WakeRequest], Awaitable[str | None]] | None = None,
         live_read: Callable[[WakeRequest], Awaitable[Outcome | NothingToReport | None]]
         | None = None,
         ask_review: Callable[[str, int, str], Awaitable[str]] | None = None,
@@ -3383,7 +3407,9 @@ class WakeOnService:
                         request, self._recover_at_timeout
                     ):
                         continue
-                    self._claim_review(request, self._review_text(request))
+                    self._claim_review(
+                        request, timeout_message(request, self._review_chats, self._down())
+                    )
                 else:
                     self._fire(request, timeout_message(request, self._review_chats))
 
@@ -3393,22 +3419,18 @@ class WakeOnService:
         if owed:
             self._fire(owed, text)
 
-    def _review_text(self, request: WakeRequest) -> str:
+    async def _review_text(self, request: WakeRequest) -> str:
         if not request.stopped and self._review_progress:
             try:
-                progress = self._review_progress(request)
+                progress = await self._review_progress(request)
             except Exception:
                 log.warning("wake-on: review progress unavailable", exc_info=True)
                 progress = (
                     "Review progress unknown. Check the Work once and report unresolved delivery."
                 )
             if progress is not None:
-                minutes = round((request.deadline - request.registered_at) / 60)
-                return (
-                    f"AgentDeck wake-on: no verdict reached this chat for {request.target}"
-                    f" within {minutes} minutes. {progress}"
-                )
-        return timeout_message(request, self._review_chats, self._down())
+                return f"AgentDeck wake-on: review wait expired for {request.target}. {progress}"
+        return timeout_message(request, self._review_chats, await asyncio.to_thread(self._down))
 
     def _settle(self, request: WakeRequest, work: Callable[[WakeRequest], Awaitable[None]]) -> bool:
         """Start ``work`` on a due wait off the deadline pass, once; False with no event loop,
@@ -3480,7 +3502,7 @@ class WakeOnService:
         if found:
             text = recovered_message(request, found)
         else:
-            text = await asyncio.to_thread(self._review_text, request)
+            text = await self._review_text(request)
             if uncertain:
                 text += RECOVER_UNCERTAIN_NOTE
         self._claim_review(request, text)

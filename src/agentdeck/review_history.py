@@ -53,8 +53,8 @@ RESUMED = "resumed"
 #: that review's chat, ``digest``, ``via``, the head it was compared with). No ask: that
 #: review's answer counts for it (``waiting_on``) until a review is asked at it.
 WAITS = "waits"
-#: The deck asked the owner, through the Work's agent, whether a mechanism that drew findings
-#: for a third round stays (#4498; ``data``: ``path``, ``heads``, ``delivery``). One per pull
+#: The deck asked the Work's agent to decide whether a mechanism that drew findings for a
+#: third round stays (#4498, #5603; ``data``: ``path``, ``heads``, ``delivery``). One per pull
 #: request, keyed ``mechanism:<pull>``; nothing that reads a review's state reads it.
 MECHANISM = "mechanism"
 #: A check run takes 65,535 characters of text; findings are kept up to here.
@@ -397,6 +397,12 @@ def newest_verdict(events: Iterable[ReviewEvent]) -> ReviewEvent | None:
     return max(verdicts, key=lambda event: (event.at, event.seq), default=None)
 
 
+def missing_verdict_key(pull: str, head: str, request: str, generation: str) -> str:
+    """Legacy closes are per head. Each managed attempt needs its own receipt."""
+    key = f"closed-no-verdict:{pull}@{head}"
+    return f"{key}:{request}:{generation}" if request else key
+
+
 def result_key(events: Iterable[ReviewEvent], verdict: ReviewEvent) -> str:
     """Findings and the final verdict belong to the same original review round."""
     if verdict.data.get("proof") == "copy":
@@ -428,6 +434,11 @@ def standing_verdict(events: Iterable[ReviewEvent]) -> ReviewEvent | None:
     ):
         return None
     return verdict
+
+
+def recovery_verdict(events: Iterable[ReviewEvent]) -> ReviewEvent | None:
+    """Managed findings have their own delivery, independently of the verdict."""
+    return standing_verdict(e for e in events if e.kind != FINDINGS or not e.data.get("request"))
 
 
 def pending_direct_finding(events: Iterable[ReviewEvent], head: str) -> ReviewEvent | None:
@@ -556,6 +567,15 @@ def findings_text(events: Iterable[ReviewEvent], head: str) -> tuple[str, str]:
     return text, url
 
 
+def current_checklists(events, pull, placement):
+    """Keep non-checklist history intact, including when placement is unknown."""
+    marks = (CHECKLIST, CHECKLIST_DONE)
+    if not placement or not any(e.kind in marks for e in events):
+        return events
+    scope = placement(pull)
+    return [e for e in events if e.kind not in marks or (scope and e.data.get("scope") == scope)]
+
+
 def checklist_waits(events: Iterable[ReviewEvent]) -> bool:
     """Whether a pull request's review waits on its agent's checklist, at any head: the newest
     of its checklists, checklist-dones and asks is a checklist (#3880, #3933), and no pass was
@@ -656,7 +676,6 @@ def ship_pass_head(events: Iterable[ReviewEvent], head: str) -> str:
 def _ship_pass(event: ReviewEvent | None) -> bool:
     return passed(event) and str((event.data or {}).get("note") or "") == SHIP_NOTE
 
-
 def background_chat(events: Sequence[ReviewEvent], chat: ReviewEvent) -> bool:
     """Whether ``chat`` (a ``chat`` row among one pull request's ``events``) only listed this
     pull request as already passed while it reviewed a sibling (#3341): its head's newest
@@ -664,6 +683,7 @@ def background_chat(events: Sequence[ReviewEvent], chat: ReviewEvent) -> bool:
     before the next chat (a review asked for again writes its chat a moment before its ask,
     #3956 review). The rule ``head_review`` applies; the earlier-rounds list counts no such
     chat as a round of this pull request (#4208 review)."""
+
     def when(event: ReviewEvent) -> tuple[float, int]:
         return (event.at, event.seq)
 

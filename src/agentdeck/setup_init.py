@@ -140,7 +140,6 @@ contract = 1
 org = "{owner.lower()}"
 ownership_label = ["agent", "claude"]
 spec_only_label = "spec-only"
-paused_label = "paused"
 
 [policy]
 merge_method = "squash"

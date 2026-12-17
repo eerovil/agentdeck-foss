@@ -279,6 +279,9 @@ async def test_reads_github_and_an_unread_check_finds_nothing(monkeypatch):
     replies["pr"] |= {"additions": True, "deletions": "999"}
     assert len(await review_paperwork.check("o/r", 9, "o/r#7")) == 1
     replies["issue"] = None
+    assert await review_paperwork.check("o/r", 9, "o/r#7", final=True) == [
+        "Final review paperwork could not be read"
+    ]
     assert await review_paperwork.check("o/r", 9, "o/r#7") == []
     assert await review_paperwork.check("o/r", 9, "not a work") == []
 

@@ -63,6 +63,5 @@ def main(argv: list[str] | None = None) -> int:
         # The queue is not there to take it. Refusing now would leave every
         # project on this host unable to test at all.
         return _passthrough(program, arguments)
-    cwd = os.getcwd()
-    print(queue_advice(command, cwd), file=sys.stderr)
+    print(queue_advice(command), file=sys.stderr)
     return EXIT_REFUSED

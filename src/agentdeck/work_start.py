@@ -33,11 +33,12 @@ the moment the form is pressed (``start_before_issue``), in a Work spare the for
 (``start_spares``) or, without one, a fresh ``.worktrees/work-spare-<hex>`` worktree, told only
 the request. The form may pick the Work's account, model and effort (#4181): the press passes
 them to the early start and saves them under the Work (``work_start_choices``) once the issue
-has its number, so the usual start, a usage move and Continue read the same pick. Once GitHub
-answers with the number, ``bind_before_issue`` makes it the Work's one start, links the chat
-to the Work, has the claim service adopt that worktree onto ``agent/issue-<n>`` (with an
-``issue-<n>`` symlink beside it) and sends the agent the issue and the rest of its brief. A
-filing GitHub refused stops the agent (``stop_before_issue``).
+has its number, so the usual start reads the same pick and a usage move keeps to its account; a
+later chat of the Work starts on the defaults instead (#5718). Once GitHub answers with the
+number, ``bind_before_issue`` makes it the Work's one start, links the chat to the Work, has
+the claim service adopt that worktree onto ``agent/issue-<n>`` (with an ``issue-<n>`` symlink
+beside it) and sends the agent the issue and the rest of its brief. A filing GitHub refused
+stops the agent (``stop_before_issue``).
 
 The agent starts in the Work's own worktree, never the repository's shared main checkout
 (#3274): the runtime's claim service (``work_workspace_claims``, #2149) makes, or hands back,
@@ -61,7 +62,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from .epic_branch import EpicBase, epic_base
+from .epic_branch import NONE, EpicBase, epic_base
+from .epic_offer import epic_offer
 from .models import IssueRef
 from .work import WorkRef, work_id_for
 from .work_facts import work_finished_at
@@ -455,22 +457,34 @@ def with_project_model(app: Any, repository: str, choice: Any = None) -> Any:
     return (choice or StartChoice())._replace(model=model)
 
 
-def chosen_options(choice: Any, provider: Any) -> dict[str, str | None]:
-    """``start_new``'s model and effort for a New work pick; blank or unknown is the default."""
+def chosen_options(app: Any, account: Any, choice: Any = None) -> dict[str, str | None]:
+    """``start_new``'s model and effort for a Work starting on ``account`` with ``choice``.
+
+    Each one ``choice`` leaves blank, or names but the account's provider does not offer, is
+    the account's saved new-chat default (#5735); with none saved it is ``None``, the CLI's
+    own setting. The saved default is never written into ``choice``: it is no one's pick for
+    the Work, so a later move uses the new account's.
+    """
+    from .providers import PROVIDERS
+    from .web.account_settings import saved_chat_defaults
+
+    provider = PROVIDERS[account.provider_id]
+    saved = saved_chat_defaults(app.state.db, account)
     model = getattr(choice, "model", "") or ""
     effort = getattr(choice, "effort", "") or ""
     return {
-        "model": model if model and provider.is_valid_model(model) else None,
-        "effort": effort if effort and provider.is_valid_effort(effort) else None,
+        "model": model if model and provider.is_valid_model(model) else saved.model,
+        "effort": effort if effort and provider.is_valid_effort(effort) else saved.effort,
     }
 
 
 def session_start_choice(app: Any, session_key: str) -> Any:
     """What New work picked for the Work this chat is the own agent of, or None (#4181).
 
-    Only the Work's own agent chat, on any leg, follows the pick: a reviewer or helper chat
-    joined to the Work chooses for itself. The agent chat may later join other Works too (a
-    v2 asked of the same chat); the pick is still its own Work's."""
+    A usage move reads it: a picked account is never left. Only the Work's own agent chat, on
+    any leg, is bound by it: a reviewer or helper chat joined to the Work chooses for itself.
+    The agent chat may later join other Works too (a v2 asked of the same chat); the pick is
+    still its own Work's."""
     state = app.state.app_state
     db = app.state.control_db
     try:
@@ -1060,7 +1074,7 @@ async def start_work_agent(
     else:
         choice = with_project_model(app, repository, saved)
     provider = PROVIDERS[account.provider_id]
-    options = chosen_options(choice, provider)
+    options = chosen_options(app, account, choice)
     # A start refused before anything ran is not spent: free it, so this try can be the start.
     if mixed:
         previous = db.work_action(action_id)
@@ -1084,7 +1098,7 @@ async def start_work_agent(
         # Spent (``False``) or unrecordable (``None``): either way, never a second start.
         return "already started" if reserved is False else "not recorded"
     if not mixed and choice is not saved and not db.record_work_start_choice(work_id, choice):
-        # Saved once this start is the Work's, so a later leg of its chat keeps the model.
+        # Saved once this start is the Work's, so the table lists which Works ran on it.
         log.warning("work start: the project model for %s was not saved", work_id)
     # A Work spare an open New work form kept for this repository takes it warm (#3590).
     from .web.start_spares import WORK
@@ -1127,6 +1141,8 @@ async def start_work_agent(
         brief = f"{brief} {merged_text}"
     if epic_line := epic_text(epic, ref):
         brief = f"{brief} {epic_line}"
+    if offer := await epic_offer(app, ref, labels=labels, epic=epic):
+        brief = f"{brief} {offer}"
     pasted = await issue
     if pasted and provider.user_message_refusal(pasted) is not None:
         # The CLI would drop the whole first message for a word in the issue ("Stuck?"):
@@ -1410,7 +1426,7 @@ async def start_before_issue(
         # starts the usual way once the issue exists.
         log.info("work start: %s starts once its issue is filed", account.key)
         return None
-    options = chosen_options(choice, PROVIDERS[account.provider_id])
+    options = chosen_options(app, account, choice)
     spares = getattr(app.state, "start_spares", None)
     taken = spares.claim_work(repository, account_key=account.key, **options) if spares else None
     timing.warm = taken is not None
@@ -1521,6 +1537,9 @@ async def bind_before_issue(
         text = _brief(
             app, ref, ISSUE_FILED_TEXT.format(url=url), labels, where, early.main, folder
         )
+        # Filed by this press a moment ago, so it has no parent to read (#5594).
+        if offer := await epic_offer(app, ref, labels=labels, epic=NONE):
+            text = f"{text} {offer}"
         message = first_message(IssueRef(ref.repository, ref.number), (), text)
         if not await _tell(provider, early, message, work_id):
             # Told to wait for this message, it would sit idle with the Work marked started:

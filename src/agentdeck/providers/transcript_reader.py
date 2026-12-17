@@ -47,6 +47,8 @@ class TranscriptRead:
     byte_offset: int  # resume point for the next incremental read
     seq: int  # highest seq emitted so far
     skipped: int  # malformed lines skipped this read
+    # The last model a line of its own named in this read (``model_from_line``).
+    model: str | None = None
 
 
 @dataclass(frozen=True)
@@ -71,7 +73,8 @@ class TranscriptMeta:
     last_agent_message: str | None = None
     last_role: str | None = None
     last_message_at: datetime | None = None
-    model: str | None = None
+    model: str | None = None  # the newest turn's
+    saved_model: str | None = None  # what the next turn runs on, where it is logged
     kind: str | None = None
     tokens: TokenTotals | None = None
     context_tokens: int | None = None
@@ -108,6 +111,10 @@ class LineParser:
 
     def event_from_line(self, seq: int, obj: dict) -> TranscriptEvent | None:
         raise NotImplementedError
+
+    def model_from_line(self, obj: dict) -> str | None:
+        """The model a line of its own names for the assistant lines after it (#5721)."""
+        return None
 
     def is_turn_boundary(self, obj: dict) -> bool:
         """A raw line that closes the current turn; the tail probe resets here."""
@@ -521,6 +528,7 @@ class TranscriptReader:
         """
         events: list[TranscriptEvent] = []
         skipped = 0
+        model: str | None = None
         try:
             size = path.stat().st_size
             if byte_offset > size:
@@ -549,17 +557,20 @@ class TranscriptReader:
                 skipped += 1
                 continue
             try:
+                model = self._parser.model_from_line(obj) or model
                 event = self._parser.event_from_line(seq, obj)
             except Exception:  # a bad line must skip/count, never crash the scan
                 log.warning("%s: transcript line parser raised; skipping line", path.name)
                 skipped += 1
                 continue
             if event is not None:
+                if event.role == "assistant" and event.model is None:
+                    event.model = model
                 events.append(event)
         if skipped:
             log.debug("%s: skipped %d malformed transcript lines", path.name, skipped)
         return TranscriptRead(
-            _dedupe_queued(events), byte_offset + len(complete), seq, skipped
+            _dedupe_queued(events), byte_offset + len(complete), seq, skipped, model
         )
 
     def last_event(self, path: Path, *, tail: int = 65536) -> TranscriptEvent | None:

@@ -648,7 +648,13 @@ async def read(pull_repository: str, number: int, repository: str, issue: int) -
 
 
 async def check(
-    pull_repository: str, number: int, work: str, *, tests: bool = False, helpers: bool = False
+    pull_repository: str,
+    number: int,
+    work: str,
+    *,
+    tests: bool = False,
+    helpers: bool = False,
+    final: bool = False,
 ) -> list[str]:
     """The paperwork gaps of ``pull_repository#number`` for the Work issue ``work``
     (``owner/repo#n``); ``[]`` when complete or unreadable. ``tests`` adds the changed-test
@@ -658,7 +664,7 @@ async def check(
         return []
     paper = await read(pull_repository, number, repository, int(issue))
     if paper is None:
-        return []
+        return ["Final review paperwork could not be read"] if final else []
     return gaps(
         paper, pull_repository, repository, int(issue), tests=tests, helpers=helpers, number=number
     )

@@ -60,7 +60,7 @@ WEB_ONLY_TURN_REFUSAL = (
     "this is a web-only research chat: it answers one question and takes no further"
     " messages; ask again with agentdeck research"
 )
-WEB_ONLY_SWITCH_REFUSAL = "a web-only research chat has no permission switches"
+WEB_ONLY_SWITCH_REFUSAL = "a web-only research chat has no permission or model switches"
 WEB_ONLY_RELOAD_REFUSAL = (
     "this web-only research chat is not running in this process and is never reopened"
 )

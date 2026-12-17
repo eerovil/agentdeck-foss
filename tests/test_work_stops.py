@@ -583,7 +583,9 @@ def test_the_envelope_lists_a_folded_parents_waiting_child_as_its_own_row():
     # question asks.
     child.card.chat_key, child.card.attention = "part", ()
     vars(child.card).update(source_label="o/r#2", source_url="", href="", question="")
-    child.card.derived = SimpleNamespace(kind="asked_in_chat", summary="Which one?")
+    child.card.derived = SimpleNamespace(
+        kind="asked_in_chat", at=NOW, summary='answer in the chat: "Which one?"'
+    )
     parents = {"github_issue:o/r#2": "github_issue:o/r#1"}
     epic = SimpleNamespace(front=overview.front, open_parents=parents)
     owners = {"github_issue:o/r#1": "epic"}
@@ -617,6 +619,10 @@ def test_the_envelope_lists_a_folded_parents_waiting_child_as_its_own_row():
     child.card.chat_key, child.stopped_at = "part", None
     assert asked() == frozenset()
     child.stopped_at = NOW
+    # Nor a question with no name yet (#5535 review 18): its epic is not told it yet.
+    child.card.derived.at = None
+    assert asked() == frozenset()
+    child.card.derived.at = NOW
     child.card.chat_key = "part"
     epic.open_parents = parents
     child.card.derived.kind = "asked_in_chat"

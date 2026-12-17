@@ -27,11 +27,6 @@ ownership_label = ["agent", "claude"]
 # More Info; a person removes the label after approval before starting implementation.
 spec_only_label = "spec-only"
 
-# While present, this label pauses the card (#2548): the engine starts, restarts and merges
-# nothing on it, and a running turn finishes as usual. The deck's Pause and Resume add and
-# remove it.
-paused_label = "paused"
-
 # Statuses are named by ROLE. The value is the column's own spelling on your board, matched
 # case-insensitively at activation, so renaming a column is a config edit rather than a code
 # change.
@@ -167,8 +162,10 @@ auto_deploys = true
 # - `agentdeck_job`: a worker runs the tests with `agentdeck job submit --verification`.
 # - `github_checks`: the repository's CI owns the suite; every check GitHub holds for the pull
 #   request's exact head has to pass, and a head with no reported check is not verified.
-# - `review_only` (#2729): there are no tests; the review pass on the exact head is the whole
-#   proof. Refused on a repository that deploys (`auto_deploys`), and on one holding no code.
+# - `review_only` (#2729): there is no test suite; the review pass on the exact head is the whole
+#   proof. Refused on a repository that deploys (`auto_deploys`), and on one holding neither code
+#   nor issues. An issue tracker that takes pull requests may name it too (#5581); unnamed
+#   there, each one needs a verification job.
 #
 # Each source feeds the same tests bit, and none merges anything; `capabilities.auto_release`
 # merges for the whole project. A project that keeps it off can still let one code repository

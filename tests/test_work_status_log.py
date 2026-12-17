@@ -394,12 +394,88 @@ async def test_a_front_page_open_is_not_held_for_a_slow_rebuild(monkeypatch):
     service.overview = WorkOverview(hidden=1)
     monkeypatch.setattr(work_view, "load_work_overview", slow)
 
-    started = asyncio.get_running_loop().time()
-    assert (await service.current(wait=routes_pages.FRESH_WAIT_S)).hidden == 1
-    assert asyncio.get_running_loop().time() - started < 1.0
+    # The limit asked for, not the time it took: a busy host can hold the event loop for
+    # most of a second on its own (#5668).
+    limits: list[float | None] = []
+    real_wait = asyncio.wait
+
+    async def wait(tasks, *, timeout=None, **kwargs):
+        if service._soon in tasks:  # not a wait of another test's leftover task
+            limits.append(timeout)
+        return await real_wait(tasks, timeout=timeout, **kwargs)
+
+    monkeypatch.setattr(asyncio, "wait", wait)
+    assert routes_pages.FRESH_WAIT_S < 1.0
+    async with asyncio.timeout(30):  # only so that a page held for the rebuild fails, not hangs
+        assert (await service.current(wait=routes_pages.FRESH_WAIT_S)).hidden == 1
+    assert limits == [routes_pages.FRESH_WAIT_S] and not service._soon.done()
     release.set()
     await service._soon
     assert service.overview.hidden == 2
+
+
+def _first_build(monkeypatch, outcomes=()):
+    """A service with no overview, whose builds wait for ``release``; each build takes its
+    own entry of ``outcomes`` (an exception to raise) before the default of succeeding."""
+    from agentdeck.web import work_view
+    from agentdeck.web.work_view import WorkOverview, WorkOverviewService
+
+    release = asyncio.Event()
+    built: list[int] = []
+
+    async def load(app, **kwargs):
+        built.append(len(built) + 1)
+        number = built[-1]
+        await release.wait()
+        if number <= len(outcomes) and outcomes[number - 1] is not None:
+            raise outcomes[number - 1]
+        return WorkOverview(hidden=number)
+
+    state = SimpleNamespace(
+        app_state=SimpleNamespace(bus=SimpleNamespace(publish=lambda topic: None)),
+    )
+    monkeypatch.setattr(work_view, "load_work_overview", load)
+    return WorkOverviewService(SimpleNamespace(state=state)), release, built
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["refresh", "current"])
+async def test_pages_with_no_overview_share_the_build_already_running(monkeypatch, first):
+    """#5629: after a deploy each waiting page ran a full build of its own behind the one
+    already running (33 s for one front page). ``refresh`` is what the background loop runs."""
+    service, release, built = _first_build(monkeypatch)
+    running = asyncio.create_task(getattr(service, first)())
+    await asyncio.sleep(0)
+    pages = [asyncio.create_task(service.current()) for _ in range(3)]
+    await asyncio.sleep(0)
+    # A change that comes during the shared build still owes the next one.
+    changed = service._stale_since = NOW
+    service._stale = True
+    release.set()
+    await running
+    assert [(await page).hidden for page in pages] == [1, 1, 1] and built == [1]
+    assert service._due() and service._stale_since == changed
+
+    # A change, a retry or a forced rebuild always builds, with an overview there or not.
+    await service.refresh()
+    assert built == [1, 2] and not service._due()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["fails", "cancelled"])
+async def test_a_page_builds_when_the_build_it_waited_for_stored_nothing(monkeypatch, ending):
+    outcome = RuntimeError("no build") if ending == "fails" else None
+    service, release, built = _first_build(monkeypatch, [outcome])
+    running = asyncio.create_task(service.current())
+    await asyncio.sleep(0)
+    pages = [asyncio.create_task(service.current()) for _ in range(2)]
+    await asyncio.sleep(0)
+    if ending == "cancelled":
+        running.cancel()
+    release.set()
+    with pytest.raises(RuntimeError if outcome else asyncio.CancelledError):
+        await running
+    assert [(await page).hidden for page in pages] == [2, 2] and built == [1, 2]
 
 
 # --- through the deck ----------------------------------------------------------------------------
@@ -443,17 +519,17 @@ async def test_a_read_that_failed_during_the_pass_is_named_on_the_row(tmp_path, 
     def broken(*_args):
         raise OSError("store gone")
 
-    monkeypatch.setattr(app.state.control_db, "paused_works", broken)
+    monkeypatch.setattr(app.state.control_db, "try_wait_checks", broken)
     await app.state.work_overview.current()
     (row,) = app.state.control_db.work_status_log(work_id=WORK.work_id)
-    assert "deck_paused" in row.degraded
+    assert "try_waits" in row.degraded
 
 
 @pytest.mark.asyncio
 async def test_an_unreadable_issue_cache_fails_the_pass_instead_of_reopening_works(
     tmp_path, monkeypatch
 ):
-    """Without the issue records every closed or paused Work reads as open and stopped: the
+    """Without the issue records every closed or parked Work reads as open and stopped: the
     pass logs nothing and keeps the last overview rather than show that (#3553)."""
     from test_work_ui import WORK
 

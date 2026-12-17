@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from urllib.parse import urlencode
 
@@ -54,12 +54,23 @@ from ..usage_pace import (
     overspend_pace,
     sufficiency_level,
 )
+from ..usage_week_chart import (
+    GAP_SPAN,
+    WEEK,
+    ZEROED_LOOKBACK,
+    GapChart,
+    GapMeter,
+    WeekChart,
+    gap_chart,
+    summed_week_chart,
+    week_starts,
+)
 from ..voice_mode import SHORT_ANSWER_LINE, UNHEARD_LINE, VOICE_LINE, VOICE_LINE_FI, hide_voice_line
 from ..work_attention import PLACE_GROUPS, SUMMARY_GROUPS
 from ..worker_limits import EXIT_MEMORY_CAP
 
 if TYPE_CHECKING:
-    pass
+    from ..db import Db
 
 # The first paint carries at most this many non-actionable top-level chats. Active,
 # waiting, selected, queued, and delegated-child-bearing chats are exceptions: they
@@ -456,6 +467,79 @@ def _usage_rows(
             }
         )
     return rows
+
+
+def usage_gap(accounts: list[Account], state: AppState) -> GapChart | None:
+    """How far all accounts together are over even use of their weeks, with the last five
+    hours (#5710), for the collapsed top bar; ``None`` when no account's meter and reset are
+    known. Worked out once per usage change and at most a minute old, so the host samples
+    and every open tab share it while the time still moves on."""
+    now = _now()
+    memo = state.usage_gap_memo
+    if memo is not None and now - memo[0] < timedelta(minutes=1):
+        return memo[1]
+    if state.db is None:
+        return None
+    meters = []
+    metered = [acc for acc in accounts if SEVEN_DAY in _account_windows(acc)]
+    for acc in metered:
+        snap = state.usage.get(acc.key)
+        if snap is None or snap.seven_day_pct is None or _is_stale(snap, state.usage_stale_after_s):
+            continue
+        resets = snap.seven_day_resets_at
+        if resets is not None and resets.tzinfo is None:
+            resets = resets.replace(tzinfo=UTC)
+        elapsed = elapsed_share(SEVEN_DAY, resets_at=resets, now=now)
+        if elapsed is None:
+            continue
+        since = now - GAP_SPAN
+        zeroed = state.db.week_usage_zeroed(acc.key, since - ZEROED_LOOKBACK)
+        meters.append(
+            GapMeter(
+                snap.seven_day_pct,
+                elapsed,
+                state.db.week_usage_since(acc.key, since, now),
+                held=state.db.week_usage_before(acc.key, since),
+                starts=week_starts(resets, zeroed, since, now) or (),
+            )
+        )
+    value = gap_chart(meters, len(metered), now)
+    state.usage_gap_memo = (now, value)
+    return value
+
+
+# How old the top bar's chart may be: its bars are whole hours.
+USAGE_CHART_MAX_AGE = timedelta(minutes=5)
+
+
+def all_accounts_chart(
+    db: Db, state: AppState, keys: list[str], start: datetime, end: datetime
+) -> WeekChart:
+    """The accounts' week meters summed by hour (#5167), for the accounts page and
+    the opened top bar."""
+    series = [db.week_usage_since(key, start, end) for key in keys]
+    before = [db.week_usage_before(key, start) for key in keys]
+    resets = [getattr(state.usage.get(key), "seven_day_resets_at", None) for key in keys]
+    zeroed = [db.week_usage_zeroed(key, start - ZEROED_LOOKBACK) for key in keys]
+    return summed_week_chart(
+        series, start, end, before=before, resets=resets, zeroed=zeroed, today=_now()
+    )
+
+
+def usage_chart(accounts: list[Account], state: AppState) -> WeekChart | None:
+    """The last 7 days for the opened top bar (#5710, the owner's ask); ``None`` with
+    nothing read. It reads a whole week of readings, so it is kept for five minutes."""
+    now = _now()
+    memo = state.usage_chart_memo
+    if memo is not None and now - memo[0] < USAGE_CHART_MAX_AGE:
+        return memo[1]
+    if state.db is None:
+        return None
+    chart = all_accounts_chart(state.db, state, [a.key for a in accounts], now - WEEK, now)
+    if not chart.line:
+        return None
+    state.usage_chart_memo = (now, chart)
+    return chart
 
 
 def reltime_age(snap) -> str:
@@ -1146,6 +1230,13 @@ class SessionView:
     memory_waking: bool = False
 
     @property
+    def model(self) -> str | None:
+        """The running turn's model, else the one the next turn runs on (#5721)."""
+        if self.current.lifecycle_active:
+            return self.current.model
+        return self.current.saved_model or self.current.model
+
+    @property
     def worker_exit_message(self) -> str:
         return worker_exit_message(
             self.current.worker_exit_reason, waking=self.memory_waking
@@ -1265,6 +1356,12 @@ SESSION_FRAGMENTS = (
         template="partials/session_use_info.html",
         signature=lambda view: (view.effective.chat_use,),
         context=lambda view: {"use": view.effective.chat_use},
+    ),
+    LiveFragment(
+        name="chat-model",
+        template="partials/session_model.html",
+        signature=lambda view: (view.model,),
+        context=lambda view: {"model": view.model},
     ),
     LiveFragment(
         name="interaction",

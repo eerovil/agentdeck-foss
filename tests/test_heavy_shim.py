@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import shlex
 import socket
 import subprocess
 import sys
@@ -312,7 +313,7 @@ def worker(tmp_path, monkeypatch):
     """A PATH with the shim in front of one fake program, and a live runtime."""
     real = tmp_path / "bin"
     real.mkdir()
-    for program in ("pytest", "make"):
+    for program in ("pytest", "make", "podman"):
         marker = real / program
         marker.write_text(f'#!/bin/sh\necho "real {program} ran: $*"\n')
         marker.chmod(0o755)
@@ -358,6 +359,119 @@ def test_a_worker_running_a_whole_suite_is_told_to_queue_it(worker, tmp_path):
     assert "real pytest ran" not in result.stdout
     assert f"agentdeck job submit --cwd {tmp_path} -- pytest -q -m 'not browser'" in (result.stderr)
     assert "AGENTDECK_HEAVY_SLOT_HELD=1" in result.stderr
+
+
+CONTAINER = [
+    "podman",
+    "run",
+    "--rm",
+    "--shm-size=1g",
+    "--mount",
+    "type=tmpfs,destination=/downloads",
+    "-e",
+    "FAST=0",
+    "-v",
+    "/scratch/tmp/app:/app:ro,z",
+    "temporary:123",
+    "python3",
+    "-m",
+    "pytest",
+    "-q",
+    "-p",
+    "no:cacheprovider",
+    "/app/tests",
+]
+HINT = "AGENTDECK_TEST_WRAPPER_ARGV"
+
+
+def test_installed_launcher_suggests_only_the_wrapper(worker, tmp_path):
+    script = tmp_path / "bin/test.sh"
+    script.touch(mode=0o755)
+    result = worker(
+        [*CONTAINER, "-k", "colour_budgets"],
+        AGENTDECK_TEST_WRAPPER_ARGV="./bin/test.sh\n-k\ncolour_budgets\n",
+        AGENTDECK_SESSION_TOKEN="private-value",
+    )
+    assert result.returncode == 75
+    advice = result.stderr
+    assert advice.count("job submit") == 1
+    assert f"--cwd {tmp_path} -- ./bin/test.sh -k colour_budgets" in advice
+    assert advice.index("--session-token") < advice.index("job submit")
+    assert "job ID" in advice and "job list" in advice and "Do not resubmit" in advice
+    assert not any(
+        word in advice
+        for word in ("temporary:", "/scratch", "podman", "private-value", "--verification")
+    )
+
+
+@pytest.mark.parametrize("args", [[], ["--fast"], ["--fast", "-k", "a or b", "it's $x;", ""]])
+def test_wrapper_arguments_survive_local_submission(tmp_path, monkeypatch, args):
+    from agentdeck.jobs import _local_argv
+
+    cwd = tmp_path / "space here"
+    (cwd / "scripts").mkdir(parents=True)
+    (cwd / "scripts/kube_pytest.sh").touch()
+    (cwd / "test.sh").touch(mode=0o755)
+    argv = ["./test.sh", *args]
+    monkeypatch.setenv(HINT, "\n".join(argv) + "\n")
+    command = shlex.join(CONTAINER)
+    advice = classify.queue_advice(command, str(cwd))
+    assert _hook().reason(command, str(cwd)) == advice
+    assert " -- pytest " not in advice
+    submission = shlex.split(advice.split("\n\n")[1])
+    assert submission[1:6] == ["job", "submit", "--cwd", str(cwd), "--"]
+    assert _local_argv(str(cwd), submission[6:]) == argv
+
+
+def test_bad_hint_never_suggests_the_inner_command(tmp_path, monkeypatch):
+    (tmp_path / "test").touch(mode=0o755)
+    (tmp_path / "plain").touch(mode=0o644)
+    (tmp_path / "outside").symlink_to(sys.executable)
+    (tmp_path / "loop").symlink_to("loop")
+    command = shlex.join(CONTAINER)
+    for hint in (
+        "",
+        "test\n",
+        "./test",
+        "./test\n\t\n",
+        "./missing\n",
+        "./plain\n",
+        "./outside\n",
+        "./loop\n",
+        "./test\n\udcff\n",
+        "./\n",
+    ):
+        monkeypatch.setenv(HINT, hint)
+        assert classify.queue_advice(command, str(tmp_path)) == classify._WRAPPER_FALLBACK
+    monkeypatch.setenv(HINT, "./test\n")
+    monkeypatch.setattr(os, "access", lambda *args: False)
+    assert classify.queue_advice(command, str(tmp_path)) == classify._WRAPPER_FALLBACK
+
+
+def test_refusal_after_wrapper_directory_disappears(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv(HINT, "./test\n")
+    monkeypatch.setattr(main, "runtime_is_up", lambda: True)
+    monkeypatch.setattr(main, "_bypassed", lambda: False)
+    vanished = tmp_path / "gone"
+    vanished.mkdir()
+    monkeypatch.chdir(vanished)
+    vanished.rmdir()
+    assert main.main(CONTAINER) == 75
+    assert capsys.readouterr().err.strip() == classify._WRAPPER_FALLBACK
+
+
+@pytest.mark.parametrize(
+    "overrides", [{}, {"AGENTDECK_HEAVY_SLOT_HELD": "1"}, {"AGENTDECK_CODEX_SOCKET": "/missing"}]
+)
+def test_empty_hint_does_not_block_large_arguments(worker, overrides):
+    arg = "x" * 70000
+    result = worker([*CONTAINER, arg, arg], AGENTDECK_TEST_WRAPPER_ARGV="", **overrides)
+    if overrides:
+        assert result.returncode == 0
+        assert result.stdout.count(arg) == 2
+    else:
+        assert result.returncode == 75
+        assert result.stderr.strip() == classify._WRAPPER_FALLBACK
 
 
 def test_an_ordinary_call_to_a_shadowed_program_just_runs(worker):
@@ -476,7 +590,7 @@ def test_the_guard_catches_a_suite_the_shim_never_saw(python_guard, tmp_path):
 
 def test_the_guard_catches_python_m_pytest(python_guard, tmp_path):
     """A spelling the shim cannot see at all: no shimmed program is named."""
-    result = python_guard(["-m", "pytest", "--version"])
+    result = python_guard(["-m", "pytest", "--version"], AGENTDECK_TEST_WRAPPER_ARGV="")
 
     assert result.returncode == install.EXIT_REFUSED
     assert "python -m pytest --version" in result.stderr

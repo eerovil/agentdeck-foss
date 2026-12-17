@@ -21,7 +21,7 @@ from typing import Any
 from . import wayfinder_map
 from .models import IssueRef
 from .work import WorkRef
-from .work_story import FINISHED, IN_PROGRESS, NEEDS_YOU, PAUSED, QUIET, FrontRow
+from .work_story import FINISHED, IN_PROGRESS, NEEDS_YOU, QUIET, FrontRow
 
 # GitHub nests sub-issues at most eight levels deep; a walk stops there, and at a cycle.
 MAX_DEPTH = 8
@@ -297,9 +297,9 @@ def _folded(
     if waiting:
         # ``min`` keeps the first of equals, so the parent's own question leads a tie.
         lead = min(waiting, key=_needs_order)
-    elif own.section == PAUSED or hidden:
-        # Paused only by its own pause, and hidden only by its own hide: only a question
-        # goes past either (a working child does not bring a hidden parent back).
+    elif hidden:
+        # Hidden only by its own hide: only a question goes past it (a working child does
+        # not bring a hidden parent back).
         lead = own
     else:
         # D5's order; the parent first among equals, then the newest child. A finished child

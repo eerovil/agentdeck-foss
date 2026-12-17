@@ -558,14 +558,6 @@ class WorkCard:
     chat_key: str = ""  # that chat's session key: a phone push skips a muted one (#3348)
     # The most expensive of its chats (#4163): a sum would hide which one to look at.
     use: ChatUse | None = None
-    # A person paused the Work (#2548): its issue carries its instance's ``paused_label``,
-    # which is the label Pause adds and Resume removes; "" when that instance names none.
-    paused: bool = False
-    pause_label: str = ""
-    # ``paused`` is either of: the label (``label_paused``), or paused on this deck instead
-    # (#2559): it sends nothing to its chats.
-    label_paused: bool = False
-    deck_paused: bool = False
     # A person starred the Work (#3116): in the front page's Starred group, with a star mark.
     starred: bool = False
     # What its agent left for a person (#5039), as "2 steps, 1 question": a ✋ on the row.
@@ -656,7 +648,6 @@ def build_work_card(
     project: str = "",
     chat_reviews: Mapping[tuple[str, int], Sequence[str]] | None = None,
     jobs: Sequence[WorkJob] = (),
-    paused_label: str = "",
 ) -> WorkCard:
     """One Work's card. Pure: every input was gathered before this runs.
 
@@ -664,8 +655,7 @@ def build_work_card(
     reading of them every Work surface shares (#2229). ``issue_updated_at`` is the issue's
     last GitHub change: the age of last resort (#2226). ``chat_reviews`` are the commits
     finished ChatGPT review chats covered, by the pull request each reviewed (#2411).
-    ``jobs`` are its chats' unfinished jobs (``work_jobs``, #2573). ``paused_label`` is the
-    project manifest's (#2944).
+    ``jobs`` are its chats' unfinished jobs (``work_jobs``, #2573).
     """
     from .work_tree import sub_issue_counts  # imports the story, which imports this module
 
@@ -687,9 +677,6 @@ def build_work_card(
         # No chat has moved: the issue's own last change, so no row reads as having waited
         # forever (#2226).
         latest = _stamp(issue_updated_at)
-    # A deck pause holds only while the Work is unfinished (#2559): a finished one starts nothing.
-    deck_paused = facts.deck_paused and finished_at is None and not facts.awaiting_finish
-    label_paused = bool(paused_label) and carries_label(facts.record, paused_label)
     return WorkCard(
         work_id=work_id,
         href=work_href(work_id),
@@ -726,16 +713,12 @@ def build_work_card(
         use=newest_chat_use(chats),
         woke_itself=any(chat.working for chat in chats)
         and all(chat.background for chat in chats if chat.working),
-        paused=label_paused or deck_paused,
-        label_paused=label_paused,
-        deck_paused=deck_paused,
         starred=facts.starred,
         for_person=facts.for_person,
         for_person_count=facts.for_person_count,
         emoji=facts.emoji,
         start_label=facts.start_label,
         staging=facts.staging,
-        pause_label=paused_label,
         jobs=tuple(jobs),
         scheduled=carries_label(facts.record, SCHEDULE_LABEL),
         parked_label=carries_label(facts.record, PARKED_LABEL),

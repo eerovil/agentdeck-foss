@@ -35,10 +35,11 @@ Work's own facts. Nothing here is stored and nothing here asks the agent to call
    checking — waiting on …, until 14:20** on the agent's wake-on; with no wait its turn and the
    deck's ask for a next step read **Live checking — …** too (#3578), and an ending nobody answered
    **Needs you — no live check recorded · …**; a failed check is **Needs you — live check
-   failed: …**, and one with part of the merge not running yet **Needs you — not live yet: …**
-   (#3220), which a person may still Finish unproven (#4126). Only once no registered pull
-   request is open: with one still open the rules below read it as usual and the line ends
-   **· issue closed** (#3187), since
+   failed: …** once the agent waits on nothing of its own (#5745: while it waits, the line is
+   **Live checking — waiting on …**), and one with part of the merge not running yet
+   **Needs you — not live yet: …** (#3220), which a person may still Finish unproven (#4126).
+   Only once no registered pull request is open: with one still open the rules below read it as
+   usual and the line ends **· issue closed** (#3187), since
    another chat may close the issue while this Work's pull request still waits for its review
    or Merge;
 5. a registered pull request is ready and a review chat about its head is still open:
@@ -165,6 +166,7 @@ LIVE_DONE = "live_done"
 #: Live, and only a person can see whether it works (#4210): it waits for a try, outside
 #: Needs you, and a person's Works, close finishes it.
 TRY_WAIT = "try_wait"
+REVIEWS_NOT_PASSED = "reviews_not_passed"
 REVIEW_ESCALATED = "review_escalated"  # the reviewer handed the review to the owner (#3216)
 SPEC_WAIT = "spec_wait"  # a spec-only Work's spec is posted; a person approves it (#3247)
 PARKED = "parked"  # a person asked the agent to leave it until they write (#3560)
@@ -322,6 +324,11 @@ class DerivedInputs:
     #: A ready pull request and its head with no checklist, review or verdict that the Work
     #: router's backstop could not start either (#3903): ``(number, head)``.
     review_unstarted: tuple[int, str] | None = None
+    final_reviews: tuple = ()
+    final_clear: bool = False
+    review_rev: str = ""
+    shared_review: bool = False
+    review_reason: str = ""
     #: The reviewer escalated an open pull request's current head to the owner (#3216): that
     #: pull request, when, and the review chat.
     escalated_pr: int | None = None
@@ -423,6 +430,14 @@ class DerivedStatus:
     #: Where the line itself links, ahead of ``review_ref``'s chat: the reviewer's escalation
     #: comment, which holds its question and options (#3216).
     summary_url: str = ""
+    final_reviews: tuple = ()
+    #: Every final finding fixed (#5738): it reads as after a passed review, and its Merge
+    #: approves the final offer.
+    final_clear: bool = False
+    #: Where the final review stands, in one line: the headline's own, or beside a question.
+    final_line: str = ""
+    review_rev: str = ""
+    shared_review: bool = False
     #: A spec wait's spec identity (#5383), carried by its Approve spec button.
     spec_rev: str = ""
     #: Merged, and the agent checks it live (#3578): the line reads **Live checking — …** and
@@ -435,6 +450,9 @@ class DerivedStatus:
     #: The owning chat's open box's questions, each by its own id, on a ``QUESTION`` line
     #: (#5341): what Later compares a put-off Work's questions against (``asked_now``).
     question_ids: tuple[str, ...] = ()
+    #: The owning chat this status was read from (#5535): the line speaks for that chat's
+    #: question, never for another chat's on the same Work.
+    owner: str = ""
     #: Something wakes the agent by itself, whatever the line says (#4631): a question in the
     #: chat outranks the agent's own waits and jobs, so ``kind`` alone does not tell.
     self_waking: bool = False
@@ -593,6 +611,8 @@ def _live_over(inputs: DerivedInputs) -> frozenset[str]:
     return frozenset()
 
 
+#: What made a Work ready when its last review's findings were all fixed (#5738).
+FINAL_FIXED = "last findings fixed, the fixes not reviewed"
 #: What a Work held for its chat's runtime-restart nudge waits on (#5495).
 RESTART_WAIT = "the runtime restart"
 
@@ -608,6 +628,44 @@ def derived_status(
     rules, nudge and bug report are unchanged: they read ``kind``.
     """
     status = _first_rule(inputs, now=now, clock=clock)
+    if inputs.final_reviews and not inputs.review_rev and status.kind != FINISHED:
+        rows = inputs.final_reviews
+        pending = next((r for r in rows if not r.get("offer") or r.get("decision")), None)
+        count = sum(len(r.get("open", ())) for r in rows)
+        line = pending["status"] if pending else f"Merge tested changes? · {count} open"
+        if inputs.final_clear and not inputs.handed_over:
+            # A headline with no Merge of its own (a chat that died, say) keeps the final
+            # review's choices beside it, so there is always a way to merge.
+            merge = status.kind in (READY, TESTING) or status.ready_pr is not None
+            status = replace(
+                status,
+                final_reviews=rows,
+                final_clear=merge,
+                final_line=FINAL_FIXED if merge else line,
+            )
+        elif status.kind in (QUESTION, ASKED_IN_CHAT):
+            # The question keeps the headline; the final review and its choices show beside
+            # it (#5683), and only they merge this Work. Another deck's Work: its choice too.
+            if not inputs.handed_over:
+                status = replace(status, final_reviews=rows, final_line=line, ready_pr=None)
+        else:
+            status = DerivedStatus(
+                WAITING if pending and not pending["incomplete"] else REVIEWS_NOT_PASSED,
+                line,
+                summary=line,
+                chat_href=inputs.chat_href,
+                final_reviews=rows,
+                final_line=line,
+            )
+    if inputs.review_rev and status.kind not in (QUESTION, ASKED_IN_CHAT, FINISHED):
+        status = DerivedStatus(
+            REVIEWS_NOT_PASSED,
+            "Reviews not passed — " + inputs.review_reason,
+            summary=inputs.review_reason,
+            chat_href=inputs.chat_href,
+            review_rev=inputs.review_rev,
+            shared_review=inputs.shared_review,
+        )
     if inputs.tester:
         status = replace(status, tester=inputs.tester)
     if inputs.waits or inputs.release_wait or inputs.restart_until is not None:
@@ -619,9 +677,14 @@ def derived_status(
             PARKED, f"Parked — {summary}", summary=summary, chat_href=inputs.chat_href,
             tester=inputs.tester,
         )
-    elif inputs.parked and (status.kind in _PARKED_OVER or status.restart_only):
+    elif (
+        inputs.parked
+        and (status.kind in _PARKED_OVER or status.restart_only)
+        and not status.final_reviews
+    ):
         # A restart nudge fills only an ended Work (#5495 review): a person's "leave it until
-        # I write" still stands over it, as over the ending it fills.
+        # I write" still stands over it, as over the ending it fills. A final review shows over
+        # it with a question asked in chat as it does without one (#5683).
         summary = "waits for your message"
         status = DerivedStatus(
             PARKED, f"Parked — {summary}", summary=summary, chat_href=inputs.chat_href,
@@ -679,7 +742,7 @@ def _first_rule(
     # A question keeps the headline over Ready for merge, but not its Merge (#4294); a question
     # asked while a turn runs or stalls offers none, as the release holds a running turn.
     # A person testing it still may merge it (#5225), so a tester hides no Merge.
-    ready_pr = None if inputs.running else inputs.ready_pr
+    ready_pr = None if inputs.running or inputs.review_rev else inputs.ready_pr
     if inputs.question:
         summary = question_sentence(inputs.question)
         return DerivedStatus(
@@ -791,20 +854,26 @@ def _first_rule(
         # Ahead of a live check's older result and of a closed issue's Finish.
         line = f"Waiting on the release of {inputs.release_wait}"
         return DerivedStatus(WAITING, line, summary=line, chat_href=href)
-    if (
+    live_waits = inputs.waits + (
+        ((RESTART_WAIT, inputs.restart_until),) if inputs.restart_until is not None else ()
+    )
+    failed = (
         inputs.live_result == "failed"
         and not inputs.pr_open
         and (inputs.closed or not inputs.live_pending)
-    ):
+    )
+    # A restart nudge alone holds no parked Work (#5495 review), so it hides no failure there.
+    if failed and not (inputs.waits or (live_waits and not inputs.parked)):
         # The agent reopens the issue and fixes it; still closed, a person decides (#3141).
         # Open, it is the person's too (#4305): their change does not work live. A fix's pull
         # request leads once open, and a new merge's live check once the deck asks for it.
         summary = inputs.live_line
         return DerivedStatus(LIVE_FAILED, f"Needs you — {summary}", summary=summary, chat_href=href)
-    live_waits = inputs.waits + (
-        ((RESTART_WAIT, inputs.restart_until),) if inputs.restart_until is not None else ()
-    )
-    if closed and (inputs.live_pending or inputs.live_result == "not_live") and live_waits:
+    if live_waits and (
+        failed or (closed and (inputs.live_pending or inputs.live_result == "not_live"))
+    ):
+        # A failed check its agent already handles is the same wait (#5745): issues#2175 ran
+        # its job again by itself and read Needs answer until that run ended.
         # The agent waits on the deploy to check its merge live (#3141, D6): its own words,
         # not a Finish nobody can judge yet. With no wait the rules below ask it for a step.
         # A ``not_live`` result with a wait it registered is the same wait, not a person's
@@ -923,7 +992,7 @@ def _first_rule(
     if inputs.ready_pr is not None:
         # Ahead of every wait (#4294): only a person's Merge is missing, and the merge step
         # never waits on the agent's own waits, so a wait must not hide that Merge.
-        parts = []
+        parts = [FINAL_FIXED] if inputs.final_clear else []
         if inputs.ready_reviewed_at is not None or inputs.ready_review_chat:
             # What made it ready, so a reviewed Ready reads apart from any other (#2992).
             when = clock(inputs.ready_reviewed_at)

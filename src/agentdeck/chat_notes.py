@@ -397,13 +397,9 @@ class ChatNotesService:
     def _stored_comments(self, repository) -> Iterable[Delivery]:
         """Every ``issue_comment`` delivery kept for ``repository``, oldest archive first."""
         path = self._tailer.path_for(repository)
-        archives = sorted(
-            (int(p.name[len(path.name) + 1 : -3]), p)
-            for p in path.parent.glob(f"{path.name}.*.gz")
-            if p.name[len(path.name) + 1 : -3].isdigit()
-        )
-        for source in [p for _, p in reversed(archives)] + [path]:
-            yield from _comment_records(source, repository.slug)
+        for delivery in stored_comments(path, repository.slug):
+            if delivery is not None:
+                yield delivery
 
     def _owner(self, note: ChatNote) -> Owner | None:
         find = self._owner_of_pull if note.is_pull else self._owner_of_issue
@@ -444,35 +440,59 @@ class ChatNotesService:
             self._on_change()
 
 
-def _comment_records(path: Path, slug: str) -> Iterable[Delivery]:
-    """The ``issue_comment`` deliveries in one stored stream file, live or archived.
+def _snapshot(path: Path):
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size
 
-    A file that cannot be read or decompressed raises."""
-    opener = gzip.open if path.suffix == ".gz" else open
-    try:
-        with opener(path, "rb") as handle:
-            for line in handle:
-                # Cheap filter before decoding the body.
-                if b'"issue_comment"' not in line:
-                    continue
+
+def stored_comments(path: Path, slug: str, stopped=lambda: False) -> Iterable[Delivery | None]:
+    """Oldest first. Surface broken continuity to consumers that require proof."""
+    live = _snapshot(path)
+    archives = sorted(
+        (int(p.name[len(path.name) + 1 : -3]), p)
+        for p in path.parent.glob(f"{path.name}.*.gz")
+        if p.name[len(path.name) + 1 : -3].isdigit()
+    )
+    previous = None
+    for index, source in [*reversed(archives), (0, path)]:
+        if previous is not None and previous != index + 1:
+            yield None
+        previous = index
+        stamp = _snapshot(source)
+        opener = open if source == path else gzip.open
+        with opener(source, "rb") as stream:
+            while source != path or stream.tell() < live[2]:
+                if stopped():
+                    raise InterruptedError("webhook replay stopped")
+                line = stream.readline()
+                if not line:
+                    break
+                if source == path and stream.tell() > live[2]:
+                    raise OSError("incomplete webhook record at snapshot")
                 try:
                     record = json.loads(line)
-                    if record.get("event") != "issue_comment":
+                    if not line.endswith(b"\n") or record["repository"].lower() != slug.lower():
+                        raise ValueError
+                    raw = base64.b64decode(record["raw_body_base64"], validate=True)
+                    if not record["event"] or not raw:
+                        raise ValueError
+                    if record["event"] != "issue_comment":
                         continue
-                    raw = base64.b64decode(str(record.get("raw_body_base64", "")))
-                except (ValueError, TypeError, AttributeError):
+                    delivery = Delivery(
+                        stream=record["repository"],
+                        delivery_id=str(record.get("delivery_id") or ""),
+                        event="issue_comment",
+                        received_at=str(record.get("received_at") or ""),
+                        headers=dict(record.get("headers") or {}),
+                        raw_body=raw,
+                        offset=0,
+                    )
+                except (KeyError, ValueError, TypeError, AttributeError):
+                    yield None
                     continue
-                yield Delivery(
-                    stream=str(record.get("repository") or slug),
-                    delivery_id=str(record.get("delivery_id") or ""),
-                    event="issue_comment",
-                    received_at=str(record.get("received_at") or ""),
-                    headers=dict(record.get("headers") or {}),
-                    raw_body=raw,
-                    offset=0,
-                )
-    except (OSError, EOFError, gzip.BadGzipFile) as exc:
-        # Raised on, not skipped: the pass is then not marked done and the next start
-        # reads this file again rather than losing its comments for good.
-        log.warning("chat notes backfill could not read %s: %s", path, exc)
-        raise
+                yield delivery
+        if source != path and stamp != _snapshot(source):
+            raise OSError("archive rotated during comment replay")
+    end = _snapshot(path)
+    if live[:2] != end[:2] or end[2] < live[2]:
+        raise OSError("live webhook log rotated during comment replay")

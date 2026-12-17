@@ -7,6 +7,7 @@ data never brings a Work back by itself.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from dataclasses import replace
@@ -325,22 +326,36 @@ async def test_the_inbox_page_streams_its_cards_count_and_chips(tmp_path, monkey
     await stream.aclose()
 
 
-@pytest.mark.asyncio
-async def test_bring_back_returns_it_and_a_replay_of_either_is_harmless(tmp_path, monkeypatch):
+@pytest.fixture
+async def open_work_page(tmp_path, monkeypatch):
+    """Start on the Work page so cold app and template setup precede the presses (#5618)."""
     from test_work_ui import WORK
 
     app, _record = _deck(tmp_path, monkeypatch)
     client = _client(app)
     await app.state.work_overview.current()
+    page = client.get(work_href(WORK.work_id))
+    assert page.status_code == 200 and 'value="hide"' in page.text
+    return app, client
 
-    assert _visibility(client, "hide").status_code == 200
-    assert _visibility(client, "hide").status_code == 200
-    assert _visibility(client, "unhide").status_code == 200
-    assert _visibility(client, "unhide").status_code == 200
 
-    assert _ids(app.state.work_overview.overview.front.needs_you) == [WORK.work_id]
-    assert app.state.control_db.hidden_works() == {}
-    assert "data-work-hidden" not in client.get(work_href(WORK.work_id)).text
+def test_bring_back_returns_it_and_a_replay_of_either_is_harmless(open_work_page):
+    from test_work_ui import WORK
+
+    app, client = open_work_page
+    for _ in range(2):
+        assert _visibility(client, "hide").status_code == 200
+        front = app.state.work_overview.overview.front
+        assert _ids(front.hidden) == [WORK.work_id] and not front.needs_you
+
+    for _ in range(2):
+        assert _visibility(client, "unhide").status_code == 200
+        front = app.state.work_overview.overview.front
+        assert _ids(front.needs_you) == [WORK.work_id] and not front.hidden
+        assert app.state.control_db.hidden_works() == {}
+
+    page = client.get(work_href(WORK.work_id))
+    assert page.status_code == 200 and "data-work-hidden" not in page.text
 
 
 @pytest.mark.asyncio
@@ -491,23 +506,23 @@ async def test_hide_then_bring_back_on_a_phone(tmp_path, monkeypatch):
         await page.locator('#work-status .wd-op [data-front-action="hide"]').click()
         await page.locator('#work-action-result [data-wd-receipt="sent"]').wait_for()
         await page.goto(base + "/")
-        link = page.locator("#works-paused [data-hidden-link]")
+        link = page.locator("#works-parked [data-hidden-link]")
         await link.wait_for()
         assert "Hidden (1)" in await link.text_content()
         await _no_overflow(page, 320)
         # On a wide screen the link keeps its column (#5131), even while a project tab hides
-        # Paused's header for rows elsewhere.
+        # Parked's header for rows elsewhere.
         await page.set_viewport_size({"width": 1280, "height": 800})
         await page.locator("main > .front-cols").wait_for(state="attached")
         assert await link.is_visible()
-        # Added, measured and taken away in one step: a live push to Paused between steps
+        # Added, measured and taken away in one step: a live push to Parked between steps
         # redraws its rows by key and drops this unkeyed header (#5175).
         assert await page.evaluate("""() => {
-          const paused = document.getElementById('works-paused');
-          paused.insertAdjacentHTML(
-            'afterbegin', '<h3 class="fr-group" data-front-group="paused" hidden>Paused</h3>');
-          const head = paused.firstElementChild;
-          const shown = paused.querySelector('[data-hidden-link]');
+          const parked = document.getElementById('works-parked');
+          parked.insertAdjacentHTML(
+            'afterbegin', '<h3 class="fr-group" data-front-group="parked" hidden>Parked</h3>');
+          const head = parked.firstElementChild;
+          const shown = parked.querySelector('[data-hidden-link]');
           const box = shown.getBoundingClientRect();
           const visible = box.width > 0 && box.height > 0
             && getComputedStyle(shown).visibility !== 'hidden';
@@ -527,7 +542,7 @@ async def test_hide_then_bring_back_on_a_phone(tmp_path, monkeypatch):
 
         await page.goto(base + "/")
         await page.locator(f'#works-needs_retry [data-work-id="{WORK.work_id}"]').wait_for()
-        assert await page.locator("#works-paused [data-hidden-link]").count() == 0
+        assert await page.locator("#works-parked [data-hidden-link]").count() == 0
         assert app.state.control_db.hidden_works() == {} and _NoGh.calls == 0
 
         # Later (#5341): the open Inbox card (#5349) offers three times on the phone's own
@@ -554,8 +569,65 @@ async def test_hide_then_bring_back_on_a_phone(tmp_path, monkeypatch):
         await _no_overflow(page, 320)
         if shots:
             await page.screenshot(path=str(Path(shots) / "issue-5341-later.png"))
-        await picks.first.click()
+        # The deck takes seconds to answer (#5592): the pressed time says so at once, and a tap
+        # on another meanwhile sends nothing, so no refusal lands over the receipt.
+        presses = []
+        answer = asyncio.Event()
+
+        async def slow(route):
+            presses.append(route.request.post_data)
+            await answer.wait()
+            if len(presses) == 1:
+                await route.abort()
+            elif len(presses) == 2:
+                await route.fulfill(
+                    status=409, content_type="text/html", body="<p data-wd-receipt>Refused.</p>"
+                )
+            elif len(presses) == 3:
+                await route.fulfill(status=404, json={"detail": "not a Work id"})
+            else:
+                await route.continue_()
+
+        await page.route("**/visibility", slow)
+        for tries, pick in (
+            (1, picks.nth(1)),
+            (2, picks.nth(1)),
+            (3, picks.nth(1)),
+            (4, picks.first),
+        ):
+            answer.clear()
+            await pick.click()
+            await page.wait_for_function(
+                "document.querySelector('.fr-later-pick[data-fr-going]')?.textContent"
+                ".includes('Putting off')"
+            )
+            assert await page.locator("[data-fr-panel] .fr-later-result").text_content() == ""
+            assert [await each.is_disabled() for each in await picks.all()] == [True] * 3
+            if shots and tries == 4:
+                await page.screenshot(path=str(Path(shots) / "issue-5592-going.png"))
+            await picks.nth(2).click(force=True)
+            await opener.click()  # nor does Later shut the times the answer is drawn among
+            assert await picks.first.is_visible()
+            assert "Putting off" in await page.locator("[data-fr-going]").text_content()
+            answer.set()
+            if tries < 4:  # no answer, then refusals: it says so, and the times come back
+                said = ("May have been put off", "Refused.", "Not put off: not a Work id.")[
+                    tries - 1
+                ]
+                await page.locator(".fr-later-result", has_text=said).wait_for()
+                again = page.locator("[data-fr-panel] [data-fr-later-at]")
+                assert await again.all_text_contents() == times
+                assert [await each.is_disabled() for each in await picks.all()] == [False] * 3
         await page.locator("[data-fr-panel] .fr-later-result [data-wd-receipt]").wait_for()
+        # Taken, the times and their opener are gone and the receipt is what is left.
+        assert await picks.count() == 0 and await opener.count() == 0
+        await page.wait_for_function(
+            "getComputedStyle(document.querySelector('.ib-card.fr-open .ib-line'), '::after')"
+            ".content.includes('Put off')"
+        )
+        if shots:
+            await page.screenshot(path=str(Path(shots) / "issue-5592-done.png"))
+        assert len(presses) == 4, presses
         assert (
             "Put off until" in await page.locator("[data-fr-panel] .fr-later-result").text_content()
         )
@@ -755,13 +827,19 @@ async def test_later_reads_the_owning_chats_own_box_on_a_pass_built_for_the_pres
     unknown = _later(client, asked=asked, action_id="unknown")
     assert unknown.status_code == 409 and "Could not check" in unknown.text
     monkeypatch.setattr(provider, "interactions_unknown", lambda account: False)
-    # Moved on since the last pass (paused): refused on the pass built for the press.
+    # Moved on since the last pass (its chat works again): refused on the pass built
+    # for the press.
     await app.state.work_overview.refresh()
-    app.state.control_db.pause_work(WORK.work_id)
-    paused = _later(client, asked=asked, action_id="paused")
-    assert paused.status_code == 409 and "needs you" in paused.text
+    ask()
+    live["box"] = None
+    sessions = app.state.app_state.sessions
+    stopped = sessions[worker]
+    sessions[worker] = replace(stopped, thinking=True)
+    working = _later(client, asked=asked, action_id="working")
+    assert working.status_code == 409 and "needs you" in working.text
     assert app.state.control_db.hidden_works() == {}
-    app.state.control_db.resume_work(WORK.work_id)
+    sessions[worker] = stopped
+    ask("q1", "q2")
 
     response = _later(client, asked=asked, action_id="press")
     assert response.status_code == 200

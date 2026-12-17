@@ -297,13 +297,15 @@ def test_a_cross_site_rename_is_refused(deck, headers):
 LONG_ISSUE = "## Why\r\n\r\n" + "A long line about the work. " * 12 + "\r\n\r\nThe last line."
 
 
-def test_the_work_page_shows_the_issues_text_and_folds_a_long_one(tmp_path, monkeypatch):
+@pytest.mark.asyncio
+async def test_the_work_page_shows_the_issues_text_and_folds_a_long_one(deck):
     """#4101: above the Summary, a long text's first lines show shut, a short one whole, and
     nothing shows for no text. Each is escaped: the browser's markdown pass reads it as text."""
-    app = _deck(tmp_path, monkeypatch)
-    client = TestClient(app)
+    from agentdeck.web.work_view import load_work_detail, render_work_sections
+
+    client = TestClient(deck)
     held = {"body": LONG_ISSUE}
-    app.state.issues.held_issue_body = lambda *ref: (held["body"], True)
+    deck.state.issues.held_issue_body = lambda *ref: (held["body"], True)
 
     page = client.get(work_href(WORK_ID)).text
     assert 'data-work-issue="long"' in page
@@ -319,9 +321,13 @@ def test_the_work_page_shows_the_issues_text_and_folds_a_long_one(tmp_path, monk
     assert "Run &lt;script&gt;alert(1)&lt;/script&gt;</div>" in page
     assert "agentdeck-marker" not in page
 
+    # Load each empty variant through the same page model, but skip rebuilding
+    # the workspace and every unrelated section four more times (#5643).
     for nothing in ("", "  \n", "<!-- only a marker -->", None):
         held["body"] = nothing
-        assert "data-work-issue" not in client.get(work_href(WORK_ID)).text, nothing
+        detail = await load_work_detail(deck, WORK, workspace=False, wait_for_issue=False)
+        sections = render_work_sections(deck.state.templates, detail, names=("issue",))
+        assert "data-work-issue" not in dict(sections)["issue"], nothing
 
 
 def test_a_pull_requests_own_text_starts_open_only_while_it_waits():

@@ -31,6 +31,7 @@ from .context_delivery import ContextDelivery
 from .db_migrations import apply_ordered_migrations
 from .epic_preview_store import SCHEMA as _EPIC_PREVIEW_SCHEMA
 from .epic_preview_store import EpicPreviewStore
+from .host_stats import HostStats
 from .models import (
     AttentionReport,
     GeneratedTitle,
@@ -45,6 +46,8 @@ from .question_answer_store import QuestionAnswerStore
 from .questions import OpenQuestion
 from .review_history import ReviewEvent, ShippedHead
 from .scheduled_messages import (
+    AGENT_NOT_LOADED_REASON,
+    MAYBE_SENT_REASON,
     SCHEDULED_BATCH_PREFIX,
     SCHEDULED_RIDER_PREFIX,
     HeldAnswer,
@@ -55,6 +58,7 @@ from .sqlite_open import OPEN_LOCK_WAIT_S, create_schema, use_wal
 from .work import WorkRef
 from .work_keeper_store import SCHEMA as _KEEPER_SCHEMA
 from .work_keeper_store import WorkKeeperStore
+from .work_review import SCHEMA as _WORK_REVIEW_SCHEMA
 
 if TYPE_CHECKING:
     from .work_actions import WorkActionPress
@@ -100,7 +104,14 @@ def _parse_dt(value: object) -> datetime | None:
 
 _SCHEDULED_COLUMNS = (
     "id, chat_id, message, due_at, created_at, effort, state, reason,"
-    " hold_reason, attachments, interaction_answer"
+    " hold_reason, attachments, interaction_answer, sent_leg, sent_by, sent_at"
+)
+
+#: The agent stored last in the chain of the chat ``{chat}`` names, its alias followed (#5625).
+_NEWEST_LEG = (
+    "(SELECT session_key FROM chat_legs WHERE chat_id = COALESCE("
+    "(SELECT chat_id FROM chat_aliases WHERE alias_chat_id = {chat}), {chat})"
+    " ORDER BY position DESC LIMIT 1)"
 )
 
 
@@ -184,8 +195,10 @@ _OWN_CHAT_CTE = (
 class StartChoice(NamedTuple):
     """The account, model and effort a New work press picked for its Work (#4181).
 
-    Empty means the deck's own choice: the account usage balances, the account's default
-    model and effort. A picked account is kept: the usage move never moves its chat.
+    Empty means the deck's own choice: the account usage balances, the account's saved
+    model and effort (#5735), which are never recorded here. A picked account is kept: the
+    usage move never moves its chat. The model and effort are for the Work's first chat
+    only (#5718).
     """
 
     account_key: str = ""
@@ -562,7 +575,8 @@ CREATE TABLE IF NOT EXISTS work_side_chats (
     created_at TEXT NOT NULL
 );
 -- What a New work press picked for its Work's agent (#4181): written once the issue has its
--- number, read by every start of that Work (the usual start, a usage move, Continue).
+-- number. The Work's first chat runs on it; a usage move reads it to stay on the picked
+-- account. A continued chat starts on the defaults (#5718).
 CREATE TABLE IF NOT EXISTS work_start_choices (
     work_id TEXT PRIMARY KEY,
     account_key TEXT NOT NULL DEFAULT '',
@@ -692,13 +706,6 @@ CREATE TABLE IF NOT EXISTS work_hidden (
     card_mark TEXT,
     until TEXT,
     questions TEXT
-);
--- One row per Work a person paused on this deck (#2559), for a Work whose pause no Poller label
--- carries: no live card, so the deck itself is all that could start anything on it. While the
--- row is there the deck sends nothing to the Work's chats; Resume deletes it.
-CREATE TABLE IF NOT EXISTS work_paused (
-    work_id TEXT PRIMARY KEY,
-    paused_at TEXT NOT NULL
 );
 -- One row per Work a person starred (#3116): it goes ahead of unstarred Works in the merge
 -- queue, the job queue, review starts, start retries and the front page. Kept until unstarred.
@@ -951,7 +958,12 @@ CREATE TABLE IF NOT EXISTS scheduled_messages (
     -- JSON list of {"path", "kind"} uploads a held message keeps until delivery.
     attachments TEXT,
     -- JSON of a question box's answer held for the runtime (#4106); NULL otherwise.
-    interaction_answer TEXT
+    interaction_answer TEXT,
+    -- The one agent a begun send went to, the process that began it, and when the first
+    -- send to that agent began (#5625); NULL while the row waits.
+    sent_leg TEXT,
+    sent_by TEXT,
+    sent_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_scheduled_messages_due
     ON scheduled_messages(state, due_at);
@@ -1130,6 +1142,9 @@ CREATE INDEX IF NOT EXISTS idx_review_events_pull ON review_events(pull, head);
 -- The answer rows of a merged or closed pull request's review history (#5049): copied from
 -- review_events in the same transaction that deletes them, for the Work page's review
 -- section. ``key`` is the original row's, so a second merge or close copies nothing twice.
+CREATE TABLE IF NOT EXISTS review_limit_archive (
+    pull TEXT PRIMARY KEY, data TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS review_events_kept (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     pull TEXT NOT NULL,
@@ -1235,6 +1250,17 @@ CREATE INDEX IF NOT EXISTS idx_pending_events_action ON pending_events(action_id
 CREATE TABLE IF NOT EXISTS pending_event_claims (
     action_id TEXT PRIMARY KEY,
     claimed_at TEXT NOT NULL
+);
+-- The host's memory use, one row a minute, beside how many chats each account had running
+-- (#5598). ``running_chats`` is JSON by account key; null is an account whose runtime did not
+-- answer, never 0. ``accounts_read`` counts the others.
+CREATE TABLE IF NOT EXISTS host_memory_samples (
+    minute TEXT PRIMARY KEY,
+    memory_used_bytes INTEGER NOT NULL,
+    memory_total_bytes INTEGER NOT NULL,
+    swap_used_bytes INTEGER,
+    running_chats TEXT NOT NULL,
+    accounts_read INTEGER NOT NULL
 );
 """
 
@@ -1356,7 +1382,18 @@ class ChatSnapshot:
 
 
 class _ReadConnection(sqlite3.Connection):
-    """A thread's read connection; a subclass only so ``Db`` can hold it by weak reference."""
+    """A thread's read connection; a subclass so ``Db`` can hold it by weak reference, and so
+    ``close`` waits for a read under way: its thread holds ``busy`` for each read. Closing
+    frees the connection's statements, so closing under another thread's running read crashed
+    the whole process (#5590). Reentrant: a read may nest in, or close, its own."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self.busy = threading.RLock()
+        super().__init__(*args, **kwargs)
+
+    def close(self) -> None:
+        with self.busy:
+            super().close()
 
 
 class _ReaderSlot:
@@ -1380,6 +1417,8 @@ class _ReaderSlot:
 
 # SQLite's default wait for the write lock once a ``Db`` is open.
 _RUNNING_LOCK_WAIT_MS = 5000
+# How long the minute-by-minute memory record is kept (#5598).
+HOST_MEMORY_KEEP_DAYS = 30
 
 
 class MacDispatch(NamedTuple):
@@ -1449,7 +1488,9 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
             # each wait on the disk, which made opening a fresh database cost
             # seconds (#3052).
             create_schema(
-                self._conn, _SCHEMA + _KEEPER_SCHEMA + _QUESTION_SCHEMA + _EPIC_PREVIEW_SCHEMA
+                self._conn,
+                _SCHEMA + _KEEPER_SCHEMA + _QUESTION_SCHEMA + _EPIC_PREVIEW_SCHEMA
+                + _WORK_REVIEW_SCHEMA,
             )
             self._backfill_chat_identities()
         self._prune_usage_history()
@@ -2032,7 +2073,7 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
         except sqlite3.Error as exc:
             self._log_failure("write", exc)
 
-    def _reader(self) -> sqlite3.Connection:
+    def _reader(self) -> _ReadConnection:
         slot = getattr(self._readers, "slot", None)
         if slot is not None:
             return slot.conn
@@ -2073,9 +2114,13 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
         Only for statements that read and touch no in-memory mirror: a write, or a read the
         mirrors are kept in step with, stays on ``self._conn`` under ``self._lock``. Every
         write commits before it lets go of the lock, so a read begun after it sees it.
+
+        ``close`` waits for the block to end, so read and fetch here, and do nothing slow.
         """
         try:
-            yield self._reader()
+            conn = self._reader()
+            with conn.busy:
+                yield conn
         except sqlite3.Error:
             self._drop_reader()
             raise
@@ -2130,6 +2175,38 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
                 snapshot.seven_day_pct,
                 snapshot.month_pct,
             ),
+        )
+
+    def record_host_memory(
+        self, sample: HostStats, running_chats: Mapping[str, int | None]
+    ) -> None:
+        """One row for the sample's minute (#5598), and the rows past their keep dropped.
+
+        The first write of a minute stands, whichever process makes it (two run during a
+        deploy), unless a later one got an answer from more accounts.
+        """
+        minute = sample.sampled_at.astimezone(UTC).replace(second=0, microsecond=0)
+        self._write(
+            "INSERT INTO host_memory_samples VALUES (?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT(minute) DO UPDATE SET"
+            " memory_used_bytes = excluded.memory_used_bytes,"
+            " memory_total_bytes = excluded.memory_total_bytes,"
+            " swap_used_bytes = excluded.swap_used_bytes,"
+            " running_chats = excluded.running_chats,"
+            " accounts_read = excluded.accounts_read"
+            " WHERE excluded.accounts_read > accounts_read",
+            (
+                minute.isoformat(),
+                sample.memory_used_bytes,
+                sample.memory_total_bytes,
+                sample.swap_used_bytes,
+                json.dumps(dict(running_chats), sort_keys=True),
+                sum(count is not None for count in running_chats.values()),
+            ),
+        )
+        self._write(
+            "DELETE FROM host_memory_samples WHERE minute < ?",
+            ((minute - timedelta(days=HOST_MEMORY_KEEP_DAYS)).isoformat(),),
         )
 
     def latest_usage(self, account_key: str) -> UsageSnapshot | None:
@@ -2193,6 +2270,25 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
             (account_key, at.astimezone(UTC).isoformat()),
         )
         return float(rows[0][0]) if rows else None
+
+    def week_usage_zeroed(self, account_key: str, since: datetime) -> list[datetime]:
+        """When the week meter went back to zero since ``since``, oldest first: the resets
+        the week chart's even-use line starts again at (#5710). It may already read 1%."""
+        rows = self._query(
+            "SELECT ts FROM (SELECT ts, seven_day_pct AS pct,"
+            " LAG(seven_day_pct) OVER (ORDER BY ts) AS was FROM usage_history"
+            " WHERE account_key = ? AND ts >= ? AND seven_day_pct IS NOT NULL)"
+            " WHERE pct <= 1 AND was - pct >= 2 ORDER BY ts",
+            (account_key, since.astimezone(UTC).isoformat()),
+        )
+        out = []
+        for (ts,) in rows:
+            try:
+                at = datetime.fromisoformat(ts)
+            except (TypeError, ValueError):
+                continue
+            out.append(at if at.tzinfo is not None else at.replace(tzinfo=UTC))
+        return out
 
     def oldest_week_usage(self, account_key: str) -> datetime | None:
         """When the account's oldest stored week reading was taken: how far back the
@@ -2925,6 +3021,18 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
         rows = query("SELECT 1 FROM session_tokens WHERE session_key = ? LIMIT 1", (session_key,))
         return bool(rows)
 
+    def token_of_session(self, session_key: str) -> str | None:
+        """The session token a chat was started with; raises when it cannot be read (#5703).
+
+        The oldest, which its first instructions named, when later ones were bound to it too.
+        """
+        rows = self._query_or_raise(
+            "SELECT token FROM session_tokens WHERE session_key = ? ORDER BY created_at, rowid"
+            " LIMIT 1",
+            (session_key,),
+        )
+        return str(rows[0][0]) if rows else None
+
     def runtime_relation_stamp(self) -> tuple[int, ...] | None:
         """A cheap stamp of the session-token and session-issue rows, for the web's follower.
 
@@ -3032,8 +3140,10 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
 
     # --- the role a Codex chat started with (#4092) ---------------------
 
-    def session_role(self, session_key: str) -> str | None:
-        rows = self._query(
+    def session_role(self, session_key: str, *, strict: bool = False) -> str | None:
+        """The saved role; ``strict`` raises when it cannot be read, so no caller guesses one."""
+        query = self._query_or_raise if strict else self._query
+        rows = query(
             "SELECT role FROM session_roles WHERE session_key = ?", (session_key,)
         )
         return str(rows[0][0]) if rows else None
@@ -3106,46 +3216,160 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
     def register_chat_pull_requests(
         self, current: str, keys: Iterable[str], refs: Iterable[PullRequestRef]
     ) -> bool:
-        """Register ``refs`` with a chat in one transaction (#4212), all or none (#5269): each
-        ends up on the working leg ``current`` alone, its rows on the chat's other legs ``keys``
-        removed, so no older leg keeps it for another Work or none. The Work is the ref's, else
-        the one the chat already gave it (the working leg's first); every other pull request is
-        left alone. Whether it committed: a failed statement rolls the whole change back."""
-        others = tuple(key for key in dict.fromkeys(keys) if key != current)
-        chat = (current, *others)
-        marks = ", ".join("?" for _ in chat)
         try:
-            with self._lock, self._conn:
-                for ref in refs:
-                    work = ref.work_id
-                    if not work:
-                        row = self._conn.execute(
-                            "SELECT work_id FROM session_pull_requests"
-                            f" WHERE session_key IN ({marks}) AND repository = ? AND number = ?"
-                            " AND work_id != ''"
-                            " ORDER BY session_key = ? DESC, added_at LIMIT 1",
-                            (*chat, ref.repository, ref.number, current),
-                        ).fetchone()
-                        work = row[0] if row else ""
-                    if others:
-                        self._conn.execute(
-                            "DELETE FROM session_pull_requests"
-                            f" WHERE session_key IN ({', '.join('?' for _ in others)})"
-                            " AND repository = ? AND number = ?",
-                            (*others, ref.repository, ref.number),
-                        )
-                    self._conn.execute(
-                        "INSERT INTO session_pull_requests"
-                        "(session_key, repository, number, added_at, work_id)"
-                        " VALUES (?, ?, ?, ?, ?)"
-                        " ON CONFLICT(session_key, repository, number) DO UPDATE"
-                        " SET work_id = excluded.work_id",
-                        (current, ref.repository, ref.number, datetime.now(UTC).isoformat(), work),
-                    )
+            self.edit_chat_pulls(current, keys, refs, "register")
             return True
         except sqlite3.Error as exc:
             self._log_failure("write", exc)
             return False
+
+    def edit_chat_pulls(self, current, keys, refs, mode, *, infer=False):
+        """Read and edit the committed list under one lock, including all older legs."""
+        from dataclasses import replace
+
+        keys = tuple(dict.fromkeys((*keys, current)))
+        marks = ",".join("?" for _ in keys)
+        with self._lock, self._conn as c:
+            c.execute("BEGIN IMMEDIATE")
+            legs = {
+                r[0]
+                for r in c.execute(
+                    f"SELECT session_key FROM chat_legs WHERE chat_id IN "
+                    f"(SELECT chat_id FROM chat_legs WHERE session_key IN ({marks}))",
+                    keys,
+                )
+            }
+            if legs and legs != set(keys):
+                raise sqlite3.IntegrityError("Chat legs changed during registration")
+            rows = list(
+                c.execute(
+                    f"SELECT session_key,repository,number,work_id FROM session_pull_requests "
+                    f"WHERE session_key IN ({marks}) ORDER BY added_at,rowid",
+                    keys,
+                )
+            )
+            before = {}
+            for key, repo, number, work in rows:
+                ref = PullRequestRef(repo, number, work)
+                prior = before.get(ref.identity)
+                if not prior or not prior.work_id or (key == current and work):
+                    before[ref.identity] = ref
+            after = {} if mode == "replace" else before.copy()
+            touched = set()
+            for ref in refs:
+                if ref.identity in touched:
+                    continue
+                touched.add(ref.identity)
+                if mode == "remove":
+                    after.pop(ref.identity, None)
+                    continue
+                if ref.identity in before and (
+                    not ref.work_id
+                    or (infer and (mode == "replace" or before[ref.identity].work_id))
+                ):
+                    ref = replace(ref, work_id=before[ref.identity].work_id)
+                after[ref.identity] = ref
+
+            def values(items):
+                return [(ref.identity, ref.work_id) for ref in items.values()]
+
+            if mode != "register" and values(before) == values(after):
+                return tuple(before.values()), tuple(after.values())
+            affected = set(before) | set(after) if mode == "replace" else touched
+            if mode != "replace" or list(after) == list(before):
+                affected = {
+                    identity
+                    for identity in affected
+                    if identity not in before
+                    or identity not in after
+                    or before[identity].work_id != after[identity].work_id
+                    or any(
+                        key != current and (repo.lower(), number) == identity
+                        for key, repo, number, _ in rows
+                    )
+                }
+            if (
+                affected
+                and c.execute("SELECT 1 FROM sqlite_master WHERE name='review_merge'").fetchone()
+            ):
+                works = {
+                    ref.work_id
+                    for items in (before, after)
+                    for identity, ref in items.items()
+                    if identity in affected
+                }
+                for work in works:
+                    from . import work_review
+
+                    members = work_review.membership(c, work)[0] if work else ()
+                    if any(
+                        c.execute("SELECT 1 FROM review_merge WHERE pull=?", (ref,)).fetchone()
+                        for ref in members
+                    ):
+                        raise sqlite3.IntegrityError("Work merge in progress")
+            retained = set()
+            for key, repo, number, _ in rows:
+                identity = (repo.lower(), number)
+                if (
+                    identity in affected
+                    and key == current
+                    and identity in after
+                    and (mode != "replace" or list(after) == list(before))
+                ):
+                    # An assignment change keeps the registration's original order.
+                    c.execute(
+                        "UPDATE session_pull_requests SET work_id=? "
+                        "WHERE session_key=? AND repository=? AND number=?",
+                        (after[identity].work_id, key, repo, number),
+                    )
+                    retained.add(identity)
+                elif identity in affected:
+                    c.execute(
+                        "DELETE FROM session_pull_requests WHERE session_key=? "
+                        "AND repository=? AND number=?",
+                        (key, repo, number),
+                    )
+            for identity, ref in after.items():
+                if identity in affected and identity not in retained:
+                    c.execute(
+                        "INSERT INTO session_pull_requests"
+                        "(session_key,repository,number,added_at,work_id) VALUES(?,?,?,?,?)",
+                        (
+                            current,
+                            ref.repository,
+                            ref.number,
+                            datetime.now(UTC).isoformat(),
+                            ref.work_id,
+                        ),
+                    )
+            from . import work_review
+
+            inferred = {
+                f"github_issue:{repo.lower()}#{n}"
+                for repo, n in c.execute(
+                    f"SELECT repository,number FROM session_issues WHERE session_key IN ({marks})",
+                    keys,
+                )
+            }
+
+            def owners(ref):
+                return {ref.work_id} if ref.work_id else inferred
+
+            for work in {
+                owner
+                for items in (before, after)
+                for key, ref in items.items()
+                if key in affected
+                for owner in owners(ref)
+            }:
+                removed = {
+                    f"{repo}#{n}"
+                    for (repo, n), ref in before.items()
+                    if work in owners(ref)
+                    and ((repo, n) not in after or work not in owners(after[repo, n]))
+                }
+                work_review.registration_changed(c, work, removed)
+            return tuple(before.values()), tuple(after.values())
 
     def delete_session_pull_request(self, session_key: str, ref: PullRequestRef) -> None:
         self._write(
@@ -3603,12 +3827,25 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
             hold_reason=str(row[8]) if row[8] is not None else None,
             attachments=_held_attachments(row[9]),
             interaction_answer=HeldAnswer.from_json(row[10]),
+            sent_leg=str(row[11]) if row[11] is not None else None,
+            sent_by=str(row[12]) if row[12] is not None else None,
+            sent_at=_parse_dt(row[13]),
         )
 
-    def record_scheduled_message(
-        self, message: ScheduledMessage
-    ) -> ScheduledMessage | None:
+    def record_scheduled_message(self, message: ScheduledMessage) -> ScheduledMessage | None:
         """Reserve one deferred turn, replaying an identical client retry."""
+        try:
+            with self._lock, self._conn:
+                return self.reserve_scheduled_message(self._conn, message)
+        except sqlite3.Error as exc:
+            self._log_failure("scheduled message write", exc)
+            return None
+
+    @classmethod
+    def reserve_scheduled_message(
+        cls, connection: sqlite3.Connection, message: ScheduledMessage
+    ) -> ScheduledMessage | None:
+        """Reserve inside an existing transaction that decides whether the message is due."""
         now = datetime.now(UTC).isoformat()
         attachments = (
             json.dumps(
@@ -3617,38 +3854,33 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
             if message.attachments
             else None
         )
-        try:
-            with self._lock, self._conn:
-                self._conn.execute(
-                    "INSERT OR IGNORE INTO scheduled_messages"
-                    " (id, chat_id, message, effort, due_at, created_at, state,"
-                    " reason, updated_at, hold_reason, attachments, interaction_answer)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        message.id,
-                        message.chat_id,
-                        message.text,
-                        message.effort,
-                        message.due_at.isoformat(),
-                        message.created_at.isoformat(),
-                        message.state,
-                        message.reason,
-                        now,
-                        message.hold_reason,
-                        attachments,
-                        message.interaction_answer.to_json()
-                        if message.interaction_answer is not None
-                        else None,
-                    ),
-                )
-                row = self._conn.execute(
-                    f"SELECT {_SCHEDULED_COLUMNS} FROM scheduled_messages WHERE id = ?",
-                    (message.id,),
-                ).fetchone()
-        except sqlite3.Error as exc:
-            self._log_failure("scheduled message write", exc)
-            return None
-        existing = self._scheduled_message_from_row(row) if row is not None else None
+        connection.execute(
+            "INSERT OR IGNORE INTO scheduled_messages"
+            " (id, chat_id, message, effort, due_at, created_at, state,"
+            " reason, updated_at, hold_reason, attachments, interaction_answer)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                message.id,
+                message.chat_id,
+                message.text,
+                message.effort,
+                message.due_at.isoformat(),
+                message.created_at.isoformat(),
+                message.state,
+                message.reason,
+                now,
+                message.hold_reason,
+                attachments,
+                message.interaction_answer.to_json()
+                if message.interaction_answer is not None
+                else None,
+            ),
+        )
+        row = connection.execute(
+            f"SELECT {_SCHEDULED_COLUMNS} FROM scheduled_messages WHERE id = ?",
+            (message.id,),
+        ).fetchone()
+        existing = cls._scheduled_message_from_row(row) if row is not None else None
         if existing is None or (
             existing.chat_id,
             existing.text,
@@ -3835,11 +4067,20 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
             f"SELECT {_SCHEDULED_COLUMNS} FROM scheduled_messages WHERE chat_id = ?"
             # A batch of deck messages (#5228) shows only once it failed: its members
             # are deck rows no one sees, so this is the one place it is not lost.
-            " AND hold_reason IS NOT NULL"
-            " AND (substr(hold_reason, 1, ?) != ? OR state = 'failed')"
+            # So is a message the deck gave up on (#5625). Only the row that was sent names
+            # its agent, so what rode in a batch shows once, as the batch.
+            " AND ((hold_reason IS NOT NULL"
+            " AND (substr(hold_reason, 1, ?) != ? OR state = 'failed'))"
+            " OR (state = 'failed' AND (reason = ? OR (reason = ? AND sent_leg IS NOT NULL))))"
             " AND state IN ('scheduled', 'dispatching', 'failed')"
             " ORDER BY due_at, created_at, id",
-            (chat_id, len(SCHEDULED_BATCH_PREFIX), SCHEDULED_BATCH_PREFIX),
+            (
+                chat_id,
+                len(SCHEDULED_BATCH_PREFIX),
+                SCHEDULED_BATCH_PREFIX,
+                AGENT_NOT_LOADED_REASON,
+                MAYBE_SENT_REASON,
+            ),
         )
         return tuple(
             message
@@ -3868,6 +4109,15 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
             "SELECT id FROM scheduled_messages WHERE state IN ('scheduled', 'dispatching')"
         )
         return frozenset(str(row[0]) for row in rows)
+
+    def unsent_scheduled_message_chats(self, prefix: str) -> dict[str, str]:
+        """The chat of each ``scheduled`` row whose id starts with ``prefix`` (#5535)."""
+        rows = self._query(
+            "SELECT id, chat_id FROM scheduled_messages"
+            " WHERE state = 'scheduled' AND substr(id, 1, ?) = ?",
+            (len(prefix), prefix),
+        )
+        return {str(row[0]): str(row[1]) for row in rows}
 
     def cancelled_scheduled_message_ids(self, hold_prefix: str) -> frozenset[str]:
         """Rows cancelled before any send, whose hold reason starts with ``hold_prefix``.
@@ -3921,19 +4171,46 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
         )
         return _parse_dt(rows[0][0]) if rows and rows[0][0] is not None else None
 
-    def claim_scheduled_message(self, message_id: str) -> bool:
-        """Fence a send before I/O; an old dispatching row is a safe retry.
+    def newest_chat_leg(self, chat_id: str) -> str | None:
+        """The last agent stored for a chat, read from disk: another process may have
+        moved the chat a moment ago (#5625)."""
+        rows = self._query(f"SELECT {_NEWEST_LEG.format(chat='?')}", (chat_id, chat_id))
+        return str(rows[0][0]) if rows and rows[0][0] is not None else None
+
+    def claim_scheduled_message(
+        self,
+        message_id: str,
+        leg: str | None = None,
+        owner: str | None = None,
+        *,
+        seen: ScheduledMessage | None = None,
+        newest: tuple[str | None] | None = None,
+    ) -> bool:
+        """Fence a send before I/O, writing down its agent and its process with it (#5625).
 
         One conditional update, so a cancel another process commits between a read and
-        this write can never be turned back into ``dispatching`` (#5092).
+        this write can never be turned back into ``dispatching`` (#5092). With ``seen`` the
+        row must still be as it was read, so of two processes only one begins, repeats or
+        adopts a send. ``newest`` is the chat's last stored agent as read before ``leg`` was
+        chosen: the chat must not have moved since. A repeat keeps the time of the first
+        send to its agent.
         """
+        now = datetime.now(UTC).isoformat()
+        where, values = "state IN ('scheduled', 'dispatching')", []
+        if seen is not None:
+            where = "state = ? AND sent_leg IS ? AND sent_by IS ?"
+            values = [seen.state, seen.sent_leg, seen.sent_by]
+        if newest is not None:
+            where += f" AND ? IS {_NEWEST_LEG.format(chat='scheduled_messages.chat_id')}"
+            values.append(newest[0])
         try:
             with self._lock, self._conn:
                 return bool(
                     self._conn.execute(
-                        "UPDATE scheduled_messages SET state = 'dispatching', updated_at = ?"
-                        " WHERE id = ? AND state IN ('scheduled', 'dispatching')",
-                        (datetime.now(UTC).isoformat(), message_id),
+                        "UPDATE scheduled_messages SET state = 'dispatching', updated_at = ?,"
+                        " sent_leg = ?, sent_by = ?, sent_at = CASE WHEN state = 'scheduled'"
+                        f" THEN ? ELSE COALESCE(sent_at, updated_at) END WHERE id = ? AND {where}",
+                        (now, leg, owner, now, message_id, *values),
                     ).rowcount
                 )
         except sqlite3.Error as exc:
@@ -3941,31 +4218,46 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
             return False
 
     def settle_scheduled_message(
-        self, message_id: str, state: str, reason: str | None = None
-    ) -> None:
+        self,
+        message_id: str,
+        state: str,
+        reason: str | None = None,
+        *,
+        seen: ScheduledMessage | None = None,
+    ) -> bool:
         """Write a send's outcome; the rows that rode with it in one message (#5228) get
         the same outcome in the same transaction. A rider keeps its ``with:`` link when
-        the outcome has no reason of its own."""
+        the outcome has no reason of its own. False, and nothing written, when the row is no
+        longer being sent by the agent and process ``seen`` names (#5625)."""
         if state not in ("delivered", "failed"):
             raise ValueError("invalid scheduled message outcome")
         now = datetime.now(UTC).isoformat()
         try:
             with self._lock, self._conn:
-                self._conn.execute(
+                settled = self._conn.execute(
                     "UPDATE scheduled_messages SET state = ?, reason = ?, updated_at = ?"
-                    " WHERE id = ? AND state = 'dispatching'",
-                    (state, reason, now, message_id),
-                )
+                    " WHERE id = ? AND state = 'dispatching'"
+                    + (" AND sent_leg IS ? AND sent_by IS ?" if seen is not None else ""),
+                    (state, reason, now, message_id)
+                    + ((seen.sent_leg, seen.sent_by) if seen is not None else ()),
+                ).rowcount
+                if not settled:
+                    return False
                 self._conn.execute(
                     "UPDATE scheduled_messages SET state = ?, reason = COALESCE(?, reason),"
                     " updated_at = ? WHERE reason = ? AND state = 'dispatching'",
                     (state, reason, now, f"{SCHEDULED_RIDER_PREFIX}{message_id}"),
                 )
+            return True
         except sqlite3.Error as exc:
             self._log_failure("scheduled message settle", exc)
+            return False
 
     def form_scheduled_batch(
-        self, batch: ScheduledMessage, member_ids: Sequence[str]
+        self,
+        batch: ScheduledMessage,
+        member_ids: Sequence[str],
+        newest: tuple[str | None] | None = None,
     ) -> bool:
         """Store ``batch`` as a claimed row and move every member onto it (#5228).
 
@@ -3982,13 +4274,15 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
                         " updated_at = ? WHERE id = ? AND chat_id = ? AND state = 'scheduled'",
                         (f"{SCHEDULED_RIDER_PREFIX}{batch.id}", now, member_id, batch.chat_id),
                     ).rowcount
-                if moved != len(member_ids):
+                if moved != len(member_ids) or (
+                    newest is not None and self.newest_chat_leg(batch.chat_id) != newest[0]
+                ):
                     raise _BatchRaced
                 self._conn.execute(
                     "INSERT INTO scheduled_messages"
                     " (id, chat_id, message, effort, due_at, created_at, state,"
-                    " reason, updated_at, hold_reason)"
-                    " VALUES (?, ?, ?, NULL, ?, ?, 'dispatching', NULL, ?, ?)",
+                    " reason, updated_at, hold_reason, sent_leg, sent_by, sent_at)"
+                    " VALUES (?, ?, ?, NULL, ?, ?, 'dispatching', NULL, ?, ?, ?, ?, ?)",
                     (
                         batch.id,
                         batch.chat_id,
@@ -3997,6 +4291,9 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
                         batch.created_at.isoformat(),
                         now,
                         batch.hold_reason,
+                        batch.sent_leg,
+                        batch.sent_by,
+                        now,
                     ),
                 )
             return True
@@ -4373,6 +4670,19 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
             log.debug("pending event %s unreadable: %s", event_id, exc)
             return None
         return None if row is None else row[0] is not None
+
+    def carried_pending_events(self, action_id: str) -> list[str]:
+        """The notes delivery ``action_id`` took, oldest first; none when unreadable."""
+        try:
+            with self._reading() as conn:
+                rows = conn.execute(
+                    "SELECT text FROM pending_events WHERE action_id = ? ORDER BY seq",
+                    (action_id,),
+                ).fetchall()
+        except sqlite3.Error as exc:
+            log.warning("pending events of %s not read: %s", action_id, exc)
+            return []
+        return [str(row[0]) for row in rows]
 
     def pending_events(self, chat_id: str) -> list[dict[str, Any]]:
         """The notes still waiting for ``chat_id``'s next message, oldest first."""
@@ -4890,48 +5200,6 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
             )
             for row in rows
         }
-
-    def pause_work(self, work_id: str) -> bool:
-        """Pause a Work on this deck (#2559); pausing it again keeps the first time."""
-        try:
-            with self._lock, self._conn:
-                self._conn.execute(
-                    "INSERT OR IGNORE INTO work_paused (work_id, paused_at) VALUES (?, ?)",
-                    (work_id, datetime.now(UTC).isoformat()),
-                )
-        except sqlite3.Error as exc:
-            log.debug("work pause failed: %s", exc)
-            return False
-        return True
-
-    def resume_work(self, work_id: str) -> bool:
-        """End a deck pause; True also when the Work was not paused. False on failure."""
-        try:
-            with self._lock, self._conn:
-                self._conn.execute("DELETE FROM work_paused WHERE work_id = ?", (work_id,))
-        except sqlite3.Error as exc:
-            log.debug("work resume failed: %s", exc)
-            return False
-        return True
-
-    def paused_works(self, *, strict: bool = False) -> dict[str, datetime]:
-        """Every Work paused on this deck, by id (#2559). Unreadable is empty; with ``strict``
-        a failed read raises instead, for a check that must not read it as no pause (#5383)."""
-        try:
-            with self._reading() as conn:
-                rows = conn.execute("SELECT work_id, paused_at FROM work_paused").fetchall()
-        except sqlite3.Error as exc:
-            if strict:
-                raise
-            log.debug("work pause read failed: %s", exc)
-            return {}
-        found: dict[str, datetime] = {}
-        for work_id, paused_at in rows:
-            try:
-                found[str(work_id)] = datetime.fromisoformat(str(paused_at))
-            except ValueError:
-                continue
-        return found
 
     def star_work(self, work_id: str, starred: bool = True) -> bool:
         """Star a Work, or unstar it with ``starred=False`` (#3116). Both are idempotent;
@@ -6356,9 +6624,15 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
         self, pull: str, repository: str, record: dict, *, merged: bool | None = None
     ) -> bool:
         """Write ``pull``'s whole record in one statement; whether it committed."""
+        return self._write(*self._light_write(pull, repository, record, merged))
+
+    @staticmethod
+    def _light_write(
+        pull: str, repository: str, record: dict, merged: bool | None = None
+    ) -> tuple[str, tuple]:
         now = datetime.now(UTC).isoformat()
         flag = 1 if merged else 0
-        return self._write(
+        return (
             "INSERT INTO light_review(pull, repository, record, merged_light, updated_at)"
             " VALUES (?, ?, ?, ?, ?) ON CONFLICT(pull) DO UPDATE SET"
             " record=excluded.record, updated_at=excluded.updated_at"
@@ -6453,18 +6727,114 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
 
     # --- each pull request head's review history (#3957) ---
 
+    def checklist_scope(self, pull, work="", chat=""):
+        from . import work_review
+
+        with self._lock, self._conn as c:
+            c.execute("BEGIN")
+            return work_review.checklist_scope(c, pull.lower(), work, chat)
+
+    def checklist_wanted(self, message):
+        """A missing registration retires a prompt. A failed read leaves it pending."""
+        from . import work_review
+
+        label, _, scope = message.id.removeprefix("work-event:pre-review:").partition(":")
+        pull, _, head = label.partition("@")
+        if not scope:
+            return False
+        with self._lock, self._conn as c:
+            c.execute("BEGIN")
+            if scope != work_review.checklist_scope(c, pull, chat=message.chat_id):
+                return False
+            return not c.execute(
+                "SELECT 1 FROM review_events WHERE pull=? AND "
+                "(head=? OR seq > (SELECT seq FROM review_events WHERE key=?)) AND "
+                "(kind='asked' OR (kind='checklist_done' AND json_extract(data,'$.scope')=?))",
+                (pull, head, message.id, scope),
+            ).fetchone()
+
     def append_review_event(
-        self, pull: str, head: str, kind: str, key: str, at: float, data: dict | None = None
+        self,
+        pull: str,
+        head: str,
+        kind: str,
+        key: str,
+        at: float,
+        data: dict | None = None,
+        *,
+        light_record: dict | None = None,
     ) -> bool:
         """Append one review event; ``False`` when its key is already stored (or the write
-        failed), so a replay adds nothing."""
+        failed), so a replay adds nothing. With a light checklist, return whether the round
+        committed, even on a repeat with an existing checklist key."""
+        pull = pull.lower()
         try:
             with self._lock, self._conn:
+                if (
+                    kind in (review_history.CHECKLIST, review_history.CHECKLIST_DONE)
+                    and data
+                    and data.get("scope")
+                ):
+                    from . import work_review
+
+                    self._conn.execute("BEGIN IMMEDIATE")
+                    if data["scope"] != work_review.checklist_scope(
+                        self._conn, pull, data["work"], data["chat"]
+                    ):
+                        return False
+                if kind in review_history.VERDICTS and data and data.get("request"):
+                    from . import review_limit
+
+                    self._conn.execute("BEGIN IMMEDIATE")
+                    # A recovered receipt may predate request IDs or outlive the
+                    # live ask after close. Only a conflicting request rules it out.
+                    history = review_limit.history(self._conn, pull)
+                    if work := data.get("final_evidence"):
+                        limit = review_limit.decision(history, review_limit.since(self._conn, work))
+                        if (
+                            not review_limit.final_receipt(limit, history, work)
+                            or (
+                                kind != review_history.FINDINGS
+                                and limit.kind != review_history.FINDINGS
+                            )
+                            or limit.request != data["request"]
+                        ):
+                            return False
+                        latest = next(
+                            (
+                                e
+                                for e in reversed(history)
+                                if e.kind in (review_history.ASKED, "dispatch")
+                            ),
+                            None,
+                        )
+                        if not latest or latest.data.get("request") != data["request"]:
+                            return False
+                        if self._conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE name='review_attempt'"
+                        ).fetchone() and review_limit.outstanding(
+                            self._conn, pull, excluding=data["request"]
+                        ):
+                            return False
+                    request = review_limit.answer_request(
+                        history,
+                        data.get("carried_from") or head,
+                        token=data["request"],
+                    )
+                    if request is None:
+                        return False
+                    if data.get("delivery"):
+                        from . import review_authority
+
+                        if review_authority.reconsider_answer(
+                            self._conn, pull, head.lower(), kind, key, data
+                        ):
+                            return True
                 cursor = self._conn.execute(
                     "INSERT OR IGNORE INTO review_events(pull, head, at, kind, key, data)"
                     " VALUES (?, ?, ?, ?, ?, ?)",
                     (
-                        pull.lower(),
+                        pull,
                         head.lower(),
                         float(at),
                         kind,
@@ -6472,7 +6842,11 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
                         json.dumps(data or {}, sort_keys=True),
                     ),
                 )
-            return cursor.rowcount > 0
+                if light_record is not None:
+                    self._conn.execute(
+                        *self._light_write(pull, pull.partition("#")[0], light_record)
+                    )
+            return light_record is not None or cursor.rowcount > 0
         except sqlite3.Error as exc:
             self._log_failure("write", exc)
             return False
@@ -6538,6 +6912,17 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
     def has_review_event(self, key: str) -> bool:
         """Whether an event under ``key`` is stored; ``False`` when unreadable too."""
         return bool(self._query("SELECT 1 FROM review_events WHERE key = ?", (key,)))
+
+    def has_final_review(self, work_id: str) -> bool:
+        """Whether an open pull request of ``work_id`` has a final review stored (#5683);
+        raises when unreadable, so a failed read never takes a shown review away."""
+        return bool(
+            self._query_or_raise(
+                "SELECT 1 FROM review_events WHERE kind = 'final_review'"
+                " AND json_extract(data, '$.work') = ? LIMIT 1",
+                (work_id,),
+            )
+        )
 
     def review_events(self, pull: str) -> list[ReviewEvent]:
         """Every review event of ``owner/repo#n``, all heads, in arrival order."""
@@ -6610,14 +6995,37 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
         rows = self._review_rows(" WHERE kind = 'chat'", ())
         return review_history.chat_heads(rows, chat_repository)
 
+    def restore_review_limit(self, pull: str) -> None:
+        from . import review_limit
+
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            review_limit.restore(self._conn, pull.lower())
+
+    def work_reviews(self):
+        from . import work_review
+
+        with self._reading() as c, c:
+            c.execute("BEGIN")
+            cursor = c.execute("SELECT * FROM work_review")
+            names = [col[0] for col in cursor.description]
+            rows = {row[0]: dict(zip(names, row, strict=True)) for row in cursor}
+            rows = {w: r for w, r in rows.items() if work_review.removed_rounds(r) is None}
+            rows.update(work_review.legacy_holds(c, rows))
+            return rows
+
     def drop_review_events(self, pull: str) -> None:
         """Forget ``owner/repo#n``'s review history: it merged or closed. Its answer rows are
         kept for the Work page first (#5049), in the same transaction, so a reader sees them
         in one table or the other; a key kept already is not copied again."""
+        from . import review_limit
+
         kinds = sorted(review_history.KEPT_KINDS)
         marks = ",".join("?" * len(kinds))
         try:
             with self._lock, self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
+                review_limit.archive(self._conn, pull.lower())
                 self._conn.execute(
                     "INSERT OR IGNORE INTO review_events_kept(pull, head, at, kind, key, data)"
                     " SELECT pull, head, at, kind, key, data FROM review_events"
@@ -6673,8 +7081,12 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
             return 0
 
     def shipped(self, pull: str, head: str) -> ShippedHead | None:
-        """The record of ``pull`` shipped at ``head``, or ``None``."""
-        rows = self._shipped_rows(" WHERE pull = ? AND head = ?", (pull.lower(), head.lower()))
+        """The record of ``pull`` shipped at ``head``, or ``None``; a final decision's intent
+        (below zero, #5670) is none until that head merged."""
+        rows = self._shipped_rows(
+            " WHERE pull = ? AND head = ? AND shipped >= 0",
+            (pull.lower(), head.lower()),
+        )
         return rows[0] if rows else None
 
     def shipped_by_work(self, work: str) -> list[ShippedHead]:
@@ -6853,6 +7265,8 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
             self._closed = True
             readers = list(self._reader_conns)
             self._reader_conns.clear()
+        # A task cancelled at shutdown leaves its worker thread running, so a read can still be
+        # under way here: wait for it. A read that starts later finds its connection closed.
         for conn in readers:
             with suppress(sqlite3.Error):
                 conn.close()

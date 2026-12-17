@@ -12,6 +12,7 @@ import httpx
 import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
+from worker_harness import HARNESSES, settle
 
 from agentdeck.config import AppConfig
 from agentdeck.context_delivery import ContextDelivery, context_request_sha256
@@ -23,7 +24,9 @@ from agentdeck.models import (
     Session,
     SessionStatus,
 )
+from agentdeck.providers.claude_code.provider import ClaudeCodeProvider
 from agentdeck.providers.claude_code.worker import DeliverResult
+from agentdeck.providers.claude_code.worker_client import ClaudeWorkerClient
 from agentdeck.runtime import ClaudeWorkerRuntime, create_runtime_app
 from agentdeck.state import AppState
 
@@ -228,6 +231,27 @@ async def test_a_keep_warm_ping_has_a_route_of_its_own_and_its_old_flag_is_refus
         "automated": True,
         "keep_warm": True,
     }
+
+
+async def test_only_a_continue_tells_the_host_to_start_past_the_cap(tmp_path):
+    """#5598, over the real wire: provider, client and runtime route pass the word on."""
+    app = _runtime_app()
+    host = MagicMock()
+    host.deliver = AsyncMock(return_value=DeliverResult(True, "spawned", session_id="s1"))
+    app.state.claude_workers.hosts["main"] = host
+    account = Account("claude_code:main", "claude_code", "main", tmp_path)
+    provider = ClaudeCodeProvider()
+    provider._workers[account.key] = ClaudeWorkerClient(
+        account, transport=httpx.ASGITransport(app=app)
+    )
+
+    for extra in ({"past_cap": True}, {}):
+        result = await provider.start_session(
+            account, tmp_path, "go on", timeout_s=1, role="work", **extra
+        )
+        assert result.accepted
+        assert host.deliver.await_args.kwargs.get("past_cap", False) is bool(extra)
+        assert host.deliver.await_args.kwargs["role"] == "work"
 
 
 async def test_deliver_and_key_endpoints_route_to_host():
@@ -2552,3 +2576,30 @@ async def test_the_web_asks_the_runtime_to_wake_and_a_dropped_ask_still_launches
     await asyncio.wait_for(launched.wait(), 10)
     assert finished == ["chat-1"]
     assert await web.wake_worker("s1") == "spawned"
+
+
+async def test_the_decks_client_reads_a_real_workers_receipt_as_proof(
+    artifact_runtime_app, tmp_path
+):
+    """#5625: the receipt a Claude worker keeps, through the runtime's own route."""
+    (tmp_path / "claude").mkdir()
+    harness = dict(HARNESSES)["claude_code"](tmp_path / "claude")
+    artifact_runtime_app.state.claude_workers.hosts["main"] = harness.host
+    result = await harness.host.deliver(
+        "issue-1", "go", cwd=harness.cwd, delivery_id="m1", delegated=False
+    )
+    assert result.accepted
+    await settle()
+    deck = ClaudeWorkerClient(
+        Account("claude_code:main", "claude_code", "main", tmp_path),
+        transport=httpx.ASGITransport(app=artifact_runtime_app),
+    )
+    await deck.refresh()
+    (session_id,) = deck.owned_session_ids()
+    assert await deck.delivered(session_id, "m1")
+    assert not await deck.delivered(session_id, "never-sent")
+    # A write that began and was never confirmed proves nothing.
+    harness.receipts("issue-1")["m1"].pop("action")
+    assert not await deck.delivered(session_id, "m1")
+    await deck.stop()
+    await harness.stop()

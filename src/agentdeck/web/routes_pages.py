@@ -28,7 +28,7 @@ from ..composer_suggestions import composer_suggestions
 from ..memory_retry import wake_pending as memory_wake_pending
 from ..providers import PROVIDERS
 from ..providers.base import DETAIL_WINDOW, SessionProvider
-from ..usage_week_chart import WEEK, summed_week_chart, week_chart, week_start
+from ..usage_week_chart import WEEK, ZEROED_LOOKBACK, week_chart, week_start
 from .account_settings import choice_label, effective_new_session_defaults
 from .action_timing import action_timing, timing_span
 from .deps import (
@@ -41,6 +41,7 @@ from .deps import (
 )
 from .render import (
     SessionView,
+    all_accounts_chart,
     render_chat_notes,
     render_chat_transcript,
     render_session_fragments,
@@ -49,7 +50,6 @@ from .render import (
 from .routes_actions import (
     _inject_failure,
     session_can_write_handoff,
-    session_model_preference_context,
     session_title_context,
     starting_chat_context,
 )
@@ -610,13 +610,17 @@ def _week_chart_view(
     start -= back * WEEK
     end = min(now, start + WEEK)
     if summed:
-        series = [db.week_usage_since(key, start, end) for key in keys]
-        before = [db.week_usage_before(key, start) for key in keys]
-        usage = get_state(request).usage
-        resets = [getattr(usage.get(key), "seven_day_resets_at", None) for key in keys]
-        chart = summed_week_chart(series, start, end, before=before, resets=resets)
+        chart = all_accounts_chart(db, get_state(request), keys, start, end)
     else:
-        chart = week_chart(db.week_usage_since(keys[0], start, end), start, end, known_start=known)
+        chart = week_chart(
+            db.week_usage_since(keys[0], start, end),
+            start,
+            end,
+            known_start=known,
+            reset=resets_at,
+            zeroed=db.week_usage_zeroed(keys[0], start - ZEROED_LOOKBACK),
+            today=now,
+        )
     return {
         "chart": chart,
         "back": back,
@@ -1068,6 +1072,7 @@ async def _render_session_detail(
     # the full page mounts them, through ``work_column_path``.
     from ..work_overview import work_href
     from .work_view import (
+        chat_final_review,
         chat_map_strip,
         chat_work_actions,
         chat_work_id,
@@ -1136,6 +1141,9 @@ async def _render_session_detail(
             "seen_now": (work_id,) if work_id is not None else (),
             "work_card": work_card,
             "work_buttons": work_buttons,
+            "final_review_html": await chat_final_review(
+                request.app, templates, state.chat_identity_key(session.key), work_id
+            ),
             # A wayfinder ticket's chat (#3696): its map above the question form.
             "map_strip": chat_map_strip(request.app, work_id),
             "pending_messages": pending_injection_messages(
@@ -1175,14 +1183,7 @@ async def _render_session_detail(
                 asdict(item) for item in composer_suggestions(account, session.cwd)
             ],
             "composer_phrases": composer_phrases(get_db(request)),
-            "session_efforts": (
-                provider.selectable_efforts
-                if Capability.EFFORT in session.capabilities
-                else ()
-            ),
             **session_title_context(request, effective_session),
-            **session_model_preference_context(request, effective_session, provider),
-            "model_preference_available": bool(provider.selectable_models),
             "permission_prompts_available": (
                 Capability.PERMISSION_PROMPTS in session.capabilities
             ),

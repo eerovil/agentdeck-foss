@@ -109,7 +109,7 @@
 //   words, the send, the press of Send, the reply on the page and the first voice
 //   came is saved in the voice log, which adds the host's own share (the chat taking
 //   the message, its first answer) and shows a median and slowest (#4360).
-// - After the reply it listens. Two seconds of silence after speech sends what
+// - Listening for a message: two seconds of silence after speech sends what
 //   was heard through the composer's own Send, so it queues, steers and is refused
 //   exactly like a typed message. "cancel" alone discards it. Through the host,
 //   sound starting again holds the send back, but a cough or a fan does not hold it
@@ -126,11 +126,11 @@
 //   1 s of speech whose words read as English, with one of English's own small
 //   words, is no words ("Peace on you.", "Korea Any."), unless it is a short
 //   answer, a command or a number; "Ootko?" and "Back." still go.
-// - While the agent works it listens too: "stop" alone presses Stop, and anything
-//   else is sent as a follow-up.
-// - Any listening with no words for 15 s (`[speech] idle_listen_seconds`, #3424)
-//   gives up with a low tone. With 🎧 off 🎤 then turns off (#4201); with 🎧 on,
-//   through the host it waits for "Hey Jarvis" (#3425, #3476) until voice mode is
+// - Listening while the agent works, "stop" alone presses Stop, and anything else is
+//   sent as a follow-up.
+// - Any listening with no words for 15 s (`[speech] idle_listen_seconds`, #3424; 8 s
+//   where After replies opened it, #5628) gives up with a low tone. With 🎧 off 🎤 then
+//   turns off (#4201); with 🎧 on, through the host it waits for "Hey Jarvis" (#3425, #3476) until voice mode is
 //   turned off: each phrase still goes to the host, but only one with "Hey Jarvis"
 //   in it is acted on. The words after it are
 //   sent as above; "Hey Jarvis" alone beeps and listens (#3781). A reply that lands
@@ -151,10 +151,8 @@
 //   mode is on the deck turns down any new question box, and the agent asks in
 //   speech. A secret question is never read: "Answer on screen." With 🎧 on, the
 //   answer asks the agent for a 🔊 line saying it back (#3876), as a message would.
-// - Reading with the host's voice, it listens too (#3426): words that are not the
-//   reading's own echo stop it and start the person's message; "stop" alone only
-//   stops it. A cough, a bump or background noise does not pause it at all
-//   (#3467): sound held for 0.4 s is checked for words, and only words pause it.
+// - Reading with the host's voice in Jarvis, "Hey Jarvis" stops it (#3426, #3798) and
+//   the words after it start the person's message; "stop" after it only stops it.
 // - The screen is kept awake while voice mode is on; a tap on either button resumes
 //   a paused voice mode. With 🎧 off nothing is said, voice mode's own lines
 //   included, and messages ask for no 🔊 line.
@@ -167,12 +165,19 @@
 //   says "Sending…", what was heard is sent, and it goes to Jarvis. Jarvis is voice
 //   mode's only (#4201): with 🎧 off, 🎤 turns off where it would wait for the name,
 //   letting go of the microphone (at the tap, for a tap), and its menu has no
-//   Jarvis. A long press opens a menu of Jarvis, Always (all of the above: it listens after every reply and while the
-//   agent works, waiting for the name after the idle spell) and Off. "lopeta
-//   kuuntelu" said alone switches to Jarvis. The choice is carried to the next chat
+//   Jarvis. A long press opens a menu of Jarvis, After replies and Off. "lopeta
+//   kuuntelu" said alone goes back to waiting for the name. The choice is carried to the next chat
 //   in the tab like 🎧 and 🎤, never kept on the device: a new voice mode starts in
 //   Jarvis. Plain dictation is gone from the chat composer; New work and new chat
 //   forms still dictate (composer_speech.js).
+// - After replies (#5628) took the place of Always, which took all talk for messages:
+//   it is Jarvis, the microphone open for the name the whole time, and once the agent
+//   has spoken it also listens openly for 8 s without words, with nobody calling it:
+//   after the turn's end, a reply read while a new turn already runs, or a question box.
+//   Words said in that time are heard out and sent. Picking it turns 🎧 on too.
+// - Listening is told by ear (#5628): a high beep when it starts (880), and again when
+//   words were heard but let go of, so the owner says them again; a low one (330) when it
+//   ends with nothing sent, the sent beep (660) when they went. Each is in the voice log.
 // - Jumping between chats (#3816, #3857): any chat can move its page to another chat
 //   (chat_jump.js), and voice mode carries on there. With voice mode on, the move waits
 //   until that chat's turn has ended and its reply was read, so that is heard first
@@ -199,6 +204,9 @@
   // Listening with no words heard for this long rests (#3424); the page's
   // `data-voice-idle-seconds` (`[speech] idle_listen_seconds`) overrides it.
   var IDLE_LISTEN_MS = 15000;
+  // After replies: how long it listens by itself after a reply with no words
+  // (#5628), or the idle spell above when that is shorter.
+  var AFTER_REPLY_MS = 8000;
   // The final reply can land a moment after the status leaves "thinking": a turn
   // ended with no reply of its own on the page yet waits this long for it. One whose
   // reply is already there is read at once (#4543).
@@ -341,7 +349,7 @@
       // How Whisper writes "Hey Jarvis" (#3476): "Hey, Jarvis.", "Hi Jarvis!", "Hei Jarvis".
       re: /\b(?:hey|hei|hay|hi|hai|a)[\s,.!-]*(?:jarvis|jarvi|javis|jarves|jarvus)\b[\s,.!?:;-]*/i,
       // "Ei tarvis" is Finnish for "no need", so "Tarvis" is the name only after a greeting.
-      calls: calls('hey|hei|hay|hi|hai', '(?:j|ch)ar[vb][ieu]s|javis',
+      calls: calls('hey|hei|hay|hi|hai|h', '(?:j|ch)ar[vb][ieu]s|javis',
         'jarvi|tarvis|travis|darvis|garvis|harvis')
     },
     alexa: {
@@ -421,10 +429,11 @@
   }
   // The device-kept mode of #3540, cleared on load (#3787).
   var OLD_LISTEN_KEY = 'agentdeck.voiceListenMode';
-  // With 🎧 off there is no Jarvis (#4201): 🎤 listens for one message, or Always.
+  // With 🎧 off there is no Jarvis (#4201): 🎤 listens for one message. After replies
+  // is still offered, and turns 🎧 on (#5628).
   var MIC_TITLE = {
-    off: 'Tap to talk · hold for Jarvis, Always or Off',
-    plain: 'Tap to talk · hold for Always or Off',
+    off: 'Tap to talk · hold for Jarvis, After replies or Off',
+    plain: 'Tap to talk · hold for After replies or Off',
     listening: 'Listening · tap when done · hold for the menu',
     waiting: 'Waiting for “Hey Jarvis” · tap to talk · hold for the menu'
   };
@@ -801,6 +810,7 @@
   // How loud voice mode's beeps peak: 0.15 was too quiet to hear across a kitchen,
   // so the owner asked for louder ones everywhere (#4364).
   var BEEP_GAIN = 0.6;
+  var LAST_BEEP_MS = 400;
   function tone(freq) {
     var v = voice;
     var ctx = v && v.audio;
@@ -816,6 +826,16 @@
       osc.start();
       osc.stop(ctx.currentTime + 0.2);
     } catch (e) { /* no audio here */ }
+  }
+
+  // A beep that says whether it listens, and its row in the voice log (#5628): where the
+  // owner hears none, the row says whether one was played and into which headset.
+  function soundMic(v, freq, what) {
+    tone(freq);
+    if (freq === 330) v.endTold = true;
+    logPresses([{ source: 'mic', at: Date.now(), what: freq + ' Hz · ' + what,
+      audio: 'sound ' + (v.audio ? v.audio.state : 'off'),
+      route: v.capture && v.capture.headset ? 'headset in call mode' : 'no headset' }], v.key);
   }
 
   // ---- what to speak ------------------------------------------------------
@@ -1269,59 +1289,32 @@
     }, function () { win.pending = false; });
   }
 
-  // While it reads, the microphone stays open, so "Hey Jarvis" can stop it. Since
-  // #3842 no echo cancelling is asked for (it put the phone in call mode, too quiet
-  // to hear), so the reading's own sound reaches the microphone; each phrase goes
-  // to the host, and the checks below let that echo go: words that are not the
-  // reading's own stop it and start the person's message; "stop" alone only stops
-  // it. A cough, a bump or noise reads on untouched (#3467): sound held for
-  // OVERHEAR_CHECK_MS is checked for words, and again every OVERHEAR_RECHECK_MS of
-  // sound, and only words that are not the reading's echo pause it while the
-  // phrase is heard out; an echo after all resumes it a second before the pause.
-  // Every pause resumes, however many (the owner's decision on #3426).
-  // In Jarvis mode the room's talk would cut every reply short (#3540): each phrase
-  // goes to the wake word detector instead, and only "Hey Jarvis" stops the reading
-  // (#3798). A reading that says the name itself is heard by Whisper, so its own
+  // While it reads with 🎤 on, the microphone stays open, so "Hey Jarvis" can stop
+  // it, in After replies too (#5628). Since #3842 no echo cancelling is
+  // asked for (it put the phone in call mode, too quiet to hear), so the reading's own
+  // sound reaches the microphone, and the checks below let that echo go. The room's
+  // talk would cut every reply short (#3540): each phrase goes to the wake word
+  // detector, and only "Hey Jarvis" stops the reading (#3798), the words after it
+  // being the message; a pause that was only the echo resumes a second before it. A reading that says the name itself is heard by Whisper, so its own
   // echo (which the detector wakes on) is let go of.
   var REWIND_S = 1;
-  var OVERHEAR_CHECK_MS = 400;
-  var OVERHEAR_RECHECK_MS = 700;
 
   function overhear(v, played, woken) {
     if (!v.hears || !v.capture || v.played !== played) return;
     var rec = new HostRecognition(v);
     rec.unasked = true;
     v.overheard = rec;
-    if (v.room) rec.waking = wakeWord().re.test(played.text) ? 'whisper' : v.wake;
+    rec.waking = wakeWord().re.test(played.text) ? 'whisper' : v.wake;
     if (woken) { rec.woken = true; rec.wokeAt = 0; }
     if (rec.waking === 'detector') rec.onchunk = function (samples, rate) {
       watchWindow(v, played, samples, rate);
-    };
-    var checked = 0;
-    var checking = false;
-    rec.onsound = function (soundMs) {
-      if (checking || rec.waking || v.overheard !== rec || !v.source) return;
-      if (soundMs < (checked ? checked + OVERHEAR_RECHECK_MS : OVERHEAR_CHECK_MS)) return;
-      checked = soundMs;
-      checking = true;
-      rec.probe(function (spoken, text) {
-        checking = false;
-        if (!spoken || echoOf(text, played.text) || v.overheard !== rec || !v.source) return;
-        var source = v.source;
-        v.source = null;
-        played.held = true;
-        played.at = Math.max(0, v.audio.currentTime - played.from);
-        try { source.stop(); } catch (e) { /* already ended */ }
-        progressed(v, 0);
-        showStatus('Listening…');
-      });
     };
     var lang = [v.lang, v.heardLang];
     rec.onresult = function (event) {
       var text = event.results[0][0].transcript;
       v.misheard = false;
       if (v.overheard !== rec) { logDropped(v, text, 'heard after the reading ended'); return; }
-      var name = rec.waking && findName(text, rec.woken || event.results[0].woke);
+      var name = findName(text, rec.woken || event.results[0].woke);
       // Woken by a window, a phrase that is only the reading's echo was the name
       // alone (#3842).
       if (rec.woken && !name && echoOf(text, played.text)) {
@@ -1343,7 +1336,7 @@
           name = wakeWord().re.exec(text);
         }
       }
-      if (!rec.woken && ((rec.waking && !name && !event.results[0].woke) || echoOf(text, played.text))) {
+      if (!rec.woken && ((!name && !event.results[0].woke) || echoOf(text, played.text))) {
         logDropped(v, text, echoOf(text, played.text) ? 'the reading heard back'
           : 'said over the reading without the name');
         // What the host made of the reading is not what the person speaks.
@@ -1366,7 +1359,7 @@
         doubts = after.doubts;
       }
       var stop = words(text).join(' ') === 'stop';
-      if (rec.waking && !stop) v.once = true;
+      if (!stop) v.once = true;
       // Its end listens, and that listening starts from these words.
       if (!stop) {
         v.interrupted = text;
@@ -1480,12 +1473,22 @@
 
   // A reading that ends was heard (#3520): only then is it the last line heard, so
   // no way of stopping one early can leave a line half heard as the last one.
-  function heardOut(v, text) {
+  function heardOut(v, text, over) {
     if (v.reading) markReadEnd(v);
     v.reading = null;
     v.cutReading = false;
     v.cutHeard = null;
     v.lastAloud = text;
+    owesListening(v, over);
+  }
+
+  // The agent has spoken (#5628): After replies listens once its turn has ended, at once
+  // or when it does (#3456). `due` is 'now' when the turn of the line read is `over`
+  // though a new one already runs: a message from the deck can start one while the reply
+  // is read.
+  function owesListening(v, over) {
+    v.due = over ? 'now' : v.due || 'ended';
+    v.noiseAgain = true;
   }
 
   // A reply or note stopped before its end — talked over, a tap, a hold, the page
@@ -1495,6 +1498,7 @@
   // much went unheard rather than repeat the whole reply.
   function cutShort(v, reading, played) {
     if (!reading) return;
+    v.due = false;
     v.cutReading = true;
     v.lastAloud = reading.last;
     v.cutHeard = null;
@@ -1688,8 +1692,7 @@
 
   // One phrase, with a speech recognizer's shape (start, abort, onresult, onerror,
   // onend, plus onspeechstart), which `run` drives. It
-  // ends after one transcribed phrase, or after 8 s with no speech. `onsound`
-  // hears how long the phrase has been loud so far, chunk by chunk.
+  // ends after one transcribed phrase, or after 8 s with no speech.
   function HostRecognition(v) {
     this.v = v;
     this.done = false;
@@ -1780,7 +1783,6 @@
           sound = chunkMs;
           self.heardSound = true;
           if (self.onspeechstart) self.onspeechstart();
-          if (self.onsound) self.onsound(sound);
         } else if (waited >= (self.woken ? self.wokeAt + WOKEN_WAIT_MS : HOST_NO_SPEECH_MS)) {
           self.finish(null);
         }
@@ -1813,7 +1815,6 @@
       if (loud) {
         loudTo = phrase.length * chunkMs;
         sound += chunkMs;
-        if (self.onsound) self.onsound(sound);
       }
       var paused = quiet >= HOST_PAUSE_MS;
       // The longer start is not the speaker's time: the cap and the talk check count
@@ -2222,7 +2223,7 @@
   HostRecognition.prototype.beepEarly = function (s) {
     if (this.beepedAt || s.woke || s.clipped || this.aborted || this.hushed() || quietNight()) return;
     this.beepedAt = Date.now();
-    tone(880);
+    soundMic(this.v, 880, 'the name heard: listening started');
   };
 
   // The stream heard the name: the beep now, before the phrase ends, unless it was
@@ -2240,7 +2241,10 @@
     clearTimeout(s.timer);
     this.woken = true;
     this.wokeAt = this.waited || 0;
-    if (!this.beepedAt) { this.beepedAt = Date.now(); tone(880); }
+    if (!this.beepedAt) {
+      this.beepedAt = Date.now();
+      soundMic(v, 880, 'the name heard: listening started');
+    }
     showStatus('Listening…');
     // The phrase had ended, waiting for this answer: it is heard now.
     if (s.body && s.nameOnly && !this.saidAfterName(s.at)) { this.listenAfterName(); return; }
@@ -2361,13 +2365,15 @@
       if (self.aborted) { logDropped(v, text, 'listening had stopped'); return; }
       if (wake) logWake(wake, text);
       // A fragment of junk is no words at all (#3934).
-      if (text && fragment(v, text, heard)) { logDropped(v, text, 'a fragment of junk'); text = ''; }
+      var junk = text && fragment(v, text, heard);
+      if (junk) { logDropped(v, text, 'a fragment of junk'); text = ''; }
+      if (!text && heard.other_voice) logDropped(v, '', "another person's voice", true);
       if (text) {
         // Whisper can call English sound Finnish and still write English words: the
         // words win.
         v.lang = v.heardLang = v.always || wordsLanguage(text) || (heard.language === 'fi' ? 'fi' : 'en');
         self.heard(text, !!(wake && wake.detected), doubtSpans(text, heard.segments), heard.ms);
-      }
+      } else if (junk || heard.other_voice) sayAgain(v, self);
       self.end();
     }).catch(function () {
       if (self.aborted) return;
@@ -2385,6 +2391,19 @@
       });
     });
   };
+
+  // Words came while it listens but were let go of, or were only the name (#5628): the
+  // high beep again and the whole time to say them once more, or the owner cannot tell
+  // they were lost. At most AGAIN_MAX times a listening, so talk in the room does not
+  // keep it open.
+  var AGAIN_MAX = 2;
+  function sayAgain(v, rec) {
+    if (voice !== v || v.rec !== rec || v.mode !== 'listening' || v.doneTap || v.boxWaits || heard(v)) return;
+    if (v.again >= AGAIN_MAX) return;
+    v.again += 1;
+    soundMic(v, 880, 'words let go of, listening on');
+    idle(v);
+  }
 
   // Whether the speech service says it is still loading its model (#3766): false
   // when it says it is loaded, or cannot be asked at all.
@@ -2752,6 +2771,7 @@
     // A tap on 🎤, or "Hey Jarvis" alone, listens for one message in any mode (#3540).
     var once = v.once;
     v.once = false;
+    var wasListening = v.mode === 'listening';
     // Woken over a 🔊 note read while it waited, it listens for the message (#3798).
     if (once && purpose === 'wake') purpose = working() ? 'turn' : 'answer';
     stopListening(v);
@@ -2764,9 +2784,9 @@
     // (#4201): with 🎧 off, where it would wait for the name 🎤 turns off instead, so
     // the branches below let go of the microphone, or rest on a question box.
     var open = purpose === 'question' && v.question && v.question.tapped;
-    if (v.hears && !v.reads && !once && (purpose === 'wake' || (v.room && !open))) {
+    if (v.hears && !v.reads && !once && (purpose === 'wake' || !open)) {
       v.hears = false;
-      v.room = true;
+      v.after = false;
       remember(v);
       showMic(v);
       if (purpose === 'wake') purpose = working() ? 'turn' : 'answer';
@@ -2777,7 +2797,11 @@
     // on a box's next question after a tap that answered the last one turned 🎤 off
     // with 🎧 off (#4201 review).
     var asked = purpose === 'question' && !once && !(v.question && v.question.tapped);
-    if (asked && v.hears && v.room) purpose = 'wake';
+    // After replies (#5628): the agent has spoken, so it listens without the name.
+    var opens = afterReplies(v) && !once &&
+      (asked ? !!v.due : v.due === 'now' || (purpose === 'answer' && !!v.due));
+    if (opens && purpose === 'wake') purpose = working() ? 'turn' : 'answer';
+    if (asked && v.hears && !opens) purpose = 'wake';
     else if (purpose === 'question' && !once && !v.hears) {
       v.purpose = purpose;
       closeMicrophone(v);
@@ -2796,7 +2820,8 @@
       showStatus('');
       return;
     }
-    if (purpose !== 'question' && !once && v.room) purpose = 'wake';
+    v.openMs = opens ? Math.min(v.idleMs, AFTER_REPLY_MS) : v.idleMs;
+    if (purpose !== 'question' && !once && !opens) purpose = 'wake';
     v.purpose = purpose;
     dropEarly(v, 'not sent: listening started over');
     // The night starts or ends while it waits: it looks again then.
@@ -2826,19 +2851,35 @@
     if (!interrupted || interrupted !== v.toned) v.toned = '';
     v.base = v.input.value.replace(/\s+$/, '');
     v.quickEnds = 0;
+    if (!v.captureReady) openMicrophone(v);
     if (purpose === 'wake') {
+      // Any end with no beep of its own, such as a question box that went away (#5628).
+      if (wasListening && !v.endTold) soundMic(v, 330, 'listening ended');
       setMode('waiting');
       showStatus(waitingLine());
       run(v);
       return;
     }
+    v.due = false;
+    v.again = 0;
+    v.endTold = false;
     setMode('listening');
     showStatus(purpose === 'question' ? 'Listening for your answer…' : 'Listening…');
     // The stream beeped already when it heard the name (#4539).
-    if (!beeped) tone(880);
-    idle(v);
+    var opening = !v.capture && v.captureReady;
+    if (!opening) {
+      if (!beeped) soundMic(v, 880, 'listening started');
+      idle(v);
+    }
     if (interrupted) v.hearing = false;
     run(v);
+    // Opened just now (#5628): the beep and the silence count from when it records,
+    // since a headset takes a moment to switch.
+    if (opening) opening.then(function () {
+      if (current() !== v || v.mode !== 'listening' || v.captureReady !== opening || !v.capture) return;
+      soundMic(v, 880, 'listening started');
+      idle(v);
+    });
     // Words said over the reading are sent like any heard, unless more follow.
     if (interrupted) {
       show(v);
@@ -2847,21 +2888,27 @@
     }
   }
 
-  // Gives up once no words have come for `v.idleMs`; words heard start it again.
+  // Gives up once no words have come for `v.openMs`; words heard start it again.
   // It then waits for "Hey Jarvis" with the microphone kept open, by the owner's
-  // decision on #3424; a question box rests.
+  // decision on #3424; a question box rests, but waits for the name in After replies
+  // (#5628).
   function idle(v) {
     clearTimeout(v.giveUpTimer);
     function giveUp() {
       if (voice !== v || v.mode !== 'listening') return;
       // Words waiting to be sent, or a phrase the host is still hearing, go first.
       if (heard(v) || v.hearing) { v.giveUpTimer = setTimeout(giveUp, SEND_AFTER_MS); return; }
-      tone(330);
+      soundMic(v, 330, 'no words: listening ended');
       if (v.purpose !== 'question') { listen('wake'); return; }
+      if (afterReplies(v)) {
+        if (v.question) v.question.tapped = false;
+        listen('question');
+        return;
+      }
       stopListening(v);
       rest(TAP_TO_ANSWER, true);
     }
-    v.giveUpTimer = setTimeout(giveUp, v.idleMs);
+    v.giveUpTimer = setTimeout(giveUp, v.openMs);
   }
 
   function run(v) {
@@ -2878,7 +2925,7 @@
       // Already listening, the name called again is not words: it goes on listening.
       if (v.purpose !== 'wake') {
         said = cutCalls(said.text, said.doubts, 0, true);
-        if (!said.text) { idle(v); return; }
+        if (!said.text) { sayAgain(v, rec); return; }
       }
       idle(v);
       addPhrase(v, said.text, said.doubts);
@@ -3065,6 +3112,10 @@
     if (listeningMode(v)) setMode('idle');
   }
 
+  // After replies (#5628): Jarvis that also listens for a short while once the agent has
+  // spoken. It is picked with 🎧 on only, as it needs something read aloud.
+  function afterReplies(v) { return v.hears && v.after; }
+
   // Listening for a message or an answer, or waiting for "Hey Jarvis".
   function listeningMode(v) {
     return v.mode === 'listening' || v.mode === 'waiting';
@@ -3075,6 +3126,7 @@
     var v = voice;
     if (!v) return;
     v.idled = !!idled;
+    if (v.mode === 'listening') soundMic(v, 330, 'listening ended: ' + text);
     // Any other rest ends a wait to start again (#4904); `background` sets it after.
     v.appRetrying = false;
     clearTimeout(v.appRetryTimer);
@@ -3101,6 +3153,11 @@
     var again = what !== 'headphones' && appHeadphones() &&
       (v.mode !== 'resting' || v.appRetrying);
     if (what !== 'frozen' && what !== 'headphones' && !again) v.blocked[what] = true;
+    // After replies (#5628): the listening this cut off, or kept from starting, is
+    // still owed when voice mode goes on: at once where it had started, also while a
+    // new turn runs; not where words said in it are being sent.
+    if (v.mode === 'listening' && !v.endTold && !v.waitingFor) v.due = 'now';
+    else if (what === 'listen') v.due = v.due || 'ended';
     if (v.reading) {
       // The reply cut off is read again first, in turn with what landed meanwhile.
       var cut = v.readFrom !== null && v.spokenId;
@@ -3218,16 +3275,13 @@
     if (ROOM_PHRASE.test(said)) {
       logDropped(v, text, 'a command: only after the name');
       restoreDraft(v);
-      v.room = true;
-      v.hears = true;
-      remember(v);
       speak(ownLine('room'), function () { listen(working() ? 'turn' : 'answer'); });
       return;
     }
     if (said === 'cancel') {
       logDropped(v, text, 'a command: cancel');
       restoreDraft(v);
-      tone(330);
+      soundMic(v, 880, 'cancelled, listening on');
       showStatus('Cancelled · listening…');
       return;
     }
@@ -3237,7 +3291,7 @@
       // The side chat has no Stop of its own here (#4349): the main chat's is not
       // pressed for it, and "stop" is not sent to it either.
       if (onSide(v)) {
-        tone(330);
+        soundMic(v, 880, 'stop not taken here, listening on');
         showStatus('Stop works only in the main chat · listening…');
         return;
       }
@@ -3260,10 +3314,8 @@
       showStatus('Could not send · on screen');
       return;
     }
-    if (v.toned !== text) tone(660);
-    // Kept, so words the fast agent holds for the rest (#3934) are not beeped again
-    // at their send; the next listening clears it.
-    v.toned = text;
+    // Beeped as they came back (#4901), and not again at the send; others beep there.
+    var toned = v.toned === text;
     showStatus('Heard · passing it on…');
     // One phrase at a time: listening waits for the fast agent's answer, so no
     // later phrase is written into the draft this one is sent from.
@@ -3310,6 +3362,13 @@
         }
         listen(working() ? 'turn' : (v.relayPurpose || 'answer'));
       };
+      // Not sent, and it no longer listens: the low beep says so (#5628), or the
+      // "heard" beep would be the last the person hears of it.
+      var notSent = function (why) {
+        after();
+        if (current() !== v || v.question) return;
+        if (v.mode !== 'listening' && v.mode !== 'speaking') soundMic(v, 330, 'not sent: ' + why);
+      };
       if (answer && answer.jump) {
         // The way back to the deck chat (#3816): the words go nowhere, the page goes there.
         v.input.value = v.input.value === shown ? base : v.input.value;
@@ -3326,7 +3385,7 @@
         // that chat's draft, and the words were meant for the one left.
         showStatus('Not sent · switched chats');
         reportSent(v, id, null, 'not sent: switched chats');
-        after();
+        notSent('switched chats');
         return;
       }
       if (answer && answer.relay === null) {
@@ -3336,7 +3395,10 @@
         v.input.dispatchEvent(new Event('input', { bubbles: true }));
         showStatus('Not sent · listening…');
         reportSent(v, id, null, 'not sent: taken as noise');
-        after();
+        // After replies listens once more, so noise does not use up the owner's turn to
+        // speak, and talk in the room cannot keep it going either (#5628).
+        if (v.noiseAgain && !working()) { v.noiseAgain = false; v.due = 'ended'; }
+        notSent('taken as noise');
         return;
       }
       // Not over a reading or a question box that came meanwhile: those take the
@@ -3402,6 +3464,7 @@
       // Its answer is timed from here (#4360). Each sent phrase keeps its own clock,
       // so a second one sent while the first waits does not take over its answer.
       if (clock && clock.id === id) answerPressed(v, clock, relayTarget, value);
+      if (!toned) soundMic(v, 660, 'words sent');
       button.click();
       v.fastSay = null;
       reportSent(v, id, value, answer ? 'sent' : clear ? 'sent as heard: clear words'
@@ -3446,7 +3509,7 @@
     var send = v.form.querySelector('#composer-controls button[type="submit"]:not(.stop-button)');
     if (!send || send.disabled) return;
     v.toned = text;
-    tone(660);
+    soundMic(v, 660, 'words heard');
   }
 
   // The fast agent asked as soon as the words come back (#3765), with the send still
@@ -3973,7 +4036,13 @@
     labels.forEach(function (label, i) {
       lines.push(SAID[lang].option + ' ' + (i + 1) + ', ' + label + '.');
     });
-    speak(lines.join(' '), function () { listen('question'); }, lang);
+    speak(lines.join(' '), hearAnswer, lang);
+  }
+
+  // The question was read (#5628): After replies listens for the answer.
+  function hearAnswer() {
+    if (voice) voice.due = 'now';
+    listen('question');
   }
 
   // A question box is read in the language it is written in, even for an owner who
@@ -4087,7 +4156,7 @@
     }
     if (doubted && !q.retried) {
       q.retried = true;
-      speak(ownLine('again'), function () { listen('question'); });
+      speak(ownLine('again'), hearAnswer);
       return;
     } else if (doubted) {
       v.question = null;
@@ -4117,7 +4186,7 @@
       if (options.length && asksAgent) markFree(other);
     } else if (!q.retried) {
       q.retried = true;
-      speak(ownLine('number'), function () { listen('question'); });
+      speak(ownLine('number'), hearAnswer);
       return;
     } else {
       v.question = null;
@@ -4126,7 +4195,8 @@
     }
     q.index += 1;
     q.retried = false;
-    tone(660);
+    soundMic(v, 660, 'question answer accepted');
+    v.endTold = true;
     askNext(v);
   }
 
@@ -4157,6 +4227,9 @@
       // Its reply is read next; nothing more is said about its work.
       v.quiet = null;
       clearTimeout(v.quietTimer);
+      // Its reply is read already, as a note: the line heard is an ended turn's (#5628).
+      var read = lastReply();
+      v.over = read && read.id === v.spokenId ? read.id : '';
       // Words still being spoken are sent by their own 2 s of silence, not cut off here.
       waitForReply(v);
     }
@@ -4223,6 +4296,13 @@
     }
     if (last) finals.push({ reply: last, ended: false });
     return { finals: finals };
+  }
+
+  // Whether the line `id`, read while a turn ran, was an ended turn's final reply (#5628).
+  function turnOver(id) {
+    return !!id && (voice.over === id || turnReplies().finals.some(function (final) {
+      return final.ended && final.reply.id === id;
+    }));
   }
 
   // The reply to read next (#5228): the final reply of the first turn after the last
@@ -4350,7 +4430,7 @@
       return;
     }
     v.replyDeadline = 0;
-    // 🎧 off (#3540): nothing is read, and Always mode listens now the turn ended.
+    // 🎧 off (#3540): nothing is read.
     if (!v.reads) {
       v.spokenId = reply.id;
       listen(working() ? 'turn' : 'answer');
@@ -4363,7 +4443,7 @@
     replyRead(v, reply);
     readAloud(v, text);
     speak(text, function () {
-      heardOut(v, text);
+      heardOut(v, text, true);
       // Replies that landed while this one was read follow it, in order (#5228).
       // A turn running meanwhile reads its note after them.
       if (current() === v && !questionForm() &&
@@ -4423,7 +4503,7 @@
     replyRead(v, reply);
     readAloud(v, text);
     speak(text, function () {
-      heardOut(v, text);
+      heardOut(v, text, turnOver(reply.id));
       v.noting = false;
       // The turn ended meanwhile: its reply is read before anything listens (#3456).
       if (replyIfEnded(v)) return;
@@ -4551,6 +4631,7 @@
     var idled = v.mode === 'resting';
     speak(text, function () {
       v.noting = false;
+      owesListening(v);
       if (replyIfEnded(v)) return;
       if (working() && idled) rest('Voice mode on', true);
       else listen(!working() ? 'answer' : asleep ? 'wake' : 'turn');
@@ -4823,7 +4904,7 @@
     clearTimeout(draft.stall);
     if (v.draft === draft) v.draft = null;
     v.noting = false;
-    heardOut(v, draft.said);
+    heardOut(v, draft.said, turnOver(draft.rowId));
     // Ended while it still waited for sentences: talked over (`spoke` ends it), so
     // its line counts as read, as after a tap (`dropDraft`).
     if (!draft.rowId) {
@@ -4908,6 +4989,7 @@
     clearTimeout(v.noteTimer);
     clearTimeout(v.quietTimer);
     v.replyDeadline = 0;
+    v.due = false;
     v.quiet = null;
     v.awaiting = false;
     v.noted = false;
@@ -4998,7 +5080,7 @@
       skipClear: control.hasAttribute('data-voice-skip-clear'),
       audio: audio, mode: 'idle', phrases: [], base: '', working: working(),
       blocked: {}, run: Date.now().toString(36) + Math.random().toString(36).slice(2),
-      reads: false, hears: false, room: true, target: switchShown(), seen: {},
+      reads: false, hears: false, after: false, target: switchShown(), seen: {},
       landedReading: {}, readFrom: null
     };
     document.documentElement.classList.add('voice-on');
@@ -5047,6 +5129,10 @@
   function hush(v) {
     var noting = v.noting;
     v.noting = false;
+    // Stopped, After replies only waits for the name until the next reading's end or a
+    // tap on 🎤, by the owner's decision (#5628); so does a note read before it.
+    v.due = false;
+    if (v.question) v.question.tapped = false;
     stopSpeaking(v);
     if (v.question) listen('question');
     else if (!(noting && replyIfEnded(v))) listen(working() ? 'turn' : 'answer');
@@ -5099,8 +5185,9 @@
   // 🎤 off: the microphone is let go of and words not yet sent are taken back; it
   // comes back on in Jarvis.
   function stopHearing(v) {
+    if (v.mode === 'listening' && !v.endTold) soundMic(v, 330, 'listening ended: 🎤 off');
     v.hears = false;
-    v.room = true;
+    v.after = false;
     v.once = false;
     remember(v);
     if (listeningMode(v)) {
@@ -5110,7 +5197,6 @@
     }
     closeMicrophone(v);
     showMic(v);
-    tone(330);
     if (!v.reads && v.mode !== 'speaking') off('');
   }
 
@@ -5132,6 +5218,7 @@
     clearTimeout(v.jumpTimer);
     if (jump) setTimeout(jump.go, 0);
     if (!leaving) forget();
+    if (!leaving && v.mode === 'listening') soundMic(v, 330, 'listening ended: ' + (why || 'voice mode off'));
     stopListening(v);
     stopSpeaking(v);
     clearTimeout(v.replyTimer);
@@ -5161,7 +5248,8 @@
       if (spare && spare.close) { try { spare.close(); } catch (e) { /* closed */ } }
       spare = v.audio;
     } else if (v.audio && v.audio.close) {
-      try { v.audio.close(); } catch (e) { /* closed */ }
+      // Its last beep is heard out (#5628).
+      setTimeout(function () { try { v.audio.close(); } catch (e) { /* closed */ } }, LAST_BEEP_MS);
     }
     if (v.status) {
       setStatus(v.status, why || '');
@@ -5177,7 +5265,7 @@
     var hears = !!v.hears;
     try {
       if (v.reads || hears) {
-        sessionStorage.setItem(CARRY_KEY, JSON.stringify({ reads: !!v.reads, hears: hears, room: !!v.room, key: v.key }));
+        sessionStorage.setItem(CARRY_KEY, JSON.stringify({ reads: !!v.reads, hears: hears, room: !v.after, key: v.key }));
       } else {
         sessionStorage.removeItem(CARRY_KEY);
       }
@@ -5229,7 +5317,8 @@
     v.carrying = true;
     v.arrival = arrived();
     var hears = !!kept.hears;
-    v.room = kept.room !== false;
+    // Without 🎧 there is no After replies (#5628).
+    v.after = kept.room === false && !!kept.reads;
     function go() {
       if (voice !== v || !v.carrying) return;
       v.carrying = false;
@@ -5402,12 +5491,12 @@
     return control && control.querySelector('[data-voice-mic-menu]');
   }
 
-  // Which item is ticked: Off while 🎤 is off, else Jarvis or Always.
+  // Which item is ticked: Off while 🎤 is off, else Jarvis or After replies.
   function openMenu(mic) {
     var menu = menuOf(mic);
     if (!menu) return;
     var v = current();
-    var picked = !(v && v.hears) ? 'off' : v.room ? 'jarvis' : 'open';
+    var picked = !(v && v.hears) ? 'off' : v.after ? 'after' : 'jarvis';
     // Jarvis only with 🎧 on (#4201): without it, 🎤 waits for no name.
     var jarvis = menu.querySelector('[data-voice-mic-mode="jarvis"]');
     if (jarvis) jarvis.hidden = !(v && v.reads);
@@ -5429,8 +5518,9 @@
     document.querySelectorAll('[data-voice-mic-menu]').forEach(function (menu) { menu.hidden = true; });
   }
 
-  // A menu item: Off lets go of the microphone; Jarvis or Always turns 🎤 on that
-  // way, or switches it while it is on.
+  // A menu item: Off lets go of the microphone; Jarvis or After replies turns 🎤 on
+  // that way, or switches it while it is on. After replies turns 🎧 on too, which reads
+  // the replies it listens after (#5628).
   function pickListening(form, mode) {
     var v = current();
     if (mode === 'off') {
@@ -5442,17 +5532,24 @@
     if (!v) v = on(form);
     if (!v) return;
     v.carrying = false;
-    var room = mode === 'jarvis';
+    var after = mode === 'after';
+    if (v.hears && v.after === after) return;
+    v.after = after;
+    v.due = false;
+    if (v.mode === 'listening' && !v.endTold) soundMic(v, 330, 'mode picked: ' + mode);
+    if (after && !v.reads) {
+      if (listeningMode(v)) restoreDraft(v);
+      stopListening(v);
+      v.hears = true;
+      if (!v.captureReady && appAllowsVoice()) openMicrophone(v);
+      startReading(v);
+      return;
+    }
     if (!v.hears) {
-      v.room = room;
       startHearing(v);
       return;
     }
-    // Always picked while it waits after the idle spell listens again at once.
-    if (v.room === room && (room || v.mode !== 'waiting')) return;
-    v.room = room;
     remember(v);
-    tone(room ? 330 : 880);
     if (v.mode === 'speaking' || v.relaying) return;
     restoreDraft(v);
     listen(v.question ? 'question' : working() ? 'turn' : 'answer');
@@ -5461,7 +5558,7 @@
   // 🎤 in voice mode's chat composer. Captured before composer_speech.js sees it,
   // which dictates only in the other forms (#3787). A tap is "talk now": from off,
   // while it waits for "Hey Jarvis" or while it reads, it listens for one message.
-  // While it listens, a tap sends what was heard and goes to Jarvis.
+  // While it listens, a tap sends what was heard, and the mode picked goes on.
   document.addEventListener('click', function (event) {
     var pressItem = event.target.closest && event.target.closest('[data-voice-press-log]');
     if (pressItem) {
@@ -5493,7 +5590,11 @@
     if (v) v.carrying = false;
     if (!v) v = on(mic.closest('form'));
     if (!v) return;
-    if (paused(v)) { resumeFromPause(v); return; }
+    if (paused(v)) {
+      if (afterReplies(v)) v.once = true;
+      resumeFromPause(v);
+      return;
+    }
     // Tapped again while a phrase cut by a tap with 🎧 off is still being
     // transcribed (#4201 review): a new listener would abort it and lose its
     // words. 🎤 turns back on now, and the listener that runs once the phrase is
@@ -5502,16 +5603,15 @@
     // ends: a limit the owner accepted on the #4201 review.
     if (!v.hears && v.doneTap && v.rec && !v.rec.aborted && listeningMode(v)) {
       v.hears = true;
-      v.room = true;
+      v.after = false;
       v.once = true;
       remember(v);
-      tone(880);
       if (!v.captureReady) openMicrophone(v);
       showMic(v);
       return;
     }
     if (!v.hears) {
-      v.room = true;
+      v.after = false;
       v.once = true;
       startHearing(v);
       return;
@@ -5523,10 +5623,10 @@
   }, true);
 
   // An AirPods press while it listens (#5003): the message ends, as a 🎤 tap ends
-  // it, but 🎤's mode stays what it was: Always stays Always, Jarvis stays Jarvis,
+  // it, but 🎤's mode stays what it was: After replies and Jarvis stay,
   // and Off lets go of the microphone at once.
   function pressFinish(v) {
-    tone(330);
+    soundMic(v, 330, 'listening ended: AirPods press');
     clearTimeout(v.sendTimer);
     clearTimeout(v.holdTimer);
     var rec = v.rec;
@@ -5541,13 +5641,12 @@
 
   // 🎤 tapped while it listens: done talking.
   function doneTalking(v) {
-    v.room = true;
     // It stops listening at once (#4201): with 🎧 off 🎤 turns off here and the
     // microphone is let go of now; with 🎧 on no sound after the tap is kept for
     // the next phrase.
     if (!v.reads) v.hears = false;
     remember(v);
-    tone(330);
+    soundMic(v, 330, 'listening ended: 🎤 tapped');
     clearTimeout(v.sendTimer);
     clearTimeout(v.holdTimer);
     // A phrase still being said or transcribed is sent once its words are back.

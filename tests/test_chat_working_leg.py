@@ -16,6 +16,7 @@ actually working.
 """
 
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -30,6 +31,7 @@ from agentdeck.config import (
     InjectConfig,
     RestartNudgeConfig,
 )
+from agentdeck.db import Db
 from agentdeck.models import (
     Account,
     Capability,
@@ -40,7 +42,9 @@ from agentdeck.models import (
     TranscriptDetail,
     TranscriptEvent,
 )
+from agentdeck.providers import PROVIDERS
 from agentdeck.quota_retry import QuotaRetryService
+from agentdeck.scheduled_messages import ScheduledMessage
 
 pytestmark = pytest.mark.anyio
 
@@ -415,3 +419,71 @@ async def test_the_transcript_reads_up_to_the_working_leg_not_past_it(tmp_path):
     assert transcript.legs[0].switch is not None
     assert transcript.legs[0].switch.to_index == 0
     assert transcript.legs[1].switch is None
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+async def test_a_stored_message_follows_the_working_leg_and_a_move_by_another_process(
+    tmp_path, grouped, monkeypatch
+):
+    """#5625: the leg at work gets it even when another was stored last, but a leg another
+    process added, which this one has not loaded, is never passed over for an older one."""
+    app, chat = _chat_app(tmp_path)
+    choose = app.state.scheduled_messages._choose
+    choice = choose(chat.chat_id)
+    assert (choice.leg, choice.newest, choice.behind) == (WORKING_KEY, (QUIET_KEY,), False)
+    assert choice.target.session.key == WORKING_KEY
+
+    service = app.state.scheduled_messages
+    service._gathers = lambda _: grouped
+    start = AsyncMock()
+    monkeypatch.setattr(app.state.injector, "start", start)
+    db = app.state.budget_db
+    due = datetime.now(UTC) - timedelta(minutes=5)
+    ids = ["work-message:1", "work-message:2"] if grouped else ["single"]
+    for key in ids:
+        db.record_scheduled_message(ScheduledMessage(key, chat.chat_id, key, due, due))
+    # Warm the local index immediately before the other connection commits.
+    assert db.chat_by_id(chat.chat_id).legs[-1] == QUIET_KEY
+    other = Db(tmp_path / "budgets.db")
+    other.append_chat_leg(QUIET_KEY, "claude_code:alt:unseen")
+    other.close()
+    await service.dispatch_due()
+    await service._chat_tasks[chat.chat_id]
+    start.assert_not_awaited()
+    for key in ids:
+        row = db.load_scheduled_message(key)
+        assert row.state == "scheduled" and row.rides_in is None and row.sent_leg is None
+    choice = choose(chat.chat_id)
+    assert choice.newest == ("claude_code:alt:unseen",)
+    assert choice.behind and choice.target is None
+
+
+@pytest.mark.parametrize("moved", [False, True])
+async def test_receipt_before_session_discovery(tmp_path, monkeypatch, moved):
+    app, chat = _chat_app(tmp_path)
+    db = app.state.budget_db
+    service = app.state.scheduled_messages
+    provider = "claude_code" if moved else "codex"
+    if provider == "codex":
+        app.state.collector.accounts.append(Account("codex:alt", "codex", "alt", tmp_path))
+    leg = f"{provider}:alt:unseen:thread"
+    db.append_chat_leg(QUIET_KEY, leg)
+    now = datetime.now(UTC)
+    db.record_scheduled_message(ScheduledMessage("one", chat.chat_id, "text", now, now))
+    assert db.claim_scheduled_message("one", leg, service._owner)
+    if moved:
+        db.append_chat_leg(leg, "claude_code:main:another")
+    client = AsyncMock()
+    client.delivered.return_value = True
+    monkeypatch.setattr(
+        PROVIDERS[provider],
+        "delivery_client",
+        lambda account: client if account.label == "alt" else None,
+    )
+    start = AsyncMock()
+    monkeypatch.setattr(app.state.injector, "start", start)
+    await service.dispatch_due()
+    await service._chat_tasks[chat.chat_id]
+    client.delivered.assert_awaited_once_with("unseen:thread", "one")
+    assert db.load_scheduled_message("one").state == "delivered"
+    start.assert_not_awaited()

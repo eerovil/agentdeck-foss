@@ -12,7 +12,7 @@ from pathlib import Path
 
 from . import codex_helpers
 from . import pre_review_helpers as h
-from .helper_binding import Binding
+from .helper_binding import Binding, moved_from
 
 
 def save(path: Path, value) -> None:
@@ -34,16 +34,39 @@ class Attempt:
         self.binding = binding
         self.head = head
         self.directory = binding.record(head)
-        if continues and not (self.directory / "binding").exists():
-            # A moved leg was admitted to read back its chat's run on one commit (#5502).
+        # The Work whose kept run this one only reads back, after its pull request moved.
+        self.moved_from = ""
+        path = self.directory / "binding"
+        # A file that holds no binding, even JSON null, is refused below, never read as absent.
+        bound = path.exists()
+        kept = json.loads(path.read_text()) if bound else None
+        if continues and (not bound or moved_from(kept, binding)):
+            # A moved leg was admitted to read back its chat's run on one commit (#5502): never
+            # to start one, nor to take over or read another Work's on a newer head (#5674).
             raise h.NotRun(
                 "this leg may only continue its chat's run on the commit it was submitted for;"
                 " submit the helpers again for the new commit"
             )
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        path = self.directory / "binding"
-        if path.exists():
-            if json.loads(path.read_text()) != asdict(binding):
+        if bound:
+            self.moved_from = moved_from(kept, binding)
+            if self.moved_from and not any(
+                (self.directory / name).exists() for name in ("plan", "report")
+            ):
+                # The plan is saved before any helper starts: without one the old Work spent
+                # nothing, so this Work takes the commit over. The caller holds the head lock.
+                save(path, asdict(binding))
+                self.moved_from = ""
+            elif self.moved_from:
+                # Admission proved this Work is the pull request's only owner (#5674). Its run
+                # may read a finished report, never continue a run another Work paid for.
+                if not (self.directory / "report").is_file():
+                    raise h.NotRun(
+                        f"this commit's checks started under {self.moved_from}, before the pull"
+                        " request moved here, and never finished; only a new commit is checked"
+                        " again"
+                    )
+            elif kept != asdict(binding):
                 raise h.NotRun("this commit already has a different submitting Work or leg")
         else:
             save(path, asdict(binding))
@@ -87,7 +110,14 @@ class Attempt:
                 when = time.strftime(" at %Y-%m-%d %H:%M", time.localtime(report.stat().st_mtime))
                 ref = f"{pull.repository}#{pull.number}"
                 h._say(h.AGAIN_VERIFIED.format(ref=ref, head=self.head[:12], when=when))
-            self.show(json.loads(report.read_text()))
+            text = json.loads(report.read_text())
+            if self.moved_from:
+                text = (
+                    f"These checks ran under {self.moved_from}, before this pull request moved"
+                    " here. Their judgement may already be posted there; post yours for this"
+                    f" Work.\n\n{text}"
+                )
+            self.show(text)
             return True
         plan = self.directory / "plan"
         if not plan.exists():

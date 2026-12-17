@@ -11,8 +11,7 @@ Only an issue GitHub shows as updated in the last day is started: a lost label d
 always leaves a fresh update time, and the owner chose to leave the old labelled backlog, which
 nobody has touched in days, alone rather than start it all at the first pass after a deploy.
 
-Left alone besides: a closed issue, a pull request, an issue carrying its project's paused
-label, a Work paused on this deck, a Work a Poller card still holds, a Work whose deck start
+Left alone besides: a closed issue, a pull request, a Work whose deck start
 was already spent, and an issue another deck works because it is assigned to that deck's
 person (``work_claims``, #3731), and an issue whose ``start_work`` answers that a blocker holds
 it (``work_signals.start_unless_blocked``, #4216): it starts when its last blocker closes, and an
@@ -49,10 +48,10 @@ RECENT_S = 24 * 3600.0
 class MissedStartBackstop:
     """Every ``interval_s``, start each switched repository's labelled Work that has no chat.
 
-    ``start_labels()`` and ``hold_labels()`` map a lowercased ``owner/repo`` to its lowercased
-    labels. ``backlog()`` is the cached issue lists; ``reread(repository, number)`` refreshes
+    ``start_labels()`` maps a lowercased ``owner/repo`` to its lowercased labels.
+    ``backlog()`` is the cached issue lists; ``reread(repository, number)`` refreshes
     one issue's record and ``record(repository, number)`` returns it (``kanban._ISSUE_JQ``'s
-    shape). ``owned``, ``paused`` and ``spent`` say a Work needs no start from here, and
+    shape). ``owned`` and ``spent`` say a Work needs no start from here, and
     ``mine(repository, assignee)`` whether this deck works an issue assigned to ``assignee``.
     """
 
@@ -60,12 +59,10 @@ class MissedStartBackstop:
         self,
         *,
         start_labels: Callable[[], dict[str, Iterable[str]]],
-        hold_labels: Callable[[], dict[str, Iterable[str]]],
         backlog: Callable[[], IssueBacklog | None],
         reread: Callable[[str, int], Awaitable[object]],
         record: Callable[[str, int], dict | None],
         owned: Callable[[str, int], bool],
-        paused: Callable[[str], bool],
         spent: Callable[[str], bool],
         start_work: Callable[[str, int], Awaitable[object]],
         mine: Callable[[str, str], bool] = lambda repository, assignee: True,
@@ -75,12 +72,10 @@ class MissedStartBackstop:
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._start_labels = start_labels
-        self._hold_labels = hold_labels
         self._backlog = backlog
         self._reread = reread
         self._record = record
         self._owned = owned
-        self._paused = paused
         self._spent = spent
         self._start_work = start_work
         self._mine = mine
@@ -125,10 +120,6 @@ class MissedStartBackstop:
         }
         if not start_labels:
             return []
-        hold_labels = {
-            repository.lower(): {label.lower() for label in labels}
-            for repository, labels in self._hold_labels().items()
-        }
         backlog = self._backlog()
         if backlog is None:
             return []
@@ -139,23 +130,18 @@ class MissedStartBackstop:
             wanted = start_labels.get(repository)
             if not wanted:
                 continue
-            holds = hold_labels.get(repository, set())
             for issue in entry.issues:
                 if (
                     not issue.is_open
                     or not self._recent(issue.updated_at, now)
-                    or not self._labels_start(issue.labels, wanted, holds)
+                    or not self._labels_start(issue.labels, wanted)
                     or not self._mine(repository, (issue.assignees or ("",))[0].lower())
                 ):
                     continue
                 work_id = WorkRef(repository, issue.number).work_id
-                if (
-                    self._owned(repository, issue.number)
-                    or self._paused(work_id)
-                    or self._spent(work_id)
-                ):
+                if self._owned(repository, issue.number) or self._spent(work_id):
                     continue
-                if await self._start(repository, issue.number, wanted, holds):
+                if await self._start(repository, issue.number, wanted):
                     started.append(work_id)
         return started
 
@@ -170,11 +156,10 @@ class MissedStartBackstop:
         return now - when.timestamp() <= RECENT_S
 
     @staticmethod
-    def _labels_start(labels: Iterable[str], wanted: set[str], holds: set[str]) -> bool:
-        names = {str(label).lower() for label in labels}
-        return bool(names & wanted) and not names & holds
+    def _labels_start(labels: Iterable[str], wanted: set[str]) -> bool:
+        return bool({str(label).lower() for label in labels} & wanted)
 
-    async def _start(self, repository: str, number: int, wanted: set[str], holds: set[str]) -> bool:
+    async def _start(self, repository: str, number: int, wanted: set[str]) -> bool:
         work_id = WorkRef(repository, number).work_id
         try:
             await self._reread(repository, number)
@@ -187,7 +172,7 @@ class MissedStartBackstop:
             str(record.get("state") or "").lower() != "open"
             or record.get("is_pr")
             or not isinstance(labels, list)
-            or not self._labels_start(labels, wanted, holds)
+            or not self._labels_start(labels, wanted)
             or not self._mine(repository, assignee_of(record))
             or self._owned(repository, number)
         ):

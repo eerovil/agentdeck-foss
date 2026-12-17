@@ -22,12 +22,13 @@
 #      service, whatever its unit file says: a staging checkout on an older commit,
 #      or a rendered poller unit from before, gets the same policy as live;
 #   5. reads every process of every active agentdeck and host-janitor unit, scopes
-#      and jobs that are still starting included. A long-running service whose
-#      processes still carry one restarts, so no old environment outlives the fix.
-#      Only the owner of live work may cut it, so: a runtime (agentdeck*-codex)
-#      restarts only while its /activity says no chat or job would be cut; a unit
-#      a deck process started itself (a Codex app-server backend) is replaced by
-#      that process once its threads are idle; and nothing else is interrupted: a
+#      and jobs that are still starting included. A long-running service whose main
+#      process can still open a box restarts, so no old environment outlives the fix;
+#      when only a child can, a restart would bring the same child back, so it is named
+#      instead. Only the owner of live work may cut it, so: a runtime (agentdeck*-codex)
+#      is never restarted here, and the next deploy that changes the runtime's code
+#      replaces it (#5624); a unit a deck process started itself (a Codex
+#      app-server backend) is replaced by that process once its threads are idle; and nothing else is interrupted: a
 #      oneshot job still running (nightly tests, an upgrade, a poller cycle, this
 #      deploy), a chat's or job's scope, and the unit this script runs inside keep
 #      their processes until they end. Git cannot prompt there either (step 2);
@@ -35,8 +36,7 @@
 #      once when the set changes, and says when the host is clean.
 #
 # It prints one line per change or new warning and nothing when the host is already
-# right, so deploy-live.sh can log its output on every tick without noise. Only failure
-# to record a deploy-owned restart is fatal (exit 74).
+# right, so deploy-live.sh can log its output on every tick without noise.
 #
 # Overrides (tests): AGENTDECK_DEPLOY_STATE, AGENTDECK_PROC, AGENTDECK_CGROUP_ROOT,
 # AGENTDECK_SELF_CGROUP, XDG_CONFIG_HOME.
@@ -167,66 +167,54 @@ pids_of() {
   grep -E '^[1-9][0-9]*$' <<<"$pids"
 }
 
-# What in a unit's processes can still open a password box: an askpass variable
-# (git and sudo run it), or no SSH_ASKPASS_REQUIRE=never (with DISPLAY set, ssh
-# runs its built-in /usr/libexec/openssh/ssh-askpass even with SSH_ASKPASS unset).
-# A process whose environ cannot be read (gone, or a kernel thread) is skipped.
-askpass_in() {
-  local pid env names="" bare=""
-  while read -r pid; do
-    env="$(tr '\0' '\n' 2>/dev/null <"$PROC/$pid/environ")" || continue
-    [[ -n "$env" ]] || continue
-    names+="$(grep -oE '^(SSH|SUDO|GIT)_ASKPASS=' <<<"$env" | tr -d '=')"$'\n'
-    grep -qx 'SSH_ASKPASS_REQUIRE=never' <<<"$env" || bare=1
-  done < <(pids_of "$1")
-  names="$(grep -v '^$' <<<"$names" | sort -u | tr '\n' ' ')"
-  names="${names% }"
-  if [[ -n "$bare" ]]; then
-    names="${names:+$names, }no SSH_ASKPASS_REQUIRE=never"
+# What lets process $1 open a password box, left in FOUND; empty when nothing does: an
+# askpass variable (git and sudo run it), or ssh's own box, which needs a display or a
+# SSH_ASKPASS_REQUIRE that is not "never" (with DISPLAY set, ssh runs its built-in
+# /usr/libexec/openssh/ssh-askpass even with SSH_ASKPASS unset). Codex starts its tool
+# servers with a small environment that has neither, so those can open nothing and do not
+# count: counting them restarted the runtime up to 81 times a day, and the new one had
+# the same children (#5624). False when the environ cannot be read (gone, or a kernel
+# thread).
+FOUND=""
+askpass_of() {
+  local var names="" require="" display=""
+  local -a vars=()
+  FOUND=""
+  { mapfile -d '' -t vars <"$PROC/$1/environ"; } 2>/dev/null || return 1
+  ((${#vars[@]})) || return 1
+  for var in "${vars[@]}"; do
+    case "$var" in
+      SSH_ASKPASS=* | SUDO_ASKPASS=* | GIT_ASKPASS=*) names+="${names:+ }${var%%=*}" ;;
+      SSH_ASKPASS_REQUIRE=*) require="${var#*=}" ;;
+      DISPLAY=?* | WAYLAND_DISPLAY=?*) display=1 ;;
+    esac
+  done
+  FOUND="$names"
+  if [[ "$require" != never && -n "$names$require$display" ]]; then
+    FOUND="${names:+$names, }no SSH_ASKPASS_REQUIRE=never"
   fi
-  printf '%s' "$names"
 }
 
-# Whether a runtime can restart now: only a clean answer that nothing would be cut.
-# A runtime that does not answer is not taken as idle, as in deploy-live.sh.
-runtime_idle() {
-  local socket body
-  socket="$(systemctl --user show "$1" --property Environment --value 2>/dev/null \
-    | tr ' ' '\n' | sed -n 's/^AGENTDECK_CODEX_SOCKET=//p' | tail -n 1)"
-  socket="${socket:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/agentdeck/codex-runtime.sock}"
-  body="$(curl -fsS --max-time 6 --unix-socket "$socket" http://localhost/activity 2>/dev/null)" \
-    || return 1
-  python3 -I -S - "$body" <<'PY' 2>/dev/null
-import json, sys
-try:
-    payload = json.loads(sys.argv[1])
-except ValueError:
-    raise SystemExit(1)
-if not isinstance(payload, dict) or not isinstance(payload.get("active"), bool):
-    raise SystemExit(1)
-cut = payload.get("cut_by_restart")
-busy = cut > 0 if isinstance(cut, int) and not isinstance(cut, bool) else payload["active"]
-raise SystemExit(1 if busy else 0)
-PY
+# Process $1 by name, never by anything in its environment. No process number, so a
+# warning about the same trouble reads the same on the next tick.
+comm_of() {
+  local name=""
+  { read -r name <"$PROC/$1/comm"; } 2>/dev/null
+  name="${name//[^[:print:]]/}"
+  echo "${name:-an unnamed process}"
 }
 
-# Only deploy-live, holding deploy.lock, supplies these. Record intent before
-# systemd can replace the process, even if the deploy dies during the call.
-handoff="${AGENTDECK_GUARD_HANDOFF:-}"
-record_restart() {
-  printf '%s %s %s %s %s\n' "$1" "$unit" "$before" "$2" "$3" >"$handoff.tmp" &&
-    mv -T "$handoff.tmp" "$handoff" || exit 74
-}
-
-clean_revision() {
-  local dirty
-  dirty="$(git -C "$AGENTDECK_GUARD_REPO" status --porcelain --untracked-files=no)" &&
-    [[ -z "$dirty" ]] && git -C "$AGENTDECK_GUARD_REPO" rev-parse --verify HEAD
+process_name() {
+  local key value parent=0
+  while read -r key value; do
+    if [[ "$key" == PPid: ]]; then parent="$value"; break; fi
+  done 2>/dev/null <"$PROC/$1/status"
+  echo "$(comm_of "$1") (started by $(comm_of "$parent"))"
 }
 
 main_pid() {
   local pid
-  pid="$(systemctl --user show "$unit" --property MainPID --value)" &&
+  pid="$(systemctl --user show "$unit" --property MainPID --value 2>/dev/null)" &&
     [[ "$pid" =~ ^[1-9][0-9]*$ ]] && echo "$pid" || echo 0
 }
 
@@ -234,7 +222,17 @@ warnings=()
 scopes=()
 while read -r unit _ _ sub _; do
   [[ "$unit" == *.service || "$unit" == *.scope ]] || continue
-  found="$(askpass_in "$unit")"
+  main="$(main_pid)"
+  main_found=""
+  if askpass_of "$main" && [[ -n "$FOUND" ]]; then main_found="$FOUND in $(process_name "$main")"; fi
+  found="$(
+    while read -r pid; do
+      if [[ "$pid" != "$main" ]] && askpass_of "$pid" && [[ -n "$FOUND" ]]; then
+        echo "$FOUND in $(process_name "$pid")"
+      fi
+    done < <(pids_of "$unit") | sort -u | paste -sd ';' | sed 's/;/; /g'
+  )"
+  found="$main_found${main_found:+${found:+; }}$found"
   [[ -n "$found" ]] || continue
   if [[ "$unit" == *.scope ]]; then
     # A chat's or job's processes: never cut, and many, so one line for all.
@@ -266,36 +264,28 @@ while read -r unit _ _ sub _; do
     warnings+=("$unit still has $found: systemd has not loaded the unset for it")
     continue
   fi
-  if [[ "$unit" == *codex.service ]] && ! runtime_idle "$unit"; then
-    warnings+=("$unit still has $found: restarts once no chat or job would be cut")
+  if [[ -z "$main_found" ]]; then
+    # Its children were started without the setting, so new ones would be too.
+    warnings+=("$unit still has $found: a restart would not help, its main process does not have it")
     continue
   fi
-  managed=0
-  if [[ -n "$handoff" && "$unit" == "$AGENTDECK_GUARD_UNIT" ]]; then
-    if [[ -e "$handoff" ]]; then
-      warnings+=("$unit still has $found: deploy is checking an earlier restart")
-      continue
-    fi
-    managed=1
-    before="$(main_pid)"
-    revision="$(clean_revision || echo -)"
-    record_restart intent 0 -
-    rm -f "$STATE_DIR/runtime_sha" "$STATE_DIR/runtime_restarting_sha" \
-      "$STATE_DIR/runtime_restarting_pid" || exit 74
+  if [[ "$unit" == *codex.service ]]; then
+    # Nothing can stop a review from starting between an idle answer and a restart, so
+    # this check never restarts a runtime (#5624).
+    warnings+=("$unit still has $found: the next deploy that changes the runtime's code replaces it")
+    continue
   fi
+  # Only the process that was read: one systemd replaced meanwhile started clean.
+  if [[ "$(main_pid)" != "$main" ]] || ! askpass_of "$main" || [[ -z "$FOUND" ]]; then continue; fi
   if ! systemctl --user restart "$unit"; then
     warnings+=("$unit still has $found: its restart failed")
     continue
   fi
-  if (( managed )); then
-    after="$(main_pid)"
-    if [[ "$before" == 0 || "$after" == 0 || "$before" == "$after" ||
-          "$revision" != "$(clean_revision)" ]]; then revision=-; fi
-    record_restart started "$after" "$revision"
+  echo "restarted $unit, which had $main_found"
+  main="$(main_pid)"
+  if askpass_of "$main" && [[ -n "$FOUND" ]]; then
+    warnings+=("$unit still has $FOUND in $(process_name "$main") after a restart")
   fi
-  echo "restarted $unit, which had $found"
-  found="$(askpass_in "$unit")"
-  [[ -z "$found" ]] || warnings+=("$unit still has $found after a restart")
 done < <(systemctl --user list-units 'agentdeck*' 'host-janitor-*' --type=service,scope \
   --state=active,activating,deactivating,reloading --no-legend --plain 2>/dev/null)
 if ((${#scopes[@]})); then

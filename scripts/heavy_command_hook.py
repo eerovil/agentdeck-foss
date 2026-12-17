@@ -78,7 +78,7 @@ def runtime_is_up() -> bool:
     return classify.runtime_is_up()
 
 
-def reason(command: str, cwd: str) -> str:
+def reason(command: str, cwd: str | None) -> str:
     return classify.queue_advice(command, cwd)
 
 
@@ -98,7 +98,7 @@ def main() -> int:
         return 0
     if not runtime_is_up():
         return 0
-    cwd = str(payload.get("cwd") or os.getcwd())
+    cwd = str(payload["cwd"]) if payload.get("cwd") else None
     print(
         json.dumps(
             {

@@ -79,6 +79,7 @@ from .providers.usage import read_shared_cache, shared_cache_dir, warm_usage_sta
 from .public_origin import record_public_origin
 from .push import PushService
 from .quota_retry import QuotaRetryService
+from .restart_nudge import session_key_parts
 from .review_fallback import ReviewFallbackService
 from .review_fallback import deck_hooks as review_fallback_hooks
 from .review_fallback import person_check as review_fallback_person
@@ -97,6 +98,7 @@ from .voice_mode import deck_line
 from .wake_on import WakeOnService, check_account_env, read_live, settled_head
 from .web import render as render_mod
 from .web import services_hooks
+from .web.account_settings import saved_chat_defaults
 from .web.action_timing import ActionTiming, identify_action
 from .web.compression import RangeSafeGZipMiddleware
 from .web.container_sweep import ContainerSweep
@@ -132,7 +134,6 @@ from .web.work_view import (
     WorkOverviewService,
     needs_you_menu,
     owner_in_chat,
-    paused_hold,
     start_signoff_cutoff,
     voice_mode_on,
 )
@@ -329,10 +330,29 @@ def create_app(config: AppConfig) -> FastAPI:
             else None
         )
 
+    def scheduled_chat_leg(chat_id: str) -> tuple[str | None, str | None]:
+        # The last agent is read from disk first: another process may have moved the chat
+        # a moment ago (#5625). The second may be one this process has not loaded yet.
+        newest = db.newest_chat_leg(chat_id)
+        chat = state.chat_by_id(chat_id)
+        return newest, state.chat_current_session_key(chat.legs[-1] if chat else chat_id)
+
     def resolve_answer_target(session_key: str):
         # The leg that asked, never the chat's current one: an answer belongs to it alone.
         session = state.sessions.get(session_key)
         return chat_target_for(session, collector.accounts) if session is not None else None
+
+    async def has_receipt(session_key: str, message_id: str) -> bool:
+        # The runtime can have a receipt even before discovery loads this session.
+        parts = session_key_parts(session_key)
+        if parts is None:
+            return False
+        provider_id, label, session_id = parts
+        key = f"{provider_id}:{label}"
+        account = next((a for a in collector.accounts if a.key == key), None)
+        read = getattr(PROVIDERS.get(provider_id), "delivery_client", None)
+        client = read(account) if account is not None and read is not None else None
+        return client is not None and await client.delivered(session_id, message_id)
 
     made: dict[str, object] = {}
     # The release reads review histories through the pool's resolution only while it runs;
@@ -343,6 +363,7 @@ def create_app(config: AppConfig) -> FastAPI:
         injector,
         resolve_scheduled_target,
         resolve_answer_target=resolve_answer_target,
+        has_receipt=has_receipt,
         current_session=current_chat_session,
         session_known=lambda key: key in state.sessions,
         on_change=lambda chat_id: state.sessions_changed((chat_id,)),
@@ -390,6 +411,8 @@ def create_app(config: AppConfig) -> FastAPI:
         bus=state.bus,
         # A web worker sends nothing while the one it replaced still can (#5107).
         predecessors=replaced_web_workers,
+        # A message never goes to an older agent because only it is loaded (#5625).
+        chat_leg=scheduled_chat_leg,
     )
     quota_retries = QuotaRetryService(
         lambda: tuple(state.sessions.values()),
@@ -495,6 +518,7 @@ def create_app(config: AppConfig) -> FastAPI:
     latest_comments = LatestCommentService(
         config.github_webhook.path,
         enabled=config.github_webhook.enabled,
+        on_change=lambda: state.bus.publish(WORK_INPUTS_TOPIC),
         watcher=webhook_watcher,
     )
     # Each issue's newest spec, review findings and review pass (#3855), so another deck's
@@ -833,16 +857,14 @@ def create_app(config: AppConfig) -> FastAPI:
         if account is None or provider is None:
             return False, f"no account {run.account_key} on this deck"
         # The account's saved New chat model and effort, as the New chat box uses them.
-        saved = db.load_account_new_chat_defaults(account.key)
-        model = saved.get("model")
-        effort = saved.get("effort")
+        saved = saved_chat_defaults(db, account)
         result = await injector.start_new(
             account,
             provider,
             Path(__file__).resolve().parents[2],
             run.message,
-            model=model if model and provider.is_valid_model(model) else None,
-            effort=effort if effort and provider.is_valid_effort(effort) else None,
+            model=saved.model,
+            effort=saved.effort,
             session_token=uuid.uuid4().hex,
             allow_over_budget=True,
         )
@@ -1090,8 +1112,9 @@ def create_app(config: AppConfig) -> FastAPI:
     templates.env.globals["needs_you_menu"] = lambda seen=(): needs_you_menu(
         app.state.work_overview.overview, seen
     )
-    # A paused Work's chats take no new turn from the deck (#2559).
-    injector.held = lambda session_key: paused_hold(app, session_key)
+    # How fast all accounts together use their weeks (#5710), for the top bar and /accounts.
+    templates.env.globals["usage_gap"] = lambda: render_mod.usage_gap(app.state.accounts, state)
+    templates.env.globals["usage_chart"] = lambda: render_mod.usage_chart(app.state.accounts, state)
     # Claude login health, and the recovery flow when it is broken (#298). Web-process
     # owned: a login is a minute of a human's attention, not a durable agent turn.
     app.state.auth_watch = AuthWatch()

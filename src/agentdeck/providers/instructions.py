@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 from typing import Literal, get_args
 
-from .. import mac_runner, meta_chat
+from .. import mac_runner, meta_chat, rare_fault
 from ..mac_runner import session_instructions as mac_runner_instructions
 from ..public_origin import public_origin
 
@@ -52,7 +52,8 @@ the outcome; if blocked, explain the blocker and what is needed to proceed. The
 final response completes the turn.
 """.strip()
 
-COMMUNICATION_INSTRUCTIONS = """
+COMMUNICATION_INSTRUCTIONS = (
+    """
 Communicate concisely by default. Most turns need one to three sentences, not a
 report. Keep progress updates brief and send them only when they add material
 information. In the final response, lead with the outcome, then add only what the
@@ -85,14 +86,15 @@ close-out rests on a guessed cause, frequency or cost, recommend measuring first
 and bring numbers, unless the fix is small, user-visible and cannot
 break anything: then recommend it done fully now (old data too, every variant).
 Offer the broader option that serves the same goal; a separate Work only for
-independent work. Recommend accepting a rare finding (under about once a year)
-whose fix needs a redesign or a lot of code, with its frequency, never one about
-data, security or money; review, tests and merging stay, and the user decides.
+independent work. """
+    + rare_fault.GUIDE_RULE
+    + """
 Beside a fixed capacity, price a dynamic one; spend still needs the user's yes.
 Give times as clock times in the user's time zone, not "after it resets". When
 the user must act, end with a numbered list of their steps in the reply, not in a
 file.
-""".strip()
+"""
+).strip()
 
 RULE_QUESTIONING_INSTRUCTIONS = """
 Rules have reasons, and reasons go stale. When following a rule would make the
@@ -205,6 +207,12 @@ SESSION_TOKEN_INSTRUCTIONS = """
   from another one, earlier messages may show that chat's session key; it is
   not yours, so resolve your own from the token above before any call.
 """.strip()
+
+#: Added for a provider whose shell has no token variable (#5703): an epic's Codex chat read
+#: the empty variable and reported a token missing that its own guide held.
+TOKEN_NOT_IN_ENV = """
+  Your shell has no `$AGENTDECK_SESSION_TOKEN`: write this token instead.
+""".strip("\n")
 
 #: A Work agent's identity bullet (#4727). Its first turn runs `bookkeep`, which prints the
 #: key, so it is not told to resolve the key in a call of its own: 252 Works still made
@@ -1007,13 +1015,12 @@ There is no control command and no terminal report to file.
   timeout or a retry does; for a large change, its parts and what each owns.
   Skip it for research and one-process changes with no shared row, lock or
   retry. Keep it to parts, rows, locks and failures: no function names.
-  Then call `POST $AGENTDECK_URL/api/sessions/<session-key>/design-review` and end
-  the turn: a deck reviewer reads the design (when every place is taken, the
-  deck keeps the request and starts it by itself), and its verdict comes here and on
-  the issue. On a gap, fix the design (not code), post only what changed as a new
-  `**Design:**` comment and call it again. Write no code until one passes; the
-  deck refuses `pre-review-done` until then. After two rounds a gap left is a
-  note for the code review, and you code.
+  Request one design review per Work with
+  `POST $AGENTDECK_URL/api/sessions/<session-key>/design-review`
+  and end the turn. Wait for the verdict before coding. Record and follow corrections
+  in an issue amendment and linked acceptance snapshot. Resolve incomplete findings.
+  Ask the owner for missing decisions before affected code and await their answer.
+  Owner choices win. Never resubmit amendments. Code review checks applicable changes.
 - Price the person's wishes again in the design before its review, after a review
   adds to it, and while coding, in changed lines without tests and docs. Never
   ask under 200 lines. Over it, ask before going on when the code passes about
@@ -1035,8 +1042,8 @@ There is no control command and no terminal report to file.
   an eligible queued, running or green job or starts one. Plain jobs never count.
   Use CI or review alone where the first message says so.
   Mark it ready (`gh pr ready`) after helpers finish, even if tests are running: the deck
-  then prints a pre-review checklist, and its head's review starts
-  once you have gone through it and called `pre-review-done`. When
+  queues a pre-review checklist in this chat. Review starts after you
+  complete it and call `pre-review-done`. When
   findings arrive, turn it back to a draft (`gh pr ready --undo`), fix them,
   push, and mark it ready again.
 - The deck reviews each commit once by itself. The messages that bring a
@@ -1045,7 +1052,7 @@ There is no control command and no terminal report to file.
 - Before you mark a pull request ready, do what its checklist asks:
   screenshots and a look check for a visible change, a use-case walkthrough,
   and start the applicable checks. Release needs proof on the reviewed head.
-  The pre-review checklist the deck prints on ready says how.
+  The pre-review checklist the deck queues on ready says how.
 - When a pull request changes a rule, match, calculation, sync or backfill on
   real data, read `GET $AGENTDECK_URL/api/guide/replay` before marking it ready.
 - Read every file you already know you need in one call, except a file over about 10k \
@@ -1276,6 +1283,8 @@ def agentdeck_session_instructions(
         if stored_role in WORK_ROLES and token_in_env
         else SESSION_TOKEN_INSTRUCTIONS
     )
+    if not token_in_env:
+        identity_text += "\n" + TOKEN_NOT_IN_ENV
     identity = "\n" + identity_text.format(token=named_token) if session_token else ""
     resolved_origin = public_origin() if origin is None else origin
     conventions = _conventions(identity, provider, resolved_origin, deck=stored_role == "deck")
@@ -1291,12 +1300,21 @@ AGENTDECK_SESSION_INSTRUCTIONS = agentdeck_session_instructions(
 
 
 # One outbound user turn can carry the guide for a provider that cannot restate
-# it any other way. Codex gets the guide at `thread/start` and has no protocol
-# verb to replace it afterwards, so a thread created before an edit to this
-# module would otherwise keep the old text for the rest of its life. The markers
-# exist so the prefix can be taken back off before the turn is shown to anyone.
+# it any other way. Codex gets the guide at `thread/start` and `thread/resume`, but
+# puts new text before the model only after a compaction (#5703), so a thread whose
+# guide was edited is told once in a turn. The markers exist so the prefix can be taken
+# back off before the turn is shown to anyone.
 SESSION_GUIDE_OPEN = "<agentdeck_session_instructions>"
 SESSION_GUIDE_CLOSE = "</agentdeck_session_instructions>"
+#: How every guide begins, which tells one from a text that only quotes it (#5703).
+GUIDE_OPENING = "You are running in an AgentDeck-owned session."
+#: Ends the guide of a resumed or copied Codex chat: a side chat's history can hold its
+#: parent's guide, even after a compaction, so its own says which one counts (#5709).
+OWN_GUIDE_NOTICE = (
+    "The guide above is this chat's own. An earlier AgentDeck guide in this conversation "
+    "that names another session token or role belongs to the chat this one was copied "
+    "from: the token and role above replace them. Never use that token or act in that role."
+)
 
 
 def relocation_notice(old_cwd: str, new_cwd: str) -> str:

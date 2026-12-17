@@ -724,8 +724,7 @@ class ReadyPressRequest(BaseModel):
     repository: str
     number: int | None = None
     branch: str = ""
-    #: The pressing chat's own ``AGENTDECK_SESSION_TOKEN``: a checklist is printed only for
-    #: a pull request that chat registered (#4253 review).
+    #: Identify the pressing chat for the ready notification.
     session_token: str = ""
 
 
@@ -759,13 +758,8 @@ async def note_ready_press(request: Request, body: ReadyPressRequest) -> dict:
     at most ``READY_PRESS_MAX``. Nothing the caller says is trusted but which pull request
     to read.
 
-    The answer's ``checklist`` is the pre-review checklist that press started (#4253), which
-    the shim prints in ``gh pr ready``'s reply, then says so (``note_ready_received``); until
-    it does, the router keeps that checklist's message pending and sends it after a minute.
-    A checklist is pressed for only when the call names one pull request, by number or by
-    the one cached row on its branch, and handed back only when the caller's own session
-    token is the chat the router places that pull request with (#4253 review). Every other
-    call only re-reads, and any checklist goes to the chat that owns it as a message.
+    A single named pull also triggers the router. Its checklist always goes
+    through the owning chat's queue. Older shims get an empty checklist field.
     """
     repository = body.repository.strip().lower()
     answer: dict[str, Any] = {"repository": repository, "refreshed": 0, "checklist": ""}
@@ -822,19 +816,11 @@ async def note_ready_press(request: Request, body: ReadyPressRequest) -> dict:
     if len(named) == 1 and caller is not None:
         number = named[0][1]
         try:
-            # The router hands a checklist back only to the chat it places the pull request
-            # with (``owner_of_pull``); any other caller's press only looks (#4253 review).
-            pressed = await router_service.ready_press(
+            await router_service.ready_press(
                 repository, number, caller=state.chat_identity_key(caller)
             )
         except Exception:  # noqa: BLE001 - unknown: the router sends any checklist itself
             log.warning("ready press on %s#%s not looked at", repository, number, exc_info=True)
-            pressed = {}
-        pressed = pressed if isinstance(pressed, dict) else {}
-        answer["checklist"] = str(pressed.get("checklist") or "")
-        if answer["checklist"]:
-            answer["number"] = number
-            answer["heads"] = [str(head) for head in pressed.get("heads") or ()]
     await asyncio.wait({refresh}, timeout=READY_REFRESH_WAIT_S)
     if refresh.done():
         try:
@@ -846,12 +832,7 @@ async def note_ready_press(request: Request, body: ReadyPressRequest) -> dict:
 
 @router.post("/works/pr-ready/received")
 async def note_ready_received(request: Request, body: ReadyReceivedRequest) -> dict:
-    """The shim printed the checklist ``note_ready_press`` answered with (#4253 review).
-
-    The router takes back the message it kept pending for that checklist only at the heads
-    the answer named, and only when the caller's own session token is the chat that message
-    is for. With no word here that message is sent, so a lost answer never loses it.
-    """
+    """Compatibility endpoint for acknowledgments from an older shim."""
     repository = body.repository.strip().lower()
     router_service = getattr(request.app.state, "work_router", None)
     state = request.app.state.app_state
@@ -926,7 +907,7 @@ async def put_session_pull_requests(
             for ref in refs
         ]
     session_key = named
-    saved = state.set_pull_requests(session_key, refs)
+    saved = state.set_pull_requests(session_key, refs, infer=not body.work_id)
     _note_registered(
         request,
         [
@@ -953,7 +934,7 @@ async def add_session_pull_request(
     if body.fixes:
         await _note_shipped_fix(request, ref, known.get(ref.identity, ref), body.fixes)
     session_key = named
-    saved = get_state(request).add_pull_request(session_key, ref)
+    saved = get_state(request).add_pull_request(session_key, ref, infer=not body.work_id)
     _note_registered(request, [ref])
     return _pull_requests_payload(session_key, saved)
 
@@ -1919,6 +1900,34 @@ class ReviewAcceptedBody(BaseModel):
     note: str
 
 
+async def _final_task(request, session_key, body):
+    session_key, _ = resolve_chat_key(request, session_key)
+    ref = _pull_request_ref(body.get("pull", ""))
+    pull = f"{ref.repository}#{ref.number}".lower()
+    state = get_state(request)
+    if ref.identity not in {p.identity for p in state.pull_requests_for(session_key)}:
+        raise HTTPException(409, "This chat did not register the pull request")
+    for work in _joined_works(request, session_key):
+        result = await request.app.state.work_release.final_action(work, pull, body)
+        if "error" not in result:
+            return result
+        if result["error"] != "No such active pull":
+            raise HTTPException(409, result["error"])
+    raise HTTPException(409, "No such active pull")
+
+
+@router.get("/sessions/{session_key}/final-review")
+async def read_final_task(request: Request, session_key: str, pull: str, generation: str) -> dict:
+    return await _final_task(
+        request, session_key, dict(pull=pull, generation=generation, action="read")
+    )
+
+
+@router.post("/sessions/{session_key}/final-review")
+async def post_final_task(request: Request, session_key: str, body: dict) -> dict:
+    return await _final_task(request, session_key, body)
+
+
 @router.post("/sessions/{session_key}/review-accepted")
 async def post_session_review_accepted(
     request: Request, session_key: str, body: ReviewAcceptedBody
@@ -2151,6 +2160,8 @@ def _work_pulls_of_chat(state, session_key: str) -> set[str]:
 
 class PreReviewDoneBody(BaseModel):
     pull_request: str
+    prepare: bool = False
+    action: str = ""
 
 
 @router.post("/sessions/{session_key}/pre-review-done")
@@ -2176,7 +2187,18 @@ async def post_session_pre_review_done(
             status_code=409, detail="this deck does not route Work events, so it starts no review"
         )
     try:
-        done = await router_service.pre_review_done(ref.repository, ref.number)
+        if body.prepare == bool(body.action):
+            raise AgainRefused(
+                'First POST with "prepare": true, then POST the same pull_request'
+                " with the returned action. Reuse that action on retry."
+            )
+        done = await router_service.pre_review_done(
+            ref.repository,
+            ref.number,
+            caller=state.chat_identity_key(session_key),
+            prepare=body.prepare,
+            action=body.action,
+        )
     except AgainRefused as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"session_key": session_key, **done}
@@ -2281,9 +2303,8 @@ async def get_session_deck_bug(request: Request, session_key: str) -> dict:
 @router.post("/sessions/{session_key}/design-review")
 async def post_session_design_review(request: Request, session_key: str) -> dict:
     """Review the design of this chat's Work before its code (#4332): a reviewer (ChatGPT
-    when it reviews the code, #4722; else a deck reviewer) reads the issue's newest
-    ``**Design:**`` comment, and its verdict comes to this chat. An optional JSON body
-    ``{"owner": "more"|"skip"}`` carries the owner's answer at the series limit (#4765)."""
+    when it reviews the code, #4722; else a deck reviewer) reads the frozen
+    design once per Work and its verdict comes to this chat. Legacy overrides are refused."""
     from .. import issue_post
     from ..services_link import ServicesUncertain
 

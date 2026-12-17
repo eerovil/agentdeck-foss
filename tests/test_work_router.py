@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -33,10 +34,12 @@ from agentdeck.work_release import (
     SIBLING_SWEEP_ASK,
 )
 from agentdeck.work_router import (
+    CONFIRMED_ALONE_TEXT,
+    CONFIRMED_ASKED_TEXT,
+    CONFIRMED_WAITS_TEXT,
     ESCALATED_ASK,
     HANDED_OVER,
     MESSAGE,
-    RETRY_FIRST_S,
     REVIEW,
     AgainRefused,
     SwitchedRepositories,
@@ -125,6 +128,16 @@ def root(tmp_path):
     return tmp_path / "github-webhooks"
 
 
+class MemoryRouter(WorkRouterService):
+    """The in-memory history fixture has one fixed placement and no registration DB."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, checklist_wanted=lambda message: True, **kwargs)
+
+    def _placement(self, pull, owner):
+        return super()._placement(pull, owner) if self._scope else {}
+
+
 class Harness:
     def __init__(self, root, history: list | None = None) -> None:
         self.root = root
@@ -181,7 +194,7 @@ class Harness:
             self.scheduled.append(message)
             return message
 
-        self.service = WorkRouterService(
+        self.service = MemoryRouter(
             root,
             switched=lambda repository: repository.lower() in self.switched,
             owner_of_issue=lambda repository, number: self.issues.get((repository, number)),
@@ -368,6 +381,9 @@ def test_a_reviewers_escalation_reaches_the_chat_with_what_to_do(root):
         assert REVIEW_ROUND_COST in asked
     assert _cap_refusal("o/r", 1, SHA, False).endswith(REVIEW_ROUND_COST)
     assert "no new review round" in REVIEW_ROUND_COST and "estimate" in REVIEW_ROUND_COST
+    # The price follows how the next review runs, a stand-in's chat too, not the project alone.
+    assert "a stand-in reviewer takes it" in REVIEW_ROUND_COST
+    assert "with the chat's figure in its place for a chat" in REVIEW_ROUND_COST
 
 
 def test_the_reviewers_verdict_is_sent_but_its_chatter_is_not(root):
@@ -583,61 +599,6 @@ async def test_a_person_removing_the_spec_only_label_tells_the_agent_to_build(
     assert (message.id, message.chat_id) == ("work-event:d1", "chat-a")
     assert "eerovil removed the `Spec-Only` label" in message.text
     assert "Build the approved spec" in message.text
-
-
-async def test_automatic_news_resumes_a_paused_work_and_is_sent(root, harness):
-    """#2956, the owner's choice: a paused Work's own automatic news resumes it and goes on;
-    a person's comment needs no resume. Paused is read for the owning Work, never from the
-    delivery, so a pull request event is paused no less than an issue comment."""
-    harness.service._own_logins = OWN | {"agentdeck-eerovil[bot]"}
-    paused = {"github_issue:eerovil/agentdeck#7"}
-    resumed = []
-
-    async def resume(work_id):
-        resumed.append(work_id)
-        paused.discard(work_id)
-        return True
-
-    harness.service._paused = lambda work_id: work_id in paused
-    harness.service._resume = resume
-    comment(root, "d1")  # a person's ask: sent, and nothing resumed
-    await harness.drain()
-    assert [message.id for message in harness.scheduled] == ["work-event:d1"]
-    assert resumed == []
-    harness.heads[("eerovil/agentdeck", 9)] = SHA
-    pull_event(root, "d2", action="ready_for_review")  # carries no issue label at all
-    comment(root, "d3", sender=DECK_BOT, body=DECK_FINDINGS)
-    await harness.drain()
-    assert resumed == ["github_issue:eerovil/agentdeck#7"]
-    assert len(harness.reviews) == 1
-    assert [message.id for message in harness.scheduled] == ["work-event:d1", "work-event:d3"]
-
-
-async def test_a_paused_work_that_does_not_resume_hears_no_automatic_news(root, harness):
-    harness.heads[("eerovil/agentdeck", 9)] = SHA
-    harness.service._paused = lambda work_id: True
-
-    async def refuse(work_id):
-        return False
-
-    harness.service._resume = None  # nothing to resume it with
-    pull_event(root, "d1", action="ready_for_review")
-    await harness.drain()
-    harness.service._resume = refuse
-    pull_event(root, "d2", action="ready_for_review", sha="c" * 40)
-    await harness.drain()
-
-    async def broken(work_id):
-        raise RuntimeError("gh is down")
-
-    harness.service._resume = broken
-    pull_event(root, "d3", action="ready_for_review", sha="d" * 40)
-    await harness.drain()
-    assert harness.reviews == []
-    harness.service._paused = lambda work_id: 1 / 0  # unreadable: holds nothing back
-    pull_event(root, "d4", action="ready_for_review", sha="b" * 40)
-    await harness.drain()
-    assert len(harness.reviews) == 1
 
 
 async def test_a_comment_reaches_the_agent_only_from_a_work_tier_login(root, harness):
@@ -926,7 +887,6 @@ def _unblock_harness(harness, blocking, blockers, *, fail=None):
     harness.service._start_ticket = start_ticket
     harness.service._start_work = start_work
     harness.service._start_labels = lambda repository: ("agent",)
-    harness.service._hold_labels = lambda repository: ("Paused",)
     harness.service._mine = lambda repository, assignee: assignee != "coworker"
     return asked, started
 
@@ -946,8 +906,6 @@ def _unblock_harness(harness, blocking, blockers, *, fail=None):
          "work", "eerovil/agentdeck#30 has no open blocker: starting its Work"),
         (_dep(30, labels=["bug"]), [], ["agent"], None,
          "label", "eerovil/agentdeck#30 has no open blocker: done"),
-        (_dep(30, labels=["wayfinder:task", "paused"]), [], ["wayfinder:research"], None,
-         None, "it is paused"),
         (_dep(30, "closed"), [], ["wayfinder:research"], None, None, "it is closed"),
         (_dep(30, labels=["wayfinder:map"]), [], ["wayfinder:research"], None,
          None, "it is a wayfinder map"),
@@ -964,7 +922,7 @@ async def test_an_issues_last_blocker_closing_starts_it(
 ):
     """#3764, #4216: an issue waits for every blocker, then starts, whoever closed the last
     one: an unlabelled one gets the Start button's write, a labelled one, whose label's start
-    waited, starts its Work. A paused, closed or map one is left alone, and a failed read
+    waited, starts its Work. A closed or map one is left alone, and a failed read
     starts nothing and stops nothing else."""
     caplog.set_level("INFO", logger="agentdeck.work_router")
     asked, starts = _unblock_harness(harness, {22: [blocked]}, {30: blockers}, fail=fail)
@@ -1780,6 +1738,72 @@ async def test_a_refused_review_leaves_the_head_for_the_next_event(root, harness
     assert len(harness.reviews) == 2, "a start that wrote nothing is asked again"
 
 
+@pytest.mark.parametrize("days", [0, 3])
+@pytest.mark.parametrize("off", [False, True], ids=["deck up", "deck down"])
+async def test_a_head_refused_for_review_chats_starts_once_the_setting_allows_them(
+    root, harness, days, off
+):
+    """#5601: the refusal writes no head off. It waits with its reason for as long as the
+    setting stays, past the day other starts get, and after the setting changed and the deck
+    restarted the same head starts by itself, once, with no new push. The next blocker gets a
+    day of its own, and is dropped after it as before."""
+    from agentdeck.agent_review import NO_REVIEW_CHATS
+    from agentdeck.chat_review import ReviewBusy, ReviewError
+
+    pull, day = "eerovil/agentdeck#9", 86400
+    harness.heads[("eerovil/agentdeck", 9)] = SHA
+
+    def refuse(run, error):
+        async def refused(pull, work, **asks):
+            run.reviews.append((pull, work))
+            raise error
+
+        run.service._start_review = refused
+
+    refuse(harness, ReviewError(NO_REVIEW_CHATS))
+    pull_event(root, "d1")
+    await harness.drain()
+    for _ in range(1 if off else 1 + 24 * days):
+        harness.now += 3600
+        await harness.service.retry_pending()
+    assert len(harness.reviews) == (2 if off else 2 + 24 * days), "asked again by itself"
+    assert harness.service.review_hold(pull, SHA)["held"] == NO_REVIEW_CHATS
+    assert harness.kinds(pull, SHA) == [] and not harness.service._spent(pull, SHA)
+
+    restarted = Harness(root, harness.history)
+    start = restarted.service._start_review
+    restarted.heads, restarted.now = harness.heads, harness.now + 3600 + days * day * off
+    refuse(restarted, ReviewBusy("3 agent reviews already run (the cap)"))
+    await restarted.service.retry_pending()
+    assert len(restarted.reviews) == 1 and restarted.service.pending.entries
+    restarted.service._start_review = start
+    restarted.now += 3600
+    await restarted.service.retry_pending()
+    assert restarted.reviews == [(pull, "eerovil/agentdeck#7")] * 2
+    assert restarted.kinds(pull, SHA) == [review_history.ASKED]
+    assert not restarted.service.pending.entries
+    restarted.now += 3600
+    await restarted.service.retry_pending()
+    assert len(restarted.reviews) == 2
+
+
+async def test_a_start_held_by_anything_else_is_still_dropped_after_a_day(root, harness):
+    """#5601: the wait past a day is for the missing setting alone."""
+    from agentdeck.chat_review import ReviewBusy
+
+    async def busy(pull, work, **asks):
+        raise ReviewBusy("3 agent reviews already run (the cap)")
+
+    harness.heads[("eerovil/agentdeck", 9)] = SHA
+    harness.service._start_review = busy
+    pull_event(root, "d1")
+    await harness.drain()
+    for _ in range(26):
+        harness.now += 3600
+        await harness.service.retry_pending()
+    assert not harness.service.pending.entries
+
+
 async def test_a_deck_with_no_reviewer_keeps_nothing_pending_and_says_so_once(root, harness):
     # #3849: the public copy's reviewer is off. Kept pending, the refusal was retried for a day
     # and every later ask heard "already asked, keep waiting".
@@ -1975,7 +1999,7 @@ async def test_review_fixes_that_grew_the_diff_add_a_design_check(root, harness)
     assert all("size" not in event.data for event in harness.history)
     # A restart keeps the rounds: they live in the review history, not in the router.
     first = harness.service
-    harness.service = WorkRouterService(
+    harness.service = MemoryRouter(
         root,
         switched=first._switched,
         owner_of_issue=first._chat_of_issue,
@@ -2023,120 +2047,31 @@ async def test_review_fixes_that_grew_the_diff_add_a_design_check(root, harness)
     assert harness.history[-1].data == {"covered": True}
 
 
-async def test_an_agents_gh_pr_ready_prints_its_checklist_once(root, harness):
-    """#4253: the checklist a `gh pr ready` starts goes into that command's reply and is
-    recorded as sent with no message; whichever of the ready event and the press comes
-    first, it reaches the agent once. Too late for the reply, it is a routine message."""
+async def test_an_agents_gh_pr_ready_queues_its_checklist_once(root, harness):
     from agentdeck.deck_notices import ROUTINE_LINE
 
-    harness.service.pre_review_on = True
-    pull, key = "eerovil/agentdeck#9", ("eerovil/agentdeck", 9)
-    pressed: list[dict] = []
-
-    async def press(repository: str, number: int, budget: float = 4.0, caller="chat-a") -> str:
-        answer = await harness.service.ready_press(repository, number, budget, caller=caller)
-        pressed.append(answer)
-        return answer["checklist"]
-
-    def checklists(head: str) -> list:
-        return [e for e in harness.history if e.kind == review_history.CHECKLIST and e.head == head]
-
-    # The press first, then the ready event it raced: printed, and the event sends nothing.
-    harness.heads[key] = OLD
-    text = await press("EEROVIL/agentdeck", 9)
-    assert "--if-needed" in text and "review-only" in text
-    assert text.startswith(f"AgentDeck: before {pull} at {OLD[:12]}") and ROUTINE_LINE not in text
-    assert harness.scheduled == [] and harness.reviews == []
-    assert [e.data for e in checklists(OLD)] == [{"printed": True}]
-    assert harness.service.pre_review_held(pull)
-    pull_event(root, "d1", sha=OLD)
-    await harness.drain()
-    assert harness.scheduled == [] and len(checklists(OLD)) == 1
-    # Handed over is not delivered (#4253 review): its message waits a retry's length for
-    # the agent's word that it printed it, which takes it back; nothing is sent then.
-    # Only the Work's own chat, at the head the reply named, can say so.
-    waiting = f"message:work-event:pre-review:{pull}@{OLD}"
-    assert harness.service.pending.entries[waiting]["receipt"] is True
-    assert pressed[-1]["heads"] == [OLD]
-    received = harness.service.ready_received
-    assert received("eerovil/agentdeck", 9, [OLD], caller="chat-b") == 0
-    assert received("eerovil/agentdeck", 9, [MID], caller="chat-a") == 0
-    assert received("eerovil/agentdeck", 9, [], caller="chat-a") == 0
-    assert waiting in harness.service.pending
-    assert received("EEROVIL/agentdeck", 9, [OLD.upper()], caller="chat-a") == 1
-    assert waiting not in harness.service.pending
-    harness.now += RETRY_FIRST_S + 1
-    await harness.service.retry_pending()
-    assert harness.scheduled == []
-    assert received("eerovil/agentdeck", 9, [OLD], caller="chat-a") == 0
-    # Another chat that registered the same pull request presses: the router places it with
-    # chat-a's Work, so nothing is handed back to chat-b, and chat-a gets its message.
-    harness.heads[key] = "a1" * 20
-    pressing = asyncio.create_task(press("eerovil/agentdeck", 9, caller="chat-b"))
-    await asyncio.sleep(0)
-    pull_event(root, "d0", sha="a1" * 20)
-    await harness.drain()
-    assert await pressing == "" and pressed[-1]["heads"] == []
-    [message] = harness.scheduled
-    assert message.chat_id == "chat-a" and message.id.endswith("@" + "a1" * 20)
-    harness.scheduled.clear()
-    # The ready event first: sent as a routine message, and the press after it prints nothing.
-    harness.heads[key] = MID
-    pull_event(root, "d2", sha=MID)
-    await harness.drain()
-    [message] = harness.scheduled
-    assert message.id == f"work-event:pre-review:{pull}@{MID}"
-    assert message.text.startswith(ROUTINE_LINE + "\n\nAgentDeck: before")
-    assert await press("eerovil/agentdeck", 9) == "" and len(harness.scheduled) == 1
-    # Both at once: the press's wait is open while the event is acted on, so it prints.
-    harness.heads[key] = NEW
-    pressing = asyncio.create_task(press("eerovil/agentdeck", 9))
-    await asyncio.sleep(0)  # the press is waiting
-    pull_event(root, "d3", sha=NEW)
-    await harness.drain()
-    assert NEW[:12] in await pressing and len(harness.scheduled) == 1
-    assert len(checklists(NEW)) == 1
-    # No word back (the answer was lost on its way): after the wait it goes to the chat as
-    # the same routine message, once.
-    harness.now += RETRY_FIRST_S - 1
-    await harness.service.retry_pending()
-    assert len(harness.scheduled) == 1
-    harness.now += 2
-    await harness.service.retry_pending()
-    await harness.service.retry_pending()
-    assert harness.scheduled[-1].id == f"work-event:pre-review:{pull}@{NEW}"
-    assert harness.scheduled[-1].text.startswith(ROUTINE_LINE) and len(harness.scheduled) == 2
-    # Not made within the wait: the look goes on, and its checklist goes to the chat.
-    harness.heads[key] = SHA
-    gate, read = asyncio.Event(), harness.service._ready_head
-
-    async def slow(repository: str, number: int) -> str:
-        await gate.wait()
-        return await read(repository, number)
-
-    harness.service._ready_head = slow
-    assert await press("eerovil/agentdeck", 9, budget=0.01) == ""
-    gate.set()
-    await asyncio.gather(*harness.service._checks)
-    harness.service._ready_head = read
-    assert harness.scheduled[-1].id == f"work-event:pre-review:{pull}@{SHA}"
-    assert harness.scheduled[-1].text.startswith(ROUTINE_LINE)
-    # A repository the router does not run is not looked at.
-    assert await press("eerovil/trailhead", 9) == ""
-    # Going through the checklist is word enough that the agent has it: a printed one whose
-    # receipt never came is not sent after pre-review-done.
-    late = "e" * 40
-    harness.heads[key] = late
-    pressing = asyncio.create_task(press("eerovil/agentdeck", 9))
-    await asyncio.sleep(0)
-    pull_event(root, "d4", sha=late)
-    await harness.drain()
-    assert late[:12] in await pressing
-    sent = len(harness.scheduled)
-    await harness.service.pre_review_done("eerovil/agentdeck", 9)
-    harness.now += RETRY_FIRST_S + 1
-    await harness.service.retry_pending()
-    assert not [m for m in harness.scheduled[sent:] if m.id.startswith("work-event:pre-review:")]
+    service = harness.service
+    service.pre_review_on = True
+    key = ("eerovil/agentdeck", 9)
+    pull = "eerovil/agentdeck#9"
+    for order, head in enumerate((OLD, MID, NEW)):
+        harness.heads[key] = head
+        if order == 0:
+            pull_event(root, "before", sha=head)
+            await harness.drain()
+        assert await service.ready_press(*key, caller="chat-a") == {"checklist": "", "heads": []}
+        if order == 1:
+            await asyncio.gather(*service._checks)
+        pull_event(root, str(order), sha=head)
+        await harness.drain()
+        await asyncio.gather(*service._checks)
+        assert not service.ready_received(*key, [head], caller="chat-a")
+        assert len(harness.scheduled) == order + 1
+        msg = harness.scheduled[-1]
+        assert msg.id == f"work-event:pre-review:{pull}@{head}"
+        assert msg.text.startswith(ROUTINE_LINE) and "--if-needed" in msg.text
+        assert service.pre_review_held(pull) and not harness.reviews
+        assert harness.kinds(pull, head) == [review_history.CHECKLIST]
 
 
 async def test_pre_review_done_refuses_while_paperwork_is_missing(root, harness, monkeypatch):
@@ -2168,12 +2103,32 @@ async def test_pre_review_done_refuses_while_paperwork_is_missing(root, harness,
     assert calls == [("eerovil/agentdeck", 9, "eerovil/agentdeck#7", True)]
     assert harness.reviews == [] and len(harness.history) == before
     assert harness.service.pre_review_held("eerovil/agentdeck#9")
+    # #5626: what the review would find missing joins the list, and writes nothing either.
+    evidence: list = [["no walkthrough counts"]]
+    asked: list = []
+
+    async def evidence_gaps(pull: str, head: str, work: str) -> list[str]:
+        asked.append((pull, head, work))
+        if isinstance(evidence[0], Exception):
+            raise evidence[0]
+        return evidence[0]
+
+    harness.service._evidence = evidence_gaps
+    with pytest.raises(AgainRefused, match="2. no walkthrough\n3. no walkthrough counts"):
+        await harness.service.pre_review_done("eerovil/agentdeck", 9)
+    found[0] = []
+    with pytest.raises(AgainRefused, match="1. no walkthrough counts\nFix it"):
+        await harness.service.pre_review_done("eerovil/agentdeck", 9)
+    assert asked == [("eerovil/agentdeck#9", OLD, "eerovil/agentdeck#7")] * 2
+    assert harness.reviews == [] and len(harness.history) == before
+    assert harness.service.pre_review_held("eerovil/agentdeck#9")
     # A check that raises holds nothing back.
     found[0] = RuntimeError("gh is down")
+    evidence[0] = RuntimeError("git is down")
     assert (await harness.service.pre_review_done("eerovil/agentdeck", 9))["outcome"] == "asked"
     assert len(harness.reviews) == 1
     # A complete one goes to review too.
-    found[0] = []
+    found[0] = evidence[0] = []
     harness.heads[("eerovil/agentdeck", 9)] = NEW
     pull_event(root, "d2", sha=NEW)
     await harness.drain()
@@ -2265,10 +2220,10 @@ async def test_pre_review_done_refuses_while_paperwork_is_missing(root, harness,
     # while a later read would find it: the answer follows the start, which stayed held.
     settled = harness.service._checklist_settled
 
-    def blind(pull, event, *, again):
+    def blind(pull, event, data, *, again):
         kept, harness.service._reviews = harness.service._reviews, lambda pull: []
         try:
-            return settled(pull, event, again=again)
+            return settled(pull, event, data, again=again)
         finally:
             harness.service._reviews = kept
 
@@ -2472,14 +2427,14 @@ async def test_a_ready_head_waits_on_the_agents_pre_review(root, harness):
     # No diagram unless the owner asked (#4721).
     assert "1. No diagram work unless the owner asked for a diagram" in checklist.text
     assert "A diagram only for a new feature" not in checklist.text
-    assert '{"pull_request": "eerovil/agentdeck#9"}' in checklist.text
+    assert '{"pull_request": "eerovil/agentdeck#9", "prepare": true}' in checklist.text
     # ... and says how to do each point, moved there from the guide (#4252).
     assert "<!-- agentdeck-diagram -->" in checklist.text
     assert "--verification --session-token" in checklist.text
     assert harness.service.pre_review_held("EEROVIL/agentdeck#9")
     # The hold is in the history: after a restart a replayed ready event sends no second one.
     first = harness.service
-    harness.service = WorkRouterService(
+    harness.service = MemoryRouter(
         root,
         switched=first._switched,
         owner_of_issue=first._chat_of_issue,
@@ -2668,7 +2623,7 @@ async def test_a_ready_head_nobody_started_is_caught_by_the_backstop(root, harne
         return harness.heads.get((repository, number), "")
 
     def fresh() -> WorkRouterService:
-        harness.service = WorkRouterService(
+        harness.service = MemoryRouter(
             root,
             switched=lambda repository: repository.lower() in harness.switched,
             owner_of_issue=lambda repository, number: harness.issues.get((repository, number)),
@@ -4672,6 +4627,69 @@ async def test_ship_now_passes_the_reviewed_head_and_leaves_its_findings_to_the_
         await harness.service.ship_now("eerovil/agentdeck", 10)
 
 
+@pytest.mark.parametrize("stops", ["final", "moved", "during", "older", "allowed"])
+async def test_ship_now_of_a_stopped_work_needs_the_older_stop_it_answers(harness, stops):
+    """#5670: a stop with a final decision, a moved commit or a review already allowed ships
+    nothing by Ship now, also when it stops while the press runs; an older stop at its own
+    commit still ships."""
+    from agentdeck import review_limit
+    from agentdeck.work_router import AgainRefused, ShipPorts
+
+    pull = "eerovil/agentdeck#9"
+    claims, accepted, asked = [], [], []
+    none = review_limit.Decision()
+
+    class Release:
+        final_pool = object()
+        ports = SimpleNamespace(pulls=lambda work: [pull])
+        approval = staticmethod(lambda work: "offered")
+        no_code_head = staticmethod(lambda work, ref: None)
+
+        def review_decision(self, work, ref):
+            stopped = stops != "during" or asked
+            stop = review_limit.Decision(2, "r", OLD, "findings", granted=stops == "allowed")
+            return stop if stopped else none
+
+        def older_stop(self, work, ref, head=""):
+            return stops == "older" or (stops == "moved" and not head)
+
+        async def owner_accepted(self, work, ref, head, note):
+            accepted.append(head)
+            harness.note(ref, head, review_history.ACCEPTED, f"accepted:{head}", data={})
+            return f"review pass recorded for {ref} at {head[:12]}"
+
+        async def request_merge(self, work):
+            return "waits for its tests"
+
+        evaluate = look_after_ship = request_merge
+
+    async def open_head(repository, number):
+        return OLD, True
+
+    async def mark_ready(repository, number):
+        asked.append(number)  # "during": the Work stops while its draft is readied
+        harness.heads[(repository, number)] = OLD
+        return True
+
+    harness.answered(pull, OLD, review_history.FINDINGS)
+    harness.service._release = Release()
+    harness.service._ship = ShipPorts(
+        open_head=open_head,
+        mark_ready=mark_ready,
+        claim=lambda ref, head, work: claims.append(head) is None,
+        note_shipped=lambda ref, head: True,
+        shipped=lambda ref, head: SimpleNamespace(shipped=0, fix="") if claims else None,
+    )
+    if stops == "older":
+        await harness.service.ship_now("eerovil/agentdeck", 9)
+        assert claims == accepted == [OLD]
+        return
+    with pytest.raises(AgainRefused, match="Use the final review|one already allowed decides"):
+        await harness.service.ship_now("eerovil/agentdeck", 9)
+    assert asked == ([9] if stops == "during" else [])
+    assert not claims and not accepted
+
+
 @pytest.mark.parametrize("fix", ["in review", "findings"])
 async def test_ship_now_of_a_head_a_fix_was_pushed_on_ships_it_in_its_own_pull_request(
     root, harness, fix
@@ -5275,6 +5293,17 @@ async def test_a_reviewed_head_is_reviewed_again_on_request_at_most_twice(root, 
     assert harness.service._spent(pull, OLD)
     harness.asks.clear()
     harness.reviews.clear()
+
+    # #5626: evidence the review would miss refuses each kind of ask, and spends none.
+    async def evidence(pull, head, work):
+        return ["no walkthrough counts"]
+
+    harness.service._evidence = evidence
+    for no_verdict in (False, True):
+        with pytest.raises(AgainRefused, match="1. no walkthrough counts"):
+            await harness.service.ask_again("eerovil/agentdeck", 9, "again", no_verdict=no_verdict)
+    assert harness.asks == [] and harness.agains(pull, OLD) == 0
+    harness.service._evidence = None
     asked = await harness.service.ask_again("eerovil/agentdeck", 9, "owner keeps it")
     assert asked == {"pull_request": pull, "head": OLD, "again": True, "outcome": "asked"}
     assert harness.asks == [{"note": "owner keeps it", "again": True}]
@@ -5347,7 +5376,10 @@ async def test_a_verdict_on_a_head_turned_back_to_draft_still_stands_for_ship_no
     assert harness.kinds(pull, OLD) == [review_history.ASKED, review_history.ESCALATED]
 
 
-async def test_findings_headed_above_their_command_and_cited_later_are_taken_in(root, harness):
+@pytest.mark.parametrize("same_round", [False, True])
+async def test_findings_headed_above_their_command_and_cited_later_are_taken_in(
+    root, harness, same_round, monkeypatch
+):
     """#4279: the reviewer opens findings with their heading (#4208) and puts ``/claude`` on
     the next line; that shape reached no chat and marked no head. The later reviews of the
     head closed citing those findings with no new verdict, so the owner's Ship now and
@@ -5391,6 +5423,9 @@ async def test_findings_headed_above_their_command_and_cited_later_are_taken_in(
     assert '"Accept as is"' in harness.scheduled[0].text
     assert harness.verdicts == [("chat-a", [pull])]
 
+    if not same_round:
+        # An independent first review still delivers its recovered findings immediately.
+        harness.history.clear()
     # The next head's findings were missed (posted while the deck was down, say), and two
     # reviews asked after it closed citing them with no new verdict.
     harness.heads[("eerovil/agentdeck", 9)] = NEW
@@ -5445,6 +5480,27 @@ async def test_findings_headed_above_their_command_and_cited_later_are_taken_in(
     assert harness.kinds(pull, NEW)[-1] == review_history.ASKED
     harness.service._review_chat = lambda ref, head: (chat, row)
 
+    if same_round:
+        from unittest.mock import AsyncMock
+
+        from agentdeck.work_router import AgainBusy
+
+        for attr, value in (
+            ("_read_comment", AsyncMock(side_effect=TimeoutError)),
+            ("_read_comment", AsyncMock(return_value=None)),
+            ("_open_head", AsyncMock(return_value="")),
+            ("_note", lambda *a, **kw: False),
+        ):
+            with monkeypatch.context() as patch:
+                patch.setattr(harness.service, attr, value)
+                with pytest.raises(AgainBusy, match="Waiting for"):
+                    await harness.service.ask_again(
+                        "eerovil/agentdeck", 9, closing(url.format(n=7, c=303)), no_verdict=True
+                    )
+            assert harness.kinds(pull, NEW)[-1] == review_history.ASKED
+            assert harness.verdicts == [("chat-a", [pull])]
+            assert not harness.asks and len(harness.scheduled) == 1
+
     with pytest.raises(AgainRefused, match="findings already posted") as refused:
         await harness.service.ask_again(
             "eerovil/agentdeck", 9, closing(url.format(n=7, c=303)), no_verdict=True
@@ -5453,8 +5509,13 @@ async def test_findings_headed_above_their_command_and_cited_later_are_taken_in(
     assert harness.kinds(pull, NEW)[-1] == review_history.FINDINGS
     # Dated when read, after the asks it answers, so it stands and may be shipped past.
     assert review_history.shippable(harness.reviews_of(pull), NEW) is not None
-    assert harness.scheduled[-1].id == "work-event:recovered-findings:303"
-    assert "1. **bug (95%)**" in harness.scheduled[-1].text
+    if same_round:
+        assert "Wait for the owner's decision" in str(refused.value)
+        assert [item.id for item in harness.scheduled] == ["work-event:f1"]
+        assert "1. **bug (95%)**" in harness.reviews_of(pull)[-1].data["text"]
+    else:
+        assert harness.scheduled[-1].id == "work-event:recovered-findings:303"
+        assert "1. **bug (95%)**" in harness.scheduled[-1].text
     assert harness.verdicts[-1] == ("chat-a", [pull])
     assert len(harness.asks) == 0
     # Asked again, the head has its verdict: nothing is read or sent twice.
@@ -5465,6 +5526,8 @@ async def test_findings_headed_above_their_command_and_cited_later_are_taken_in(
         )
     assert len(harness.scheduled) == told and reads[-1] == ("eerovil/agentdeck", 303)
 
+    if same_round:
+        allow_next(harness, pull, NEW)
     # A later head whose reviews keep closing with no verdict and no findings to read back:
     # once the asks are spent and the chat has ended, the head goes to the owner, once.
     third = "b" * 40
@@ -5478,6 +5541,7 @@ async def test_findings_headed_above_their_command_and_cited_later_are_taken_in(
     with pytest.raises(AgainRefused, match="handed this head to the owner"):
         await harness.service.ask_again("eerovil/agentdeck", 9, "No change.", no_verdict=True)
     assert harness.kinds(pull, third)[-1] == review_history.ESCALATED
+    assert not harness.reviews_of(pull)[-1].data["told"]
     assert review_history.shippable(harness.reviews_of(pull), third) is not None
     assert len(harness.asks) == 0
     with pytest.raises(AgainRefused, match="has its verdict"):
@@ -5564,17 +5628,9 @@ async def test_a_ready_event_at_a_reviewed_head_reviews_the_live_head(root, harn
 
 
 async def test_a_push_to_a_real_draft_starts_nothing(root, harness):
-    harness.service._paused = lambda work_id: True
-    resumed = []
-
-    async def resume(work_id):
-        resumed.append(work_id)
-        return True
-
-    harness.service._resume = resume
     pull_event(root, "d1", action="synchronize", sha=NEW, draft=True)  # live: still a draft
     await harness.drain()
-    assert harness.reviews == [] and resumed == [], "a draft push resumes no paused Work"
+    assert harness.reviews == []
 
 
 async def test_registering_a_draft_or_unowned_pull_request_starts_nothing(root, harness):
@@ -5763,9 +5819,6 @@ async def test_a_pull_request_that_moved_to_an_undeclared_work_meanwhile_is_left
             harness.answered(pull, OLD)
     elif during == "_live_ready_head":  # marked ready again at a head already asked about
         harness.asked(pull, NEW)
-    resumed = []
-    service._paused = lambda _work: during == "_closing_comment"
-    service._resume = lambda work: asyncio.sleep(0, result=resumed.append(work) or True)
     before = list(harness.history)
     moved = []
 
@@ -5810,7 +5863,7 @@ async def test_a_pull_request_that_moved_to_an_undeclared_work_meanwhile_is_left
     await asyncio.gather(*service._checks)
     assert moved and "left alone" in caplog.text
     assert checklist == "" and harness.reviews == [] and harness.scheduled == []
-    assert harness.history == before and not service.pending.entries and not resumed
+    assert harness.history == before and not service.pending.entries
     assert compared == [] and (during != "_no_code" or release.fixed == [])
 
 
@@ -5839,6 +5892,9 @@ async def test_an_undeclared_repositorys_review_can_be_asked_again(harness):
 
     harness.service._design_gap = moving
     harness.answered(pull, NEW)
+    with pytest.raises(AgainRefused, match="Reviews not passed"):
+        await harness.service.ask_again(repository, number, "kept")
+    allow_next(harness, pull, NEW)
     with pytest.raises(AgainRefused, match="moved to a Work"):
         await harness.service.ask_again(repository, number, "kept")
     assert len(harness.reviews) == 1
@@ -6344,6 +6400,7 @@ async def test_a_design_review_waits_for_a_reviewer_place(root, harness, tmp_pat
     restarted.issues = harness.issues
     restarted.now = restarted.service.pending.entries[key]["next_at"]
     restarted.service._design = deck.round
+    deck.design(issue, 71)
     deck.places = 1
     await restarted.service.retry_pending()
     assert deck.started == ["https://github.com/eerovil/agentdeck/issues/7#issuecomment-70"]
@@ -6355,9 +6412,24 @@ async def test_a_design_review_waits_for_a_reviewer_place(root, harness, tmp_pat
     assert restarted.service.pending.entries == {} and restarted.scheduled == []
 
 
-async def test_the_owners_answer_at_the_design_series_limit(harness, tmp_path):
-    """#4765: past three series the router starts no review; the owner's "skip" is recorded
-    and starts none, "more" starts it, and a bad answer is refused."""
+async def test_unknown_withdrawal_blocks_queued_and_direct_review(harness, tmp_path):
+    from agentdeck import design_review
+
+    deck = _DesignDeck(tmp_path)
+    deck.design(ISSUE7, 70)
+    service = harness.service
+    service._design = deck.round
+    await service.design_review(ISSUE7)
+    entry = dict(service.pending.entries[KEY7])
+    deck.verdicts.record(ISSUE7, "50", "withdrawn")
+    deck.round.verdicts = design_review.Verdicts(tmp_path / "design-verdicts.json")
+    deck.places = 1
+    assert (await service.design_review(ISSUE7))["status"] == 503
+    await service._retry_design(KEY7, entry)
+    assert not deck.started
+
+
+async def test_old_design_allowances_cannot_restart_review(harness, tmp_path):
     from agentdeck import design_review
 
     deck = _DesignDeck(tmp_path)
@@ -6369,16 +6441,10 @@ async def test_the_owners_answer_at_the_design_series_limit(harness, tmp_path):
     service = harness.service
     service._design = deck.round
     stopped = await service.design_review(issue, "/w/7")
-    assert stopped["status"] == 409 and "question box" in stopped["refused"]
-    assert (await service.design_review(issue, owner="maybe"))["status"] == 400
-    assert service.pending.entries == {} and deck.started == []
-    more = await service.design_review(issue, "/w/7", owner=design_review.MORE)
-    assert "started" in more and len(deck.started) == 1
-    deck.verdicts.record(issue, "70", design_review.PASS)
-    deck.design(issue, 80)
-    skipped = await service.design_review(issue, owner=design_review.SKIP)
-    assert skipped["recorded"] == design_review.OWNER and len(deck.started) == 1
-    assert deck.verdicts.of(issue)["80"] == design_review.OWNER
+    assert stopped["status"] == 409
+    for owner in ("more", "skip", "maybe"):
+        assert (await service.design_review(issue, owner=owner))["status"] == 409
+    assert not service.pending.entries and not deck.started
 
 
 async def test_a_waiting_design_review_is_dropped_only_for_a_reason(root, harness, tmp_path):
@@ -6511,25 +6577,18 @@ async def test_chatgpt_reviews_a_design_and_its_verdict_reaches_the_work_once(
     await service.retry_pending()
     assert len(chats.opened) == 1 and chats.deck.started == [] and chats.closed == []
     assert service.pending.entries[KEY7]["next_at"] == entry["next_at"]
+    chats.deck.comments[ISSUE7][0]["body"] = "**Design:**\nEdited B"
     comment(root, "d1", sender=BOT, body=f"Design review of {ISSUE7}: gap 70\n1. two asks race")
     await harness.drain()
-    assert chats.deck.verdicts.of(ISSUE7) == {"70": "gap"}
-    assert list(chats.told) == ["comment:100"] and chats.told["comment:100"]["gap"]
+    assert chats.deck.verdicts.of(ISSUE7) == {"70": "notes"}
+    assert list(chats.told) == ["comment:100"] and chats.told["comment:100"]["notes"]
     assert "two asks race" in chats.told["comment:100"]["text"]
     assert chats.closed == ["eerovil/chat#1"] and KEY7 not in service.pending.entries
     assert harness.scheduled == []  # not forwarded as somebody's comment
-    # The fixed design: the last round, which names the first; its gap is recorded as notes.
+    assert "one lock decides" in body
     chats.deck.design(ISSUE7, 71)
-    await service.design_review(ISSUE7)
-    again = chats.opened[1][1]
-    assert "This is the last round" in again and "issuecomment-70" in again
-    late = f"Design review of {ISSUE7}: gap 71\nstill"
-    comment(root, "d2", sender=BOT, body=late, comment_id=101)
-    await harness.drain()
-    assert chats.deck.verdicts.of(ISSUE7)["71"] == "notes"
-    told = chats.told["comment:101"]
-    assert told["notes"] and not told["gap"]
-    assert told["text"].startswith(f"Design review of {ISSUE7}: notes 71")
+    assert (await service.design_review(ISSUE7))["status"] == 409
+    assert len(chats.opened) == 1 and not chats.deck.started
 
 
 @pytest.mark.parametrize(
@@ -6609,104 +6668,6 @@ async def test_the_decks_reviewer_takes_a_design_chatgpt_does_not_answer(
     assert chats.deck.started == [url] and KEY7 not in service.pending.entries
 
 
-async def test_the_series_limit_note_follows_design_comments(root, harness, tmp_path):
-    """#4800 review, the owner's narrow fix: the series-limit note is read with no GitHub
-    call, so each design comment created, edited or deleted sets it by the local limit rule
-    as it arrives: a withdrawal or delete of the stopped design clears it, a newer design is
-    noted only while the limit holds for it; an edit of the stopped design itself, an older
-    comment or another issue's leaves it."""
-    from agentdeck import design_review as dr
-
-    deck = _DesignDeck(tmp_path)
-    harness.service._design = deck.round
-    withdrawn = "**Design (withdrawn, the owner chose a narrow fix):** old plan"
-
-    def edited(delivery, comment_id, body, number=7):
-        deliver(
-            root,
-            event="issue_comment",
-            delivery=delivery,
-            action="edited",
-            sender=PERSON,
-            issue={"number": number},
-            comment={
-                "body": body,
-                "html_url": f"https://github.com/c/{delivery}",
-                "id": comment_id,
-            },
-        )
-
-    deck.verdicts.mark_limited(ISSUE7, "70")
-    edited("e1", 70, "**Design:**\nthe stopped design, reworded")
-    edited("e2", 60, withdrawn)  # an older design
-    edited("e3", 90, withdrawn, number=8)  # another issue
-    await harness.drain()
-    assert deck.verdicts.limited(ISSUE7) == {"70"}
-    edited("e4", 70, withdrawn)
-    await harness.drain()
-    assert deck.verdicts.limited(ISSUE7) == set()
-    # It records no verdict, so the comment edited back to a live design is gated again.
-    assert deck.verdicts.of(ISSUE7) == {}
-    deck.verdicts.record(ISSUE7, "30", dr.PASS)
-    deck.comments[ISSUE7] = [
-        {
-            "body": "**Design:**\nrestored",
-            "url": "https://github.com/eerovil/agentdeck/issues/7#issuecomment-70",
-        }
-    ]
-    assert "no design review after it" in await deck.round.missing(ISSUE7)
-    deck.verdicts.mark_limited(ISSUE7, "71")
-    comment(root, "c1", body="a reply, no design", comment_id=72)
-    await harness.drain()
-    assert deck.verdicts.limited(ISSUE7) == {"71"}
-    # Two series ended so far: a newer design is under the limit, so the note goes.
-    deck.verdicts.record(ISSUE7, "20", dr.PASS)
-    comment(root, "c2", body="**Design:**\na new plan", comment_id=80)
-    await harness.drain()
-    assert deck.verdicts.limited(ISSUE7) == set()
-    # Three ended: a newer design is at the limit and is noted, created or edited.
-    deck.verdicts.record(ISSUE7, "10", dr.PASS)
-    comment(root, "c3", body="**Design:**\na fourth plan", comment_id=81)
-    await harness.drain()
-    assert deck.verdicts.limited(ISSUE7) == {"81"}
-    edited("e5", 82, "**Design:**\nan edited-in plan")
-    await harness.drain()
-    assert deck.verdicts.limited(ISSUE7) == {"82"}
-    # What the release and the turn-end nudge read follows each event (round 3).
-    from agentdeck.work_router import design_limited
-
-    def deleted(delivery, comment_id, body):
-        deliver(
-            root,
-            event="issue_comment",
-            delivery=delivery,
-            action="deleted",
-            sender=PERSON,
-            issue={"number": 7},
-            comment={"body": body, "html_url": "", "id": comment_id},
-        )
-
-    deleted("d0", 90, "a newer reply, no design")
-    await harness.drain()
-    assert design_limited(tmp_path / "ledger.json", ISSUE7)
-    edited("e6", 82, "on second thought, no plan here")  # the noted design loses its mark
-    await harness.drain()
-    assert not design_limited(tmp_path / "ledger.json", ISSUE7)
-    deck.verdicts.mark_limited(ISSUE7, "82")
-    # Deleting an older comment leaves the note; deleting the stopped design clears it.
-    for delivery, comment_id in (("d1", 81), ("d2", 82)):
-        deleted(delivery, comment_id, "**Design:**\ngone")
-        await harness.drain()
-        assert deck.verdicts.limited(ISSUE7) == ({"82"} if delivery == "d1" else set())
-    # A newer design the owner allowed one more series for is not at the limit.
-    deck.verdicts.mark_limited(ISSUE7, "82")
-    deck.verdicts.allow(ISSUE7, "84")
-    comment(root, "c4", body="**Design:**\nthe allowed plan", comment_id=84)
-    await harness.drain()
-    assert deck.verdicts.limited(ISSUE7) == set()
-    assert set(deck.verdicts.of(ISSUE7)) == {"10", "20", "30"}
-
-
 async def test_two_asks_at_once_open_one_design_chat(root, harness, tmp_path):
     """#4722: the entry is reserved before the chat opens. A second ask and a retry try that
     run while it opens open nothing and start no fallback; a chat that opens after the entry
@@ -6743,34 +6704,32 @@ async def test_two_asks_at_once_open_one_design_chat(root, harness, tmp_path):
 
 
 async def test_a_design_chat_ends_with_what_it_was_opened_for(root, harness, tmp_path):
-    """#4722 helper checks: a newer design asked once ChatGPT stopped being the reviewer goes
-    to the deck's own, and a closed issue ends the chat; both close the chat issue. A verdict
-    comment the deck fails on is still not sent on as a person's comment."""
+    """A later amendment keeps the original chat until the issue closes."""
     chats = _DesignChats(harness, tmp_path)
     service = harness.service
     await service.design_review(ISSUE7)
     chats.wanted = False
     chats.deck.design(ISSUE7, 71)
     chats.deck.places = 1
-    assert "reviewer started" in (await service.design_review(ISSUE7))["started"]
-    assert chats.closed == ["eerovil/chat#1"] and len(chats.opened) == 1
+    assert "ChatGPT" in (await service.design_review(ISSUE7))["started"]
+    assert not chats.closed and len(chats.opened) == 1
     chats.wanted = True
     chats.deck.design(ISSUE7, 72)
     await service.design_review(ISSUE7)
-    assert service.pending.entries[KEY7]["chat"] == "eerovil/chat#2"
+    assert service.pending.entries[KEY7]["chat"] == "eerovil/chat#1"
 
     async def broken(key, entry):
         raise RuntimeError("the store is down")
 
     service._finish_design_verdict = broken
-    comment(root, "d1", sender=BOT, body=f"Design review of {ISSUE7}: pass 72")
+    comment(root, "d1", sender=BOT, body=f"Design review of {ISSUE7}: pass 70")
     await harness.drain()
     assert harness.scheduled == [] and service.pending.entries[KEY7]["verdict_comment"] == "100"
     del service._finish_design_verdict
     service.pending.put(KEY7, {"verdict_comment": "", "verdict": ""}, harness.now)
     chats.deck.closed = True
     assert (await service.design_review(ISSUE7))["status"] == 409
-    assert chats.closed[-1] == "eerovil/chat#2" and KEY7 not in service.pending.entries
+    assert chats.closed[-1] == "eerovil/chat#1" and KEY7 not in service.pending.entries
 
 
 @pytest.mark.parametrize("then", ["retry", "ask", "newer", "closed", "gone"])
@@ -6793,28 +6752,22 @@ async def test_a_design_verdict_cut_off_before_the_work_heard_is_finished_by_the
     await service.apply(batch)
     entry = service.pending.entries[KEY7]
     assert entry["verdict_comment"] == "100" and chats.told == {} and chats.closed == []
-    assert chats.deck.verdicts.of(ISSUE7) == {"70": "gap"}
+    assert chats.deck.verdicts.of(ISSUE7) == {"70": "notes"}
     # A second verdict comment for the same design changes nothing.
     comment(root, "d2", sender=BOT, body=f"Design review of {ISSUE7}: pass 70", comment_id=101)
     await harness.drain()
     assert service.pending.entries[KEY7]["verdict_comment"] == "100"
     chats.hears = True
     if then == "ask":
-        # The agent's next ask, with a newer design: the old verdict is dropped untold under
-        # the entry's lock, and the same ask reserves the new design and returns.
         chats.deck.design(ISSUE7, 71)
         answer = await asyncio.wait_for(service.design_review(ISSUE7), 5)
-        assert "ChatGPT" in answer["started"] and chats.told == {}
-        assert chats.closed == ["eerovil/chat#1"] and len(chats.opened) == 2
-        entry = service.pending.entries[KEY7]
-        assert (entry["comment"], entry["chat"]) == ("71", "eerovil/chat#2")
-        assert not entry.get("verdict_comment")
-        assert chats.deck.verdicts.of(ISSUE7) == {"70": "gap"}
+        assert answer["status"] == 409 and list(chats.told) == ["comment:100"]
+        assert chats.closed == ["eerovil/chat#1"] and len(chats.opened) == 1
         return
-    if then != "retry":
-        if then == "newer":
-            chats.deck.design(ISSUE7, 71)
-        elif then == "closed":
+    if then == "newer":
+        chats.deck.design(ISSUE7, 71)
+    if then in ("closed", "gone"):
+        if then == "closed":
             chats.deck.closed = True
         else:
             harness.issues.pop(("eerovil/agentdeck", 7))
@@ -6822,14 +6775,14 @@ async def test_a_design_verdict_cut_off_before_the_work_heard_is_finished_by_the
         await service.retry_pending()
         assert chats.told == {} and chats.closed == ["eerovil/chat#1"]
         assert KEY7 not in service.pending.entries and chats.deck.started == []
-        assert chats.deck.verdicts.of(ISSUE7) == {"70": "gap"}
+        assert chats.deck.verdicts.of(ISSUE7) == {"70": "notes"}
         return
     harness.now = service.pending.entries[KEY7]["next_at"]
     await service.retry_pending()
-    assert list(chats.told) == ["comment:100"] and chats.told["comment:100"]["gap"]
+    assert list(chats.told) == ["comment:100"] and chats.told["comment:100"]["notes"]
     assert chats.closed == ["eerovil/chat#1"] and KEY7 not in service.pending.entries
     await service.apply(batch)  # the delivery again, after all of it
-    assert list(chats.told) == ["comment:100"] and chats.deck.verdicts.of(ISSUE7) == {"70": "gap"}
+    assert list(chats.told) == ["comment:100"] and chats.deck.verdicts.of(ISSUE7) == {"70": "notes"}
 
 
 async def test_one_design_has_one_reviewer_across_the_switch(root, harness, tmp_path):
@@ -6850,23 +6803,54 @@ async def test_one_design_has_one_reviewer_across_the_switch(root, harness, tmp_
     await harness.drain()
     assert deck.verdicts.of(ISSUE7) == {} and chats.told == {}
     deck.round._reviews = lambda token, issue, number: True
-    assert deck.round.record(ISSUE7, Verdict(ISSUE7, "gap", "70"), "tok") == "gap"
-    assert deck.round.take(ISSUE7, Verdict(ISSUE7, "pass", "70")) == "gap"
-    # The next design goes to ChatGPT, and its verdict is told once.
+    assert deck.round.record(ISSUE7, Verdict(ISSUE7, "gap", "70"), "tok") == "notes"
+    assert deck.round.take(ISSUE7, Verdict(ISSUE7, "pass", "70")) == "notes"
     deck.design(ISSUE7, 71)
+    assert (await service.design_review(ISSUE7))["status"] == 409
+    assert not chats.opened
+
+
+@pytest.mark.parametrize("unread", [False, True])
+async def test_legacy_chat_reply_survives_an_amendment(root, harness, tmp_path, unread):
+    from agentdeck import design_review as dr
+
+    chats = _DesignChats(harness, tmp_path)
+    service, deck = harness.service, chats.deck
     await service.design_review(ISSUE7)
-    comment(root, "d1", sender=BOT, body=f"Design review of {ISSUE7}: notes 71\n1. x")
+    # A pending chat from before design snapshots existed.
+    (tmp_path / "design-verdicts.json").unlink()
+    deck.design(ISSUE7, 71)
+    if unread:
+        harness.now = service.pending.entries[KEY7]["next_at"]
+        await service.retry_pending()
+        from agentdeck import work_router as wr
+
+        for _ in range(2):
+            queued = wr.design_queue(wr.pending_path(root), ISSUE7)
+            result = await dr.status(
+                ISSUE7, deck.verdicts, lambda _: None, deck.round._read, queued
+            )
+            assert result["state"] == dr.UNKNOWN and result["queue"]["chat"] == "eerovil/chat#1"
+            assert wr.design_asked(root, tmp_path / "ledger.json", ISSUE7, harness.now) is None
+            assert (await service.design_review(ISSUE7))["status"] == 503
+            harness.now = service.pending.entries[KEY7]["next_at"]
+            await service.retry_pending()
+        assert not deck.started and not chats.closed
+        deck.comments[ISSUE7] = None
+    comment(root, "d1", sender=BOT, body=f"Design review of {ISSUE7}: pass 70")
     await harness.drain()
-    assert deck.verdicts.of(ISSUE7) == {"70": "gap", "71": "notes"} and len(chats.told) == 1
-    # Its message is kept with it, for the Work page's review section (#5049).
-    assert deck.verdicts.texts(ISSUE7)["71"].endswith("notes 71\n1. x")
-    # A design the deck's reviewer already decided takes no verdict from a chat still open.
-    deck.design(ISSUE7, 72)
-    await service.design_review(ISSUE7)
-    deck.verdicts.record(ISSUE7, "72", "gap")
-    comment(root, "d2", sender=BOT, body=f"Design review of {ISSUE7}: pass 72", comment_id=101)
-    await harness.drain()
-    assert deck.verdicts.of(ISSUE7)["72"] == "gap" and len(chats.told) == 1
+    if unread:
+        assert not chats.told and service.pending.entries[KEY7]["verdict_comment"] == "100"
+        deck.design(ISSUE7, 71)
+        deck.round.verdicts = dr.Verdicts(tmp_path / "design-verdicts.json")
+        harness.now = service.pending.entries[KEY7]["next_at"]
+        await service.retry_pending()
+    assert list(chats.told) == ["comment:100"] and KEY7 not in service.pending.entries
+    assert deck.verdicts.of(ISSUE7) == {"70": "pass"}
+    result = await dr.status(ISSUE7, deck.verdicts, lambda _: None, deck.round._read)
+    assert result["state"] == dr.UNKNOWN and not result["original"]
+    assert (await service.design_review(ISSUE7))["status"] == 409
+    assert len(chats.opened) == 1 and not deck.started
 
 
 @pytest.mark.parametrize("newer", [False, True])
@@ -6891,15 +6875,13 @@ async def test_a_design_verdict_waits_while_the_issue_cannot_be_read(
     harness.now = service.pending.entries[KEY7]["next_at"]
     await service.retry_pending()
     assert chats.closed == ["eerovil/chat#1"] and KEY7 not in service.pending.entries
-    assert deck.verdicts.of(ISSUE7) == ({} if newer else {"70": "pass"})
-    assert list(chats.told) == ([] if newer else ["comment:100"])
+    assert deck.verdicts.of(ISSUE7) == {"70": "pass"}
+    assert list(chats.told) == ["comment:100"]
 
 
 @pytest.mark.parametrize("recorded", [False, True])
 async def test_a_design_verdict_unread_for_the_whole_limit(root, harness, tmp_path, recorded):
-    """#4722 design notes: a verdict whose issue stays unreadable for the whole limit falls
-    back to the deck's own reviewer as if ChatGPT gave none. One already recorded for that
-    design is never handed over: it waits, and is told once the issue reads again."""
+    """Unreadability cannot replace a reply with a fallback review."""
     from agentdeck import design_review
 
     chats = _DesignChats(harness, tmp_path)
@@ -6920,14 +6902,6 @@ async def test_a_design_verdict_unread_for_the_whole_limit(root, harness, tmp_pa
     await service.retry_pending()
     entry = service.pending.entries[KEY7]
     assert chats.told == {} and deck.started == []
-    if not recorded:
-        assert not entry["comment"] and not entry["verdict_comment"]
-        assert set(chats.closed) == {"eerovil/chat#1"} and deck.verdicts.of(ISSUE7) == {}
-        deck.design(ISSUE7, 70)
-        harness.now = entry["next_at"]
-        await service.retry_pending()
-        assert len(deck.started) == 1 and KEY7 not in service.pending.entries
-        return
     assert entry["verdict_comment"] == "100" and chats.closed == []
     deck.design(ISSUE7, 70)
     harness.now = entry["next_at"]
@@ -6947,13 +6921,18 @@ class _Light:
         self.error = error
         self.checked: list[tuple[str, str, str]] = []
 
-    async def checklist(self, pull, head, work_id):
-        from agentdeck.light_review import Decision, LightError
+    async def prepare_checklist(self, pull, head, work_id):
+        from agentdeck.light_review import Checklist, Decision, LightError
 
-        self.checked.append((pull, head, work_id))
         if self.error:
             raise LightError(self.error)
-        return Decision(self.light, "outside guarded.json")
+        return Checklist(Decision(self.light, "outside guarded.json"))
+
+    async def checklist(self, pull, head, work_id, prepared, *, accept_light):
+        self.checked.append((pull, head, work_id))
+        if prepared.decision.light:
+            accept_light()
+        return prepared.decision
 
     def is_light(self, pull, head):
         return self.light
@@ -6965,11 +6944,16 @@ class _Light:
         return "bin/test.sh --fast"  # the repository's own test_command (#5068)
 
 
-async def test_pre_review_done_on_a_light_head_starts_no_review(root, harness):
+async def test_pre_review_done_on_a_light_head_starts_no_review(root, harness, monkeypatch):
     from agentdeck.work_router import LIGHT_NEXT_TEXT, AgainRefused
 
     light = _Light()
     harness.service._light = light
+
+    async def evidence(pull, head, work):
+        return ["no walkthrough counts"]
+
+    harness.service._evidence = evidence  # read for a full review only (#5626)
     harness.heads[("eerovil/agentdeck", 9)] = NEW
     answer = await harness.service.pre_review_done("eerovil/agentdeck", 9)
     assert answer == {
@@ -6990,10 +6974,283 @@ async def test_pre_review_done_on_a_light_head_starts_no_review(root, harness):
     with pytest.raises(AgainRefused, match="the diff could not be read"):
         await harness.service.pre_review_done("eerovil/agentdeck", 9)
     assert harness.reviews == []
-    # A full decision goes to review as before.
+    # A full decision goes to review as before, once its evidence is there.
     light.error, light.light = "", False
+    with pytest.raises(AgainRefused, match="no walkthrough counts"):
+        await harness.service.pre_review_done("eerovil/agentdeck", 9)
+    assert len(light.checked) == 1 and harness.reviews == []
+    harness.service._evidence = None
     assert (await harness.service.pre_review_done("eerovil/agentdeck", 9))["outcome"] == "asked"
     assert len(harness.reviews) == 1
+
+
+@pytest.mark.parametrize(
+    "retry",
+    [
+        "pending",
+        "finished",
+        "full with gap",
+        "full during retry",
+        "unread",
+        "legacy docs",
+        "legacy code",
+        "winner",
+        "lost",
+        "lock",
+        "lock sticky",
+        "lock complete",
+        "lost light",
+        "lost classification",
+    ],
+)
+async def test_pre_review_done_reads_an_undecided_head_once(
+    root, harness, tmp_path, monkeypatch, retry
+):
+    """#5626: full evidence and a bounded decision precede both completion signals."""
+    from test_light_review import CORE, HEAD, TIP, Harness
+
+    from agentdeck.state import AppState
+    from agentdeck.work_router import AgainRefused
+
+    light = Harness(tmp_path / "light")
+    policy = ("guarded.json", 5, "~/robot")
+    light.service.ports.policy = lambda repo: policy if repo == "eerovil/agentdeck" else None
+    fetches, slow = [], asyncio.Event()
+
+    async def fetch(checkout, base, number):
+        fetches.append(number)
+        await slow.wait()
+        if retry == "winner" and light.head_files == guarded:
+            light.db.put_light_review(
+                pull, "eerovil/agentdeck", {"heads": {HEAD: {"decision": "full", "kind": "other"}}}
+            )
+        if (retry == "unread" or retry.startswith("legacy")) and light.head_files == guarded:
+            raise OSError("git failed")
+        return TIP, HEAD
+
+    checks, receipts = [], []
+    pull = "eerovil/agentdeck#9"
+
+    async def evidence(pull, head, work):
+        checks.append(head)
+        if retry == "lock complete" and light.head_files == guarded:
+            return []
+        return ["no walkthrough counts"]
+
+    state = AppState(db=light.db)
+    harness.service._note, harness.service._reviews = state.record_review_event, state.review_events
+    harness.service.pre_review_on = True
+    harness.heads[("eerovil/agentdeck", 9)] = HEAD
+    pull_event(root, "d1", sha=HEAD)
+    await harness.drain()
+    before = state.review_events(pull)
+    harness.service.ready_received = lambda *a, **kw: receipts.append(a)
+    light.service.ports.fetch = fetch
+    harness.service._light, harness.service._evidence = light.service, evidence
+
+    def still_held():
+        assert state.review_events(pull) == before and harness.service.pre_review_held(pull)
+        assert receipts == [] and harness.reviews == [] and light.benches == []
+
+    # A full diff finishes during the first call. Its gap refuses without a receipt.
+    guarded, light.head_files = light.head_files, {"other.py": "x = 1\n"}
+    asyncio.get_running_loop().call_later(0.02, slow.set)
+    for count in (1, 2):
+        with pytest.raises(AgainRefused, match="no walkthrough counts"):
+            await harness.service.pre_review_done("eerovil/agentdeck", 9)
+        assert len(fetches) == count and checks == [HEAD] * count
+        still_held()
+    light.head_files = guarded
+    if retry.startswith("legacy"):
+        legacy = {"heads": {HEAD: {"decision": "light"}}}
+        assert light.db.put_light_review(pull, "eerovil/agentdeck", legacy)
+    slow.clear()
+    fetches.clear()
+    checks.clear()
+    monkeypatch.setattr("agentdeck.light_review.CHECKLIST_READ_S", 0.01)
+    for _ in range(2):
+        with pytest.raises(AgainRefused, match="still reading it after 0.01 s.*call this again"):
+            await harness.service.pre_review_done("eerovil/agentdeck", 9)
+    assert len(fetches) == 1 and harness.reviews == []
+    still_held()
+    if retry.startswith("full"):
+        light.head_files = {"other.py": "x = 1\n"}
+    if retry not in ("pending", "full during retry", "winner"):
+        slow.set()
+        await light.service._reads["eerovil/agentdeck#9"].task
+    else:
+        asyncio.get_running_loop().call_later(0.005, slow.set)
+    monkeypatch.setattr("agentdeck.light_review.CHECKLIST_READ_S", 5)
+    if retry.startswith("lock"):
+        # Hold the real lock until a caller with a prepared light result reaches it.
+        applying = asyncio.Event()
+        apply = light.service.checklist
+
+        async def waiting(*args, **kwargs):
+            applying.set()
+            return await apply(*args, **kwargs)
+
+        light.service.checklist = waiting
+        async with light.service._lock(pull):
+            request = asyncio.create_task(harness.service.pre_review_done("eerovil/agentdeck", 9))
+            await asyncio.wait_for(applying.wait(), 2)
+            waiting_history = state.review_events(pull)
+            waiting_receipts = list(receipts)
+            record = {"heads": {HEAD: {"decision": "full", "kind": "other"}}}
+            if retry == "lock sticky":
+                record = {"heads": {}, "past_limit": "full for good"}
+            light.db.put_light_review(pull, "eerovil/agentdeck", record)
+        if retry == "lock complete":
+            assert (await request)["outcome"] == "asked"
+            assert len(receipts) == len(harness.reviews) == 1
+            assert not harness.service.pre_review_held(pull)
+        else:
+            with pytest.raises(AgainRefused, match="no walkthrough counts"):
+                await request
+            still_held()
+        assert waiting_history == before and not waiting_receipts
+        assert checks == [HEAD] and not light.benches
+        return
+    if retry == "lost classification":
+        monkeypatch.setattr("agentdeck.work_router.CHECKLIST_RETRY_S", 0)
+        light.db._conn.execute(
+            "CREATE TRIGGER lose BEFORE INSERT ON light_review "
+            "BEGIN SELECT RAISE(ABORT, 'busy'); END"
+        )
+        with pytest.raises(AgainRefused, match="could not record"):
+            await harness.service.pre_review_done("eerovil/agentdeck", 9)
+        still_held()
+        return
+    if retry == "lost light":
+        monkeypatch.setattr("agentdeck.work_router.CHECKLIST_RETRY_S", 0)
+        note = harness.service._note
+
+        def lose_once(*args, **kwargs):
+            harness.service._note = note
+            return False
+
+        harness.service._note = lose_once
+    if retry == "lost":
+        monkeypatch.setattr("agentdeck.work_router.CHECKLIST_RETRY_S", 0)
+
+        def lost(*args, **kwargs):
+            light.db.put_light_review(
+                pull, "eerovil/agentdeck", {"heads": {HEAD: {"decision": "full", "kind": "other"}}}
+            )
+            return False
+
+        harness.service._note = lost
+    if retry in ("winner", "lost"):
+        with pytest.raises(AgainRefused, match="no walkthrough counts"):
+            await harness.service.pre_review_done("eerovil/agentdeck", 9)
+        assert checks == [HEAD]
+        still_held()
+        return
+    if retry == "unread" or retry.startswith("legacy"):
+        with pytest.raises(AgainRefused, match="could not be read"):
+            await harness.service.pre_review_done("eerovil/agentdeck", 9)
+        still_held()
+        assert fetches == [9] and checks == []
+        if retry.startswith("legacy"):
+            await light.settle_runs()
+            assert light.db.light_review_row(pull) == legacy and not light.told
+            docs = retry == "legacy docs"
+            light.head_files = {"docs/guide.md": "x"} if docs else {"robot/core.py": "x = 2"}
+            if docs:
+                light.kept = {"robot/core.py": CORE}
+            await harness.service.pre_review_done("eerovil/agentdeck", 9)
+            await light.settle_runs()
+            assert len(receipts) == 1 and not harness.service.pre_review_held(pull)
+            assert len(light.benches) == (0 if docs else 1)
+            assert light.db.light_review_row(pull)["heads"][HEAD]["docs_only"] is docs
+        return
+    if retry.startswith("full"):
+        # The retry uses the completed read, but its evidence refusal leaves
+        # the following call to read afresh.
+        for count in (1, 2):
+            with pytest.raises(AgainRefused, match="no walkthrough counts"):
+                await harness.service.pre_review_done("eerovil/agentdeck", 9)
+            assert len(fetches) == count and checks == [HEAD] * count
+            still_held()
+        return
+    answer = await harness.service.pre_review_done("eerovil/agentdeck", 9)
+    assert len(receipts) == 1 and checks == [] and not harness.service.pre_review_held(pull)
+    assert answer["outcome"] == "light" and fetches[0] == 9 and light.service._reads == {}
+    await light.settle_runs()
+    assert len(fetches) == 2, "the read, and the bench's own"
+
+
+@pytest.mark.parametrize("owed", [False, True])
+@pytest.mark.parametrize("table", ["light_review", "review_events"])
+async def test_light_checklist_commits_the_round_and_hold_together(
+    root, harness, tmp_path, monkeypatch, owed, table
+):
+    from test_light_review import HEAD, Harness
+
+    from agentdeck.state import AppState
+    from agentdeck.work_router import AgainRefused
+
+    light = Harness(tmp_path / "light")
+    light.service.ports.policy = lambda repo: ("guarded.json", 5, "~/robot")
+    state = AppState(db=light.db)
+    router = harness.service
+    router._note, router._reviews = state.record_review_event, state.review_events
+    router.pre_review_on = True
+    repo, pull = "eerovil/agentdeck", "eerovil/agentdeck#9"
+    harness.heads[(repo, 9)] = HEAD
+    pull_event(root, "d1", sha=HEAD)
+    await harness.drain()
+    receipts = []
+    router.ready_received = lambda *a, **kw: receipts.append(a)
+    router._light = light.service
+    monkeypatch.setattr("agentdeck.work_router.CHECKLIST_RETRY_S", 0)
+    if owed:
+        entry = {"decision": "light", "verdict": "pass"}
+        assert light.db.put_light_review(pull, repo, {"heads": {HEAD: entry}})
+    elif table == "review_events":
+        entry = {"decision": "light", "docs_only": False, "retry_at": light.now + 30}
+        assert light.db.put_light_review(pull, repo, {"heads": {HEAD: entry}})
+        light.service._arm_retry(pull, HEAD, light.now + 30)
+    timers = dict(light.service._timers)
+    before = light.db.light_review_row(pull)
+    history = state.review_events(pull)
+    # Allow a bare classification. Fail only the round (bench or owed pass), or
+    # fail the history insert. Neither half may survive a refusal.
+    when = (
+        """NEW.record LIKE '%"round"%'"""
+        if table == "light_review"
+        else "NEW.kind='checklist_done'"
+    )
+    failure = (
+        f"CREATE TRIGGER lose BEFORE INSERT ON {table} WHEN {when} "
+        "BEGIN SELECT RAISE(ABORT, 'busy'); END"
+    )
+    light.db._conn.execute(failure)
+    with pytest.raises(AgainRefused):
+        await router.pre_review_done(repo, 9)
+    assert router.pre_review_held(pull) and state.review_events(pull) == history
+    assert light.db.light_review_row(pull) == before and light.service._timers == timers
+    assert not receipts and not harness.reviews and not light.benches and not light.told
+
+    light.db._conn.execute("DROP TRIGGER lose")
+    assert (await router.pre_review_done(repo, 9))["outcome"] == "light"
+    await light.settle_runs()
+    assert not router.pre_review_held(pull) and len(receipts) == 1
+    assert light.db.light_review_row(pull)["round"] == 1
+    assert len(light.told) == 1 and len(light.benches) == (0 if owed else 1)
+    assert not light.service._timers
+
+    # A previous checklist event cannot mask a failed write on a repeat.
+    light.db._conn.execute(failure)
+    with pytest.raises(AgainRefused, match="could not record"):
+        await router.pre_review_done(repo, 9)
+    assert len(receipts) == len(light.told) == 1
+    assert light.db.light_review_row(pull)["round"] == 1
+    light.db._conn.execute("DROP TRIGGER lose")
+    assert (await router.pre_review_done(repo, 9))["outcome"] == "light"
+    assert len(receipts) == len(light.told) == 2
+    assert light.db.light_review_row(pull)["round"] == 2
+    assert sum(e.kind == review_history.CHECKLIST_DONE for e in state.review_events(pull)) == 1
 
 
 async def test_a_light_pass_overtaken_by_the_review_point_gets_its_full_review(
@@ -7004,6 +7261,7 @@ async def test_a_light_pass_overtaken_by_the_review_point_gets_its_full_review(
     from test_light_review import Harness
 
     from agentdeck import light_review as lr
+    from agentdeck.work_router import AgainRefused
 
     light = Harness(tmp_path / "light", limit=1)
     light.service.ports.policy = lambda repo: (
@@ -7022,6 +7280,19 @@ async def test_a_light_pass_overtaken_by_the_review_point_gets_its_full_review(
     )
     harness.service._light = light.service
     harness.heads[("eerovil/agentdeck", 9)] = NEW
+
+    gaps = ["missing evidence"]
+
+    async def evidence(*args):
+        return list(gaps)
+
+    harness.service._evidence = evidence
+    with pytest.raises(AgainRefused, match="missing evidence"):
+        await harness.service.pre_review_done("eerovil/agentdeck", 9)
+    assert not harness.reviews and not light.db.light_review_row("eerovil/agentdeck#9").get(
+        "past_limit"
+    )
+    gaps.clear()
     answer = await harness.service.pre_review_done("eerovil/agentdeck", 9)
     assert answer["outcome"] == "asked"
     assert len(harness.reviews) == 1
@@ -7059,21 +7330,19 @@ def test_design_asked_reads_a_review_asked_and_unanswered(tmp_path):
     assert wr.design_asked(root, ledger, "O/R#7", 1000.0)
     assert not wr.design_asked(root, ledger, issue, 1000.0 + MAX_AGE_S + 1)
     verdicts = design_review.Verdicts.beside(ledger)
+    verdicts.bind(issue, "5", "token", "action", "reply")
+    assert wr.design_asked(root, ledger, issue, 1000.0 + MAX_AGE_S + 1)
+    ledger.unlink()
+    assert wr.design_asked(root, ledger, issue, 1000.0)
     verdicts.record(issue, "5", design_review.PASS)
     assert not wr.design_asked(root, ledger, issue, 1000.0), "it answered"
     pending = wr.PendingActions(wr.pending_path(root))
     pending.put("design:o/r#7", {"kind": "design", "issue": issue}, 1000.0)
-    assert wr.design_asked(root, ledger, issue, 1000.0), "it waits for a place"
+    assert not wr.design_asked(root, ledger, issue, 1000.0), "spent Work"
     pending.put("design:o/r#7", {"comment": "5", "chat": "c"}, 1000.0)
     assert not wr.design_asked(root, ledger, issue, 1000.0), "ChatGPT's answer is recorded"
     pending.put("design:o/r#7", {"comment": "6", "chat": "c"}, 1000.0)
-    assert wr.design_asked(root, ledger, issue, 1000.0)
-    # #4800: the series limit is read the same way, until the owner answers.
-    assert not wr.design_limited(ledger, issue)
-    verdicts.mark_limited(issue, "8")
-    assert wr.design_limited(ledger, "O/R#7") and not wr.design_limited(ledger, "o/r#8")
-    verdicts.allow(issue, "8")
-    assert not wr.design_limited(ledger, issue), "one more series"
+    assert not wr.design_asked(root, ledger, issue, 1000.0)
 
 
 def test_a_part_closing_tells_its_epics_chat_once(harness, root, tmp_path):
@@ -7204,7 +7473,7 @@ async def test_queued_astra_rechecks_the_target_and_route(root, harness, tmp_pat
         assert "astra_comment" not in service.pending.entries[KEY7]
     else:
         assert KEY7 not in service.pending.entries and not chats.opened
-        assert starts == {"new": [(choice, "71")], "switch": [(None, "70")]}.get(change, [])
+        assert starts == {"new": [(choice, "70")], "switch": [(None, "70")]}.get(change, [])
 
 
 async def test_astra_first_only_and_one_start_across_concurrent_asks(root, harness, tmp_path):
@@ -7242,8 +7511,8 @@ async def test_astra_first_only_and_one_start_across_concurrent_asks(root, harne
     selected = {"account": "codex:a"}
     deck.verdicts.record(ISSUE7, "70", "gap")
     deck.design(ISSUE7, 71)
-    assert "ChatGPT" in (await service.design_review(ISSUE7))["started"]
-    assert len(chats.opened) == 1
+    assert (await service.design_review(ISSUE7))["status"] == 409
+    assert not chats.opened and len(deck.started) == 1
 
 
 async def test_unreadable_review_history_cannot_be_a_first_round(root, harness, tmp_path):
@@ -7371,7 +7640,9 @@ async def test_managed_first_ask_preserves_digest_across_base_merge(
             monkeypatch.setattr(
                 review_refs,
                 "pull_facts",
-                lambda *_: asyncio.sleep(0, result=dict(state="OPEN", headRefOid=NEW)),
+                lambda *_: asyncio.sleep(
+                    0, result=dict(state="OPEN", isDraft=False, headRefOid=NEW)
+                ),
             )
             await recovery.finish(pool.get(token), "")
         await service.retry_pending()
@@ -7859,13 +8130,983 @@ async def test_managed_design_recovery(root, harness, tmp_path, monkeypatch, ter
     assert KEY7 not in router.pending.entries and not deck.started
     deck.design(ISSUE7, 71)
     deck.places = 0
-    assert (await router.design_review(ISSUE7))["queued"]
+    assert (await router.design_review(ISSUE7))["status"] == 409
     await router._retry_design(KEY7, entry)
-    closed = None
-    deck.places = 1
-    await tick()
-    assert router.pending.entries[KEY7]["astra_comment"] == "71" and not deck.started
-    closed = terminal == "done"
-    await tick()
-    assert KEY7 not in router.pending.entries
-    assert len(deck.started) == int(not closed)
+    assert KEY7 not in router.pending.entries and not deck.started
+
+
+def allow_next(harness, pull, head):
+    from agentdeck import review_limit
+
+    decision = review_limit.decision(harness.reviews_of(pull))
+    assert decision.stopped
+    rev = decision.revision
+    harness.note(pull, head, "review_allow", "allow:" + rev, data={"revision": rev})
+
+
+def test_one_more_review_at_the_same_commit_after_each_owner_press(harness):
+    from agentdeck import review_limit
+
+    repo = "eerovil/agentdeck"
+    pull = repo + "#9"
+    refusal = harness.service._again_refusal
+    harness.asked(pull, OLD)
+    harness.answered(pull, OLD)
+    for i in range(1, 4):
+        assert not refusal(repo, 9, OLD)
+        harness.asked(pull, OLD, again=str(i))
+        harness.answered(pull, OLD)
+        assert "Reviews not passed" in refusal(repo, 9, OLD)
+        allow_next(harness, pull, OLD)
+    assert not refusal(repo, 9, OLD)
+    for i in range(2):
+        harness.asked(pull, OLD, again=f"retry-{i}", no_verdict=True)
+    assert "after a review with no verdict" in refusal(repo, 9, OLD, no_verdict=True)
+    assert review_limit.decision(harness.reviews_of(pull)).granted
+
+
+@pytest.mark.parametrize("failure", ["head", "write"])
+async def test_deferred_findings_keep_the_wait_until_durable_after_restart(root, harness, failure):
+    from agentdeck.work_router import AgainBusy
+
+    repo = "eerovil/agentdeck"
+    pull = repo + "#9"
+    harness.service._own_logins = OWN | {"agentdeck-eerovil[bot]"}
+    harness.asked(pull, OLD)
+    harness.answered(pull, OLD)
+    harness.asked(pull, NEW)
+    if failure == "write":
+        harness.heads[(repo, 9)] = NEW
+        harness.service._note = lambda *a, **kw: False
+    body = f"/claude\nReview findings for PR #9 at {NEW}:\n\n1. Keep the draft."
+    comment(root, "d1", sender=DECK_BOT, body=body)
+    await harness.drain()
+    assert not harness.verdicts and not harness.scheduled
+    assert harness.kinds(pull, NEW) == [review_history.ASKED]
+    again = Harness(root, history=harness.history)
+    again.heads[(repo, 9)] = NEW
+    with pytest.raises(AgainBusy, match="review evidence"):
+        await again.service.ask_again(repo, 9, "no verdict", no_verdict=True)
+    again.now += 600
+    for _ in range(2):
+        await again.service.retry_pending()
+    assert again.verdicts == [("chat-a", [pull])]
+    assert again.kinds(pull, NEW) == [review_history.ASKED, review_history.FINDINGS]
+    assert not again.scheduled and not again.asks and not again.service.pending.entries
+
+
+async def test_second_findings_webhook_records_without_waking_and_holds_a_push(root, harness):
+    from agentdeck import review_limit
+
+    repo = "eerovil/agentdeck"
+    pull = repo + "#9"
+    harness.service._own_logins = OWN | {"agentdeck-eerovil[bot]"}
+    harness.asked(pull, OLD)
+    harness.answered(pull, OLD)
+    harness.asked(pull, NEW, request="r2")
+    harness.heads[(repo, 9)] = NEW
+    body = f"/claude\nReview findings for PR #9 at {NEW}:\n\n1. Keep the draft."
+    comment(root, "d1", sender=DECK_BOT, body=body)
+    await harness.drain()
+    held = review_limit.decision(harness.reviews_of(pull))
+    assert held.stopped and "Keep the draft" in held.findings
+    assert harness.history[-1].key == f"answered:d1:{pull}"
+    assert "full_text" not in harness.history[-1].data
+    third = "d" * 40
+    harness.heads[(repo, 9)] = third
+    pull_event(root, "d2", action="synchronize", sha=third)
+    await harness.drain()
+    assert not harness.asks and not harness.scheduled
+
+    from types import SimpleNamespace
+
+    from agentdeck import final_review, review_pool
+
+    service = harness.service
+    from agentdeck.work_release import WorkReleaseService
+
+    path = root.parent / "control.db"
+    Db(path).close()
+    service._release = SimpleNamespace(
+        final_pool=review_pool.Admission(path, lambda _: (pull,)),
+        _history=harness.reviews_of,
+        _look_soon=lambda *_: None,
+        review_decision=lambda *_: review_limit.decision(harness.reviews_of(pull)),
+        _note=lambda pull, head, kind, key, data, at: harness.note(pull, head, kind, key, at, data),
+    )
+    service._release.capture_final = WorkReleaseService.capture_final.__get__(service._release)
+    harness.heads.clear()
+    for risk in ("Lost draft", "Lost focus"):
+        text = body + "x line " * 9000 + risk
+        receipt = SimpleNamespace(payload={"comment": {"body": text}}, delivery_id="recovery")
+        event = SimpleNamespace(repository=repo, text=text)
+        for _ in range(2):
+            await service._note_answered(
+                receipt, event, ("github_issue", repo + "#1"), deferred=pull
+            )
+        bodies = final_review.source(harness.reviews_of(pull), held)
+        assert bodies[-1].endswith(risk)
+        assert harness.history[-1].head == NEW
+    assert len(bodies) == 3
+
+
+async def test_pass_message_after_two_reviews(root, harness):
+    pull = "eerovil/agentdeck#9"
+    harness.asked(pull, OLD)
+    harness.answered(pull, OLD)
+    harness.asked(pull, NEW)
+    harness.answered(pull, NEW, review_history.PASS)
+    comment(
+        root,
+        "pass2",
+        number=9,
+        on_pull=True,
+        sender=BOT,
+        body=f"/reviewed pass {NEW} " + "d" * 64,
+    )
+    await harness.drain()
+    assert [item.id for item in harness.scheduled] == ["work-event:pass2"]
+
+
+def test_two_no_code_reviews_allow_a_fix_then_stop_before_another_review(harness):
+    from agentdeck import review_limit
+
+    pull = "eerovil/agentdeck#9"
+    for head in (OLD, NEW):
+        harness.asked(pull, head)
+        harness.answered(pull, head, review_history.NO_CODE)
+    assert not review_limit.decision(harness.history).stopped
+    assert harness.service._limit_blocks(("chat-a", "eerovil/agentdeck#7"), pull)
+    assert review_limit.decision(harness.history).stopped
+    allow_next(harness, pull, NEW)
+    assert not harness.service._limit_blocks(("chat-a", "eerovil/agentdeck#7"), pull)
+
+
+@pytest.mark.parametrize("same", [True, False])
+async def test_one_grant_starts_only_one_direct_reviewer(harness, tmp_path, same):
+    from agentdeck import review_limit, review_pool, work_router
+    from agentdeck.db import Db
+
+    db = Db(tmp_path / "reviews")
+    repo, pull = "eerovil/agentdeck", "eerovil/agentdeck#9"
+    service = harness.service
+    owner = harness.pulls[(repo, 9)]
+    from agentdeck.models import PullRequestRef
+
+    db.record_session_pull_request("chat", PullRequestRef(repo,9,work_router.work_id_of(owner)))
+    service.admission = review_pool.Admission(db.path, lambda _: (pull,))
+    for n in (1, 2):
+        for kind in ("asked", "changes"):
+            db.append_review_event(pull, OLD, kind, f"{kind}{n}", n)
+    limit = review_limit.decision(db.review_events(pull))
+    data = {"revision": limit.revision, "work": work_router.work_id_of(owner)}
+    db.append_review_event(pull, OLD, "review_allow", "allow:" + limit.revision, 3, data)
+    started, finish = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def start(*args, **kwargs):
+        calls.append(args)
+        started.set()
+        await finish.wait()
+
+    async def ask(head, again):
+        event = work_router.Event(REVIEW, repo, 9, True, head=head, again=again)
+        await service._ask_reviewer(owner, event, pull, again, "", asked=True)
+
+    service._start_review = start
+    first = asyncio.create_task(ask(OLD, "first"))
+    await asyncio.wait_for(started.wait(), 1)
+    await ask(OLD if same else NEW, "second")
+    finish.set()
+    await first
+    await ask(NEW, "third")
+    assert len(calls) == 1
+    assert review_limit.decision(db.review_events(pull)).holds_merge
+    db.close()
+
+
+@pytest.mark.parametrize("changes", [False, True])
+async def test_verdict_waits_for_a_tentative_retry_across_restart(root, harness, changes):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    pull = "eerovil/agentdeck#9"
+    release = SimpleNamespace(on_verdict=AsyncMock(return_value="temporarily unavailable"))
+    admission = SimpleNamespace(work_pulls=lambda _: (pull,))
+    harness.service._release = release
+    harness.service.admission = admission
+    release.ports = SimpleNamespace(pulls=admission.work_pulls)
+    harness.asked(pull, NEW)
+    harness.note(pull, NEW, "dispatch", "retry", data={"again": "nv1"})
+    verdict = "changes-needed" if changes else "pass"
+    comment(
+        root,
+        "pass",
+        number=9,
+        on_pull=True,
+        sender=BOT,
+        body=f"/reviewed {verdict} {NEW} " + "d" * 64,
+    )
+    await harness.drain()
+    assert not harness.scheduled and not release.on_verdict.called
+    harness.history.pop()
+    restarted = Harness(root, history=harness.history)
+    restarted.service._release = release
+    restarted.service.admission = admission
+    restarted.now += 300
+    await restarted.service.retry_pending()
+    release.on_verdict.assert_awaited_once()
+    assert restarted.service.pending.entries
+    if changes:
+        restarted.note(pull, NEW, "changes", f"comment:100:{pull}")
+        release.on_verdict.return_value = f"changes needed on {pull}"
+    else:
+        release.on_verdict.return_value = f"review pass recorded for {pull}"
+    restarted.now += 300
+    await restarted.service.retry_pending()
+    await restarted.service.retry_pending()
+    assert release.on_verdict.await_count == 2
+    assert not restarted.service.pending.entries
+
+
+@pytest.mark.parametrize("changed", [True, False])
+async def test_only_a_fresh_grant_request_carries_the_acknowledgement(harness, changed, tmp_path):
+    from agentdeck import final_review, review_pool, work_router
+    from agentdeck.db import Db
+
+    repo = "eerovil/agentdeck"
+    pull = repo + "#9"
+    for n in (1, 2):
+        harness.asked(pull, OLD, request=f"r{n}", again=str(n))
+        harness.answered(pull, OLD)
+    allow_next(harness, pull, OLD)
+    head = NEW if changed else OLD
+    harness.heads[(repo, 9)] = head
+    harness.note(
+        pull,
+        head,
+        final_review.STATE,
+        "ack",
+        data=dict(
+            request="r2",
+            generation="selected",
+            grant=True,
+            head=head,
+        ),
+    )
+    service = harness.service
+    owner = harness.pulls[(repo, 9)]
+    db = Db(tmp_path / "reviews")
+    db.record_session_pull_request("chat", PullRequestRef(repo, 9, work_router.work_id_of(owner)))
+    for e in harness.history:
+        db.append_review_event(pull, e.head, e.kind, e.key, e.at, e.data)
+    service.admission = review_pool.Admission(db.path, lambda _: (pull,))
+    service._reviews = db.review_events
+    with service.admission.write() as c:
+        work = work_router.work_id_of(owner)
+        limit, task, events = final_review.read(c, work, pull)
+        task.update(work=work, source=final_review.identity(events, limit))
+        final_review.save(c, pull, head, task)
+    old = work_router.Event(REVIEW, repo, 9, True, head=head, again="older")
+    await service._review(owner, old, asked=True)
+    assert not harness.asks
+    if changed:
+        result = await service.pre_review_done(repo, 9)
+    else:
+        result = await service.ask_again(repo, 9, "Owner allowed a review")
+    assert result["outcome"] == "asked"
+    assert service._spent(pull, head, "grant-selected")
+    await service._review(owner, old, asked=True)
+    assert len(harness.asks) == 1
+    db.close()
+
+
+@pytest.fixture
+def waiting(harness, tmp_path):
+    """The managed router with one review that its start says is too big (#5727)."""
+    from agentdeck import review_pool as rp
+    from agentdeck import work_router
+    from agentdeck.review_refs import ReviewTooBig
+
+    router = harness.service
+    router.managed_reviews = True
+    router._recover_verdict = lambda *a, **kw: asyncio.sleep(0)
+    router._digest = lambda *_: asyncio.sleep(0, result="a" * 64)
+    harness.heads[("eerovil/agentdeck", 9)] = OLD
+    db = Db(tmp_path / "managed")
+    router.review_pool = rp.Pool(db.path, "codex:test")
+    router._reviews = db.review_events
+    harness.refusal = ReviewTooBig("the review text is 9 characters too long.", key="cause-1")
+
+    async def start(pull, work, **asks):
+        harness.asks.append(asks)
+        if harness.refusal:
+            raise harness.refusal
+
+    router._start_review = start
+
+    async def retry():
+        harness.now += work_router.RETRY_MAX_S + 1
+        await router.retry_pending()
+
+    harness.retry = retry
+    harness.told = lambda: [m for m in harness.scheduled if "review-too-big" in m.id]
+    yield harness
+    db.close()
+
+
+async def test_a_review_too_big_is_told_once_per_cause(waiting):
+    """#5727 T1, T2, T5: tries of one cause send one message, another cause one more; no round
+    is used, and the waiting start keeps its reason over a restart."""
+    router, pull = waiting.service, "eerovil/agentdeck#9"
+    await router.managed_request("eerovil/agentdeck", 9)
+    await waiting.retry()
+    await waiting.retry()
+    assert len(waiting.asks) == 3
+    [told] = waiting.told()
+    assert told.chat_id == router._review_owner("eerovil/agentdeck", 9)[0]
+    assert f"the review of {pull} has not started: the review text is 9" in told.text
+    assert "ask for the review again" in told.text and "within 30 minutes" in told.text
+    waiting.refusal = type(waiting.refusal)("the review text is 8 too long.", key="cause-2")
+    await waiting.retry()
+    assert len(waiting.told()) == 2
+    assert not router.review_pool.rows("SELECT * FROM review_events WHERE kind='asked'")
+    restarted = type(router.pending)(router.pending.path)
+    [entry] = restarted.entries.values()
+    assert entry["held"] == "the review text is 8 too long." and entry["too_big"] == "cause-2"
+    assert entry["next_at"] > waiting.now
+
+
+async def test_an_ordinary_hold_is_not_called_too_big(waiting):
+    """#5727 T4: an unread issue, or a full reviewer, waits as before and says nothing; it
+    also takes the mark off a start that was too big earlier."""
+    from agentdeck.review_refs import ReviewBusy
+
+    router = waiting.service
+    await router.managed_request("eerovil/agentdeck", 9)
+    waiting.scheduled.clear()
+    waiting.refusal = ReviewBusy("Incomplete Work review input. the Work's issue")
+    await waiting.retry()
+    [entry] = router.pending.entries.values()
+    assert entry["held"].startswith("Incomplete") and not entry["too_big"]
+    assert not waiting.told()
+    # A3: an agent's ask leaves such a hold its own time.
+    asked = await router.ask_again("eerovil/agentdeck", 9, "please")
+    assert "detail" not in asked and "held" not in asked
+    assert [e["next_at"] for e in router.pending.entries.values()] == [entry["next_at"]]
+
+
+async def test_asking_again_tries_a_shortened_review_now(waiting):
+    """#5727 A1, A3, A4: the ask says why it had not started, moves that one start to now and
+    keeps its note, over a restart too; the deck's own redelivery moves nothing."""
+    from agentdeck import review_pool as rp
+
+    router, repo = waiting.service, "eerovil/agentdeck"
+    await router.managed_request(repo, 9)
+    [(key, before)] = router.pending.entries.items()
+    router.pending.put(key + "+other", dict(before), waiting.now)
+    other = router.pending.entries[key + "+other"]["next_at"]
+    waiting.now += 1
+    assert (await router.managed_request(repo, 9))["outcome"] == "pending"
+    assert router.pending.entries[key]["next_at"] == before["next_at"] > waiting.now
+    asked = await router.ask_again(repo, 9, "shorter body")
+    assert asked["outcome"] == "pending" and asked["held"] == before["held"]
+    assert asked["detail"] == f"It had not started: {before['held']} It is tried again now."
+    assert router.pending.entries[key]["next_at"] == waiting.now
+    assert router.pending.entries[key + "+other"]["next_at"] == other
+    router.pending.discard(key + "+other")
+    # A restart here has the note in the waiting row and the same one start.
+    router.review_pool = rp.Pool(router.review_pool.path, "codex:test")
+    waiting.refusal = None
+    await router.retry_pending()
+    assert [ask["intent"] for ask in waiting.asks] == [before["intent"]] * 2
+    [row] = router.review_pool.rows("SELECT * FROM review_attempt")
+    assert router.review_pool.projection(row)["note"] == "shorter body"
+
+
+async def test_asking_again_during_a_start_adds_no_second_one(waiting):
+    """#5727 A2: the running start keeps its time; the one waiting start takes the new note."""
+    router, repo = waiting.service, "eerovil/agentdeck"
+    await router.managed_request(repo, 9)
+    [(key, entry)] = router.pending.entries.items()
+    start, answers = router._start_review, []
+
+    async def asked_meanwhile(*args, **asks):
+        answers.append(await router.ask_again(repo, 9, "shorter body"))
+        await start(*args, **asks)
+
+    router._start_review = asked_meanwhile
+    await waiting.retry()
+    assert len(waiting.asks) == 2 and "detail" not in answers[0]
+    [(same, held)] = router.pending.entries.items()
+    assert same == key and held["next_at"] > waiting.now
+    [row] = router.review_pool.rows("SELECT * FROM review_attempt WHERE status='waiting'")
+    assert row["token"] == entry["intent"]
+    assert router.review_pool.projection(row)["note"] == "shorter body"
+
+
+@pytest.mark.parametrize("first", ["", "first note"], ids=["deck's start", "agent's start"])
+@pytest.mark.parametrize("read", ["_ready_head", "_unchanged"])
+async def test_asking_again_while_a_start_still_reads_keeps_the_new_note(waiting, read, first):
+    """#5727 A2: that start ends unasked, and the waiting one is tried soon with the note."""
+    from agentdeck import work_router
+
+    router, repo = waiting.service, "eerovil/agentdeck"
+    await router.managed_request(repo, 9)
+    [(key, entry)] = router.pending.entries.items()
+    if first:
+        await router.ask_again(repo, 9, first)
+    plain = getattr(router, read)
+
+    async def asked_meanwhile(*args, **kw):
+        setattr(router, read, plain)
+        assert (await router.ask_again(repo, 9, "shorter body"))["outcome"] == "pending"
+        return await plain(*args, **kw)
+
+    setattr(router, read, asked_meanwhile)
+    await waiting.retry()
+    assert len(waiting.asks) == 1 and getattr(router, read) is plain
+    [(same, held)] = router.pending.entries.items()
+    assert same == key and held["intent"] == entry["intent"] and held["note"] == "shorter body"
+    assert held["next_at"] == waiting.now + work_router.RETRY_FIRST_S
+    waiting.now = held["next_at"]
+    await router.retry_pending()
+    assert [ask["intent"] for ask in waiting.asks] == [entry["intent"]] * 2
+    [row] = router.review_pool.rows("SELECT * FROM review_attempt")
+    assert row["token"] == entry["intent"]
+
+
+async def test_handoff_requires_a_new_action_before_start(harness, tmp_path, monkeypatch):
+    from agentdeck.db import Db, PullRequestRef
+    from agentdeck.state import AppState
+
+    db = Db(tmp_path / "handoff")
+    state = AppState(db=db)
+    service = harness.service
+    service.pre_review_on = True
+    service._scope = db.checklist_scope
+    service._checklist_wanted = db.checklist_wanted
+    service._reviews = state.review_events_or_raise
+    service._note = state.record_review_event
+    key = ("eerovil/agentdeck", 9)
+    pull = "eerovil/agentdeck#9"
+    harness.heads[key] = OLD
+
+    def transfer(number):
+        work = f"eerovil/agentdeck#{number}"
+        harness.pulls[key] = ("chat-a", work)
+        db.edit_chat_pulls(
+            "chat-a", ["chat-a"], [PullRequestRef(*key, "github_issue:" + work)], "add"
+        )
+
+    async def finish(**kwargs):
+        return await service.pre_review_done(*key, caller="chat-a", **kwargs)
+
+    transfer(7)
+    a = await finish(prepare=True)
+    data = service._placement(pull, harness.pulls[key])
+    assert state.record_review_event(pull, OLD, "checklist_done", "limit-stopped", data=data)
+    assert state.record_review_event(pull, OLD, "checklist_done", "legacy")
+    transfer(8)
+    await service.ready_press(*key, caller="chat-a")
+    await asyncio.gather(service.check_registered(*key), *service._checks)
+    assert service.pre_review_held(pull) and not harness.reviews
+    [prompt] = harness.scheduled
+    assert db.checklist_wanted(prompt)
+    with pytest.raises(AgainRefused):
+        await service.pre_review_done(*key, caller="other", prepare=True)
+    with pytest.raises(AgainRefused):
+        await finish()
+    b = await finish(prepare=True)
+    db._write("INSERT INTO chat_legs VALUES ('other',0,'chat-a','now')", ())
+    db._write("DELETE FROM chat_legs WHERE session_key='chat-a'", ())
+    assert not db.checklist_wanted(prompt)
+    with pytest.raises(AgainRefused):
+        await finish(action=b["action"])
+    assert not harness.reviews
+    b = await finish(prepare=True)
+
+    async def moved(*_):
+        transfer(7)
+        return []
+
+    service._evidence = moved
+    with pytest.raises(AgainRefused):
+        await finish(action=b["action"])
+    assert not db.checklist_wanted(prompt)
+    assert not service._deliver(prompt)
+    with pytest.raises(AgainRefused):
+        await finish(action=a["action"])
+    assert not harness.reviews
+    fresh = await finish(prepare=True)
+    assert fresh["action"] != a["action"]
+
+    async def pushed(*_):
+        harness.heads[key] = NEW
+        return []
+
+    service._evidence = pushed
+    with pytest.raises(AgainRefused):
+        await finish(action=fresh["action"])
+    assert not harness.reviews
+    service._evidence = None
+    fresh = await finish(prepare=True)
+    writes = []
+
+    def lost(*args, **kwargs):
+        if args[2] == "checklist_done":
+            writes.append(args[3])
+            if len(writes) == 1:
+                raise TimeoutError
+            state.record_review_event(*args, **kwargs)
+            raise TimeoutError
+        return state.record_review_event(*args, **kwargs)
+
+    monkeypatch.setattr("agentdeck.work_router.CHECKLIST_RETRY_S", 0)
+    service._note = lost
+    assert (await finish(action=fresh["action"]))["outcome"] == "asked"
+    assert len(writes) == 2 and writes[0] == writes[1]
+    await service.check_registered(*key)
+    assert len(harness.reviews) == 1
+    db.close()
+
+
+@pytest.mark.parametrize("early", [True, False])
+async def test_first_package_after_an_unchanged_transfer(harness, tmp_path, monkeypatch, early):
+    from agentdeck import review_package
+    from agentdeck.db import Db, PullRequestRef
+    from agentdeck.state import AppState
+
+    db = Db(tmp_path / "transfer")
+    state = AppState(db=db)
+    service = harness.service
+    service.pre_review_on = True
+    service._scope = db.checklist_scope
+    service._checklist_wanted = db.checklist_wanted
+    service._reviews = state.review_events_or_raise
+    service._note = state.record_review_event
+    key = ("eerovil/agentdeck", 9)
+    pull = "eerovil/agentdeck#9"
+    head = "ab12" * 10
+    harness.heads[key] = head
+
+    def place(chat, n, mode="add"):
+        work = f"eerovil/agentdeck#{n}"
+        harness.pulls[key] = (chat, work)
+        db.edit_chat_pulls(chat, [chat], [PullRequestRef(*key, "github_issue:" + work)], mode)
+
+    place("chat-a", 7)
+    service._limit_blocks = lambda owner, *a, **kw: owner[0] == "chat-a"
+    a = await service.pre_review_done(*key, caller="chat-a", prepare=True)
+    await service.pre_review_done(*key, caller="chat-a", action=a["action"])
+    assert not harness.reviews and db.review_events(pull)[-1].kind == "checklist_done"
+    url = "https://github.com/eerovil/agentdeck/issues/8#issuecomment-"
+    date = "2026-12-01T10:00:00Z"
+    notes = [
+        dict(
+            url=url + str(i), createdAt=date, updatedAt=date, author=dict(login="agent"), body=text
+        )
+        for i, text in enumerate(
+            (
+                "Acceptance v1: A1 pass",
+                f"Use-case walkthrough: {pull} at {head}, [Acceptance v1]({url}1)",
+            ),
+            1,
+        )
+    ]
+    issue = dict(comments=notes if early else [])
+    monkeypatch.setattr(review_package, "_expand", lambda path, short: [head])
+    records = []
+
+    async def evidence(ref, sha, work):
+        assert work == "eerovil/agentdeck#8"
+        return review_package.resolve(tmp_path, issue, head=sha, pull=ref).missing
+
+    async def package(ref, work, **kwargs):
+        assert work == "eerovil/agentdeck#8"
+        records.append(review_package.resolve(tmp_path, issue, head=head, pull=ref).record)
+        await asyncio.sleep(0)  # another completion races the delayed receipt
+
+    service._start_review = package
+    service._evidence = evidence
+    place("chat-a", 7, "remove")
+    place("chat-b", 8)
+    await service.ready_press(*key, caller="chat-a")
+    await asyncio.gather(*service._checks, service.check_registered(*key))
+    assert not records and service.pre_review_held(pull)
+    assert [m.chat_id for m in harness.scheduled] == ["chat-b"]
+    b = await service.pre_review_done(*key, caller="chat-b", prepare=True)
+
+    async def finish():
+        return await service.pre_review_done(*key, caller="chat-b", action=b["action"])
+
+    if not early:
+        with pytest.raises(AgainRefused):
+            await finish()
+        assert not records
+        issue["comments"] = notes
+    await asyncio.gather(finish(), finish())
+    assert len(records) == 1
+    assert records[0]["snapshot"] == url + "1" and records[0]["walkthrough"] == url + "2"
+    assert not db.checklist_wanted(harness.scheduled[0])
+    db.close()
+
+
+async def test_managed_wait_recovers_the_receiving_work_after_lost_write_reply(harness, tmp_path):
+    from agentdeck import review_pool, review_recovery
+    from agentdeck.db import PullRequestRef
+    from agentdeck.state import AppState
+
+    db = Db(tmp_path / "managed-handoff")
+    state = AppState(db=db)
+    router = harness.service
+    router.managed_reviews = router.pre_review_on = True
+    router._digest = lambda *_: asyncio.sleep(0, result="a" * 64)
+    router.review_pool = pool = review_pool.Pool(db.path, "codex:test")
+    router._reviews = state.review_events_or_raise
+    router._scope = db.checklist_scope
+    router._checklist_wanted = db.checklist_wanted
+    router._note = state.record_review_event
+    pull = "eerovil/agentdeck#9"
+    key = ("eerovil/agentdeck", 9)
+    harness.heads[key] = OLD
+    retry = f"review:{pull}@{OLD}"
+    for n in (7, 8):
+        work = f"eerovil/agentdeck#{n}"
+        harness.pulls[key] = ("chat-a", work)
+        ref = PullRequestRef(*key, "github_issue:" + work)
+        db.edit_chat_pulls("chat-a", ["chat-a"], [ref], "add")
+        if n == 7:
+            await router.check_registered(*key)
+        else:
+            recovery = review_recovery.Recovery(SimpleNamespace(pool=pool), router, None, db, None)
+            recovery.deliver_retries()
+            await router._retry_review(retry, router.pending.entries[retry])
+    assert len(harness.scheduled) == 2 and not harness.reviews
+    assert not db.checklist_wanted(harness.scheduled[0])
+    assert db.checklist_wanted(harness.scheduled[1])
+
+    def lost(*args, **kwargs):
+        state.record_review_event(*args, **kwargs)
+        router._reviews = lambda _: (_ for _ in ()).throw(TimeoutError())
+        raise TimeoutError
+
+    router._note = lost
+    answer = await router.pre_review_done(*key, caller="chat-a", prepare=True)
+    with pytest.raises(AgainRefused, match="Cannot confirm"):
+        await router.pre_review_done(*key, caller="chat-a", action=answer["action"])
+    assert not harness.reviews and not db.checklist_wanted(harness.scheduled[1])
+    router.pending.discard(retry)
+    router._note = state.record_review_event
+    router._reviews = state.review_events_or_raise
+    recovery = review_recovery.Recovery(SimpleNamespace(pool=pool), router, None, db, None)
+    recovery.deliver_retries()
+    await router._retry_review(retry, router.pending.entries[retry])
+    assert harness.reviews == [(pull, "github_issue:eerovil/agentdeck#8")]
+    assert pool.projection(pool.get(harness.asks[0]["intent"]))["checklist_seq"]
+    db.close()
+
+
+@pytest.mark.parametrize("route", ["direct", "scheduler", "wrapped", "missing", "no_validator"])
+async def test_router_requires_explicit_registration_checks(root, harness, tmp_path, route):
+    from agentdeck.db import Db, PullRequestRef
+    from agentdeck.scheduled_messages import ScheduledMessageService
+    from agentdeck.state import AppState
+
+    db = Db(tmp_path / "queue")
+    state = AppState(db=db)
+    queue = ScheduledMessageService(db, None, lambda _: None)
+    key = ("eerovil/agentdeck", 9)
+    pull = "eerovil/agentdeck#9"
+    owner = ("chat-a", "eerovil/agentdeck#7")
+    ref = PullRequestRef(*key, "github_issue:" + owner[1])
+    db.register_chat_pull_requests("chat-a", ["chat-a"], [ref])
+    harness.heads[key] = OLD
+    first = harness.service
+    service = WorkRouterService(
+        root,
+        switched=lambda _: True,
+        owner_of_issue=first._chat_of_issue,
+        owner_of_pull=lambda *_: owner,
+        schedule={
+            "direct": db.record_scheduled_message,
+            "scheduler": queue.schedule,
+            "wrapped": lambda message: queue.schedule(message),
+            "missing": lambda message: queue.schedule(message),
+            "no_validator": lambda message: queue.schedule(message),
+        }[route],
+        start_review=first._start_review,
+        own_logins=OWN,
+        ready_head=first._ready_head,
+        pre_review=True,
+        review_event=lambda *a, **kw: state.record_review_event(*a, **kw),
+        checklist_scope=None if route == "missing" else db.checklist_scope,
+        checklist_wanted=None if route in ("missing", "no_validator") else db.checklist_wanted,
+        reviews=state.review_events_or_raise,
+    )
+    await service.ready_press(*key, caller="chat-a")
+    await asyncio.gather(service.check_registered(*key), *service._checks)
+    if route in ("missing", "no_validator"):
+        assert not db.pending_scheduled_message_ids()
+        assert not db.review_events(pull)
+        assert not harness.reviews
+        db.close()
+        return
+    [message_id] = db.pending_scheduled_message_ids()
+    assert db.checklist_wanted(db.load_scheduled_message(message_id))
+    assert service.pre_review_held(pull)
+    db.edit_chat_pulls("chat-a", ["chat-a"], [ref], "remove")
+    assert not db.checklist_wanted(db.load_scheduled_message(message_id))
+    assert not service.pre_review_held(pull)
+    db.close()
+
+
+class SharedReview:
+    """One Work's pull requests A (#9), B (#10) and C (#11), whose review start takes the
+    real shared-review decision on the real registration and history rows (#5734)."""
+
+    KEY = {"A": ("eerovil/agentdeck", 9), "B": ("eerovil/agentdeck", 10)}
+    KEY["C"] = ("eerovil/agentdeck", 11)
+    WORK = "github_issue:eerovil/agentdeck#7"
+
+    def __init__(self, harness, tmp_path):
+        from agentdeck import review_pool, work_review, work_review_inputs
+        from agentdeck.state import AppState
+
+        self.harness, self.router = harness, harness.service
+        self.db = Db(tmp_path / "shared")
+        self.state = AppState(db=self.db)
+        self.pool = review_pool.Pool(self.db.path, "codex:test")
+        self.started: list[str] = []
+        router = self.router
+        router.managed_reviews = router.pre_review_on = True
+        router._digest = lambda *_: asyncio.sleep(0, result="a" * 64)
+        router.review_pool = self.pool
+        router._reviews = self.state.review_events_or_raise
+        router._scope = self.db.checklist_scope
+        router._checklist_wanted = self.db.checklist_wanted
+        router._note = self.state.record_review_event
+
+        async def start(pull, work, **asks):
+            refs = self.refs
+            inputs = {
+                ref: dict(state="OPEN", head=harness.heads[key], base="main", digest=ref)
+                for ref, key in refs.items()
+            }
+            with self.pool.write() as c:
+                stamp = work_review_inputs.snapshot(c, work, list(refs))
+                group, _ = work_review_inputs.prepare(c, work, stamp, inputs, "strict")
+                assert work_review.dispatch(c, group, asks["intent"], pull, harness.now)
+            self.started.append(pull)
+
+        router._start_review = start
+        self.refs: dict = {}
+
+    def place(self, name, work=WORK):
+        from agentdeck.db import PullRequestRef
+
+        key = self.KEY[name]
+        self.harness.heads[key] = OLD
+        self.harness.pulls[key] = ("chat-a", work.removeprefix("github_issue:"))
+        self.db.edit_chat_pulls("chat-a", ["chat-a"], [PullRequestRef(*key, work)], "add")
+        self.refs[self.pull(name)] = key
+
+    def pull(self, name):
+        return "{}#{}".format(*self.KEY[name])
+
+    def row(self, name, kind, **data):
+        key = f"{kind}:{name}:{len(self.db.review_events(self.pull(name)))}"
+        assert self.state.record_review_event(self.pull(name), OLD, kind, key, data=data)
+
+    def kinds(self, name):
+        return [event.kind for event in self.db.review_events(self.pull(name))]
+
+    async def done(self, name):
+        call = dict(caller="chat-a")
+        ready = await self.router.pre_review_done(*self.KEY[name], prepare=True, **call)
+        return await self.router.pre_review_done(*self.KEY[name], action=ready["action"], **call)
+
+
+@pytest.fixture
+def shared(harness, tmp_path):
+    shared = SharedReview(harness, tmp_path)
+    yield shared
+    shared.db.close()
+
+
+@pytest.mark.parametrize(
+    "before", ["old", "moved", "copied", "skipped", "changes", "accepted", "asked"]
+)
+async def test_a_reviewed_head_is_confirmed_for_the_shared_review(shared, before):
+    """#5734: the shared review waited for a checklist ``pre-review-done`` refused."""
+    if before == "moved":
+        shared.place("A", "github_issue:eerovil/agentdeck#8")
+        data = shared.router._placement(shared.pull("A"), ("chat-a", "eerovil/agentdeck#8"))
+        shared.row("A", "checklist_done", **data)
+    elif before in ("old", "changes", "accepted", "asked"):
+        shared.row("A", "checklist_done")
+    shared.place("A")
+    shared.place("B")
+    if before == "skipped":
+        data = shared.router._placement(shared.pull("A"), ("chat-a", "eerovil/agentdeck#7"))
+        shared.row("A", "checklist", **data)
+    if before == "copied":
+        shared.row("A", "pass", source="carried")
+    else:
+        shared.row("A", "asked")
+        if before != "asked":
+            shared.row("A", before if before in ("changes", "accepted") else "pass")
+    history = shared.kinds("A")
+
+    held = await shared.done("B")
+    assert held["outcome"] == "pending" and not shared.started
+    assert f"{shared.pull('A')} at {OLD[:12]}" in held["held"]
+    assert "pre-review-done" in held["held"]
+
+    answer = await shared.done("A")
+    assert answer["outcome"] == "confirmed" and answer["next"] == CONFIRMED_WAITS_TEXT
+    # Only the completion was added: no verdict, request or review of A on its own.
+    assert shared.kinds("A") == [*history, "checklist_done"] and not shared.started
+    assert not shared.harness.scheduled
+    await shared.router.retry_pending()
+    assert shared.started == [shared.pull("B")]
+    assert shared.kinds("A") == [*history, "checklist_done", "asked"]
+    with pytest.raises(AgainRefused, match="already asked"):
+        await shared.done("A")
+
+
+async def test_one_refusal_names_every_missing_checklist(shared):
+    for name in "ABC":
+        shared.place(name)
+    shared.row("A", "pass")
+    shared.row("C", "pass")
+    held = (await shared.done("B"))["held"]
+    assert shared.pull("A") in held and shared.pull("C") in held
+    await shared.done("A")
+    await shared.router.retry_pending()
+    assert not shared.started
+    held = shared.router.review_hold(shared.pull("B"), OLD)["held"]
+    assert shared.pull("A") not in held and shared.pull("C") in held
+    await shared.done("C")
+    await shared.router.retry_pending()
+    assert shared.started == [shared.pull("B")]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["evidence", "write", "unheld write", "push", "move", "draft", "unread", "registration"],
+)
+async def test_a_confirmation_is_refused_whole(shared, monkeypatch, fault):
+    monkeypatch.setattr("agentdeck.work_router.CHECKLIST_RETRY_S", 0)
+    router, key = shared.router, shared.KEY["A"]
+    shared.place("A")
+    shared.row("A", "pass")
+
+    async def evidence(*_):
+        if fault == "evidence":
+            return ["the walkthrough is missing"]
+        if fault == "push":
+            shared.harness.heads[key] = NEW
+        if fault == "move":
+            shared.place("A", "github_issue:eerovil/agentdeck#8")
+        return []
+
+    router._evidence = evidence
+    if "write" in fault:
+        router._note = lambda *a, **kw: False
+        router.pre_review_on = fault == "write"
+    if fault == "registration":
+        router._scope = lambda *_: (_ for _ in ()).throw(TimeoutError())
+    if fault == "draft":
+        shared.harness.heads[key] = ""
+    if fault == "unread":
+        router._reviews = lambda _: (_ for _ in ()).throw(TimeoutError())
+    with pytest.raises(AgainRefused, match="call this again" if fault == "unread" else None):
+        await shared.done("A")
+    assert shared.kinds("A") == ["pass"] and not shared.started
+
+
+async def test_confirmations_race_and_lose_their_reply_once(shared):
+    shared.place("A")
+    shared.row("A", "pass")
+
+    def lost(*args, **kwargs):
+        shared.state.record_review_event(*args, **kwargs)
+        raise TimeoutError
+
+    shared.router._note = lost
+    shared.router._evidence = lambda *_: asyncio.sleep(0, result=[])
+    answers = await asyncio.gather(shared.done("A"), shared.done("A"))
+    assert [a["next"] for a in answers] == [CONFIRMED_ALONE_TEXT] * 2
+    assert shared.kinds("A") == ["pass", "checklist_done"] and not shared.started
+
+
+@pytest.mark.parametrize("light", [False, True])
+@pytest.mark.parametrize("arrives", ["asked", "pass"])
+async def test_a_review_during_the_checks_leaves_only_a_confirmation(shared, light, arrives):
+    """The first look saw no review, so the checks took the ordinary way until the write."""
+    shared.place("A")
+    looks = []
+
+    async def evidence(*_):
+        looks.append("evidence")
+        return []
+
+    async def verification(*_):
+        if shared.kinds("A") == []:
+            shared.row("A", arrives)
+        return []
+
+    waits = []
+    shared.router._wait_review = lambda *wait: waits.append(wait)
+    shared.router._evidence = evidence
+    shared.router._verification_gaps = verification
+    if light:
+        shared.router._light = _Light(light=True)
+    answer = await shared.done("A")
+    assert answer["outcome"] == "confirmed"
+    asked = arrives == "asked"
+    want = CONFIRMED_ASKED_TEXT if asked else CONFIRMED_ALONE_TEXT
+    assert answer["next"] == want
+    assert waits == ([("chat-a", shared.pull("A"), True)] if asked else [])
+    assert shared.kinds("A") == [arrives, "checklist_done"] and not shared.started
+    assert len(looks) == (1 if light else 2)
+
+
+@pytest.mark.parametrize("stands", ["asked", "pass", "moved"])
+async def test_a_confirmation_says_which_review_waits(shared, stands):
+    """An outstanding ask is not the shared review; a kept request of its own becomes it,
+    unless it was already tried for the Work the pull request came from."""
+    waits = []
+    shared.router._wait_review = lambda *wait: waits.append(wait)
+    shared.place("A")
+    shared.place("B")
+    shared.row("A", "asked" if stands == "asked" else "pass")
+    if stands != "asked":
+        shared.harness.now = time.time() + 1  # Asked after the pass, whose row has real time.
+        shared.router._keep_request(shared.pull("A"), OLD, "read it again")
+        shared.row("B", "pass")
+        await shared.done("B")
+    if stands == "moved":
+        (key,) = shared.router._requests(shared.pull("A"), OLD)
+        other = {"work": "github_issue:eerovil/agentdeck#8"}
+        shared.router.pending.put(key, other, shared.harness.now)
+        before = dict(shared.router.pending.entries[key])
+        assert (await shared.done("A"))["next"] == CONFIRMED_ALONE_TEXT
+        assert shared.router.pending.entries[key] == before
+        return
+    answer = await shared.done("A")
+    if stands == "asked":
+        assert "already asked for" in answer["next"] and waits
+        assert "No shared review" in answer["next"] and "`review-request`" in answer["next"]
+        assert not shared.router.pending.entries
+        return
+    assert answer["next"] == CONFIRMED_WAITS_TEXT
+    await shared.router.retry_pending()
+    assert shared.started == [shared.pull("A")]
+
+
+async def test_an_unreviewed_head_still_asks_its_own_review(shared):
+    shared.place("A")
+    assert (await shared.done("A"))["outcome"] == "asked"
+    assert shared.started == [shared.pull("A")]

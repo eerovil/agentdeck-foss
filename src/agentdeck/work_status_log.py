@@ -3,7 +3,7 @@
 The overview pass reclassifies every Work every few seconds and keeps only the newest
 answer, so a Work that flashed into Needs you and straight back out left no trace. This
 module turns each pass into the rows that *changed*: a Work's section (Needs you, Hidden,
-Active, Finished, Quiet, Paused, or gone from the overview), its Needs you category, or its
+Active, Finished, Quiet, or gone from the overview), its Needs you category, or its
 status kind or tone. Each row carries the facts that decided it (``why``) and the sources
 that failed during that pass (``degraded``), so a wrong or flapping status can be traced to
 the fact that moved, a read that failed, or a deploy that changed the reading.
@@ -114,7 +114,6 @@ def why(card: Any, status: Any) -> dict[str, Any]:
         "woke_itself": getattr(card, "woke_itself", False),
         "chats": chats,
         "work_state": getattr(card, "work_state", ""),
-        "paused": getattr(card, "paused", False),
         "awaiting_finish": getattr(card, "awaiting_finish", False),
         "finished": getattr(card, "finished_at", None) is not None,
         "verification": getattr(verification, "status", ""),

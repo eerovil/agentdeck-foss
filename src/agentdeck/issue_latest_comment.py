@@ -31,6 +31,7 @@ from pathlib import Path
 
 from .github_cache import GitHubMetadata, GitHubMetadataCache, Offer
 from .kanban import card_ref
+from .spec_comments import repeat
 from .webhook_tailer import Delivery, WebhookTailer, WebhookWatcher, apply_off_loop
 
 log = logging.getLogger(__name__)
@@ -65,8 +66,7 @@ class LatestCommentService:
         on_change: Callable[[], None] | None = None,
     ) -> None:
         self._enabled = bool(enabled)
-        # Says only "look again" when ``apply`` reports a change; this class's own anchors
-        # report none, since a link's anchor refreshes on its own next render.
+        # The approval position can change even when the ordinary issue link does not.
         self.on_change = on_change
         self._cache = cache or GitHubMetadataCache()
         self._tailer = WebhookTailer(streams_root, consumer=self.consumer)
@@ -94,6 +94,22 @@ class LatestCommentService:
             await task
 
     async def _run(self) -> None:
+        async with asyncio.TaskGroup() as tasks:
+            if self.consumer == CONSUMER:
+                tasks.create_task(self._rebuild())
+            await self._watch()
+
+    async def _rebuild(self) -> None:
+        from .spec_history import rebuild
+
+        try:
+            changed = await apply_off_loop(rebuild, self._tailer, self._cache, self._stop.is_set)
+            if changed and self.on_change:
+                self.on_change()
+        except Exception:
+            log.exception("spec history incomplete; retrying on next start")
+
+    async def _watch(self) -> None:
         while True:
             try:
                 async for batch in self._tailer.watch(stop_event=self._stop, watcher=self._watcher):
@@ -124,42 +140,51 @@ class LatestCommentService:
                 changed = self._unsaid = True
         return changed
 
-    def apply(self, delivery: Delivery) -> None:
-        """Apply one delivery. Idempotent, and indifferent to arrival order."""
+    def apply(self, delivery: Delivery) -> bool:
+        """Both positions advance independently, in one transaction."""
+        from .work_router import configured_own_logins
+
         if delivery.event != "issue_comment":
-            return
+            return False
         payload = delivery.payload
-        issue = payload.get("issue")
-        comment = payload.get("comment")
-        if not isinstance(issue, dict) or not isinstance(comment, dict):
-            return
-        if issue.get("pull_request") is not None:
-            return
-        number = issue.get("number")
-        comment_id = _comment_id(comment.get("id"))
-        if not isinstance(number, int) or isinstance(number, bool) or comment_id is None:
-            return
+        issue, comment = payload.get("issue"), payload.get("comment")
+        if not isinstance(issue, dict) or not isinstance(comment, dict) or "pull_request" in issue:
+            return False
+        number = _comment_id(issue.get("number"))
+        cid = _comment_id(comment.get("id"))
         action = payload.get("action")
-        if action not in {"created", "deleted"}:
-            return
+        if not number or not cid or action not in ("created", "edited", "deleted"):
+            return False
+        exempt = action == "created" and repeat(comment, configured_own_logins())
 
-        def decide(held: object) -> Offer | None:
-            held = held if isinstance(held, dict) else {}
-            newest = _comment_id(held.get("id"))
-            seen = _comment_id(held.get("seen")) or 0
-            if action == "created":
-                if comment_id <= seen:
-                    return None
-                value = {"id": comment_id, "seen": comment_id}
-            elif comment_id != newest:
-                return None
-            else:
-                value = {"id": None, "seen": seen}
-            # Terminal: nothing ages this out, and no fetch exists to refresh it.
-            return Offer(GitHubMetadata(value, terminal=True))
+        def decide(held):
+            value = advance(held or {}, cid, action, exempt)
+            if value != held:
+                return Offer(GitHubMetadata(value, terminal=True))
+            return None
 
-        # Read and write in one transaction, so a newer id never gives way to an older one.
-        self._cache.update(cache_key(f"{delivery.stream}#{number}"), decide)
+        return bool(self._cache.update(cache_key(f"{delivery.stream}#{number}"), decide))
+
+
+def advance(held: dict, cid: int, action: str, exempt: bool) -> dict:
+    """A legacy row's newest comment still counts until replay proves otherwise."""
+    value = dict(held)
+    seen = _comment_id(held.get("seen")) or 0
+    # Keep an unreplayed legacy boundary separate from newer evidence. A live repeat
+    # during replay must not bury an intervening reply or prevent a proven repair.
+    if seen and held.get("id") and "high" not in held:
+        value["legacy"] = seen
+    relevant = held.get("relevant")
+    high = held.get("high", 0 if held.get("id") else seen)
+    deleted = action == "deleted"
+    if cid > seen or (cid == seen and deleted):
+        value.update(id=None if deleted else cid, seen=cid)
+    if not exempt and (cid > high or (cid == high and deleted)):
+        relevant, high = (None if deleted else cid), cid
+    if high >= value.get("legacy", 0):
+        value.pop("legacy", None)
+    value.update(relevant=relevant, high=high)
+    return value
 
 
 # One cache handle per cache file, so a render does not re-open the file per link and a
@@ -197,9 +222,18 @@ def issue_href(url: object, cache: GitHubMetadataCache | None = None) -> object:
 
 def newest_comment_id(ref: str, cache: GitHubMetadataCache | None = None) -> int | None:
     """The newest comment id seen on issue ``ref`` (``owner/repo#n``), ``None`` when unknown."""
+    return comment_positions(ref, cache)[0]
+
+
+def comment_positions(
+    ref: str, cache: GitHubMetadataCache | None = None
+) -> tuple[int | None, int | None]:
+    """Raw issue link and last comment relevant to approval, from the same snapshot."""
     try:
         held = (cache or _default_cache()).peek(cache_key(ref)).value
     except Exception:  # a caller must go on whatever the cache file is doing
         log.debug("latest-comment read failed for %s", ref, exc_info=True)
-        return None
-    return _comment_id(held.get("id")) if isinstance(held, dict) else None
+        return None, None
+    if not isinstance(held, dict) or not (raw := _comment_id(held.get("id"))):
+        return None, None
+    return raw, _comment_id(held.get("legacy") or held.get("relevant", raw))

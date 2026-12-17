@@ -665,6 +665,10 @@ class ClaudeCodeProvider(SessionProvider):
         client = self._workers.get(account.key)
         return bool(client and client.available)
 
+    def running_chats(self, account: Account) -> int | None:
+        client = self._workers.get(account.key)
+        return client.running_chats() if client is not None else None
+
     def offers_new_session(self, account: Account) -> bool:
         # Still offered while the runtime cannot be reached, as while it restarts, but
         # not when it answered that it serves no workers for this account (#2975).
@@ -1092,6 +1096,7 @@ class ClaudeCodeProvider(SessionProvider):
         role: str | None = None,
         worker_key: str | None = None,
         web_only: bool = False,
+        past_cap: bool = False,
     ) -> InjectResult:
         if web_only:
             # Only a Codex chat can be locked to the web (#4381).
@@ -1133,6 +1138,8 @@ class ClaudeCodeProvider(SessionProvider):
             **({"fork_from": fork_from} if fork_from is not None else {}),
             # Only a Work agent and the deck chat name a role (#2895 step 5b, #4831).
             **({"role": role} if role else {}),
+            # Only a Continue starts past the running-chat cap whatever its role (#5598).
+            **({"past_cap": True} if past_cap else {}),
         )
         if not result.accepted and result.reason == "delivery_id_conflict":
             # Same action id, different request payload — a genuine conflict, not

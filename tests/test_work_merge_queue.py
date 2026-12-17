@@ -67,7 +67,6 @@ class Deck:
             ReleaseStore(self.store_path),
             Ports(
                 switched=lambda repository: repository == REPO,
-                paused=lambda work_id: False,
                 starred=lambda work_id: work_id in self.starred,
                 policy=lambda repository: self.policy,
                 pulls=lambda work_id: (self.owner[work_id], *self.extra.get(work_id, ())),

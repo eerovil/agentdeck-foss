@@ -54,6 +54,8 @@ class _TailState:
     model: str | None
     total_events: int
     skipped: int
+    # The model the last line of its own named: the next appended lines ran on it (#5721).
+    line_model: str | None = None
 
 
 @dataclass
@@ -123,6 +125,11 @@ class TranscriptTailCache:
         signature: tuple[int, int] | None,
     ) -> None:
         new = read.events
+        if state.line_model is not None:
+            for event in new:
+                if event.role == "assistant" and event.model is None:
+                    event.model = state.line_model
+        state.line_model = read.model or state.line_model
         state.window = (state.window + new)[-self.window_size :]
         added = token_totals(new)
         state.tokens = TokenTotals(

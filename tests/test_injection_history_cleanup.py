@@ -318,8 +318,8 @@ async def test_scheduler_uses_real_injector_outcome_after_history_cleanup(accept
     target.provider = SimpleNamespace(inject=inject)
     store = SimpleNamespace(
         load_due_scheduled_messages=lambda _now: (message,),
-        claim_scheduled_message=lambda _id: True,
-        settle_scheduled_message=lambda *args: settled.append(args),
+        claim_scheduled_message=lambda *_args, **_seen: True,
+        settle_scheduled_message=lambda *args, **_seen: settled.append(args) or True,
     )
     scheduler = ScheduledMessageService(
         store, injector, lambda _chat: target,

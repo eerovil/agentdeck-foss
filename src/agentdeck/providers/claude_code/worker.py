@@ -1169,6 +1169,7 @@ class ClaudeWorkerHost:
         exclude: _LiveWorker | None = None,
         automated: bool = False,
         ping: bool = False,
+        past_cap: bool = False,
     ) -> bool:
         """Whether this (re)spawn may take an account-local slot, cleaning up first.
 
@@ -1183,7 +1184,11 @@ class ClaudeWorkerHost:
           account, and refusing the boss was #559. An ``automated`` delivery to
           one — a revival, a restart nudge, a job notice — is no person asking,
           so it waits like anything else: revivals alone pushed an account to
-          7/4 on 2026-10-13 (#3009).
+          7/4 on 2026-10-13 (#3009);
+        * a Continue (``past_cap``) is not refused either, whatever its role and whoever
+          pressed it (#5598): it carries on a chat that was already here, and a refused
+          one was lost unless somebody sent it again. It stops an idle chat with nothing
+          running to make room, but never a stalled turn: it needs no place to start.
 
         Refusals are logged, so ``at_capacity`` never leaves the journal silent.
 
@@ -1203,7 +1208,9 @@ class ClaudeWorkerHost:
             if taken < self.max_workers:
                 self._starting.add(key)
                 return True
-            if ping:
+            if ping or past_cap:
+                # Neither may cost another chat running work: the ping can wait, and a
+                # Continue starts past the cap anyway.
                 freed = await self._reclaim_slot(
                     self._idle_victims(key, time.time()), self._is_quiet_idle, key, "idle"
                 )
@@ -1217,12 +1224,13 @@ class ClaudeWorkerHost:
                 # place is this start's only if no other start took it meanwhile.
                 self._starting.add(key)
                 return True
-        if role in ("primary", "deck") and not automated and not ping:
+        if not ping and (past_cap or (role in ("primary", "deck") and not automated)):
             log.warning(
-                "admitting %s:%s past the %d-slot cap: a person asked for this chat",
+                "admitting %s:%s past the %d-slot cap: %s",
                 self.account.key,
                 key,
                 self.max_workers,
+                "a Continue" if past_cap else "a person asked for this chat",
             )
             self._starting.add(key)
             return True
@@ -2291,6 +2299,7 @@ class ClaudeWorkerHost:
         fork_from: ForkFrom | None = None,
         automated: bool = False,
         keep_warm: bool = False,
+        past_cap: bool = False,
     ) -> DeliverResult:
         """Idempotent work delivery: steer if live, revive if finished, else spawn.
 
@@ -2304,6 +2313,8 @@ class ClaudeWorkerHost:
         ``delegated`` has no default here (see ``KeyedWorkerHost``): it decides the
         session's trust level, so every caller must state it. ``automated`` says no
         person sent this message, so admission holds even a primary chat to the cap.
+        ``past_cap`` is a Continue, admitted past it whatever its role (#5598). Both decide
+        admission only, so neither is part of the fingerprint.
 
         ``delivery_id`` is optional for interactive callers, but durable dispatchers
         should always provide one. An accepted id is persisted with a fingerprint and
@@ -2461,7 +2472,7 @@ class ClaudeWorkerHost:
                 # The restarted process is a spawn and needs a slot; the running one
                 # was steered past the cap. Refused, it keeps its old guide for now.
                 and await self._admit_interactive(
-                    key, role, exclude=live, automated=automated
+                    key, role, exclude=live, automated=automated, past_cap=past_cap
                 )
             ):
                 log.info("claude worker %s: guide changed; restarting idle process", key)
@@ -2582,7 +2593,12 @@ class ClaudeWorkerHost:
             # healthy worker it was meant to replace.
             if live is not None:
                 if not await self._admit_interactive(
-                    key, role, exclude=live, automated=automated, ping=keep_warm
+                    key,
+                    role,
+                    exclude=live,
+                    automated=automated,
+                    ping=keep_warm,
+                    past_cap=past_cap,
                 ):
                     return DeliverResult(False, "rejected", reason="at_capacity")
                 admission_checked = True
@@ -2594,7 +2610,7 @@ class ClaudeWorkerHost:
             # so in-flight work finishes even at the cap or over budget.
             if not admission_checked:
                 if not await self._admit_interactive(
-                    key, role, automated=automated, ping=keep_warm
+                    key, role, automated=automated, ping=keep_warm, past_cap=past_cap
                 ):
                     return DeliverResult(False, "rejected", reason="at_capacity")
             source_record = rec

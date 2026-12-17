@@ -294,8 +294,8 @@ class CodexProvider(SessionProvider):
     # Historical CLI behaviour: account-free machine delegation means Codex
     # unless the caller explicitly chooses another provider.
     machine_delegation_default = True
-    # Chosen at thread/start (new chat only); the app-server turn protocol has no
-    # model field, so a running thread keeps its creation model.
+    can_switch_models = True
+    # Chosen at thread/start, and switched later by ``set_model`` (#5721).
     selectable_models = (
         # Sol and Luna now exist in more than one generation, so every label
         # names its generation; stored preferences hold the slug, not the label.
@@ -629,6 +629,7 @@ class CodexProvider(SessionProvider):
             session.last_role = meta.last_role
             session.last_message_at = meta.last_message_at
             session.model = meta.model
+            session.saved_model = meta.saved_model
             session.tokens = meta.tokens
             session.context_tokens = meta.context_tokens
             session.capabilities = self._capabilities(
@@ -785,6 +786,11 @@ class CodexProvider(SessionProvider):
                 capabilities |= {Capability.PERMISSION_PROMPTS}
             if client.bypass_permissions_available(thread_id):
                 capabilities |= {Capability.BYPASS_PERMISSIONS}
+            if (
+                client.supports(models_mod.SNAPSHOT_MODEL_SWITCH_V1)
+                and client.worker_key(thread_id) is None
+            ):
+                capabilities |= {Capability.MODEL_SWITCH}
         return capabilities
 
     def _cached_meta(self, path: Path) -> transcripts_mod.TranscriptMeta:
@@ -1282,6 +1288,7 @@ class CodexProvider(SessionProvider):
                 last_role=meta.last_role,
                 last_message_at=meta.last_message_at,
                 model=meta.model,
+                saved_model=meta.saved_model,
                 kind=_display_kind(meta.kind),
                 # A card worked for an issue is a worker card, whichever provider runs
                 # it: the list colour follows the work, not the vendor.
@@ -1531,6 +1538,7 @@ class CodexProvider(SessionProvider):
         session.last_role = meta.last_role
         session.last_message_at = meta.last_message_at
         session.model = meta.model
+        session.saved_model = meta.saved_model
         session.kind = _display_kind(meta.kind)
         session.worker_type = "kanban" if kref is not None else "you"
         session.is_delegated = False
@@ -1725,10 +1733,12 @@ class CodexProvider(SessionProvider):
         fork_from: ForkFrom | None = None,
         role: str | None = None,
         web_only: bool = False,
+        past_cap: bool = False,
     ) -> InjectResult:
-        # Interactive Codex starts currently have no usage-admission gate; keep
-        # the provider-neutral argument so manual starts share one contract.
-        del allow_over_budget
+        # Interactive Codex starts currently have no usage-admission gate and no limit on
+        # running chats; keep the provider-neutral arguments so manual starts share one
+        # contract.
+        del allow_over_budget, past_cap
         client = self._clients.get(account.key)
         if web_only:
             # Only the runtime's app-server can lock a chat to the web (#4381); the
@@ -1889,6 +1899,25 @@ class CodexProvider(SessionProvider):
         if client is None or not client.owns(session.session_id):
             return InjectResult(False, "Codex app-server is unavailable")
         return await client.set_bypass_permissions(session.session_id, enabled)
+
+    async def set_model(
+        self,
+        account: Account,
+        session: Session,
+        *,
+        model: str | None,
+        effort: str | None,
+        expected_model: str | None = None,
+    ) -> InjectResult:
+        client = self._clients.get(account.key)
+        if client is None or not client.owns(session.session_id):
+            return InjectResult(False, "Codex app-server is unavailable")
+        return await client.set_model(
+            session.session_id,
+            model=model,
+            effort=effort,
+            expected_model=expected_model,
+        )
 
     def permission_prompts_next_turn(self, account: Account, session: Session) -> bool:
         # A Codex turn already in flight keeps the reviewer it started with; the

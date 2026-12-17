@@ -554,11 +554,10 @@ async def test_a_usage_cache_does_not_block_codex(tmp_path):
 
 
 async def test_codex_thread_started_before_a_guide_edit_is_refreshed_once(tmp_path):
-    """Codex takes developer instructions only at `thread/start`.
+    """A running Codex conversation reads new instructions only after a compaction.
 
-    `thread/resume` has no parameter for them, so an existing thread would keep
-    the guide it was born with forever. One prefixed turn is the only channel
-    left — and it has to be exactly one, because the text stays in the thread's
+    Until then it would keep the guide it was born with. One prefixed turn tells
+    it at once — and it has to be exactly one, because the text stays in the thread's
     history and costs input tokens on every later turn.
     """
     client = _client()

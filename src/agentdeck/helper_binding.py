@@ -66,6 +66,18 @@ class Binding:
             raise ValueError("register this pull request for its specific Work first")
 
 
+def moved_from(kept, binding: Binding) -> str:
+    """The Work a commit's kept run was for, when its pull request has since moved to
+    ``binding``'s Work (#5674); "" when the run is this Work's own or is unreadable.
+
+    Only for a binding ``admission`` made: it proves the Work is the pull request's sole owner,
+    so a kept run naming another Work can only be from before a move."""
+    if not isinstance(kept, dict) or kept.get("pull") != binding.pull:
+        return ""
+    issue = kept.get("issue")
+    return issue if isinstance(issue, str) and issue != binding.issue else ""
+
+
 def owner(db, actual, given):
     """Neither an issue override nor a missing Work field can change the payer."""
     from . import pre_review_helpers as helpers
@@ -204,7 +216,8 @@ async def receipt(db, config, binding: Binding, head: str, text: str, token: str
         kept = json.loads((directory / "binding").read_text())
     except (OSError, ValueError):
         kept = None
-    if kept != asdict(binding) or not (directory / "report").is_file():
+    ours = kept == asdict(binding) or moved_from(kept, binding)
+    if not ours or not (directory / "report").is_file():
         raise ValueError("no finished report for this Work and commit")
     binding.verify(db, config)
     target = binding.work

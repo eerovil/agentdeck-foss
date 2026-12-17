@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
+import re
 import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
@@ -29,6 +31,26 @@ def _commit(repo: Path, files: dict[str, str], message: str) -> str:
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", message)
     return _git(repo, "rev-parse", "HEAD")
+
+
+def _mined(repo: Path, opening: str) -> str:
+    """HEAD, its message numbered until its id opens with a match of ``opening``."""
+    raw = _git(repo, "cat-file", "commit", "HEAD")
+    for n in range(1_000_000):
+        body = f"{raw} {n}\n".encode()
+        sha = hashlib.sha1(b"commit %d\0" % len(body) + body).hexdigest()
+        if re.match(opening, sha):
+            break
+    made = subprocess.run(
+        ["git", "hash-object", "-t", "commit", "-w", "--stdin"],
+        cwd=repo,
+        input=body,
+        capture_output=True,
+        check=True,
+    )
+    assert made.stdout.decode().strip() == sha
+    _git(repo, "reset", "-q", "--hard", sha)
+    return sha
 
 
 @pytest.fixture
@@ -307,18 +329,27 @@ def test_budget_cuts_optional_parts_then_cuts_and_names_the_rest(repo: Path) -> 
     full = rp.build(repo, base=base, head=head, issue=ISSUE)
     assert (full.cut, full.condense) == ([], [])
     required = full.text.index("\n\n=== File a.py")
-    tight = rp.build(repo, base=base, head=head, issue=ISSUE, budget=required + 10)
-    assert tight.route == rp.PACKAGE and tight.cut == []
-    assert "=== File a.py" not in tight.text.split("Unavailable, left out")[0]
-    assert any(item.startswith("File a.py") for item in tight.unavailable)
+    _git(repo, "checkout", "-q", base)
+    padded = _commit(repo, {"pad.py": "# same\n" * 200}, "pad")
+    edited = _commit(repo, {"pad.py": "# same\n" * 199 + "# new\n"}, "edit")
+    whole = rp.build(repo, base=padded, head=edited, issue=ISSUE).text.index("\n\n=== File pad")
+    budget = whole + 2 * rp.LIST_MIN
+    tight = rp.build(repo, base=padded, head=edited, issue=ISSUE, budget=budget)
+    assert tight.route == rp.PACKAGE and tight.cut == [] and len(tight.text) <= budget
+    assert "=== File pad.py" not in tight.text.split("Unavailable, left out")[0]
+    assert any(item.startswith("File pad.py") for item in tight.unavailable)
     assert "Unavailable, left out" in tight.text
-    over = rp.build(repo, base=base, head=head, issue=ISSUE, budget=2_000)
+    over = rp.build(repo, base=base, head=head, issue=ISSUE, budget=required + rp.LIST_MIN)
+    assert len(over.text) <= required + rp.LIST_MIN
     assert (over.route, over.cut) == (rp.PACKAGE, ["a.py"])
     assert "diff --git a/a.py b/a.py" in over.text and "[cut: " in over.text
     assert "=== Cut to fit, so not reviewed whole ===\na.py" in over.text
     # Required issue text over its cap is cut and named for the author to condense.
-    small = rp.build(repo, base=base, head=head, issue=ISSUE, budget=200)
+    wordy = {**ISSUE, "body": "x" * 9_000}
+    small = rp.build(repo, base=base, head=head, issue=wordy, budget=required + 3_000)
     assert small.route == rp.PACKAGE and small.condense
+    (advice,) = rp.deck_findings({"condense": small.condense})
+    assert "new snapshot or walkthrough" in advice and "repeat any IDs" in advice
     # A plain, earlier `Acceptance v<n>` the chosen record does not link is still kept or
     # cut, never dropped: a later snapshot may keep its cases by reference (#5556 review).
     older = {
@@ -377,6 +408,20 @@ def test_budget_cuts_optional_parts_then_cuts_and_names_the_rest(repo: Path) -> 
     facts["comments"][-2:] = [{**replace, "body": "In brief: parts 21-23 decide X."}]
     assert len(rp._issue_block(facts, None, 1400, required)[2]) >= 3
 
+    # #5605: lists in the required records themselves can retire optional evidence.
+    facts["comments"] = [*long, *chain, walk]
+    long[2]["body"] = "Use-case walkthrough " + "x" * 300
+    chain[-1]["body"] += "\nReplaces issuecomment-21 issuecomment-22"
+    walk["body"] += "\nReplaces issuecomment-7 and issuecomment-23"
+    _, dropped, condense = rp._issue_block(facts, None, 1400, required)
+    assert not condense and set(dropped) == {c["url"] for c in long}
+    chain[-1]["body"] += "\nSee issuecomment-21"
+    chain[1]["body"] += (
+        "\nReplaces [v1](https://example.invalid/i/1#issuecomment-22). No removals. Adds A8"
+    )
+    walk["body"] += "\nSee issuecomment-23"
+    assert not rp._issue_block(facts, None, 300, required)[1]
+
 
 def test_a_large_diff_shares_its_room_and_keeps_every_file_header(repo: Path) -> None:
     """Item 2: equal shares, a small file whole, a large one cut with its header kept; a
@@ -398,6 +443,37 @@ def test_a_large_diff_shares_its_room_and_keeps_every_file_header(repo: Path) ->
     # The deck's own findings ask for a smaller change, and nothing passes on the cut.
     (finding,) = rp.deck_findings({"cut": package.cut, "evidence": rp.NOT_APPLICABLE})
     assert finding.startswith("Too large to review whole: big.py") and "Split" in finding
+
+
+def test_what_this_review_was_asked_is_never_cut(repo: Path) -> None:
+    """#5601: the sections a caller asks for stand before the change, in a first review, a
+    re-review and one whose diff is cut to fit, and take their room from the diff."""
+    base, head = _branch(repo)
+    asked = (
+        ("The note", "check the lock"),
+        ("The scope", "only step two " * 200),
+        ("Reviewed design and correction", "Original A\nUse timeout T"),
+    )
+    edited = dict(ISSUE["comments"][0], body="**Design:**\nEdited B")
+    amended = dict(ISSUE, comments=[edited, *ISSUE["comments"][1:]])
+    plain = rp.build(repo, base=base, head=head, issue=ISSUE)
+    fix = _commit(repo, {"app.py": "def run():\n    return 3\n"}, "fix")
+    big = _commit(repo, {"big.py": "x = 1\n" * 5_000}, "big")
+    for package in (
+        rp.build(repo, base=base, head=head, issue=amended, asked=asked),
+        rp.build(
+            repo, base=base, head=fix, issue=amended, asked=asked,
+            previous=rp.Previous(head, "1. a finding"),
+        ),
+        rp.build(repo, base=base, head=big, issue=amended, asked=asked, budget=20_000),
+    ):  # fmt: skip
+        assert "Original A\nUse timeout T" in package.text and "Edited B" in package.text
+        assert package.route == rp.PACKAGE
+        at = package.text.index("=== The note ===\ncheck the lock")
+        assert "only step two " * 199 in package.text
+        assert at < package.text.index("=== The ", at + 60)
+    assert package.cut == ["big.py"] and len(package.text) < 21_000
+    assert "The note" not in plain.text
 
 
 def test_an_empty_filtered_diff_still_builds_a_package(repo: Path) -> None:
@@ -491,6 +567,12 @@ def test_wide_context_follows_the_reviewed_comparison(repo: Path, monkeypatch) -
     # A first review's wider context is the whole pull request's, as before.
     whole = rp.build(repo, base=base, head=head, issue=ISSUE).text.split(wide)[1]
     assert "-    return x\n" in whole
+    # A file that fits whole asks git for no wider diff (#5601: a review may hold 90 files).
+    monkeypatch.setattr(rp, "WHOLE_FILE", 60_000)
+    real, asked = rp.git, []
+    monkeypatch.setattr(rp, "git", lambda *a, **kw: asked.append(a) or real(*a, **kw))
+    assert "=== File a.py at " in rp.build(repo, base=base, head=head, issue=ISSUE).text
+    assert asked and not [a for a in asked if "-U40" in a]
 
 
 def _gh(issue: dict, repository: str = "o/r"):
@@ -523,6 +605,87 @@ def _note(n: int, body: str, made: str = "2026-12-01T09:00:00Z", edited: str | N
 
 SNAP = "**Acceptance v1** A1 totals double."
 LINK = "[Acceptance v1](https://example.invalid/i/1#issuecomment-10)"
+LOCAL = "https://github.com/Team/Tracker/issues/3#issuecomment-"
+OTHER = "https://github.com/team/tracker/issues/4#issuecomment-"
+
+
+def _github_note(n: int, body: str) -> dict:
+    return {**_note(n, body), "html_url": LOCAL + str(n)}
+
+
+@pytest.mark.parametrize("cli", [False, True])
+def test_walkthrough_background(repo: Path, cli: bool) -> None:
+    base, head = _branch(repo)
+    walk = f"Use-case walkthrough: #7 at {head}, [snapshot]({LOCAL}10), {LOCAL}12"
+    notes = [_github_note(10, SNAP), _github_note(12, "Support"), _github_note(11, walk)]
+    if cli:
+        for note in notes:
+            note["url"] = note.pop("html_url")
+            note["createdAt"] = note.pop("created_at")
+            note["updatedAt"] = note.pop("updated_at")
+            note["author"] = note.pop("user")
+    issue = {"comments": notes}
+    inline = rp.resolve(repo, issue, head=head, pull=PULL)
+    assert inline.state == rp.COMPLETE
+    assert inline.required == {LOCAL + n for n in ("10", "11", "12")}
+    notes[-1]["body"] += f" [background]({OTHER}99)"
+    assert rp.resolve(repo, issue, head=head, pull=PULL) == inline
+    package = rp.build(repo, base=base, head=head, issue=issue, pull=PULL)
+    assert package.evidence == rp.COMPLETE and OTHER + "99" in package.text
+
+    table = f"\n|Context|Support|\n|---|---|\n|{OTHER}99|{LOCAL}12|"
+    notes[-1]["body"] = walk + table
+    assert rp.resolve(repo, issue, head=head, pull=PULL) == inline
+    package = rp.build(repo, base=base, head=head, issue=issue, pull=PULL)
+    assert package.evidence == rp.COMPLETE and table in package.text
+    for target in (LOCAL + "99", OTHER + "99bad", "https://example.org/?url=" + OTHER + "99"):
+        notes[-1]["body"] = walk + table.replace(LOCAL + "12", target)
+        assert "issuecomment-99" in rp.resolve(repo, issue, head=head, pull=PULL).missing[0]
+
+    query = OTHER.split("#")[0] + "?q=1"
+    notes[-1]["body"] = walk + f"\n|{query}|{LOCAL}99|"
+    assert "issuecomment-99" in rp.resolve(repo, issue, head=head, pull=PULL).missing[0]
+
+    notes[-1]["body"] = f"Use-case walkthrough: #7 at {head}, {OTHER}10"
+    assert "links none" in rp.resolve(repo, issue, head=head, pull=PULL).missing[0]
+    for pair in (f"{OTHER}99 issuecomment-99", f"issuecomment-99 {OTHER}99"):
+        notes[-1]["body"] = walk + " " + pair
+        assert "issuecomment-99" in rp.resolve(repo, issue, head=head, pull=PULL).missing[0]
+
+
+def test_local_comment_occurrences() -> None:
+    local = LOCAL.lower().replace("3#", "3/?q=1#")
+    other_repo = LOCAL.replace("Tracker", "Else")
+    pr = LOCAL.replace("issues", "pull")
+    body = f"<{other_repo}10> {pr}11. [local]({local}12) issuecomment-13 {OTHER}12"
+    assert rp._local_ids(body, LOCAL + "1") == ["12", "13"]
+    for source in ("", "unknown", LOCAL + "1"):
+        assert rp._local_ids(f"https://example.org/?url={OTHER}9 {OTHER}8bad", source) == ["9", "8"]
+    assert rp._local_ids(OTHER + "9", "") == ["9"]
+    query = OTHER.split("#")[0] + "?q=1"
+    assert rp._local_ids(f"|{query}|{LOCAL}9|{pr}11.|{OTHER}12|", LOCAL + "1") == ["9"]
+    assert rp._local_ids(f"|{OTHER}9|", "") == ["9"]
+
+
+def test_cross_issue_replacements(repo: Path) -> None:
+    _, head = _branch(repo)
+    walk = f"Use-case walkthrough: #7 at {head}, issuecomment-"
+    snap = _github_note(10, SNAP + " See " + OTHER + "14")
+    old = _github_note(12, "**Acceptance v0** " + "x" * 1500)
+    previous = _github_note(14, walk + "12")
+    latest = _github_note(11, walk + "10" + f"\nReplaces issuecomment-12, {OTHER}14")
+    latest["created_at"] = latest["updated_at"] = "2026-12-01T10:00:00Z"
+    issue = {"comments": [snap, old, previous, latest]}
+    assert "different snapshots" in rp.resolve(repo, issue, head=head, pull=PULL).missing[0]
+    latest["body"] = walk + "10" + f"\nReplaces {LOCAL}14, {OTHER}12"
+    found = rp.resolve(repo, issue, head=head, pull=PULL)
+    assert found.state == rp.COMPLETE
+    assert LOCAL + "12" in rp._issue_block(issue, None, 900, found.required)[2]
+    latest["body"] += ", issuecomment-12"
+    snap["body"] += " " + OTHER + "12"
+    assert LOCAL + "12" in rp._issue_block(issue, None, 900, found.required)[1]
+    snap["body"] += f"\n|Background|\n|---|\n|{OTHER}12|"
+    assert LOCAL + "12" in rp._issue_block(issue, None, 900, found.required)[1]
 
 
 def _case(name: str, head: str, first: str, later: str) -> tuple[list[dict], dict]:
@@ -530,15 +693,58 @@ def _case(name: str, head: str, first: str, later: str) -> tuple[list[dict], dic
     head of the same pull request, ``later`` a commit after ``head``."""
     snap = _note(10, SNAP, "2026-11-30T10:00:00Z")
     walk = f"Use-case walkthrough: #7 at `{head}`, against {LINK}"
+    pending = "Use-case walkthrough: 3 steps, gaps: results pending in c4a10b5b7031.\n\n"
+    replacement = (
+        walk + "\r\n> Replaces: [old](https://example.invalid/i/1#issuecomment-12),"
+        " https://example.invalid/i/1#issuecomment-14 and issuecomment-99."
+    )
+    old = [_note(12, "**Acceptance v0**"), _note(14, walk.replace("comment-10", "comment-12"))]
     cases = {
+        "replaced": [snap, *old, _note(11, replacement, "2026-12-01T10:00:00Z")],
+        "linked again": [
+            snap,
+            *old,
+            _note(11, replacement + "\nSee issuecomment-14", "2026-12-01T10:00:00Z"),
+        ],
+        "linked by snapshot": [
+            {**snap, "body": SNAP + " See issuecomment-14"},
+            *old,
+            _note(11, replacement, "2026-12-01T10:00:00Z"),
+        ],
+        "linked through cycle": [
+            snap,
+            *old,
+            _note(15, "See issuecomment-16"),
+            _note(16, "See issuecomment-15 and issuecomment-14"),
+            _note(11, replacement + "\nSee issuecomment-15", "2026-12-01T10:00:00Z"),
+        ],
+        "only retired": [snap, _note(11, walk.replace(LINK, "\nReplaces issuecomment-10"))],
+        "next line": [snap, _note(11, walk.replace(LINK, "\nReplaces issuecomment-99\n" + LINK))],
         "complete": [snap, _note(11, walk)],
         "short id": [snap, _note(11, walk.replace(head, head[:9]))],
-        # A commit link stands for its id; a hex-only word before the id is not one.
+        # A short id may be all digits or all letters by chance (#5638).
+        "digits id": [snap, _note(11, walk.replace(head, head[:9]))],
+        "letters id": [snap, _note(11, walk.replace(head, head[:7]))],
+        "earlier digits": [snap, _note(11, walk.replace(head, f"{first[:9]}, then {head}"))],
+        # A commit link stands for its id.
         "commit link": [
             snap,
             _note(11, walk.replace(f"`{head}`", f"https://github.com/o/r/commit/{head}")),
         ],
-        "words first": [snap, _note(11, walk.replace("#7 at", "#7, its defaced docs, at"))],
+        # A link's id counts even when this clone lacks the commit.
+        "digits link": [
+            snap,
+            _note(11, walk.replace("at `", "at https://github.com/o/r/commit/1234567890, `")),
+        ],
+        "letters link": [
+            snap,
+            _note(11, walk.replace("at `", "at https://github.com/o/r/commit/abcdefabc, `")),
+        ],
+        # A number or a word of hex letters is no id, nor is a blob's id (9275147).
+        "words first": [
+            snap,
+            _note(11, walk.replace("#7 at", "#7, its defaced docs, 7706714733, 9275147, at")),
+        ],
         # Earlier rounds: (c) none, (d) no link, (e) a link the copy lacks.
         "none": [snap],
         "no link": [snap, _note(11, f"Use-case walkthrough: #7 at `{head}`, not applicable")],
@@ -547,6 +753,23 @@ def _case(name: str, head: str, first: str, later: str) -> tuple[list[dict], dic
         "earlier head": [snap, _note(11, walk.replace(head, first))],
         "other pull": [snap, _note(11, walk.replace("#7", "#8"))],
         "both pulls": [snap, _note(11, walk + " (follows #8)")],
+        "other pull's link": [snap, _note(11, walk + " see https://github.com/o/r/pull/8")],
+        "other first": [snap, _note(11, walk.replace("#7", f"r#8 at `{later}`, then o/r#7"))],
+        "other url first": [
+            snap,
+            _note(11, walk.replace("#7", "https://github.com/O/r/pull/8, then #7")),
+        ],
+        # A bare number that fits a pull request of each repository is this one's.
+        "same number": [snap, _note(11, walk + " (with x/y#7)")],
+        "after a dash": [snap, _note(11, walk.replace("#7", "fix-#7"))],
+        "no pull": [snap, _note(11, walk.replace("#7", "PR 7"))],
+        "no commit": [snap, _note(11, walk.replace(f"`{head}`", "the head"))],
+        # None counts: the newest naming the reviewed commit is named, not the newest.
+        "several, none": [
+            snap,
+            _note(11, f"Use-case walkthrough: #7 at `{first}`, then `{head}`, {LINK}"),
+            _note(12, walk.replace(head, first), "2026-12-01T10:00:00Z"),
+        ],
         # (h) a link to a comment that is not a numbered snapshot.
         "not a snapshot": [_note(10, "A review comment."), _note(11, walk)],
         # (m) a newer head's walkthrough naming this head in its history.
@@ -554,10 +777,68 @@ def _case(name: str, head: str, first: str, later: str) -> tuple[list[dict], dic
             snap,
             _note(11, f"Use-case walkthrough: #7 at `{later}`, fixing `{head}`, {LINK}"),
         ],
+        # A stacked pull request's commit is a later one too, wherever it is named.
+        "stacked": [snap, _note(11, walk + f"\n| #8 at `{later}` | #7 at `{head}` |")],
+        "moved after another": [snap, _note(11, walk + f"\nAfter #8 this moved to `{later}`")],
+        "later commit url": [
+            snap,
+            _note(11, walk + f" https://github.com/o/r/pull/7/commits/{later}"),
+        ],
+        "later commit": [snap, _note(11, walk + f" then `{later}`")],
         "history, later unknown": [
             snap,
             _note(11, f"Use-case walkthrough: #7 at `{'e1' * 20}`, fixing `{head}`, {LINK}"),
         ],
+        # #5690: "#7 at <commit>" says the commit, whatever ids come before it.
+        "job first": [snap, _note(11, pending + f"o/r#7 at {head} against {LINK}")],
+        "earlier review first": [
+            snap,
+            _note(11, f"Use-case walkthrough: fixes the review of {first}; PR {walk[22:]}"),
+        ],
+        "job, then links": [
+            snap,
+            _note(
+                11,
+                pending + "**[the pull request](https://github.com/o/r/pull/7)** at"
+                f" [`{head[:9]}`](https://github.com/o/r/commit/{head}), {LINK}",
+            ),
+        ],
+        "job, then labelled link": [
+            snap,
+            _note(
+                11,
+                pending + "<https://github.com/o/r/pull/7> at **[reviewed commit]"
+                f"(https://github.com/o/r/commit/{head})**, {LINK}",
+            ),
+        ],
+        "job, then bare links": [
+            snap,
+            _note(
+                11,
+                pending + "<https://github.com/o/r/pull/7> at"
+                f" <https://github.com/o/r/pull/7/commits/{head}>, {LINK}",
+            ),
+        ],
+        "job, label and link differ": [
+            snap,
+            _note(
+                11,
+                pending + f"#7 at [`{head[:9]}`](https://github.com/o/r/commit/{first}), {LINK}",
+            ),
+        ],
+        "job, then commit link": [
+            snap,
+            _note(11, pending + f"[#7] at https://github.com/o/r/commit/{head} {LINK}"),
+        ],
+        "job, then earlier": [
+            snap,
+            _note(11, pending + f"#7 at `{first}`, later #7 at `{head}`, {LINK}"),
+        ],
+        "head, then earlier": [snap, _note(11, walk + f" (#7 at `{first}` was reviewed before)")],
+        "job, then later": [snap, _note(11, pending + f"#7 at `{head}`, then {later}, {LINK}")],
+        "later first": [snap, _note(11, f"Use-case walkthrough: {later}. #7 at `{head}`, {LINK}")],
+        "job, other pull's": [snap, _note(11, pending + f"#7 follows #8 at `{head}`, {LINK}")],
+        "job, no at": [snap, _note(11, pending + f"#7, `{head}`, {LINK}")],
         # (i, n) the walkthroughs for this pair disagree, even on two `Acceptance v1`s; and
         # the newest one links only a review comment while an older one links the snapshot.
         "disagree": [
@@ -594,19 +875,55 @@ def _case(name: str, head: str, first: str, later: str) -> tuple[list[dict], dic
 @pytest.mark.parametrize(
     ("name", "gap"),
     [
+        ("replaced", ""),
+        ("linked again", "link different snapshots"),
+        ("linked by snapshot", "link different snapshots"),
+        ("linked through cycle", "link different snapshots"),
+        ("only retired", "links none"),
+        ("next line", ""),
         ("complete", ""),
         ("short id", ""),
+        ("digits id", ""),
+        ("letters id", ""),
+        ("earlier digits", "as its first commit: put the reviewed commit first"),
+        ("digits link", "none is for o/r#7"),
+        ("letters link", "none is for o/r#7"),
         ("commit link", ""),
         ("words first", ""),
         ("none", "no comment on the issue holds one"),
         ("no link", "links none"),
         ("not in copy", "issuecomment-99, linked"),
-        ("earlier head", "none is for o/r#7"),
-        ("other pull", "none is for o/r#7"),
-        ("both pulls", "none is for o/r#7"),
+        ("earlier head", "{first} as its first commit: put the reviewed commit first"),
+        ("other pull", "is first about o/r#8"),
+        ("both pulls", ""),
+        ("other pull's link", ""),
+        ("other first", "is first about o/r#8"),
+        ("other url first", "is first about o/r#8"),
+        ("same number", ""),
+        ("after a dash", ""),
+        ("no pull", "does not name this pull request"),
+        ("no commit", "names no commit"),
+        ("several, none", "{first} as its first commit: put the reviewed commit first"),
         ("not a snapshot", "no numbered `Acceptance v<n>` comment"),
-        ("history", "none is for o/r#7"),
-        ("history, later unknown", "none is for o/r#7"),
+        ("history", "as its first commit: put the reviewed commit first"),
+        ("history, later unknown", "as its first commit, which is not in the repository"),
+        ("job first", ""),
+        ("earlier review first", ""),
+        ("job, then links", ""),
+        ("job, then commit link", ""),
+        ("job, then labelled link", ""),
+        ("job, then bare links", ""),
+        ("job, label and link differ", "says o/r#7 at {first}, which is not the reviewed commit"),
+        ("job, then earlier", "says o/r#7 at {first}, which is not the reviewed commit"),
+        ("head, then earlier", ""),
+        ("job, then later", "names the later commit {later}"),
+        ("later first", "names the later commit {later}"),
+        ("job, other pull's", "names c4a10b5b7031 as its first commit"),
+        ("job, no at", "if that is a test job's id, write `o/r#7 at <commit>`"),
+        ("stacked", "names the later commit {later}: name none after the reviewed one"),
+        ("moved after another", "names the later commit {later}"),
+        ("later commit url", "names the later commit {later}"),
+        ("later commit", "names the later commit {later}"),
         ("disagree", "link different snapshots"),
         ("newest links a review", "no numbered `Acceptance v<n>` comment"),
         ("snapshot edited", "edited after the walkthrough"),
@@ -620,26 +937,37 @@ def test_one_rule_resolves_the_walkthrough_and_its_snapshot(
     repo: Path, name: str, gap: str
 ) -> None:
     """Design 7706714733 and its notes: only the newest walkthrough naming this pull
-    request and its head (its first commit id), linking exactly one numbered snapshot that
-    every walkthrough for the pair agrees on, unedited since, makes the evidence complete.
+    request and its head ("#7 at <commit>", else its first commit id), linking
+    exactly one numbered snapshot that every walkthrough for the pair agrees on, unedited
+    since, makes the evidence complete.
     The prompt and the report read the same answer."""
     base, first = _branch(repo)
+    if name == "earlier digits":
+        first = _mined(repo, r"\d{9}")
     head = _commit(repo, {"a.py": BODY + "    return x * 3\n"}, "triple")
+    if name == "words first":
+        (repo / ".git/blob").write_text("x7\n")
+        assert _git(repo, "hash-object", "-w", ".git/blob").startswith("9275147")
+    if name in ("digits id", "letters id"):
+        head = _mined(repo, r"\d{9}" if name == "digits id" else "[a-f]{7}")
     later = _commit(repo, {"a.py": BODY + "    return x * 4\n"}, "quadruple")
     _git(repo, "reset", "-q", "--hard", head)
     comments, extra = _case(name, head, first, later)
     issue = {"title": "Totals", "body": "Double them.", "comments": comments}
     package = rp.build(
-        repo, base=base, head=head, issue=issue, pull=PULL, others=("o/r#8",), **extra
+        repo, base=base, head=head, issue=issue, pull=PULL, others=("o/r#8", "x/y#7"), **extra
     )
     assert package.route == rp.PACKAGE
     if not gap:
         assert (package.evidence, package.missing) == (rp.COMPLETE, [])
         assert SNAP in package.text and "Unavailable, required" not in package.text
+        if name == "replaced":
+            assert rp.resolve(repo, issue, head=head, pull=PULL).required == {
+                snap["html_url"] for snap in (comments[0], comments[-1])
+            }
         # The record the review is told to check is the walkthrough this rule picked.
-        newest = 13 if name == "disagree" else 11
         assert package.record == {
-            "walkthrough": f"https://example.invalid/i/1#issuecomment-{newest}",
+            "walkthrough": "https://example.invalid/i/1#issuecomment-11",
             "snapshot": "https://example.invalid/i/1#issuecomment-10",
             "version": "Acceptance v1",
         }
@@ -647,7 +975,19 @@ def test_one_rule_resolves_the_walkthrough_and_its_snapshot(
             package.text
         )
         return
+    if name == "linked through cycle":
+        tight = rp.build(repo, base=base, head=head, issue=issue, pull=PULL, budget=800)
+        indirect = next(c["html_url"] for c in comments if c["html_url"].endswith("-16"))
+        assert indirect in tight.condense
+        assert f"issue comment {indirect}" not in tight.unavailable
+    gap = gap.format(first=first, later=later)
     assert package.evidence == rp.MISSING and gap in package.missing[0], package.missing
+    if "none is for" in package.missing[0]:
+        # #5626: the gap names the closest walkthrough, under the words it always had.
+        assert package.missing[0].startswith(
+            f"the use-case walkthrough: none is for {PULL} at {head[:12]}: the closest,"
+            " https://example.invalid/i/1#issuecomment-11, "
+        )
     assert package.record == {} and "=== The record this review checks" not in package.text
     # One cause each, except a walkthrough with no time, which is then no walkthrough too.
     assert len(package.missing) == (2 if name == "no creation time" else 1)
@@ -660,7 +1000,11 @@ def test_an_ambiguous_commit_id_is_missing_evidence(repo: Path, monkeypatch) -> 
     issue = {"title": "T", "body": "", "comments": _case("short id", head, head, head)[0]}
     monkeypatch.setattr(rp, "_expand", lambda repo, short: [head, "f" * 40])
     package = rp.build(repo, base=base, head=head, issue=issue, pull=PULL)
-    assert package.missing == ["the use-case walkthrough: none is for o/r#7 at " + head[:12]]
+    assert package.missing == [
+        f"the use-case walkthrough: none is for o/r#7 at {head[:12]}: the closest,"
+        f" https://example.invalid/i/1#issuecomment-11, names {head[:9]}, which fits several"
+        " commits here"
+    ]
 
 
 def test_evidence_is_kept_on_every_route(repo: Path) -> None:
@@ -680,9 +1024,39 @@ def test_evidence_is_kept_on_every_route(repo: Path) -> None:
     full = rp.build(repo, base=base, head=head, issue=_for(head), pull=PULL)
     assert full.evidence == rp.COMPLETE and "Acceptance v1: A1 totals double." in full.text
     # The issue's cap is a quarter of the budget: over it, the text is cut and named.
-    cut = rp.build(repo, base=base, head=head, issue=_for(head), pull=PULL, budget=800)
+    wordy = {**ISSUE, "body": "x" * 9_000}
+    cut = rp.build(repo, base=base, head=head, issue=_for(head, wordy), pull=PULL, budget=9_000)
     assert (cut.route, cut.evidence) == (rp.PACKAGE, rp.COMPLETE) and cut.condense
     assert cut.record == full.record
+    # An ordinary decision reached through the snapshot and another note is evidence
+    # even when the walkthrough is complete and no replacement names the decision.
+    facts = _for(head)
+    facts["comments"][0]["body"] += " Details in issuecomment-15."
+    decision = _note(16, "Owner decision: " + "x" * 2000)
+    facts["comments"].extend([_note(15, "Apply issuecomment-16"), decision])
+    tight = rp.build(repo, base=base, head=head, issue=facts, pull=PULL, budget=8_000)
+    assert tight.evidence == rp.COMPLETE and tight.condense == [decision["html_url"]]
+    assert f"issue comment {decision['html_url']}" not in tight.unavailable
+    assert decision["html_url"] in rp.deck_findings({"condense": tight.condense})[0]
+    roomy = rp.build(repo, base=base, head=head, issue=facts, pull=PULL)
+    assert decision["body"] in roomy.text and not roomy.condense
+    # A shared prefix saves enough room for both decisions without changing their text.
+    prefix = "https://example.invalid/i/1#issuecomment-"
+    facts["comments"].append(_note(17, "Another decision linking " + decision["html_url"]))
+    facts["comments"][1]["body"] += " See issuecomment-17."
+    required = {facts["comments"][1]["url"]}
+    del facts["comments"][3]  # Leave only required records for the exact size comparison.
+    whole = rp._issue_block(facts, None, 5000, required)[0]
+    assert "--- comment " + decision["html_url"] in whole
+    room = len(whole) - 80
+    text, dropped, cuts = rp._issue_block(facts, None, room, required)
+    assert not cuts and not dropped and len(text) <= room
+    assert prefix + "<id>" in text and "--- comment 16 by " in text
+    assert all(c["body"] in text for c in facts["comments"])
+    facts["comments"][-1]["html_url"] = "https://elsewhere.invalid/#issuecomment-17"
+    text, _, cuts = rp._issue_block(facts, None, room, required)
+    assert facts["comments"][-1]["html_url"] in text
+    assert not cuts
     alone = rp.build(repo, base=base, head=head, issue=None, owned=False)
     assert (alone.evidence, alone.missing) == (rp.NOT_APPLICABLE, [])
 
@@ -733,7 +1107,11 @@ def test_the_command_reports_missing_evidence_and_unreadable_answers(
     monkeypatch.setattr(
         rp, "run", lambda *a, **k: _answer(GOOD.format(findings="No findings.", verdict="pass"))
     )
-    assert rp.main([*args, "--budget", "100"]) == 0
+    wordy = {**ISSUE, "body": "x" * 9_000}
+    monkeypatch.setattr(rp.gh_cli, "run_blocking", _gh(_for(head, wordy)))
+    size = len(rp.instructions(rp.DEFAULT_REVIEW_STRICTNESS, owned=True)) + 2_000
+    monkeypatch.setattr(rp, "ISSUE_CAP", 1_000)
+    assert rp.main([*args, "--budget", str(size)]) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["route"] == "package" and report["cut"] == ["a.py"] and report["condense"]
 
@@ -962,3 +1340,386 @@ def test_the_decks_failed_read_is_not_the_authors_evidence() -> None:
     both = rp.deck_findings({"evidence": rp.MISSING, "missing": [unread, "the walkthrough"]})
     assert [line[:20] for line in both] == ["The deck could not r", "Post the missing evi"]
     assert both[1] == "Post the missing evidence (the walkthrough), then ask for a review again."
+    # #5601: so is an epic the deck could not read.
+    (epic,) = rp.deck_findings(
+        {"evidence": rp.MISSING, "missing": [rp.EPIC_UNREAD + " (HTTP 502)"]}
+    )
+    assert "a step of (HTTP 502)." in epic and "Post the missing" not in epic
+
+
+def _consumer(repo, tmp_path_factory):
+    other = tmp_path_factory.mktemp("consumer")
+    _git(other, "clone", "-q", str(repo), ".")
+    _git(other, "config", "user.email", "t@example.invalid")
+    _git(other, "config", "user.name", "t")
+    return other
+
+
+def test_work_package_reviews_both_sides_of_a_contract(repo, tmp_path_factory):
+    from agentdeck import work_review_inputs
+    from agentdeck.review_refs import ReviewBusy
+
+    other = _consumer(repo, tmp_path_factory)
+    base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "update-ref", "refs/remotes/origin/master", base)
+    producer = _commit(repo, {"api.py": "return_field = 'total'\n"}, "producer")
+    consumer = _commit(other, {"client.py": "print(reply['amount'])\n"}, "consumer")
+    issue = _for(producer)
+    walk = issue["comments"][1]
+    sibling = "o/client#9"
+    issue["comments"].append(
+        dict(
+            walk,
+            url=walk["url"] + "2",
+            body=walk["body"].replace("#7", sibling).replace(producer, consumer),
+        )
+    )
+    single = rp.build(repo, base=base, head=producer, issue=issue, pull=PULL, others=(sibling,))
+    assert "return_field" in single.text and "reply['amount']" not in single.text
+    group = dict(
+        strictness=rp.DEFAULT_REVIEW_STRICTNESS,
+        inputs={
+            p: dict(state="OPEN", base="master", head=h)
+            for p, h in [(PULL, producer), (sibling, consumer)]
+        },
+    )
+    paths = {PULL: repo, sibling: other}
+    result = work_review_inputs.combined(paths, group, PULL, issue, "", (), ())
+    assert "return_field" in result.text and "reply['amount']" in result.text
+    assert set(group["records"]) == set(paths)
+    patch = _git(other, "diff", base, consumer)
+    _git(other, "update-ref", "refs/remotes/origin/master", consumer)
+    group["inputs"][sibling]["state"] = "MERGED"
+    merged = work_review_inputs.combined(
+        {PULL: repo, sibling: (other, patch)}, group, PULL, issue, "", (), ()
+    )
+    assert "reply['amount']" in merged.text and "(MERGED)" in merged.text
+    group["inputs"][sibling]["state"] = "OPEN"
+    issue["comments"].pop()
+    with pytest.raises(ReviewBusy, match="walkthrough: none is for o/client#9"):
+        work_review_inputs.combined(paths,group,PULL,issue,"",(),())
+
+
+SIBLING = "o/client#9"
+
+
+def _sized(size: int, word: str) -> str:
+    """About ``size`` characters of code lines that name ``word``."""
+    line = f"{word} = '{'x' * 80}'\n"
+    return line * (size // (len(line) + 1))
+
+
+@pytest.fixture
+def work(repo, tmp_path_factory):
+    """Two pull requests of one Work, with their code and issue text of any size (#5727)."""
+    from agentdeck import work_review_inputs
+
+    class Work:
+        def __init__(self):
+            self.fills = 0
+            self.other = _consumer(repo, tmp_path_factory)
+            self.base = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "update-ref", "refs/remotes/origin/master", self.base)
+
+        def fill(self, *, api=100, client=100, body=0, merged=False, notes=()):
+            self.fills += 1
+            code = {"api.py": _sized(api, "api") + f"# {self.fills}\n"}
+            other = {"client.py": _sized(client, "client") + f"# {self.fills}\n"}
+            self.heads = {
+                PULL: _commit(repo, code, "api"),
+                SIBLING: _commit(self.other, other, "client"),
+            }
+            self.issue = _for(self.heads[PULL])
+            self.issue["body"] = "b" * body
+            walk = self.issue["comments"][1]
+            text = walk["body"].replace("#7", SIBLING)
+            text = text.replace(self.heads[PULL], self.heads[SIBLING])
+            self.issue["comments"] += [dict(walk, url=walk["url"] + "2", body=text), *notes]
+            inputs = {p: dict(state="OPEN", base="master", head=h) for p, h in self.heads.items()}
+            self.group = dict(
+                work="github_issue:o/r#1", strictness=rp.DEFAULT_REVIEW_STRICTNESS, inputs=inputs
+            )
+            self.paths = {PULL: repo, SIBLING: self.other}
+            if merged:
+                inputs[SIBLING]["state"] = "MERGED"
+                patch = _git(self.other, "diff", self.base, self.heads[SIBLING])
+                self.paths[SIBLING] = (self.other, patch)
+            return self
+
+        def shared(self, *, lead=PULL, reviewed=(), asked=()):
+            return work_review_inputs.combined(
+                self.paths, self.group, lead, self.issue, "", asked, (), frozenset(reviewed)
+            )
+
+        def single(self, **more):
+            return rp.build(
+                repo, base=self.base, head=self.heads[PULL], issue=self.issue, pull=PULL, **more
+            )
+
+    return Work()
+
+
+def _whole(package, *words):
+    """Nothing required was cut, and the text stays inside the budget."""
+    assert package.route == rp.PACKAGE and len(package.text) <= rp.BUDGET
+    assert not package.cut and not package.condense
+    for word, size in words:
+        assert package.text.count(word) >= size
+
+
+def test_long_issue_text_goes_in_whole_when_the_code_leaves_room(work):
+    """#5727 L1: the issue's 100,000 is no limit while the whole text has room."""
+    work.fill(body=110_000)
+    for package in (work.shared(), work.single()):
+        _whole(package, ("b", 110_000))
+
+
+@pytest.mark.parametrize(
+    ("body", "api", "client"),
+    [(102_825, 100_000, 75_000), (108_557, 40_000, 30_000), (30_000, 149_400, 172_984)],
+    ids=["long-issue", "longer-issue", "merged-code"],
+)
+def test_the_stuck_reviews_start(work, body, api, client):
+    """#5727 L6, at the sizes of the reviews that were held."""
+    merged = client > 100_000
+    work.fill(body=body, api=api, client=client, merged=merged)
+    _whole(work.shared(reviewed={SIBLING} if merged else ()), ("b", body))
+
+
+def test_a_text_too_big_names_everything_to_shorten(work):
+    """#5727 L2: the issue and the code both, with sizes; a single pull request still gets its
+    review, inside the budget, with the deck's own request to shorten."""
+    from agentdeck.review_refs import ReviewTooBig
+
+    work.fill(body=150_000, api=200_000, client=150_000)
+    with pytest.raises(ReviewTooBig) as refused:
+        work.shared()
+    why = str(refused.value)
+    assert "Edit the issue body shorter" in why and "Make an open pull request smaller" in why
+    assert f"{PULL} 2" in why and f"{SIBLING} 1" in why and "No review round was used." in why
+    work.fill(body=150_000, api=380_000)
+    package = work.single()
+    assert package.route == rp.PACKAGE and len(package.text) <= rp.BUDGET
+    assert package.cut == ["api.py"] and package.condense == ["the issue body"]
+
+
+def test_code_goes_before_optional_comments(work):
+    """#5727 L3: the code is whole, and what comments did not fit are named."""
+    notes = [_note(n, f"chat {n} " + "c" * 60_000) for n in (51, 52, 53)]
+    work.fill(api=130_000, client=125_000, notes=notes)
+    package = work.shared()
+    _whole(package, ("api = ", 1_400), ("client = ", 1_300))
+    assert "chat 53" in package.text and "chat 51" not in package.text
+    assert "issuecomment-51" in package.text.partition("=== Unavailable, left out ===")[2]
+
+
+def test_the_list_of_left_out_parts_has_its_own_limit(work):
+    """#5727 L4: hundreds of names never push a full text over the budget."""
+    notes = [_note(n, "c" * 3_000) for n in range(1_000, 1_600)]
+    work.fill(api=180_000, client=170_000, notes=notes)
+    package = work.shared()
+    _whole(package)
+    listed = package.text.partition("=== Unavailable, left out ===")[2]
+    assert len(package.unavailable) > 500 and len(listed) <= rp.LIST_ROOM
+    assert "issuecomment-1599" not in listed and " more" in listed
+
+
+def test_one_guide_text_goes_in_once(work):
+    """#5727 L5: the same guide in both repositories is read once, another one beside it."""
+    assert work.fill().shared().text.count("\nRoot guide: keep it short.") == 1
+    _commit(work.other, {"AGENTS.md": "The client's own guide.\n"}, "guide")
+    _git(work.other, "update-ref", "refs/remotes/origin/master", "HEAD")  # not a change of its own
+    text = work.fill().shared().text
+    for guide in ("Root guide: keep it short.", "The client's own guide."):
+        assert text.count("\n" + guide) == 1
+
+
+def test_fixed_parts_that_do_not_fit_are_named(work, repo):
+    """#5727 L7: no text at all, rather than one over the budget."""
+    from agentdeck.review_refs import ReviewTooBig
+
+    asked = (("The owner's answer", "o" * 450_000),)
+    with pytest.raises(ReviewTooBig, match=r"The owner's answer \(450,000\)"):
+        work.fill().shared(asked=asked)
+    package = work.single(asked=asked)
+    assert package.route == rp.FAILED and not package.text and package.sizes["over"] > 50_000
+    why = str(rp.too_big(package, "o/r#1", {PULL: ("OPEN", "a")}))
+    assert "The owner's answer (450,000)" in why and "Shorten the largest one you can edit" in why
+    # Each of them is named, not the largest few: the long one may be out of the agent's hands.
+    asked = tuple((f"Note {n}", "o" * 100_000) for n in range(5))
+    with pytest.raises(ReviewTooBig) as refused:
+        work.shared(asked=asked)
+    for name in (*(name for name, _body in asked), "the record this review checks"):
+        assert f"{name} (" in str(refused.value)
+    # The text around them counts too: every character that always goes in has a name.
+    previous = rp.Previous(work.base, "1. **bug** old")
+    for budget, name in ((2_000, "instructions"), (rp.BUDGET, "the list of changed files")):
+        if budget == rp.BUDGET:
+            names = [f"{n:04}-{'f' * 190}/{'g' * 190}.py" for n in range(1_050)]
+            work.heads[PULL] = _commit(repo, dict.fromkeys(names, "x = 1\n"), "many files")
+            work.issue = _for(work.heads[PULL])
+        package = work.single(previous=previous, budget=budget)
+        assert package.incremental and package.sizes["fixed_over"]
+        largest = max(package.sizes["fixed"], key=lambda part: part[1])
+        assert name in largest[0]
+        why = str(rp.too_big(package, "o/r#1", {PULL: ("OPEN", "a")}))
+        assert f"{largest[0]} ({largest[1]:,})" in why
+        assert ("Change fewer files" in why) == (budget == rp.BUDGET)
+
+
+def test_merged_and_reviewed_code_gives_way_first(work):
+    """#5727 M1: only it is cut, by what is missing and no more, and it asks for no change."""
+    work.fill(body=130_000, api=225_000, client=100_000, merged=True)
+    package = work.shared(reviewed={SIBLING})
+    _whole(package, ("b", 130_000), ("api = ", 2_400))
+    assert package.shortened == ["client.py"] and not rp.deck_findings(dict(cut=package.cut))
+    assert f"{SIBLING}: merged after a reviewer passed this" in package.text
+    assert len(package.text) > rp.BUDGET - 2_000 and package.text.count("client = ") > 100
+
+
+@pytest.mark.parametrize(
+    ("api", "merged", "reviewed"),
+    [(225_000, True, ()), (225_000, False, (SIBLING,)), (420_000, True, (SIBLING,))],
+    ids=["unproven", "open", "open-code-alone-too-big"],
+)
+def test_code_nobody_passed_is_never_cut_in_a_shared_review(work, api, merged, reviewed):
+    """#5727 M2, M3."""
+    from agentdeck import work_review_inputs
+    from agentdeck.review_refs import ReviewTooBig
+
+    work.fill(body=130_000, api=api, client=100_000, merged=merged)
+    with pytest.raises(ReviewTooBig, match="Make an open pull request smaller") as refused:
+        work.shared(reviewed=reviewed)
+    if merged and reviewed:
+        built, plain = (
+            work_review_inputs._build(work.paths, work.group, PULL, work.issue, "", (), (), gives)[
+                0
+            ]
+            for gives in (reviewed, ())
+        )
+        assert not built.shortened and built.sizes["code"][SIBLING] > 99_000
+        # Measured as if nothing could be shortened.
+        assert built.sizes["over"] > 240_000
+        for size in ("over", "issue", "code_room"):
+            assert built.sizes[size] == plain.sizes[size]
+        # What it could give up is not asked of the open change.
+        assert "The code that goes in whole is 420," in str(refused.value)
+        assert f"{SIBLING} (merged and reviewed, shortened when needed) 100," in str(refused.value)
+
+
+def test_merged_code_too_large_by_itself_is_not_blamed_on_the_open_change(work):
+    """#5727 T6: nobody can make merged code smaller, so the owner is the way on."""
+    from agentdeck.review_refs import ReviewTooBig
+
+    work.fill(client=420_000, merged=True)
+    with pytest.raises(ReviewTooBig, match="ask the owner how to go on") as refused:
+        work.shared()
+    assert "Make an open pull request smaller" not in str(refused.value)
+
+
+def test_a_mark_never_used_does_not_send_the_agent_to_the_owner(work):
+    """#5727 T6: a few characters of reviewed code count as they are, not as the longer note
+    about shortening them."""
+    tiny = rp.Member("o/a#1", "o/a#1 (MERGED)", "t" * 200, reviewed=True, merged=True)
+
+    def sizes(stuck):
+        large = rp.Member(SIBLING, SIBLING + " (MERGED)", "s" * stuck, merged=True)
+        return work.single(members=(tiny, large)).sizes
+
+    work.fill(body=2_000)
+    small = sizes(1)
+    available = small["issue"][0] + small["code_room"]
+    # All the code fits beside each other, and only the issue is too long.
+    fits = available - small["code"][PULL] - 10
+    for stuck, owner in ((fits, False), (500_000, True)):
+        assert sizes(stuck)["over"] > 0 and sizes(stuck)["stuck"] is owner
+
+
+@pytest.mark.parametrize(
+    ("body", "api", "advice"),
+    [(95_000, 100, "Edit the issue body shorter"), (100, 100_000, "Make an open pull request")],
+)
+def test_the_advice_leaves_room_for_large_merged_code(work, body, api, advice):
+    """#5727 T6: merged code nobody passed fits once the rest is shorter, so the owner is not
+    asked, and doing what the text says starts the review."""
+    from agentdeck.review_refs import ReviewTooBig
+
+    work.fill(body=body, api=api, client=310_000, merged=True)
+    with pytest.raises(ReviewTooBig, match=advice) as refused:
+        work.shared()
+    why = str(refused.value)
+    assert "ask the owner" not in why
+    fits = int(re.search(r"and ([\d,]+) fit", why)[1].replace(",", ""))
+    if api == 100:
+        assert "open pull request" not in why
+        work.fill(body=fits - 2_000, api=api, client=310_000, merged=True)
+    else:
+        assert "issue" not in why
+        work.fill(body=body, api=fits - 312_000, client=310_000, merged=True)
+    _whole(work.shared())
+
+
+def test_either_pull_request_asks_for_the_same_text(work):
+    """#5727 T3: they can never disagree on whether it fits; each gets its own record."""
+    work.fill(body=110_000)
+    ours, theirs = work.shared(), work.shared(lead=SIBLING)
+    assert ours.text == theirs.text
+    records = work.group["records"]
+    assert (ours.record, theirs.record) == (records[PULL], records[SIBLING])
+    assert ours.record != theirs.record
+
+
+def test_one_cause_has_one_key(work):
+    """#5727 T2, T3: whichever pull request leads, and beside a closed one, which has no
+    commit; a new commit, size or cut comment is another cause."""
+    from agentdeck.review_refs import ReviewTooBig
+
+    def key(**more):
+        with pytest.raises(ReviewTooBig) as refused:
+            work.shared(**more)
+        return refused.value.key
+
+    design = _note(60, "**Design:** " + "d" * 50_000)
+    work.fill(body=120_000, api=200_000, client=100_000, notes=[design])
+    work.group["inputs"]["o/r#8"] = dict(state="CLOSED")
+    first = key()
+    assert key() == first == key(lead=SIBLING)
+    # The note and what may be shortened change the sizes and the advice.
+    note = (("The agent's note", "n" * 500),)
+    assert key(asked=note) == key(asked=note, lead=SIBLING) != first
+    work.paths[SIBLING] = (work.other, _git(work.other, "diff", work.base, work.heads[SIBLING]))
+    work.group["inputs"][SIBLING]["state"] = "MERGED"
+    work.issue["body"] += "b" * 150_000
+    assert key() != key(reviewed={SIBLING})
+    work.issue["body"] = work.issue["body"][:-150_000]
+    work.group["inputs"][SIBLING]["state"] = "OPEN"
+    work.paths[SIBLING] = work.other
+    work.issue["body"] += "b"
+    longer = key()
+    design["html_url"] = design["html_url"].replace("-60", "-61")
+    moved = key()
+    _git(work.other, "commit", "-q", "--allow-empty", "-m", "empty")
+    head = _git(work.other, "rev-parse", "HEAD")
+    walk = work.issue["comments"][-2]
+    walk["body"] = walk["body"].replace(work.heads[SIBLING], head)
+    work.group["inputs"][SIBLING]["head"] = head
+    assert len({first, longer, moved, key()}) == 4
+
+
+def test_the_advice_fits_what_is_too_long(work):
+    """#5727 T6: the body is edited, a design comment replaced, and the acceptance snapshot
+    this review checks is never offered for replacing."""
+    from agentdeck.review_refs import ReviewTooBig
+
+    work.fill(api=250_000, notes=[_note(60, "**Design:** " + "d" * 150_000)])
+    with pytest.raises(ReviewTooBig) as refused:
+        work.shared()
+    assert "a line `Replaces issuecomment-60`" in str(refused.value)
+    assert "Edit the issue body" not in str(refused.value)
+    work.fill(api=250_000)
+    # A link to a comment that is gone changes nothing.
+    work.issue["comments"][0]["body"] += " issuecomment-999" + " s" * 80_000
+    with pytest.raises(ReviewTooBig) as refused:
+        work.shared()
+    why = str(refused.value)
+    assert "issuecomment-10 is evidence this review checks" in why and "Replaces" not in why

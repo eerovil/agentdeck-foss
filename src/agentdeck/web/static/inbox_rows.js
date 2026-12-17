@@ -134,7 +134,7 @@
   var DID = {'Merge': 'Merged', 'Start agent': 'Agent started', 'Close issue': 'Issue closed',
     'Finish': 'Finished', 'Release': 'Released', 'Approve spec': 'Spec approved',
     'Merge when ready': 'Set to merge when ready', 'Withdraw': 'Withdrawn', 'Ship now': 'Shipping',
-    'Pause': 'Paused', 'Resume': 'Resumed', 'Works, close': 'Closed as working',
+    'Works, close': 'Closed as working',
     "Doesn't work": 'Said it does not work', 'Hide': 'Hidden'};
   function didFor(form, button) {
     if (form.matches('form.fr-later')) return 'Put off';
@@ -280,8 +280,8 @@
     // Back, it is fresh: what was done before must not label a later, unrelated leave.
     row.removeAttribute('data-fr-did');
     row.removeAttribute('data-fr-taken');
-    Array.prototype.forEach.call(row.querySelectorAll('.ib-age[data-fr-did]'),
-      function (age) { age.removeAttribute('data-fr-did'); });
+    Array.prototype.forEach.call(row.querySelectorAll('[data-fr-did]'),
+      function (line) { line.removeAttribute('data-fr-did'); });
     Array.prototype.forEach.call(row.querySelectorAll('.fr-panel-gone'), function (note) { note.remove(); });
   }
 
@@ -395,7 +395,8 @@
     if (pick) { pick.form._frPick = pick.value; pick.form._frAt = pick._frAt || null; }
     if (!opener) return;
     var form = opener.closest('[data-fr-panel]').querySelector('form[data-fr-later]');
-    if (!form) return;
+    // While a press goes the times stay: its answer is drawn among them (#5592).
+    if (!form || form.matches('.htmx-request') || form.querySelector('[data-fr-going]')) return;
     var show = form.hidden;
     form.hidden = !show;
     opener.setAttribute('aria-expanded', String(show));
@@ -415,6 +416,28 @@
     e.detail.parameters.pick = form._frPick;
     e.detail.parameters.until = at.toISOString();
   });
+  // The deck may take seconds to answer (it checks the Work first), so the pressed time says at
+  // once that it is going (#5592); any ending puts its clock time back.
+  function laterBusy(form, on) {
+    if (on) form.querySelector('.fr-later-result').textContent = '';
+    Array.prototype.forEach.call(form.querySelectorAll('.fr-later-pick'), function (button) {
+      var going = on && button.value === form._frPick;
+      button.toggleAttribute('data-fr-going', going);
+      button.querySelector('[data-fr-later-at]').textContent =
+        going ? 'Putting off…' : (button._frAt ? clock(button._frAt) : '');
+    });
+  }
+  // Put off, the times and their opener go, so the receipt stands where they were, in sight,
+  // and no second press is refused over it (#5592).
+  function laterDone(form, panel) {
+    var result = form.querySelector('.fr-later-result');
+    var lost = document.activeElement === document.body || form.contains(document.activeElement);
+    var picks = form.querySelector('fieldset');
+    if (picks) picks.remove();
+    var opener = panel.querySelector('[data-fr-later-open]');
+    if (opener) opener.remove();
+    if (form._frDidFocused && lost) result.focus({preventScroll: true});
+  }
 
   document.addEventListener('htmx:afterRequest', function (e) {
     var form = e.detail && e.detail.elt;
@@ -432,6 +455,8 @@
     var xhr = e.detail.xhr;
     var status = xhr ? xhr.status : 0;
     if (form.matches('form[data-fr-later]')) {
+      laterBusy(form, false);
+      if (status === 200) laterDone(form, panel);
       // A Later with no answer may have landed: say so, and offer no Retry. A new choice is a
       // new press, made from what the row shows now (the route refuses an older view).
       if (!(status >= 200 && status < 500)) {
@@ -442,6 +467,10 @@
         hidden.textContent = 'Hidden';
         result.appendChild(hidden);
         result.appendChild(document.createTextNode('.'));
+      } else if (status >= 400 && !/text\/html/.test(xhr.getResponseHeader('Content-Type') || '')) {
+        // A JSON refusal is never drawn (`refusal_swap.js`): say it here (#5592).
+        var why = detailOf(xhr);
+        form.querySelector('.fr-later-result').textContent = 'Not put off' + (why ? ': ' + why : '') + '.';
       }
       return;
     }
@@ -499,7 +528,7 @@
     // A Work page's question boxes (#5400) are scoped boxes too, locked the same way.
     if (!form || !form.closest || !form.closest('[data-fr-panel], [data-wd-questions]') || !form.matches('form')) return;
     // Later's own buttons are held by `hx-disabled-elt` alone, which every ending undoes.
-    if (form.matches('form[data-fr-later]')) return;
+    if (form.matches('form[data-fr-later]')) { laterBusy(form, true); return; }
     // A new try answers the last refusal: its words go, whatever this one ends in.
     var wrap = form.closest('[data-fr-box]');
     var note = wrap && wrap.querySelector('[data-fr-box-refused]');

@@ -284,9 +284,6 @@ def remote_hooks(
         # chats the web just loaded (#4016), as the web's own memory did at once.
         await copied(tuple((answer or {}).get("legs") or ()), LOAD_WAIT_S)
 
-    async def refresh_overview() -> None:
-        await resent("refresh_overview", {})
-
     async def register_pull(leg: str, ref) -> bool:
         body = {
             "leg": leg,
@@ -346,7 +343,6 @@ def remote_hooks(
         reviewer=reviewer,
         interrupt=interrupt,
         load_work=load_work,
-        refresh_overview=refresh_overview,
         schedule=schedule,
         exists=db.has_scheduled_message,
         board_row=board_row,
@@ -355,6 +351,7 @@ def remote_hooks(
         wake_registry=wake_registry,
         register_pull=register_pull,
         complete=complete,
+        message_stored=lambda chat: feed.bump(f"{SCHEDULED}:{chat}"),
     )
 
 

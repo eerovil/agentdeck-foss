@@ -27,7 +27,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import BinaryIO
 
@@ -110,6 +110,8 @@ class WorkspaceSnapshot:
     # (#2148): what repository-keyed evidence is keyed by, and what a person reads.
     repository: str = ""
     unprovable: tuple[str, ...] = ()
+    # Transient only. A failed branch command and detachment have the same proof record.
+    branch_read: bool = field(default=False, compare=False, repr=False)
 
     @property
     def provable(self) -> bool:
@@ -321,7 +323,8 @@ def collect_workspace_snapshot(
 
     return WorkspaceSnapshot(
         root=path_identity.resolve(root),
-        branch=branch,
+        branch=branch or "",
+        branch_read=branch is not None,
         head=head,
         staged_sha256=staged,
         tracked_diff_sha256=tracked,
@@ -424,24 +427,56 @@ def _run[T](
         return None
 
 
+def checkout_pair(cwd: str) -> tuple[str, str] | None:
+    """Read both HEAD fields together, without refreshing the index or listing files."""
+    args = (
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "--no-ahead-behind",
+        "-uno",
+        "--ignore-submodules=all",
+        "--",
+        ":!**",
+    )
+    result = _run(cwd, args, _Deadline(5), _bounded_text)
+    if not result or result[0] or result[1][1]:
+        return None
+    try:
+        lines = result[1][0].decode().split("\n")
+    except UnicodeError:
+        return None
+    if (
+        len(lines) < 2
+        or not lines[0].startswith("# branch.oid ")
+        or not lines[1].startswith("# branch.head ")
+    ):
+        return None
+    head, branch = lines[0][13:], lines[1][14:]
+    if not head or not branch or head == "(initial)":
+        return None
+    return head, "" if branch == "(detached)" else branch
+
+
 def _text(
     cwd: str,
     args: tuple[str, ...],
     deadline: _Deadline,
     unprovable: list[str],
     what: str,
-) -> str:
+) -> str | None:
     result = _run(cwd, args, deadline, _bounded_text)
     if result is None or result[0] != 0:
         # A branchless detached HEAD legitimately answers empty with status 0; only a failed
         # or timed-out read is unprovable.
         if result is None or what != "branch":
             unprovable.append(what)
-        return ""
+        return None if what == "branch" else ""
     text, truncated = result[1]
     if truncated:
         unprovable.append(f"{what} exceeds the text bound")
-        return ""
+        return None if what == "branch" else ""
     return text.decode("utf-8", "replace").strip()
 
 

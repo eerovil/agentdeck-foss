@@ -142,12 +142,6 @@ async def register_pull(request: Request) -> dict:
     return {"ok": await services_hooks.register_pull(request.app, leg, ref)}
 
 
-@router.post("/refresh_overview")
-async def refresh_overview(request: Request) -> dict:
-    await services_hooks.refresh_overview(request.app)
-    return {"ok": True}
-
-
 @router.get("/sessions")
 async def sessions(
     request: Request, since: int | None = None, epoch: str | None = None, wait: float = 0.0

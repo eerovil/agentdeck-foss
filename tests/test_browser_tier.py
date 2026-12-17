@@ -32,6 +32,7 @@ import sys
 from contextlib import asynccontextmanager
 from functools import cache
 from pathlib import Path
+from types import SimpleNamespace
 
 import conftest
 import pytest
@@ -52,6 +53,39 @@ def _marker_names(node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
         if isinstance(target, ast.Attribute):
             names.add(target.attr)
     return names
+
+
+@pytest.mark.parametrize(
+    ("failed", "policy", "kept"),
+    [(False, "failed", False), (True, "failed", True), (False, "all", True)],
+)
+def test_a_passed_tests_files_go_and_a_failed_ones_stay(
+    tmp_path, monkeypatch, failed, policy, kept
+):
+    """#5676: every test's files kept for the whole run filled a pod's 2 GiB /tmp."""
+    folder, database = tmp_path / "own", tmp_path / "deck.db"
+    folder.mkdir()
+    (folder / "big").write_text("x")
+    made = [database, Path(f"{database}-wal")]
+    for path in made:
+        path.write_text("x")
+    item = SimpleNamespace(
+        nodeid="tests/test_x.py::test_y",
+        stash=pytest.Stash(),
+        config=SimpleNamespace(getini=lambda name: policy),
+    )
+    item.stash[conftest._OWN_FILES] = [folder, database, tmp_path / "never-made.sqlite3"]
+    monkeypatch.setattr(conftest, "_failed_tests", {item.nodeid} if failed else set())
+
+    conftest.drop_passed_files(item)
+
+    assert [path.exists() for path in (folder, *made)] == [kept] * 3
+
+
+def test_this_suites_own_tmp_path_is_registered_for_removal(request, tmp_path):
+    own = request.node.stash[conftest._OWN_FILES]
+    # With its deck database, GitHub cache, voice log and live prototypes.
+    assert tmp_path in own and len(own) == 5
 
 
 @cache

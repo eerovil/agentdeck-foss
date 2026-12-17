@@ -708,9 +708,52 @@ def _event_from_line(seq: int, data: dict) -> TranscriptEvent | None:
     return None
 
 
+def _named_model(obj: dict, outer_type: str) -> str | None:
+    payload = obj.get("payload")
+    if obj.get("type") != outer_type or not isinstance(payload, dict):
+        return None
+    model = payload.get("model")
+    return model if isinstance(model, str) and model else None
+
+
+def _applied_model(obj: dict) -> str | None:
+    payload = obj.get("payload")
+    if obj.get("type") != "event_msg" or not isinstance(payload, dict):
+        return None
+    if payload.get("type") != "thread_settings_applied":
+        return None
+    settings = payload.get("thread_settings")
+    model = settings.get("model") if isinstance(settings, dict) else None
+    return model if isinstance(model, str) and model else None
+
+
+def _newest_models(path: Path) -> tuple[str | None, str | None]:
+    """The model of the newest turn, and the one saved for the next (#5721).
+
+    A switch writes ``thread_settings_applied`` at once, also inside a running turn,
+    which keeps its own model. Nothing found within the scan's limit is unknown: the
+    start of the file names the model the chat was created on, not the one it runs on.
+    """
+    turn = saved = None
+    marks = (b"turn_context", b"token_usage_record", b"thread_settings_applied")
+    for obj in objects_backwards(
+        path, prefilter=lambda line: any(mark in line for mark in marks)
+    ):
+        saved = saved or _applied_model(obj)
+        turn = turn or _named_model(obj, "token_usage_record")
+        started = _named_model(obj, "turn_context")
+        if started is not None:
+            turn = turn or started
+            break
+    return turn, saved or turn
+
+
 class _CodexLineParser(LineParser):
     def event_from_line(self, seq: int, obj: dict) -> TranscriptEvent | None:
         return _event_from_line(seq, obj)
+
+    def model_from_line(self, obj: dict) -> str | None:
+        return _named_model(obj, "turn_context")
 
     def is_probe_event(self, event: TranscriptEvent) -> bool:
         # Usage-only heartbeat events carry no open-turn signal; the latest
@@ -1069,7 +1112,7 @@ def transcript_meta(
     head_objects = _objects(first, skip_first_partial=False, require_final_newline=True)
     tail_objects = _objects(last, skip_first_partial=bool(last), require_final_newline=True)
 
-    session_id = parent_session_id = cwd = kind = model = None
+    session_id = parent_session_id = cwd = kind = None
     is_approval_review = is_subagent = is_spawned_subagent = task_active = False
     agent_id = agent_nickname = agent_role = None
     task_finished_at = None
@@ -1087,7 +1130,7 @@ def transcript_meta(
     attempted: dict[object, str] = {}  # calls whose output has not come yet
 
     def scan(objects: list[dict]) -> None:
-        nonlocal session_id, parent_session_id, cwd, kind, model, started_at
+        nonlocal session_id, parent_session_id, cwd, kind, started_at
         nonlocal is_approval_review
         nonlocal is_subagent, is_spawned_subagent, task_active
         nonlocal agent_id, agent_nickname, agent_role, task_finished_at, task_started_at
@@ -1166,8 +1209,6 @@ def transcript_meta(
                     or started_at
                 )
             elif outer_type == "turn_context":
-                value = payload.get("model")
-                model = value if isinstance(value, str) else model
                 value = payload.get("cwd")
                 cwd = value if isinstance(value, str) else cwd
             elif outer_type == "response_item" and payload.get("type") == "message":
@@ -1249,6 +1290,7 @@ def transcript_meta(
         task_active = exact_task_status == "working"
         task_started_at = exact_task_started_at
         task_finished_at = exact_task_finished_at
+    model, saved_model = _newest_models(path)
     return TranscriptMeta(
         session_id=session_id,
         parent_session_id=parent_session_id,
@@ -1262,6 +1304,7 @@ def transcript_meta(
         last_role=last_role,
         last_message_at=last_message_at,
         model=model,
+        saved_model=saved_model,
         kind=kind,
         tokens=tokens,
         context_tokens=context_tokens,

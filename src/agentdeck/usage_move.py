@@ -8,7 +8,9 @@ the Work, its pull requests and its wake-ons follow it, and the reset retry is c
 on its own once the chat's working leg has moved.
 
 A Work whose account was picked by hand in New work (#4181) is never moved: it waits for
-that account's reset. A model and effort picked there go with the chat to its new leg.
+that account's reset. A model and effort picked there were for the Work's first chat: the new
+leg starts on the new account's defaults (#5718), and a Work with such a pick moves only to
+another Claude account.
 """
 
 from __future__ import annotations
@@ -47,9 +49,6 @@ class Move:
     account: Account
     token: str
     message: str
-    # Picked in New work (#4181); None is the new account's saved default.
-    model: str | None = None
-    effort: str | None = None
     repository: str = ""
 
 
@@ -162,6 +161,8 @@ class UsageMoveService:
         candidates = self._accounts_for(repository)
         if not candidates:
             return None
+        # The pick does not go along (#5718), but it named a Claude model or effort, so the
+        # Work is not handed to another provider with nobody there to agree.
         if choice and (choice.model or choice.effort):
             candidates = [a for a in candidates if a.provider_id == "claude_code"]
         account = pick_account(
@@ -182,8 +183,6 @@ class UsageMoveService:
             token,
             move_reason(session.account_key, reset, account),
             repository=repository,
-            model=(choice.model or None) if choice is not None else None,
-            effort=(choice.effort or None) if choice is not None else None,
         )
 
     async def reconcile(self, *, now: datetime | None = None) -> int:
@@ -284,6 +283,7 @@ async def start_moved_leg(app: Any, move: Move) -> str:
     nothing started and both fences are free again, ``SPENT`` when the outcome is unknown.
     """
     from .providers import PROVIDERS
+    from .web.account_settings import saved_chat_defaults
     from .web.chat_successor import continuation_note, reserve_successor
 
     state = app.state.app_state
@@ -309,18 +309,9 @@ async def start_moved_leg(app: Any, move: Move) -> str:
         state.release_chat_successor(move.token)
         log.warning("usage move: %s could not record its start; not starting", session.key)
         return RETRY
-    # What New work picked (#4181), else the account's saved new-chat defaults, as a
-    # Continue with nothing picked uses.
-    stored = db.load_account_new_chat_defaults(account.key)
-    model = move.model
-    if not model and move.repository:
-        from .db import StartChoice
-        from .work_start import codex_policy, with_project_model
-
-        if codex_policy(app, move.repository):
-            model = with_project_model(app, move.repository, StartChoice(account.key)).model
-    model = model or stored.get("model")
-    effort = move.effort or stored.get("effort")
+    # The account's saved new-chat defaults, as a Continue with nothing picked uses. What New
+    # work picked, or the project's model (#4723), was for the Work's first chat (#5718).
+    defaults = saved_chat_defaults(db, account)
     # The limit stopped this chat in the middle of a task, so the note says to read how it
     # ended in full.
     message = await continuation_note(
@@ -343,8 +334,8 @@ async def start_moved_leg(app: Any, move: Move) -> str:
         provider,
         Path(session.cwd),
         message,
-        model=model if model and provider.is_valid_model(model) else None,
-        effort=effort if effort and provider.is_valid_effort(effort) else None,
+        model=defaults.model,
+        effort=defaults.effort,
         session_token=move.token,
         allow_over_budget=True,
         origin="continue",

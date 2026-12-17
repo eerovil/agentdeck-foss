@@ -14,7 +14,7 @@
 {# The selected session stream also carries the usage topics, keeping the page on one
    socket. Session navigation reconnects this body stream when it mounts a different
    detail pane. #}
-{% block body_sse %}sse-connect="/events/sessions/{{ session.key }}?after_seq={{ transcript_after_seq }}"{% endblock %}
+{% block body_sse %}sse-connect="/events/sessions/{{ session.key }}?after_seq={{ transcript_after_seq }}{% if work_id %}&amp;work={{ work_id | urlencode }}{% endif %}"{% endblock %}
 {% block limit_bars %}{% include "partials/limit_bars.html" %}{% endblock %}
 
 {% block content %}
@@ -99,7 +99,7 @@
 </div>
 
 <div class="detail-meta">
-  {% if detail.model %}<span class="chip">{{ detail.model }}</span>{% endif %}
+  <span id="session-model" sse-swap="chat-model">{{ session_fragments["chat-model"] | safe }}</span>
   {% set t = detail.tokens %}
   {% if t and t.total %}
   <span class="chip" title="input / output / cache-read / cache-create">
@@ -122,9 +122,6 @@
    shelf's offset is calculated from. #}
 <div class="detail-controls">
   {% include "partials/session_title_editor.html" %}
-  {% if model_preference_available %}
-  {% include "partials/session_model_preference.html" %}
-  {% endif %}
   {% if permission_prompts_available %}
   {% include "partials/session_permission_prompts.html" %}
   {% endif %}
@@ -152,7 +149,7 @@
 <div class="continue-chat">
   <form hx-post="/sessions/{{ session.key }}/continue"
         hx-target="#continue-session-result" hx-swap="outerHTML"
-        hx-disabled-elt="find button" data-model-picker>
+        hx-disabled-elt="find .continue-actions" data-model-picker>
     <label for="continue-chat-account">Account</label>
     <select id="continue-chat-account" name="account_key" required data-model-picker-account>
       {% for account in continue_chat_accounts %}
@@ -179,12 +176,13 @@
         {% endfor %}
       </select>
     </div>
-    <div class="continue-actions">
+    {# A fieldset, so a press holds both buttons: `find` takes one element (#5592). #}
+    <fieldset class="continue-actions">
       <button type="submit" name="mode" value="transcript">Continue in new chat</button>
       {% if continue_chat_can_handoff %}
       <button type="submit" name="mode" value="handoff">Hand off to new chat</button>
       {% endif %}
-    </div>
+    </fieldset>
   </form>
   <div id="continue-session-result" class="inject-result"></div>
 </div>
@@ -302,6 +300,16 @@
 <div id="pending-interaction-slot" sse-swap="interaction" hx-swap="innerHTML"
      data-refresh-url="/partials/sessions/{{ session.key }}/interaction">{{ session_fragments["interaction"] | safe }}</div>
 <div id="step-questions-slot" sse-swap="step-questions" hx-swap="innerHTML">{{ session_fragments["step-questions"] | safe }}</div>
+{#- The Work's final review (#5683), from the Work page's own template. Last before the message
+    box, so a tall question above it never pushes a ready choice off the screen. Live, with the
+    answer to a press outside the swapped part. With neither, it is not drawn. #}
+{%- if work_id %}
+<div class="session-final-review" data-session-final-review>
+  <div id="session-final-review" sse-swap="final-review" hx-swap="innerHTML"
+       data-skip-unchanged data-hold-in-use>{{ (final_review_html or "") | safe }}</div>
+  <div class="work-action-result" aria-live="polite"></div>
+</div>
+{%- endif %}
 
 {% if session.deep_link %}
 <div class="chat-bar">
@@ -383,7 +391,7 @@
     {%- endif %}
     {% if composer_phrases %}
     {# Collapsed by default so the composer keeps its mobile height; the panel
-       opens over the transcript the same way the effort menu does. #}
+       opens over the transcript. #}
     <details class="phrase-menu" data-quick-phrases data-composer-menu>
       <summary aria-label="Quick phrases" title="Quick phrases">⚡</summary>
       <div class="phrase-menu-panel">
@@ -399,20 +407,6 @@
     </details>
     {% endif %}
     {% if issue_post_target %}{% include "partials/issue_post_menu.html" %}{% endif %}
-    {% if session_efforts %}
-    <details class="effort-menu">
-      <summary>Effort</summary>
-      <div class="effort-menu-panel">
-        <label for="inject-effort">Reasoning effort</label>
-        <select id="inject-effort" name="effort">
-          <option value="">Keep current</option>
-          {% for effort in session_efforts %}
-          <option value="{{ effort.value }}">{{ effort.label }}</option>
-          {% endfor %}
-        </select>
-      </div>
-    </details>
-    {% endif %}
     <div id="composer-controls" class="composer-controls" sse-swap="composer-controls"
          hx-target="this" hx-swap="innerHTML">{{ session_fragments["composer-controls"] | safe }}</div>
   </div>

@@ -58,6 +58,7 @@ def _verif(job_id="v", *, failures=(FLAKE,), head="h", base="base-1", **extra) -
         "result_class": "failure" if failures else "success",
         "failures": list(failures),
         "failures_complete": True,
+        "tested_branch": "topic",
         "tested_workspace": _tested(head, base=base),
         "verified_workspace": _tested(head, base=base),
         # Every failure is a test the merge base has, unless a case says otherwise (#2552).
@@ -527,7 +528,11 @@ def _later(job_id="n", *, head="h2", **extra) -> dict:
 def _queued(head: str, **extra) -> dict:
     """A verification still queued: no tested head yet, only the one it was submitted at."""
     row = {**_later(), "state": "queued", "tested_workspace": None, "verified_workspace": None}
-    return {**row, "submitted_workspace": {"head": head, "repository": REPO}, **extra}
+    return {
+        **row,
+        "submitted_workspace": {"head": head, "repository": REPO, "branch": "topic"},
+        **extra,
+    }
 
 
 @pytest.mark.parametrize(
@@ -557,6 +562,110 @@ def test_no_follow_up_once_the_work_verified_a_newer_head(later, followed):
     assert (flaky.follow_up(rerun, [verification, later, rerun]) is not None) is followed
 
 
+def test_only_the_newest_valid_same_branch_replacement_counts():
+    failed = _verif(work_id=REPO_WORK, run_id="", submitted_at=1.0)
+    replacement = _later()
+    sibling = _later("sibling", tested_branch="Topic", submitted_at=3.0)
+    for state in ("running", "done", "queued"):
+        other = dict(sibling, state=state)
+        if state == "queued":
+            other.update(
+                tested_workspace=None,
+                submitted_workspace={"head": "h2", "repository": REPO, "branch": "Topic"},
+            )
+        assert flaky.follow_up(failed, [failed, other]) == flaky.FollowUp(
+            flaky.RERUN, "v", (FLAKE,)
+        )
+        for pair in ([replacement, other], [other, replacement]):
+            assert flaky.superseded_by(failed, pair) == replacement
+    for bad in (None, "bad", "NaN", float("inf"), float("-inf")):
+        invalid = _later("bad", submitted_at=bad)
+        for pair in ([replacement, invalid], [invalid, replacement]):
+            assert flaky.superseded_by(failed, pair) == replacement
+            assert flaky.superseded_by(dict(failed, submitted_at=bad), pair) is None
+    for unknown in (None, "", " ", 7):
+        assert flaky.superseded_by(failed, [_later(tested_branch=unknown)]) is None
+    assert flaky.superseded_by(failed, [_later(submitted_at=1.0)]) is None
+
+
+@pytest.mark.parametrize("stage", ["first", "second", "base", "interrupt"])
+@pytest.mark.parametrize("replacement", [True, False])
+async def test_restart_finishes_one_pending_decision(tmp_path, monkeypatch, stage, replacement):
+    import time
+
+    from test_jobs import _queue, _row, _write_jobs
+
+    from agentdeck import jobs
+
+    now = time.time()
+    monkeypatch.setattr(jobs, "_pinned_checkout", lambda *_: str(tmp_path))
+    monkeypatch.setattr(jobs, "_remove_pinned_checkout", lambda *_: None)
+    monkeypatch.setattr(jobs, "_local_argv", lambda *args: [])
+    snapshot = dict(_tested("h"), root=str(tmp_path), branch="topic")
+    verification = _verif(run_id="", work_id=REPO_WORK, submitted_at=now - 5)
+    attempts = {"first": 0, "second": 1, "base": 2, "interrupt": 0}[stage]
+    rows = [verification] + [
+        _follow(f"r{i}", flaky.RERUN, [FLAKE], failures=[FLAKE]) for i in range(attempts)
+    ]
+    trigger = rows[-1]["id"]
+    for row in rows:
+        row.update(
+            cwd=str(tmp_path),
+            tested_workspace=snapshot,
+            verified_workspace=snapshot,
+            finished_at=now,
+            log_path=str(tmp_path / "log"),
+            notified=row["id"] != trigger,
+        )
+        row.setdefault("submitted_at", now - 3)
+    rows[-1].update(state="running", finished_at=None, failures_complete=False)
+    rows.append(
+        _queued(
+            "h2",
+            submitted_at=now,
+            submitted_workspace={
+                "head": "h2",
+                "repository": REPO,
+                "branch": "topic" if replacement else "sibling",
+            },
+        )
+    )
+    _write_jobs(tmp_path, [_row(**row) for row in rows])
+    queue = _queue(tmp_path)
+    if stage == "interrupt":
+        queue.load()  # crash immediately after the boot interruption was saved
+    else:
+        queue._jobs = {row["id"]: jobs.Job.from_dict(_row(**row)) for row in rows}
+        monkeypatch.setattr(jobs, "_read_failures", lambda *a, **kw: ((FLAKE,), True))
+        assert queue._finish(trigger, state="failed", exit_code=1, note="")
+    assert queue.get(trigger).planning_pending
+    if not replacement:
+        with monkeypatch.context() as patch:
+
+            def unavailable(*args, **kwargs):
+                raise OSError("queue directory unavailable")
+
+            patch.setattr(type(tmp_path), "mkdir", unavailable)
+            await queue._follow_up(trigger)
+            assert queue.get(trigger).planning_pending
+            assert len(queue.list()) == len(rows)
+            assert not queue.get(trigger).note.startswith("The queue is running")
+    for _ in range(2):
+        queue = _queue(tmp_path)
+        await queue.start()
+        await queue.stop()
+        assert not queue.get(trigger).planning_pending
+        children = [job for job in queue.list() if job.follows == "v" and job.state == "queued"]
+        if replacement:
+            assert not children
+        else:
+            [child] = children
+            assert child.id in queue.get(trigger).note
+            assert child.follow_kind == {"base": flaky.BASE, "interrupt": flaky.RESUBMIT}.get(
+                stage, flaky.RERUN
+            )
+
+
 def test_a_poller_runs_verification_is_followed_up_whatever_its_work_queues_next():
     """Its card waits on every follow-up's message (``awaited_run_job``, #5187 review)."""
     verification = _verif(work_id=REPO_WORK, run_id="gen-1", submitted_at=1.0)
@@ -566,9 +675,16 @@ def test_a_poller_runs_verification_is_followed_up_whatever_its_work_queues_next
 
 
 def test_a_cut_verification_of_an_old_head_is_not_resubmitted_once_the_work_moved_on():
-    cut = {"id": "v", "purpose": VERIFICATION, "failures_complete": False, "state": "failed",
-           "exit_code": 143, "work_id": REPO_WORK, "submitted_at": 1.0,
-           "submitted_workspace": {"head": "h", "repository": REPO}}
+    cut = {
+        "id": "v",
+        "purpose": VERIFICATION,
+        "failures_complete": False,
+        "state": "failed",
+        "exit_code": 143,
+        "work_id": REPO_WORK,
+        "submitted_at": 1.0,
+        "submitted_workspace": {"head": "h", "repository": REPO, "branch": "topic"},
+    }
 
     assert flaky.follow_up(cut, [cut, _queued("h2")]) is None
     assert flaky.follow_up(cut, [cut]) == flaky.FollowUp(flaky.RESUBMIT, "v")
@@ -587,6 +703,8 @@ def test_one_follow_up_at_a_time():
         {"state": "failed", "exit_code": 75},
         # The connection to the pod dropped before pytest started (#2475).
         {"state": "failed", "exit_code": 69},
+        # The pod's temp space filled up under the suite (#5676).
+        {"state": "failed", "exit_code": flaky.TMP_FULL_EXIT, "result_class": "infrastructure"},
         {"state": "interrupted", "exit_code": None},
     ],
 )
@@ -606,6 +724,10 @@ def test_an_ordinary_failure_or_a_crash_on_start_is_not_resubmitted():
     assert flaky.follow_up(
         {"id": "v", "purpose": VERIFICATION, "state": "failed", "exit_code": None}, []
     ) is None
+    # Exit 74 that the queue did not trace to the pod runner is the command's own (#5676).
+    own = {"state": "failed", "exit_code": flaky.TMP_FULL_EXIT, "result_class": "failure"}
+    assert not flaky.no_test_result(own)
+    assert flaky.follow_up({"id": "v", "purpose": VERIFICATION, **own}, []) is None
 
 
 def test_the_run_is_still_waiting_while_a_follow_up_runs_and_a_rejection_cancels_it():
@@ -842,7 +964,8 @@ async def test_the_deck_runs_a_works_last_verification_again_at_a_new_head(
     )
     assert await queue.rerun_verification(REPO_WORK, "eerovil/other", head) is None
     assert await queue.rerun_verification("github_issue:org/store#9", REPO, head) is None
-    again = await queue.rerun_verification(REPO_WORK.upper(), REPO, head.upper())
+    again = await queue.rerun_verification(REPO_WORK.upper(), REPO, head.upper(), branch="topic")
+    assert again.submitted_workspace["branch"] == "topic"
 
     checkout = Path(again.cwd)
     assert checkout.parent == repo / ".worktrees"

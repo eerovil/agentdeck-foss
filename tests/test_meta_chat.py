@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 
 from httpx import ASGITransport, AsyncClient
 
-from agentdeck import meta_chat
+from agentdeck import meta_chat, rare_fault
 from agentdeck.app import create_app
 from agentdeck.config import AccountConfig, AppConfig, HistoryConfig, InjectConfig, MetaChatConfig
 from agentdeck.inject import StartedChat
@@ -101,6 +101,18 @@ def test_the_chat_view_hides_the_brief_behind_a_mark():
     brief = meta_chat.brief()
     assert "/question and follow each question's answer_with" in brief
     assert "chat message only where it says message" in brief
+    # #5564: and quotes the owner's own words, so the Work takes them as their answer.
+    assert 'add "owner_answer": true, "owner_words"' in brief
+    assert '"from" your session token' in brief
+    guide = " ".join(meta_chat.API_GUIDE.split())
+    assert '`"owner_answer": true`, `"owner_words"' in guide
+    assert "named as `owner/repo#n` with no link and no other issue or pull request" in guide
+    assert '`"answered_reply": "<your reply just before it, exactly>"`' in guide
+    # #5564 review: and the reply that asks them names that one Work, before they answer.
+    assert "When you ask the owner about a Work's question, name that one Work" in brief
+    assert "as owner/repo#n, with no link and no other issue" in brief
+    assert '"answered_reply" (your reply they answered, exactly)' in brief
+    assert "(the token, not your key)" in meta_chat.API_GUIDE
     assert "Never answer a question box by chat message" in brief
     # #3773: "do you need me?" is one call, answered by the 🔊 paragraph alone.
     assert "make one call, GET $AGENTDECK_URL/api/works/needs-you" in brief
@@ -124,7 +136,7 @@ def test_the_chat_view_hides_the_brief_behind_a_mark():
     assert "recommend 'Accept as is' whenever the case is rare" in brief
     assert "post it only as the owner's own words" in brief
     assert "say plainly what they choose (such as to accept a finding as is)" in brief
-    assert "unless it can lose or corrupt data, weakens security, or costs money" in brief
+    assert f"or {rare_fault.COSTLY}; if the Work did not offer it" in brief
     # #3816: the owner can send the deck chat's page to another chat by asking.
     assert "to $AGENTDECK_URL/api/view/open-chat; your page moves there" in brief
     # #4643: the owner can press a Work's merge button by saying so.

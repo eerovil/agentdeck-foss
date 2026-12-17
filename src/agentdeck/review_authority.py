@@ -128,6 +128,21 @@ def history(c, pull):
     )
 
 
+def reconsider_answer(c, pull, head, kind, key, data):
+    """Replace the same answer's undelivered historical projection at normal handoff."""
+    delivery = data.get("delivery")
+    if not delivery or not data.get("request"):
+        return False
+    return bool(
+        c.execute(
+            "UPDATE review_events SET head=?,kind=?,data=? WHERE pull=? AND key=? "
+            "AND json_extract(data,'$.historical')=1 AND json_extract(data,'$.request')=? "
+            "AND NOT EXISTS (SELECT 1 FROM scheduled_messages WHERE id=?)",
+            (head, kind, json.dumps(data), pull, key, data["request"], delivery),
+        ).rowcount
+    )
+
+
 def link(pool, pull, head, kind, key, data, at, expected=None, request=None):
     """Recheck the derivation after network reads, serialized with dispatch."""
     event = rh.ReviewEvent(pull, head, at, kind, key, data)
@@ -149,6 +164,8 @@ def link(pool, pull, head, kind, key, data, at, expected=None, request=None):
         dest = latest(events, head, (rh.ASKED,))
         parent = rh.standing_verdict(rh.at_head(events, source))
         if mode in ("wait", "answer"):
+            if data.get("request") and (not ask or ask.data.get("request") != data["request"]):
+                return False
             if mode == "answer" and not rh.same_change(events, head, source):
                 return False
             parent = ask
@@ -168,11 +185,12 @@ def link(pool, pull, head, kind, key, data, at, expected=None, request=None):
             original = {k: v for k, v in data.items() if k != "carried_from"}
             if ask.data.get("digest"):
                 original.setdefault("digest", ask.data["digest"])
-            c.execute(
-                "INSERT OR IGNORE INTO review_events(pull,head,at,kind,key,data) "
-                "VALUES(?,?,?,?,?,?)",
-                (pull, source, at, kind, key, json.dumps(original)),
-            )
+            if not reconsider_answer(c, pull, source, kind, key, original):
+                c.execute(
+                    "INSERT OR IGNORE INTO review_events(pull,head,at,kind,key,data) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (pull, source, at, kind, key, json.dumps(original)),
+                )
             events = history(c, pull)
             parent = rh.standing_verdict(rh.at_head(events, source))
             if not parent or parent.key != key:

@@ -44,6 +44,8 @@ class HostStats:
     disks: tuple[DiskUsage, ...] = field(default_factory=tuple)
     # The disk figures are from an earlier read: the latest one failed or has not answered.
     disks_stale: bool = False
+    # None where the kernel lists no swap figures; 0 is a host that has none in use.
+    swap_used_bytes: int | None = None
 
 
 def _unescape_mount(raw: str) -> str:
@@ -89,7 +91,7 @@ class HostStatsSampler:
         idle = values[3] + (values[4] if len(values) > 4 else 0)
         return total, idle
 
-    def _memory(self) -> tuple[int, int]:
+    def _memory(self) -> tuple[int, int, int | None]:
         values = {}
         for line in (self.proc_root / "meminfo").read_text().splitlines():
             key, separator, raw = line.partition(":")
@@ -100,7 +102,10 @@ class HostStatsSampler:
         if available is None:
             available = sum(values.get(key, 0) for key in ("MemFree", "Buffers", "Cached"))
         used = min(total, max(0, total - available))
-        return used, total
+        swap = None
+        if "SwapTotal" in values and "SwapFree" in values:
+            swap = max(0, values["SwapTotal"] - values["SwapFree"])
+        return used, total, swap
 
     def disks(self) -> tuple[DiskUsage, ...]:
         """Each block device once (#5212), under its shortest mount point.
@@ -161,7 +166,7 @@ class HostStatsSampler:
                 cpu_pct = min(100.0, max(0.0, 100.0 * (total_delta - idle_delta) / total_delta))
         self._previous_cpu = (total, idle)
 
-        memory_used, memory_total = self._memory()
+        memory_used, memory_total, swap_used = self._memory()
         memory_pct = 100.0 * memory_used / memory_total if memory_total else 0.0
         return HostStats(
             cpu_pct=cpu_pct,
@@ -169,4 +174,5 @@ class HostStatsSampler:
             memory_used_bytes=memory_used,
             memory_total_bytes=memory_total,
             sampled_at=datetime.now(UTC),
+            swap_used_bytes=swap_used,
         )

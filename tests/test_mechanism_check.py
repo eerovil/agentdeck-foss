@@ -1,4 +1,4 @@
-"""The mechanism check: a third round of findings citing one file asks the owner (#4498)."""
+"""The mechanism check: a third round of findings citing one file asks for a rethink (#4498)."""
 
 from __future__ import annotations
 
@@ -111,6 +111,22 @@ def test_the_claiming_delivery_asks_and_its_resend_again_but_no_other():
     assert f"{PULL} round 3, heads {A[:12]}, {B[:12]}, {C[:12]}" in first
     assert 'opens with "Mechanism check: `gate.py`"' in first and "at most four" in first
     assert "counting the review rounds it starts" in first  # #5539
+    # #5603 (the owner's pick): the agent decides and says so on the issue; the owner is asked
+    # only when the pick takes away something they chose, a user notices, or a protection.
+    skip, decide = first.split("Otherwise decide first, then fix the findings")
+    assert "Design finding:" in skip and "skip the rest" in skip  # its question covers this
+    mine, owners = decide.split("Only when your pick takes away one of those things")
+    assert "Post a comment on the issue" in mine and "yours when you keep it" in mine
+    assert "nothing the owner chose" in mine and "nothing a user would notice" in mine
+    assert "no protection of data, security or money: then do not ask" in mine
+    # The findings came before the verdict carrying this: fixes may be underway or pushed.
+    assert "underway or pushed: pause those in `gate.py` until you have decided" in mine
+    assert "a new push when they are already pushed" in mine
+    assert "stop or take out any patch to code it removes" in mine
+    assert "go on and fix the findings as usual" in owners
+    # The question box is told of on the asking side only.
+    assert "question box" not in mine and "put one question in your question box" in owners
+    assert "unsure whether it does, ask the owner: do not make the change yet" in owners
     assert asks([store.target(PULL, C)], "gate.py:4", "comment:1") == first
     assert asks([store.target(PULL, C)], "gate.py:4", "findings:r1") == ""
     assert asks([store.target(PULL, D)], "gate.py:4", "comment:2") == ""

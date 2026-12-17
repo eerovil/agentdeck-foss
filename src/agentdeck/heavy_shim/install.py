@@ -111,7 +111,7 @@ def _agentdeck_heavy_guard():
         # No queue to take it. Refusing now would leave the worker unable to
         # test at all, which is the worse failure.
         return
-    sys.stderr.write(namespace["queue_advice"](command, os.getcwd()) + "\\n")
+    sys.stderr.write(namespace["queue_advice"](command) + "\\n")
     sys.stderr.flush()
     os._exit({refused})
 

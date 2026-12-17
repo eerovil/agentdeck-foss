@@ -43,7 +43,7 @@ async def test_an_issue_with_no_parent_or_an_epic_without_the_label_has_no_epic_
     asked = _github(monkeypatch, {PARENT: NOT_FOUND})
     assert await epic_base(REPO, 7) == EpicBase()
     _github(monkeypatch, {PARENT: _epic("agent")})
-    assert await epic_base(REPO, 7) == EpicBase()
+    assert await epic_base(REPO, 7) == EpicBase(parent=f"{REPO}#5")
     assert asked == [["api", PARENT]]
 
 
@@ -53,7 +53,7 @@ async def test_a_part_of_an_opted_in_epic_starts_from_its_existing_branch(monkey
 
     found = await epic_base(REPO, 7)
 
-    assert found == EpicBase(branch="epic/5", epic=f"{REPO}#5")
+    assert found == EpicBase(branch="epic/5", epic=f"{REPO}#5", parent=f"{REPO}#5")
     assert found.start == "epic/5"
     assert [argv[1] for argv in asked] == [PARENT, REF]
 
@@ -126,7 +126,7 @@ async def test_an_epic_in_another_repository_gives_no_epic_branch(monkeypatch):
 
     found = await epic_base(REPO, 7)
 
-    assert found == EpicBase(epic="eerovil/Other#5")
+    assert found == EpicBase(epic="eerovil/Other#5", parent="eerovil/Other#5")
     assert found.start == ""
     assert asked == [["api", PARENT]]
 
@@ -261,7 +261,8 @@ async def test_a_tracker_part_gets_the_epic_branch_in_each_code_repository(monke
 
     found = await epic_base(TRACKER, 7, LAYOUT)
 
-    assert found == EpicBase(branch="epic/5", epic=f"{TRACKER}#5", repositories=(WEB, API))
+    epic = f"{TRACKER}#5"
+    assert found == EpicBase(branch="epic/5", epic=epic, repositories=(WEB, API), parent=epic)
     assert found.start == ""
     made = [argv for argv in asked if "POST" in argv]
     assert len(made) == 1 and f"repos/{WEB}/git/refs" in made[0]
@@ -350,7 +351,7 @@ async def test_a_code_repositorys_own_epic_of_the_same_number_is_a_conflict(monk
     # A repository with no tracker configured reads nothing new (#5237's same-repository case).
     asked = _repos(monkeypatch, {k: v for k, v in code_side.items() if TRACKER not in k})
     found = await epic_base(WEB, 7)
-    assert found == EpicBase(branch="epic/5", epic=f"{WEB}#5")
+    assert found == EpicBase(branch="epic/5", epic=f"{WEB}#5", parent=f"{WEB}#5")
     assert not any(TRACKER in arg for argv in asked for arg in argv)
 
 

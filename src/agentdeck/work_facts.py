@@ -362,8 +362,6 @@ class WorkFacts:
     # A pull request its chats registered that is not known to have settled, and is not placed
     # in another Work (#4631): ``outputs`` leaves out one the deck has not read yet.
     unsettled_registered: bool = False
-    # A person paused the Work on this deck rather than with its Poller's label (#2559).
-    deck_paused: bool = False
     # A person starred the Work (#3116): it goes ahead of unstarred Works in every line.
     starred: bool = False
     # Its open issue's live check asks a person to try it (``needs_person``, #5325), recorded

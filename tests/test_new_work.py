@@ -849,12 +849,10 @@ def test_an_agents_ready_press_rereads_only_its_registered_open_pull_requests(
         return client.post(path, json=body).json()
 
     answer = post(repository="EEROVIL/agentdeck", number=9, session_token="token-a")
+    # Even during a rolling upgrade the ready command receives no checklist.
+    assert answer["checklist"] == "" and "heads" not in answer
     assert answer["refreshed"] == 1
     assert read == [[("eerovil/agentdeck", 9)]]
-    # The checklist this press started rides in the answer, for `gh pr ready` to print (#4253),
-    # with the pull request it is for, which the shim names back once printed.
-    assert answer["checklist"] == "AgentDeck: before eerovil/agentdeck#9"
-    assert answer["number"] == 9 and answer["heads"] == ["abc"]
     assert pressed == [("eerovil/agentdeck", 9)]
     assert post(repository="eerovil/agentdeck", number=12, session_token="token-a")[
         "checklist"
@@ -862,7 +860,7 @@ def test_an_agents_ready_press_rereads_only_its_registered_open_pull_requests(
     # The current branch's (no number): the one whose cached row has that branch, though
     # four newer ones are registered too.
     answer = post(repository="eerovil/agentdeck", branch="agent/issue-9", session_token="token-a")
-    assert answer["refreshed"] == 1 and answer["checklist"].endswith("#9")
+    assert answer["refreshed"] == 1 and answer["checklist"] == ""
     assert read[-1] == [("eerovil/agentdeck", 9)]
     # Another chat's pull request, even one both chats registered: re-read, but the router
     # hands its checklist only to the chat it places it with (#4253 review).
@@ -888,7 +886,7 @@ def test_an_agents_ready_press_rereads_only_its_registered_open_pull_requests(
     assert ("eerovil/agentdeck", 99) not in pressed and ("eerovil/other", 3) not in pressed
     placed[4] = placed[9]
     answer = post(repository="eerovil/other", number=4, session_token="token-a")
-    assert answer["refreshed"] == 1 and answer["checklist"].endswith("eerovil/other#4")
+    assert answer["refreshed"] == 1 and answer["checklist"] == ""
     # Both of that repository's at once: the one left out is named in the log (#5316 review).
     caplog.clear()
     assert post(repository="eerovil/other", session_token="token-a")["refreshed"] == 1
@@ -1578,6 +1576,120 @@ async def test_edit_advanced_hides_and_clears_its_picks_for_a_poller_repository(
         await browser.close()
 
 
+@pytest.mark.browser
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["front", "chat"])
+async def test_a_filing_puts_account_model_and_effort_back_on_their_defaults(
+    tmp_path, monkeypatch, where
+):
+    """#5717: a pick is for one Work. Only a filing known to have landed resets it."""
+    import os
+
+    from conftest import async_playwright
+    from test_web import _live_server
+
+    gh = _Gh(
+        gh_cli.GitHubRefusal("github: no GitHub authority configured for owner eerovil"),
+    )
+    app, gh = _app(tmp_path, monkeypatch, gh=gh)
+    _startable(app, monkeypatch)
+    key = "claude_code:test:sid1"
+    app.state.app_state.add_issue(key, IssueRef("eerovil/agentdeck", 2400))
+    path, box_id = ("/", "new-work") if where == "front" else (
+        f"/sessions/{key}", "session-new-work")
+    shots = os.environ.get("AGENTDECK_SCREENSHOT_DIR")
+    names = ("account_key", "model", "effort")
+    async with _live_server(app) as base, async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        page = await browser.new_page(viewport={"width": 390, "height": 844},
+                                      service_workers="block")
+        await page.goto(base + path)
+        box = page.locator(f"details#{box_id}")
+        await box.locator("> summary").click()
+        form = box.locator("form")
+        advanced = form.locator("[data-new-work-advanced]")
+        await form.locator('select[name="repository"]').select_option("eerovil/agentdeck")
+        await advanced.locator("summary").click()
+        line = form.locator("[data-new-work-advanced-summary]")
+        submit = form.locator('button[type="submit"]')
+        message = form.locator('textarea[name="message"]')
+
+        async def pick(*values):
+            for name, value in zip(names, values, strict=True):
+                await form.locator(f'select[name="{name}"]').select_option(value)
+
+        async def picked():
+            return tuple([
+                await form.locator(f'select[name="{name}"]').input_value() for name in names
+            ])
+
+        async def offered(name):
+            return await form.locator(f'select[name="{name}"]').evaluate(
+                "s => Array.from(s.options).map(o => o.value)")
+
+        async def receipt(state):
+            await box.locator(f'[data-new-work-receipt="{state}"]').wait_for()
+
+        codex = ("codex:cx", "gpt-6-sol", "ultra")
+        claude_lists = await offered("model"), await offered("effort")
+        await pick(*codex)
+        codex_line = await line.text_content()
+        await message.fill("Usage chart labels overlap on phone")
+        # Refused, then no answer at all: the picks stay, as the words do.
+        await submit.click()
+        await receipt("refused")
+        assert await picked() == codex
+        await page.route("**/works/new*", lambda route: route.abort())
+        await submit.click()
+        await receipt("uncertain")
+        assert await picked() == codex
+        assert await line.text_content() == codex_line
+        await page.unroute("**/works/new*")
+        # An answer saying it may have been filed keeps them too.
+        await page.route("**/works/new*", lambda route: route.fulfill(
+            status=200, content_type="text/html",
+            body='<p data-new-work-receipt="uncertain" id="maybe">May have been filed</p>'))
+        await submit.click()
+        await box.locator("#maybe").wait_for()
+        assert await picked() == codex
+        await page.unroute("**/works/new*")
+        if shots:
+            await box.screenshot(path=os.path.join(shots, f"{where}-picked.png"))
+
+        sent = []
+        page.on("request", lambda request: sent.append(request.post_data_buffer or b"")
+                if "/works/new" in request.url and "/works/new/" not in request.url else None)
+
+        def field(body, name):
+            found = body.split(f'name="{name}"\r\n\r\n'.encode(), 1)
+            return found[1].split(b"\r\n", 1)[0].decode() if len(found) == 2 else ""
+
+        # Filed on what was picked; then every pick is a default again, lists included.
+        await submit.click()
+        await receipt("sent")
+        assert tuple(field(sent[-1], name) for name in names) == codex
+        assert await picked() == ("", "", "")
+        assert (await offered("model"), await offered("effort")) == claude_lists
+        assert await line.text_content() == "Auto account · default model"
+        if shots:
+            await box.screenshot(path=os.path.join(shots, f"{where}-filed.png"))
+
+        # So the next Work, with nothing picked, is sent with no pick; and a Claude
+        # account's pick goes the same way.
+        for values in (("", "", ""), ("claude_code:test", "opus", "high")):
+            await pick(*values)
+            await message.fill("Another one")
+            before = len(sent)
+            await submit.click()
+            await page.wait_for_function(
+                "id => !document.querySelector(`#${id} textarea[name=message]`).value", arg=box_id)
+            assert len(sent) == before + 1
+            assert tuple(field(sent[-1], name) for name in names) == values
+            assert await picked() == ("", "", "")
+            assert await line.text_content() == "Auto account · default model"
+        await browser.close()
+
+
 def test_the_chat_page_offers_new_work_from_this_chat_on_its_issues_repository(
     tmp_path, monkeypatch
 ):
@@ -1617,11 +1729,13 @@ async def test_the_chat_page_control_is_one_chip_until_opened(tmp_path, monkeypa
         box = page.locator("details#session-new-work")
         await box.locator("summary").wait_for()
         # Closed, it is no taller than the other controls in its row.
-        heights = await page.locator(".detail-controls > *").evaluate_all(
+        others = await page.locator(
+            ".detail-controls > :not(#session-new-work)"
+        ).evaluate_all(
             "els => els.map(el => el.getBoundingClientRect().height)"
         )
         mine = await box.evaluate("el => el.getBoundingClientRect().height")
-        assert mine <= max(height for height in heights if height != mine) + 4
+        assert mine <= max(others) + 4
         if shots:
             await page.locator(".detail-controls").screenshot(
                 path=os.path.join(shots, "new-work-chat-closed.png")

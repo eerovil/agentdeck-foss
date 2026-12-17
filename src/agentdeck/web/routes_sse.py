@@ -67,16 +67,24 @@ from .render import (
     session_labels,
     session_pull_request_chips,
 )
-from .routes_works import WORKS_INDEX_TOPICS, render_works_index, works_index_context
+from .routes_works import (
+    WORK_PAGE_MIN_INTERVAL_S,
+    WORKS_INDEX_TOPICS,
+    render_works_index,
+    works_index_context,
+)
 from .work_view import (
     FRONT_PARTS,
     FRONT_ROW_PARTS,
     NEEDS_YOU_TOPIC,
+    WORK_INPUTS_TOPIC,
     WORKS_HIDDEN_VIEW,
     WORKS_INBOX_VIEW,
     WORKS_INDEX_VIEW,
+    WORKS_TOPIC,
     WORKS_VIEWS,
     SentRows,
+    chat_final_review,
     opened_rows,
     render_work_front,
     render_work_other,
@@ -894,7 +902,7 @@ async def _migrate_leg(
 
 
 def _session_stream(
-    request: Request, session_key: str, *, after_seq: int | str | None = None
+    request: Request, session_key: str, *, after_seq: int | str | None = None, work: str = ""
 ) -> AsyncIterator[str]:
     """Per-session live tail; see `_tail_session`.
 
@@ -916,6 +924,7 @@ def _session_stream(
         session_key,
         after_seq=after_seq,
         connect_interaction=connect_interaction,
+        work=work,
     )
 
 
@@ -925,6 +934,7 @@ async def _tail_session(
     *,
     after_seq: int | str | None = None,
     connect_interaction: tuple[str, object] | None = None,
+    work: str = "",
 ) -> AsyncIterator[str]:
     """Per-session live tail: appends new transcript events, and pushes a status
     fragment whenever the session flips LIVE↔IDLE *or* its thinking state
@@ -1102,7 +1112,15 @@ async def _tail_session(
     jumps = getattr(request.app.state, "chat_jumps", None)
     jump_chat = state.chat_identity_key(leg_key)
     jump_topics = (jump_topic(jump_chat),) if jumps is not None else ()
-    with state.bus.subscribe(*sorted(chat_topics), *CHAT_PAGE_TOPICS, *jump_topics) as sidebar_sub:
+    # The final review of the Work the page names (#5683). A page with none never wakes for it.
+    # ``works`` moves only with the front page, so a Work it dropped goes by what a card reads,
+    # no oftener than its own page does. ``review_at``: when to read it next; now, at first.
+    work_topics = (WORKS_TOPIC, WORK_INPUTS_TOPIC) if work else ()
+    final_review_html: str | None = None
+    review_at, review_read_at = 0.0, 0.0
+    with state.bus.subscribe(
+        *sorted(chat_topics), *CHAT_PAGE_TOPICS, *jump_topics, *work_topics
+    ) as sidebar_sub:
         watching_needs_you(request)
         presentation = state.session_presentation()
         yield format_sse("usage", _limit_bars(session.account_key))
@@ -1190,6 +1208,10 @@ async def _tail_session(
                     item = woken.pop()
                 sidebar_dirty.add(item[0])
             sidebar_dirty.update(sidebar_sub.changed_topics())
+            if WORKS_TOPIC in sidebar_dirty:
+                review_at = 0.0
+            elif sidebar_dirty & {WORK_INPUTS_TOPIC, REVIEWS_TOPIC, *chat_topics}:
+                review_at = min(review_at, review_read_at + WORK_PAGE_MIN_INTERVAL_S)
             if (
                 chat_topics & sidebar_dirty
                 or _CHAT_VIEW_TOPICS & sidebar_dirty
@@ -1427,6 +1449,16 @@ async def _tail_session(
                 before, notes_html = notes_html or "", next_notes
                 if next_notes != before:
                     yield format_sse("chat-notes", next_notes)
+            # Primed once per connection, empty too: it may have gone while the page was away.
+            # The page skips a push that matches what it shows.
+            if work and loop.time() >= review_at:
+                review_at, review_read_at = float("inf"), loop.time()
+                next_review = await chat_final_review(
+                    request.app, templates, state.chat_identity_key(leg_key), work
+                )
+                if next_review is not None and next_review != final_review_html:
+                    final_review_html = next_review
+                    yield format_sse("final-review", next_review)
             if "assistant" in sidebar_dirty:
                 yield format_sse(
                     "assistant-session",
@@ -1469,7 +1501,10 @@ async def _tail_session(
             # Capped at the heartbeat so a closed page is noticed; a wake that finds
             # nothing dirty and nothing due does no work.
             wait = min(
-                next_deadline, last_usage_push + USAGE_REFRESH_S, loop.time() + HEARTBEAT_S
+                next_deadline,
+                last_usage_push + USAGE_REFRESH_S,
+                loop.time() + HEARTBEAT_S,
+                review_at if work else float("inf"),
             ) - loop.time()
             try:
                 woken.append(await asyncio.wait_for(sidebar_sub.get(), timeout=max(0.0, wait)))
@@ -1513,7 +1548,7 @@ def _chat_view_deadline(
 
 @router.get("/events/sessions/{session_key}")
 async def session_events(
-    request: Request, session_key: str, after_seq: str | None = None
+    request: Request, session_key: str, after_seq: str | None = None, work: str = ""
 ) -> StreamingResponse:
     # Both spellings are chat-level identities now: leg 0 is still the bare seq
     # it always was, and a later leg is "<leg>.<seq>" — so a reconnect after the
@@ -1522,7 +1557,7 @@ async def session_events(
     if parse_chat_event_id(last_event_id) is not None:
         after_seq = last_event_id
     return StreamingResponse(
-        _session_stream(request, session_key, after_seq=after_seq),
+        _session_stream(request, session_key, after_seq=after_seq, work=work),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

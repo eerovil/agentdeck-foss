@@ -31,6 +31,7 @@
          {%- if derived %} data-wd-derived="{{ derived.kind }}"{% endif %}{% if status.kind %} data-wd-attention-kind="{{ status.kind }}"{% endif %}>
   {#- The operator's category, the same one the front page's row names (#2236), with the same
       actions it offers (#2237); the technical story stays under it. #}
+  {% with review_place = "work" %}{% include "partials/work_final_review.html" %}{% endwith %}
   {%- set op = detail.attention %}
   {%- if op %}
   <div class="wd-op" data-op-category="{{ op.category }}" data-op-actions="{{ op.actions | join(' ') }}">
@@ -58,14 +59,9 @@
     {%- else %}{{ last.label }} may have been sent{% endif %}
     {%- if last.reserved %} · <time datetime="{{ last.reserved.isoformat() }}" data-activity-age>{{ last.reserved | reltime_ago }}</time>{% endif %}</p>
   {%- endif %}
-  {#- Pause, or Resume on a paused Work (#2548): inline at the end of the headline, so it adds
-      no height. It adds or removes the paused label the Poller honours. A div, not a p: a form
+  {#- The headline's buttons are inline, so they add no height. A div, not a p: a form
       inside a p closes it, and the button would land on a line of its own. #}
-  {%- set pause = detail.pause_control %}
   <div class="wd-status-head"><span class="wd-mark" aria-hidden="true">{{ status.mark }}</span>{{ status.headline }}
-    {%- if pause %}<span class="wd-pause" data-work-pause="{{ pause.action }}">{{ control(card, pause) }}</span>{% endif %}
-    {#- Finish on a closed issue whose pull request still reads first (#3187); a closed Work
-        offers no Pause, so it takes that place and adds no height. #}
     {#- Merge when ready, or Withdraw while that press stands (#3320): inline, no height. #}
     {%- set approval = detail.merge_approval_control %}
     {%- if detail.merge_approved %}<span class="wd-merge-approval" data-work-merge-approved>Merge approved</span>{% endif %}
@@ -76,8 +72,9 @@
     {#- An epic's Release (#5261): only on an epic-branch epic; inline, no height. #}
     {%- set release = detail.release_beside %}
     {%- if release %}<span class="wd-merge-approval" data-work-release>{{ control(card, release) }}</span>{% endif %}
+    {#- Finish on a closed issue whose pull request still reads first (#3187). #}
     {%- set finish = detail.finish_control %}
-    {%- if finish %}<span class="wd-pause" data-work-finish>{{ control(card, finish) }}</span>{% endif %}
+    {%- if finish %}<span class="wd-finish" data-work-finish>{{ control(card, finish) }}</span>{% endif %}
     {#- Star (#3116): this Work goes ahead in the merge queue, the job queue, review starts,
         start retries and the front page. Inline too, so it adds no height. #}
     {%- set star = detail.star_control %}<span class="wd-star" data-work-star="{{ star.action }}">{{ control(card, star) }}</span></div>
@@ -92,9 +89,6 @@
   {%- if detail.approval_waits and detail.merge_approved and detail.last_action_followed != detail.approval_waits %}<p class="wd-status-detail" data-work-merge-armed>{{ detail.approval_waits }}</p>{% endif %}
   {#- A review that waits on the agent's pre-review checklist, with no time limit (#3880). #}
   {%- if detail.pre_review_waits %}<p class="wd-status-detail" data-work-pre-review>{{ detail.pre_review_waits }}</p>{% endif %}
-  {#- An unfinished Work that cannot be paused says why (#2559). #}
-  {%- set why = detail.pause_refusal %}
-  {%- if why %}<p class="wd-status-detail" data-work-pause-refused>Pause is not offered: {{ why[:1] | lower }}{{ why[1:] }}</p>{% endif %}
   {%- if card.attention | length > 1 %}
   <ul class="wd-rows wd-status-asks">
     {%- for item in card.attention %}

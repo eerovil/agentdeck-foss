@@ -78,6 +78,8 @@ class Store(Protocol):
 
     def pending_events(self, chat_id: str) -> list[dict]: ...
 
+    def carried_pending_events(self, action_id: str) -> list[str]: ...
+
     def prune_pending_events(self, delivered_before: datetime) -> None: ...
 
 
@@ -131,6 +133,11 @@ class PendingEvents:
     def release(self, action_id: str) -> None:
         """The delivery ``action_id`` was cleanly refused: its notes wait for the next one."""
         self.store.release_pending_events(action_id)
+
+    def carried(self, action_id: str) -> list[str]:
+        """The notes the delivery ``action_id`` took, oldest first. Reads only: unlike a
+        retried ``claim``, it freezes nothing for a delivery that has not run yet."""
+        return self.store.carried_pending_events(action_id) if action_id else []
 
     def waiting(self, chat_id: str) -> list[dict]:
         return self.store.pending_events(chat_id)

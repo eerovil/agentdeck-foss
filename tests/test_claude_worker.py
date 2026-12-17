@@ -1183,6 +1183,60 @@ async def test_a_person_starting_a_chat_is_never_refused_but_a_machine_is(tmp_pa
     await host.stop()
 
 
+async def test_a_continue_starts_past_the_cap_whatever_its_role(tmp_path, caplog):
+    """#5598: a refused Continue was lost, so it passes the cap; the same chat without the
+    word still waits, and so does the next message to a continued Work chat."""
+    host, spawned = _host(tmp_path, max_workers=1)
+    await host.deliver("chat-ba83", "start", cwd=str(tmp_path), delegated=False)
+    work = {"cwd": str(tmp_path), "role": "work", "delegated": False}
+
+    plain = await host.deliver("work-1", "go on", **work)
+    continued = await host.deliver("work-2", "go on", past_cap=True, delivery_id="d1", **work)
+    again = await host.deliver("work-2", "go on", delivery_id="d1", **work)
+    other = await host.deliver("work-3", "start", **work)
+
+    assert not plain.accepted and plain.reason == "at_capacity"
+    assert continued.accepted and continued.action == "spawned"
+    # The word decides admission only: the same delivery is still the same one.
+    assert again.accepted and len(spawned) == 2
+    assert not other.accepted and other.reason == "at_capacity"
+    assert host.snapshot()["workers"]["chat-ba83"]["live"] is True
+    assert "past the 1-slot cap: a Continue" in caplog.text
+    await host.stop()
+
+
+@pytest.mark.parametrize("role", ["work", "primary"])
+async def test_a_continue_stops_a_quiet_idle_chat_but_never_running_work(
+    tmp_path, monkeypatch, role
+):
+    """#5598 review: a Continue ended a stalled turn to make room it does not need."""
+    host, spawned = _host(tmp_path, max_workers=1, stall_after_s=100.0)
+    await host.deliver("other", "start", cwd=str(tmp_path), delegated=False)
+    await _stall(host, "other")
+    assert host.snapshot()["workers"]["other"]["stalled"] is True
+    go_on = {"cwd": str(tmp_path), "role": role, "delegated": False, "past_cap": True}
+
+    beside_stalled = await host.deliver("next-1", "go on", **go_on)
+    assert beside_stalled.accepted and beside_stalled.action == "spawned"
+    assert host.snapshot()["workers"]["other"]["live"] is True
+
+    spawned[0]["process"].stdout.emit({"type": "result", "subtype": "success"})
+    await _settle()
+    _age_delivery(host, "other")
+    with monkeypatch.context() as patch:
+        patch.setattr(host, "_background_shell_tasks", lambda rec, live: frozenset({"sh-1"}))
+        beside_command = await host.deliver("next-2", "go on", **go_on)
+    assert beside_command.accepted
+    assert host.snapshot()["workers"]["other"]["live"] is True
+
+    over_idle = await host.deliver("next-3", "go on", **go_on)
+    assert over_idle.accepted
+    workers = host.snapshot()["workers"]
+    assert workers["other"]["live"] is False
+    assert workers["next-1"]["live"] is True and workers["next-2"]["live"] is True
+    await host.stop()
+
+
 async def test_an_automated_message_to_a_persons_chat_waits_for_a_slot(tmp_path):
     # Revivals of person-started chats went past the cap on the person's behalf
     # and pushed main to 7/4 after the 2026-10-13 restart (#3009). Nobody asked.

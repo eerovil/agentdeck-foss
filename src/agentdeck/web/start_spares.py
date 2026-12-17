@@ -30,6 +30,7 @@ from typing import Any
 
 from .. import meta_chat
 from ..providers import PROVIDERS
+from .account_settings import saved_chat_defaults
 
 log = logging.getLogger(__name__)
 
@@ -85,14 +86,8 @@ def _resolved(path: str) -> str | None:
 
 
 def _saved_defaults(db: Any, account: Any) -> tuple[str | None, str | None]:
-    """The account's saved model and effort, as ``saved_new_session_defaults`` reads them."""
-    provider = PROVIDERS[account.provider_id]
-    stored = db.load_account_new_chat_defaults(account.key) if db is not None else {}
-    model, effort = stored.get("model"), stored.get("effort")
-    return (
-        model if model and provider.is_valid_model(model) else None,
-        effort if effort and provider.is_valid_effort(effort) else None,
-    )
+    """The account's saved model and effort; neither without a database."""
+    return saved_chat_defaults(db, account) if db is not None else (None, None)
 
 
 def desired_shapes(app: Any) -> list[Shape]:
@@ -185,7 +180,11 @@ class StartSpares:
         )
         if not main:
             return None
-        return Shape(WORK, account.key, main, None, None, role="work", repository=repository)
+        # What a press that picks nothing sends: the project's model, else the saved default.
+        options = work_start.chosen_options(
+            self._app, account, work_start.with_project_model(self._app, repository)
+        )
+        return Shape(WORK, account.key, main, **options, role="work", repository=repository)
 
     async def _forget(self, offer: _Offer) -> None:
         """An offer nothing will take: a Work spare's worktree goes with it."""
@@ -304,8 +303,8 @@ class StartSpares:
         effort: str | None = None,
     ) -> tuple[str, str, str] | None:
         """The ``(session token, worker key, worktree)`` of the Work spare a New work press
-        takes (#3590), or None for a cold start. A spare is booted with the account's default
-        model and effort, so a press that picked others (#4181) starts cold.
+        takes (#3590), or None for a cold start. A spare is booted with the model and
+        effort a press that picks nothing gets, so one that picked others (#4181) starts cold.
 
         No resend can reach it: the press is reserved before it starts anything, and a
         replay is answered from that reservation.

@@ -6,7 +6,7 @@ import asyncio
 import logging
 
 from agentdeck.issue_context import IssueBacklog, IssueContext, RepositoryIssues
-from agentdeck.poller_ops import work_hold_labels, work_unassigned_elsewhere
+from agentdeck.poller_ops import work_unassigned_elsewhere
 from agentdeck.work_backstop import MissedStartBackstop
 
 REPO = "eerovil/agentdeck"
@@ -30,21 +30,18 @@ class Harness:
         self.issues = issues
         self.records = records
         self.owned: set[int] = set()
-        self.paused: set[str] = set()
         self.spent: set[str] = set()
         self.reread_calls: list[tuple[str, int]] = []
         self.starts: list[tuple[str, int]] = []
         self.labels: dict[int, list[str]] = {}
         self.backstop = MissedStartBackstop(
             start_labels=lambda: {"EeroVil/AgentDeck": ("Agent",)},
-            hold_labels=lambda: {REPO: ("paused",)},
             backlog=lambda: IssueBacklog(
                 repositories=(RepositoryIssues("EeroVil/AgentDeck", tuple(self.issues)),)
             ),
             reread=self.reread,
             record=self.record,
             owned=lambda repository, number: number in self.owned,
-            paused=lambda work_id: work_id in self.paused,
             spent=lambda work_id: work_id in self.spent,
             start_work=self.start,
             clock=lambda: NOW,
@@ -69,8 +66,11 @@ class Harness:
 
 
 def test_starts_a_labelled_issue_with_no_chat_and_logs_it_as_the_backstop(caplog):
-    """#3134: a spec-only issue is started too, with its labels, so its agent writes the spec."""
-    harness = Harness([_issue(7, "agent"), _issue(8, "bug"), _issue(9, "agent", "Spec-Only")])
+    """#3134: a spec-only issue is started too, with its labels, so its agent writes the spec.
+    A ``paused`` label holds nothing back any more (#5707)."""
+    harness = Harness(
+        [_issue(7, "agent", "paused"), _issue(8, "bug"), _issue(9, "agent", "Spec-Only")]
+    )
     with caplog.at_level(logging.WARNING, logger="agentdeck.work_backstop"):
         started = harness.sweep()
     assert started == ["github_issue:eerovil/agentdeck#7", "github_issue:eerovil/agentdeck#9"]
@@ -82,15 +82,12 @@ def test_starts_a_labelled_issue_with_no_chat_and_logs_it_as_the_backstop(caplog
 def test_skips_what_a_person_held_back_or_another_path_owns():
     harness = Harness(
         [
-            _issue(2, "agent", "paused"),
             _issue(3, "agent", state="closed"),
             _issue(4, "agent"),
-            _issue(6, "agent"),
             _issue(9, "agent"),
         ]
     )
     harness.owned.add(4)
-    harness.paused.add("github_issue:eerovil/agentdeck#6")
     harness.spent.add("github_issue:eerovil/agentdeck#9")
     assert harness.sweep() == []
     assert harness.starts == [] and harness.reread_calls == []
@@ -101,7 +98,7 @@ def test_a_stale_list_is_confirmed_against_the_fresh_record():
         [_issue(1, "agent"), _issue(2, "agent"), _issue(3, "agent"), _issue(4, "agent")],
         records={
             1: {"state": "closed", "is_pr": False, "labels": ["agent"]},
-            2: {"state": "open", "is_pr": False, "labels": ["agent", "paused"]},
+            2: {"state": "open", "is_pr": False, "labels": ["bug"]},
             3: {"state": "open", "is_pr": True, "labels": ["agent"]},
             4: None,
         },
@@ -118,15 +115,14 @@ def test_a_repository_that_is_not_switched_is_left_alone():
     assert harness.starts == []
 
 
-def test_hold_labels_come_from_the_manifest(tmp_path):
+def test_whose_unassigned_issues_come_from_the_manifest(tmp_path):
     instance = tmp_path / "instances" / "deck"
     instance.mkdir(parents=True)
     (instance / "poller.toml").write_text(
         'contract = 1\n[board]\norg = "EeroVil"\nproject_number = 1\n'
-        'ownership_label = "agent"\nspec_only_label = "Spec-Only"\npaused_label = "paused"\n'
+        'ownership_label = "agent"\nspec_only_label = "Spec-Only"\n'
         '[[repos]]\nid = "AgentDeck"\nholds_issues = true\n'
     )
-    assert work_hold_labels(tmp_path) == {REPO: frozenset({"paused"})}
     # #3731: an overlay leaving unassigned issues to another deck names the repository.
     assert work_unassigned_elsewhere(tmp_path) == frozenset()
     (instance / "overlay.toml").write_text("[claims]\nunassigned = false\n")

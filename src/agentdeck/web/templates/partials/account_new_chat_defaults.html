@@ -19,6 +19,16 @@
     {% endfor %}
   </select>
   {% endif %}
+  {% if movable_models %}
+  <label for="account-move-from">Open Work chats</label>
+  <select id="account-move-from" name="move_from">
+    <option value="">Leave them as they are</option>
+    {% for value, count in movable_models | dictsort %}
+    <option value="{{ value }}">Move the {{ count }} on {{ choice_label(value, model_choices) }} to this model</option>
+    {% endfor %}
+  </select>
+  {% endif %}
+  {% if unchecked_chats %}<p class="muted account-move-note">{{ unchecked_chats }} open Work chat{{ '' if unchecked_chats == 1 else 's' }} not offered to move: the deck does not know yet if the issue is open, or which model the chat runs on.</p>{% endif %}
   <div class="account-default-actions">
     <span class="muted">Current: {{ choice_label(effective_defaults.model, model_choices) }} · {{ choice_label(effective_defaults.effort, effort_choices) }}</span>
     <button type="submit">Save defaults</button>

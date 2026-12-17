@@ -17,7 +17,6 @@ from test_work_ui import WORK, _add, _app, _no_blockers
 from agentdeck import gh_cli
 from agentdeck.issue_context import IssueBacklog, IssueContext, RepositoryIssues, RepositoryPulls
 from agentdeck.poller_ops import BoardScope, BoardView
-from agentdeck.work_actions import pausable
 from agentdeck.work_attention import START, UNSTARTED
 from agentdeck.work_overview import other_deck_works, unstarted_issues, work_href
 
@@ -92,7 +91,7 @@ async def test_start_agent_adds_the_ownership_label(tmp_path, monkeypatch):
     (row,) = front.needs_you
     assert row.card.work_id == WORK.work_id and row.card.start_label == "agent"
     assert row.attention.category == UNSTARTED and START in row.attention.actions
-    assert row.status.headline == "Not started" and not pausable(row.card)
+    assert row.status.headline == "Not started"
     assert [group.label for group in front.groups] == ["Not started"] and front.stopped == ()
     # A quick tidy-up, listed below Working now (#3818).
     assert [group.label for group in front.groups_in("cleanup")] == ["Not started"]

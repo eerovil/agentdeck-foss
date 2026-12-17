@@ -36,8 +36,8 @@ def _session(*, call_at=T0, last=T0, read=90_000, written=400, lifetime=HOUR, **
     )
 
 
-def _card(work_id, kind, paused=False):
-    return SimpleNamespace(work_id=work_id, derived=SimpleNamespace(kind=kind), paused=paused)
+def _card(work_id, kind):
+    return SimpleNamespace(work_id=work_id, derived=SimpleNamespace(kind=kind))
 
 
 @pytest.mark.parametrize(
@@ -50,7 +50,6 @@ def _card(work_id, kind, paused=False):
         # Waiting on a person, in any wording the deck has for it, is no ping.
         ([("o/r#1", "needs_you")], ()),
         ([("o/r#1", "working")], ()),
-        ([("o/r#1", "waiting", True)], ()),
         # A Work that is over says nothing about its chat; one that needs a person does.
         ([("o/r#1", "waiting"), ("o/r#2", "closed")], ("a",)),
         ([("o/r#1", "waiting"), ("o/r#2", "needs_you")], ()),

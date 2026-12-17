@@ -6,6 +6,7 @@ import asyncio
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -320,7 +321,6 @@ async def test_a_call_waits_for_a_whole_chat_copy_and_says_restarting_without_on
 def test_the_web_says_a_filed_issue_starts_only_when_it_is_this_decks(tmp_path):
     """#4455: `starting` came from the label alone; an issue filed to nobody, where another
     deck takes those, was said to start and never did."""
-    from types import SimpleNamespace
 
     sent: list = []
     router = services_link.RouterLink(
@@ -387,7 +387,6 @@ def test_the_web_reads_merge_from_the_pull_requests_the_page_shows(tmp_path):
 
 
 async def test_only_the_listed_calls_run_and_a_router_call_reads_the_registrations_first():
-    from types import SimpleNamespace
 
     seen = []
     router = SimpleNamespace(note_registered=lambda *ref: seen.append(("registered", *ref)))
@@ -476,7 +475,6 @@ def _hooks(tmp_path) -> work_services.Hooks:
         reviewer=lambda: {"start": nothing, "alive": lambda token: None, "checkout_of": list},
         interrupt=nothing,
         load_work=nothing,
-        refresh_overview=nothing,
         schedule=lambda message: message,
         exists=lambda message_id: True,
         board_row=lambda number: None,
@@ -649,6 +647,38 @@ async def test_what_is_stored_of_a_part_is_read_past_its_chat_and_its_rounds(web
         ports.stored_part(work)
 
 
+@pytest.mark.parametrize(
+    ("reviewer", "allowed"),
+    [("chatgpt", False), ("claude", False), ("codex", False), ("chatgpt", True)],
+)
+async def test_a_deck_with_no_pool_opens_no_review_chat_by_itself(
+    web, tmp_path, monkeypatch, reviewer, allowed
+):
+    """#5601: the default reviewer, or one whose pool setting is missing, opens no chat for a
+    ready head until the deck says chats are allowed; the router keeps the reason it gives."""
+    opened = []
+
+    async def review_chat(pull, work, **kwargs):
+        opened.append(pull)
+
+    monkeypatch.setattr(work_services, "work_reviewer", lambda config: config.review.reviewer)
+    config = work_services_config(tmp_path)
+    config.services.enabled = True
+    config.review.reviewer = reviewer
+    config.review.chat_reviews = allowed
+    config.review.ledger_file = str(tmp_path / "agent-reviews.json")
+    hooks = _hooks(tmp_path)
+    hooks.review_chat = review_chat
+    services = work_services.build(config, state=web, db=web.db, issues=_Issues(), hooks=hooks)
+    start = services.router._start_review
+    if allowed:
+        await start("o/r#7", "github_issue:o/r#3")
+    else:
+        with pytest.raises(work_services.review_refs.ReviewError, match="chat_reviews = true"):
+            await start("o/r#7", "github_issue:o/r#3")
+    assert opened == (["o/r#7"] if allowed else [])
+
+
 async def test_the_design_review_takes_the_code_reviewers_places(web, tmp_path, monkeypatch):
     """#4332 review: the design reviewer is the code reviewer, or, when ChatGPT reviews code,
     one Claude reviewer on the same ledger and cap. #4458: made at start, told what stopped,
@@ -701,6 +731,16 @@ async def test_the_design_review_takes_the_code_reviewers_places(web, tmp_path, 
         retold.append(running)
 
     services.design_dropped.retell = retell
+    told = []
+
+    async def notices():
+        told.append(services.reviewer.sweeps)
+        raise OSError("no chat")
+
+    async def recover():
+        pass
+
+    services.recovery = SimpleNamespace(tick=recover, notices=notices)
     task = asyncio.create_task(services._sweep_reviewers())
     for _ in range(3):
         await asyncio.sleep(0)
@@ -710,6 +750,7 @@ async def test_the_design_review_takes_the_code_reviewers_places(web, tmp_path, 
         await asyncio.sleep(0)
     assert services.reviewer.sweeps >= 2, "a failed sweep stops no tick"
     assert retold and retold[0] == [{"token": "running"}], "unheard notices tried again"
+    assert told[:2] == [1, 2], "the owner's notices go out after a failed sweep too (#5624)"
     task.cancel()
 
     monkeypatch.setattr(work_services, "work_reviewer", lambda config: "off")
@@ -937,7 +978,6 @@ async def test_ship_nows_new_pull_request_is_registered_by_the_web_not_the_copy(
 def test_a_services_change_or_reconnect_is_republished_on_the_webs_bus():
     """The web's follower turns the services' kinds into its own topics; a reconnect names
     every kind, which is the catch-up after the services process restarted (#4003)."""
-    from types import SimpleNamespace
 
     from agentdeck.events import EventBus
     from agentdeck.state import REVIEWS_TOPIC
@@ -1027,7 +1067,6 @@ async def test_a_services_process_out_of_reach_shows_in_the_top_bar_and_healthz(
     after a minute, in the top bar and in /healthz; a short restart shows nothing, and the
     pill goes once the feed answers, even with a 404. Each change republishes the top-bar
     fragment. A deck with the services switched off says nothing."""
-    from types import SimpleNamespace
 
     from fastapi.templating import Jinja2Templates
 
@@ -1129,7 +1168,6 @@ def test_a_second_services_process_sees_the_first_and_a_stale_socket_is_not_one(
 
 
 async def test_astra_crosses_the_web_once_and_rechecks_at_launch(tmp_path, monkeypatch):
-    from types import SimpleNamespace
 
     from fastapi import FastAPI
 
@@ -1211,8 +1249,14 @@ async def test_astra_crosses_the_web_once_and_rechecks_at_launch(tmp_path, monke
         return_value=SimpleNamespace(accepted=True, reason="")
     )
     assert not (await start("codex", tmp_path, "brief", "legacy"))[0]
+    # A code review without its prepared package starts no chat (#5601).
+    token, options = pool.plan(config, "owner/repo#7", "abc", "", {})
+    pool.checkout(token, tmp_path, tmp_path)
+    pool.bind(token, options, "brief")
+    assert not (await start("codex", tmp_path, "brief", token, astra=options))[0]
+    assert len(starts) == 1
     for target, model in (
-        ("owner/repo#7", "gpt-6.2-sol"),
+        ("design:owner/repo#4", "gpt-6.3-astra"),
         ("design:owner/repo#3", "gpt-6.3-astra"),
     ):
         token, options = pool.plan(config, target, "abc", "", {})
@@ -1228,7 +1272,7 @@ async def test_astra_crosses_the_web_once_and_rechecks_at_launch(tmp_path, monke
         app.state.injector.new_start_answer.return_value = InjectResult(
             False, "provider refused", write_uncertain=uncertain
         )
-        token, options = pool.plan(config, "owner/repo#8", "abc", "", {})
+        token, options = pool.plan(config, f"design:owner/repo#{5 + uncertain}", "abc", "", {})
         pool.checkout(token, tmp_path, tmp_path)
         pool.bind(token, options, "brief")
         assert not (await start("codex", tmp_path, "brief", token, astra=options))[0]

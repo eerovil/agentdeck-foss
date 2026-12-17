@@ -1489,6 +1489,7 @@ def _codex_runtime(argv: list[str]) -> None:
 
     def stop(sig, frame) -> None:
         # A held change-feed request would otherwise keep the server waiting (#2865).
+        app.state.runtime.capture_shutdown(app.state.restart_nudges)
         app.state.change_feed.shutdown_soon()
         handle_exit(sig, frame)
 

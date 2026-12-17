@@ -12,8 +12,10 @@ import shlex
 import shutil
 import time
 import tomllib
+from collections import defaultdict
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -37,6 +39,7 @@ from ...models import (
     PendingInteraction,
 )
 from ..instructions import (
+    OWN_GUIDE_NOTICE,
     SessionRole,
     agentdeck_session_instructions,
     relocation_notice,
@@ -51,6 +54,7 @@ from . import (
     WRITABLE_ROOTS_CONFIG_OVERRIDE,
 )
 from .diagnostics import redact_diagnostic
+from .guide_context import context_lost_guide, holds_guide, started_role
 from .open_questions import OpenQuestions, answer_message, asked_questions
 from .web_only import (
     WEB_ONLY_CUT_OFF,
@@ -164,6 +168,11 @@ async def _unfenced_answer(
         return await send(lambda: None)
     except Exception as exc:  # noqa: BLE001 - after the arm, unknown is delivered
         return InjectResult(True, str(exc), write_uncertain=True)
+
+
+MODEL_UNKNOWN = "the model this chat runs on is not known, so it was not switched"
+MODEL_CHANGED = "this chat already runs on another model, so it was not switched"
+MODEL_UNCONFIRMED = "Codex did not confirm the switch; sending it again is safe"
 
 
 class AppServerError(RuntimeError):
@@ -425,6 +434,7 @@ class CodexAppServer:
         permission_prompts_allowed: Callable[[str], bool] | None = None,
         bypass_permissions_on: Callable[[str], bool] | None = None,
         web_only: Callable[[str], bool] | None = None,
+        identity: Callable[[str], tuple[str | None, SessionRole | None]] | None = None,
         artifact_root: Path | None = None,
         open_questions_path: Path | None = None,
         deliver_answer: AnswerDelivery | None = None,
@@ -445,6 +455,10 @@ class CodexAppServer:
         self._bypass_permissions_on = bypass_permissions_on or (lambda _thread_id: False)
         # Whether a thread is locked to web search (#4381), from the runtime's DB.
         self._web_only_on = web_only or (lambda _thread_id: False)
+        # A thread's saved session token and role, from the runtime's DB (#5703).
+        self._identity = identity
+        # Threads known to hold their own guide since their last compaction (#5703).
+        self._guide_held: set[str] = set()
         # Web-only threads started by this process, until their row is surely written,
         # and those of them whose one turn has not been sent yet.
         self._web_only_started: set[str] = set()
@@ -459,6 +473,11 @@ class CodexAppServer:
         self._backend_lifecycle_lock = asyncio.Lock()
         self._write_lock = asyncio.Lock()
         self._thread_operation_locks: dict[str, asyncio.Lock] = {}
+        # The model Codex has saved for a thread, which its next turn runs on (#5721).
+        self._saved_models: dict[str, str] = {}
+        # How many effort switches a thread was sent: a message that waited past one
+        # drops the effort it was sent with (#5721).
+        self._effort_switches: dict[str, int] = defaultdict(int)
         self._next_id = 1
         self._responses: dict[int, asyncio.Future] = {}
         self._owned: set[str] = set()
@@ -471,8 +490,14 @@ class CodexAppServer:
         self._approval_policies: dict[str, str | dict[str, Any]] = {}
         self._sandbox_policies: dict[str, dict[str, Any]] = {}
         self._active_turn: dict[str, str] = {}
+        self._shutdown: dict[str, str] | None = None
+        self._on_drained: Callable[[], None] | None = None
+        self._shutdown_eof = False
+        self._stop_requested: dict[str, str] = {}
+        self._started_here: set[str] = set()
         self._turn_started_waiters: dict[str, asyncio.Future] = {}
         self._turn_waiters: dict[str, asyncio.Future] = {}
+        self._starting: dict[str, dict[str, dict[str, Any]]] = {}
         self._completed_turns: dict[str, dict[str, Any]] = {}
         self._last_results: dict[str, tuple[float, str, str]] = {}
         self._interactions: dict[str, _PendingRequest] = {}
@@ -492,6 +517,8 @@ class CodexAppServer:
         async with self._start_lock:
             if self._process is not None and self._process.returncode is None:
                 return
+            if self._shutdown is not None:
+                raise AppServerError("Codex runtime is shutting down")
             env = os.environ.copy()
             # An inherited AGENTDECK_SESSION_KEY would name whichever session
             # started this process, and one app-server hosts many threads, so
@@ -977,6 +1004,12 @@ class CodexAppServer:
         except Exception as exc:  # noqa: BLE001 -- reader failure is reported to callers
             log.exception("Codex app-server reader failed for %s", self.account.key)
             self._fail_pending(AppServerError(str(exc)))
+        else:
+            # The service manager stops the child alongside the runtime. HTTP
+            # requests may hold uvicorn open until it is killed before teardown.
+            if self._process is process and self._shutdown is not None:
+                self._shutdown_eof = True
+                self._save_drained()
         finally:
             if self._process is process:
                 self._process = None
@@ -1143,7 +1176,7 @@ class CodexAppServer:
         turn_id = _active_turn_id(thread)
         if turn_id is not None:
             try:
-                await self._request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id})
+                await self._interrupt_turn(thread_id, turn_id)
             except AppServerError as exc:
                 log.info("could not interrupt cut-off web-only thread %s: %s", thread_id, exc)
         self._cut_off_web_only.add(thread_id)
@@ -1196,7 +1229,7 @@ class CodexAppServer:
             turn = params.get("turn")
             if isinstance(turn, dict) and isinstance(turn.get("id"), str):
                 turn_id = turn["id"]
-                self._active_turn[thread_id] = turn_id
+                self._note_turn(thread_id, turn_id)
                 self._idle_since.pop(thread_id, None)
                 waiter = self._turn_started_waiters.pop(thread_id, None)
                 if waiter is not None and not waiter.done():
@@ -1205,7 +1238,18 @@ class CodexAppServer:
             turn = params.get("turn")
             if isinstance(turn, dict) and isinstance(turn.get("id"), str):
                 turn_id = turn["id"]
-                self._active_turn.pop(thread_id, None)
+                # The child can report the shutdown abort before our reader
+                # drains. Only a matching interrupted finish preserves the claim.
+                if thread_id in self._starting:
+                    self._starting[thread_id][turn_id] = turn
+                if self._active_turn.get(thread_id) == turn_id:
+                    self._active_turn.pop(thread_id)
+                if (
+                    self._shutdown is not None
+                    and self._shutdown.get(thread_id) == turn_id
+                    and turn.get("status") != "interrupted"
+                ):
+                    self._shutdown.pop(thread_id)
                 if thread_id in self._loaded:
                     self._idle_since[thread_id] = time.monotonic()
                 self._last_results[thread_id] = (
@@ -1219,7 +1263,10 @@ class CodexAppServer:
                 else:
                     self._completed_turns[turn_id] = turn
         elif method == "item/completed" and isinstance(thread_id, str):
-            self._note_async_questions(thread_id, params.get("item"))
+            item = params.get("item")
+            self._note_async_questions(thread_id, item)
+            if isinstance(item, dict) and item.get("type") == "contextCompaction":
+                self._guide_held.discard(thread_id)
         elif method == "serverRequest/resolved":
             resolved = params.get("requestId")
             for token, request in list(self._interactions.items()):
@@ -1301,7 +1348,7 @@ class CodexAppServer:
         else:
             return
         if turn_id is not None:
-            self._active_turn[thread_id] = turn_id
+            self._note_turn(thread_id, turn_id)
         self._interactions[token] = _PendingRequest(request_id, method, params, interaction)
         self._on_change(thread_id)
 
@@ -1342,6 +1389,67 @@ class CodexAppServer:
                 self._owned.add(thread_id)
                 self._threads.setdefault(thread_id, thread)
 
+    def _note_turn(self, thread_id: str, turn_id: str) -> None:
+        self._started_here.add(thread_id)
+        self._active_turn[thread_id] = turn_id
+        if self._shutdown is not None:
+            self._shutdown[thread_id] = turn_id
+
+    def _save_drained(self) -> None:
+        if self._shutdown_eof and self._on_drained is not None:
+            self._on_drained()
+
+    def capture_shutdown(self, on_drained: Callable[[], None] | None = None) -> None:
+        # Called from the first stop signal, before uvicorn drains requests.
+        if self._shutdown is None and not self._persistent_backend:
+            self._on_drained = on_drained
+            self._shutdown = self._active_turn.copy()
+            for request in tuple(self._interactions.values()):
+                self._shutdown.pop(request.interaction.thread_id, None)
+
+    def shutdown_turns(self) -> dict[str, str]:
+        return {
+            thread: turn
+            for thread, turn in (self._shutdown or {}).items()
+            if thread in self._owned
+            and thread not in self._starting
+            and self._stop_requested.get(thread) != turn
+            and not self.blocking_interaction(thread)
+            and not self._is_web_only(thread)
+        }
+
+    def shutdown_abort(self, thread_id: str, turn_id: str, ttl_s: float) -> bool:
+        """Only an exact, recent terminal abort counts. Never skip a torn tail."""
+        if (
+            self._persistent_backend
+            or thread_id in self._started_here
+            or thread_id in self._last_results
+            or self.blocking_interaction(thread_id)
+        ):
+            return False
+        thread = self._threads.get(thread_id, {})
+        if not self._was_started_by_agentdeck(thread):
+            return False
+        try:
+            with Path(thread["path"]).open("rb") as stream:
+                stream.seek(max(0, stream.seek(0, 2) - 4096))
+                tail = stream.read()
+            if not tail.endswith(b"\n"):
+                return False
+            event = json.loads(tail.splitlines()[-1])
+            payload = event["payload"]
+            at = datetime.fromisoformat(event["timestamp"])
+            return (
+                event["type"] == "event_msg"
+                and payload["type"] == "turn_aborted"
+                and payload["reason"] == "interrupted"
+                and payload["turn_id"] == turn_id
+                and at.tzinfo is not None
+                and 0 <= time.time() - at.timestamp() < ttl_s
+            )
+        except (OSError, ValueError, TypeError, KeyError, IndexError, OverflowError):
+            return False
+
     def active_turn(self, thread_id: str) -> str | None:
         return self._active_turn.get(thread_id)
 
@@ -1380,7 +1488,79 @@ class CodexAppServer:
             # reload would otherwise fall back to the process's sandbox (#4092).
             params["approvalPolicy"] = "never"
             params["sandbox"] = "danger-full-access"
+        # Codex keeps a thread's instructions only while it is loaded: resumed without
+        # them, its next compaction drops the whole guide, the token included (#5703).
+        identity = self._saved_identity(thread_id)
+        guide = self._session_guide(thread_id, *identity) if identity is not None else None
+        if guide is not None:
+            params["developerInstructions"] = guide
         return params
+
+    def _rollout(self, thread_id: str) -> Path | None:
+        path = self._threads.get(thread_id, {}).get("path")
+        return Path(path) if isinstance(path, str) and path else None
+
+    def _saved_identity(self, thread_id: str) -> tuple[str | None, SessionRole | None] | None:
+        """This thread's saved token and role, or ``None`` when they cannot be read."""
+        if self._identity is None:
+            return None
+        try:
+            return self._identity(thread_id)
+        except Exception:
+            log.warning(
+                "could not read the identity of Codex thread %s; its guide is not resent",
+                thread_id,  # alone: the error's own text could hold the token
+            )
+            return None
+
+    def _session_guide(
+        self, thread_id: str, token: str | None, role: SessionRole | None
+    ) -> str | None:
+        """This thread's guide as it reads now, or ``None`` when its role is not known."""
+        role = role or started_role(self._rollout(thread_id))
+        if role is None:
+            log.warning(
+                "could not read the role of Codex thread %s; its guide is not resent", thread_id
+            )
+            return None
+        guide = agentdeck_session_instructions(role=role, provider="codex", session_token=token)
+        return f"{guide}\n\n{OWN_GUIDE_NOTICE}"
+
+    async def _lost_guide(self, thread_id: str) -> str | None:
+        """The guide to give a thread whose context lacks its own, else ``None``."""
+        if thread_id in self._guide_held:
+            return None
+        rollout = self._rollout(thread_id)
+        identity = self._saved_identity(thread_id) if rollout is not None else None
+        if rollout is None or identity is None:
+            return None
+        # Marked before the read, so a compaction that ends meanwhile still clears it.
+        self._guide_held.add(thread_id)
+        lost = None
+        try:
+            lost = await asyncio.to_thread(context_lost_guide, rollout, identity[0])
+        finally:
+            if lost is not False:  # lost, or not known: the next turn asks again
+                self._guide_held.discard(thread_id)
+        return self._session_guide(thread_id, *identity) if lost else None
+
+    async def _add_guide(self, thread_id: str, guide: str) -> bool:
+        """Put a thread's own guide after its history; ``False`` when Codex did not take it.
+
+        As an instruction message of its own, never inside the person's message: a
+        compaction keeps what the person sent, so the guide would stay there beside the
+        one Codex adds again from ``developerInstructions`` (#5709).
+        """
+        content = [{"type": "input_text", "text": guide}]
+        item = {"type": "message", "role": "developer", "content": content}
+        try:
+            await self._request("thread/inject_items", {"threadId": thread_id, "items": [item]})
+        except AppServerError:
+            # The chat alone: the error's own text could hold the token.
+            log.warning("Codex did not take the guide of thread %s", thread_id)
+            return False
+        self._guide_held.add(thread_id)
+        return True
 
     def _record_approval_policy(self, thread_id: str, payload: dict[str, Any]) -> None:
         policy = payload.get("approvalPolicy")
@@ -1389,6 +1569,9 @@ class CodexAppServer:
         sandbox = payload.get("sandbox")
         if isinstance(sandbox, dict):
             self._sandbox_policies[thread_id] = sandbox
+        model = payload.get("model")
+        if isinstance(model, str) and model:
+            self._saved_models[thread_id] = model
 
     def approval_policy(self, thread_id: str) -> str | dict[str, Any] | None:
         return self._approval_policies.get(thread_id)
@@ -1460,15 +1643,20 @@ class CodexAppServer:
                     return InjectResult(False, "Codex did not report its configuration")
                 thread_config = web_only_config(mcp_server_names(thread_config, loaded))
                 sandbox, approval_policy = "read-only", "never"
-            params = {
-                "cwd": str(cwd),
-                "developerInstructions": WEB_ONLY_INSTRUCTIONS
+            guide = (
+                WEB_ONLY_INSTRUCTIONS
                 if web_only
                 else agentdeck_session_instructions(
                     role=resolved_role,
                     provider="codex",
                     session_token=session_token,
-                ),
+                )
+            )
+            if fork_from is not None:
+                guide = f"{guide}\n\n{OWN_GUIDE_NOTICE}"
+            params = {
+                "cwd": str(cwd),
+                "developerInstructions": guide,
                 "ephemeral": False,
                 "threadSource": "agentdeck",
             }
@@ -1497,11 +1685,20 @@ class CodexAppServer:
             if not isinstance(thread, dict) or not isinstance(thread.get("id"), str):
                 return InjectResult(False, "Codex did not return a new thread id")
             thread_id = thread["id"]
+            # The copied history holds the source's guide, token and role, and Codex reads
+            # the new instructions only at a compaction (#5709). Added here, not at the
+            # first turn, because the token is not stored under this thread yet.
+            if fork_from is not None and not await self._add_guide(thread_id, guide):
+                return InjectResult(
+                    False,
+                    "Codex could not make the side chat: it did not take the chat's own guide",
+                )
             if web_only:
                 self._web_only_started.add(thread_id)
                 self._web_only_first_turn.add(thread_id)
             self._owned.add(thread_id)
             self._loaded.add(thread_id)
+            self._guide_held.add(thread_id)
             self._threads[thread_id] = thread
             self._record_approval_policy(thread_id, result)
             self._on_change(thread_id)
@@ -1711,6 +1908,72 @@ class CodexAppServer:
         self._on_change(thread_id)
         return InjectResult(True)
 
+    async def set_model(
+        self,
+        thread_id: str,
+        *,
+        model: str | None = None,
+        effort: str | None = None,
+        expected_model: str | None = None,
+    ) -> InjectResult:
+        """Switch the model and effort this thread's next turns run on (#5721).
+
+        Codex saves both with the thread, so they hold through a restart and a
+        compaction, and a turn already running keeps what it started with. With
+        ``expected_model`` the switch happens only while that is the saved model.
+        """
+        wanted = {"model": model, "effort": effort}
+        settings = {name: value for name, value in wanted.items() if value}
+        if not settings:
+            return InjectResult(False, "no model or effort to switch to")
+        if self._is_web_only(thread_id):
+            return InjectResult(False, WEB_ONLY_SWITCH_REFUSAL)
+        try:
+            await self.start()
+        except (AppServerError, OSError) as exc:
+            return InjectResult(False, f"Codex did not start, nothing was switched: {exc}")
+        if thread_id not in self._owned:
+            return InjectResult(False, "agentdeck does not own this Codex thread")
+        if self.active_turn(thread_id) is not None and thread_id in self._loaded:
+            # A waiting message holds the lock for the whole running turn. A thread with
+            # a running turn is never unloaded, so this needs no lock.
+            return await self._send_model(thread_id, settings, expected_model)
+        async with self._thread_operation_lock(thread_id):
+            try:
+                await self._ensure_loaded(thread_id)
+            except (AppServerError, OSError) as exc:
+                return InjectResult(False, f"the chat did not open, nothing was switched: {exc}")
+            return await self._send_model(thread_id, settings, expected_model)
+
+    async def _send_model(
+        self, thread_id: str, settings: dict[str, str], expected_model: str | None
+    ) -> InjectResult:
+        if expected_model is not None:
+            saved = self._saved_models.get(thread_id)
+            if saved is None:
+                return InjectResult(False, MODEL_UNKNOWN)
+            if saved != expected_model:
+                return InjectResult(False, MODEL_CHANGED)
+        if "effort" in settings:
+            self._effort_switches[thread_id] += 1
+        try:
+            await self._request(
+                "thread/settings/update", {"threadId": thread_id, **settings}
+            )
+        except AppServerError as exc:
+            error = exc.rpc_error
+            if error is None:
+                log.warning("model switch of %s not confirmed: %s", thread_id, exc)
+                return InjectResult(False, MODEL_UNCONFIRMED, write_uncertain=True)
+            if "effort" in settings:
+                self._effort_switches[thread_id] -= 1
+            detail = error.get("message") if isinstance(error, dict) else None
+            return InjectResult(False, f"Codex refused the switch: {detail or exc}")
+        if "model" in settings:
+            self._saved_models[thread_id] = settings["model"]
+        self._on_change(thread_id)
+        return InjectResult(True)
+
     async def set_command_artifacts(
         self,
         thread_id: str,
@@ -1848,8 +2111,10 @@ class CodexAppServer:
         *,
         images: list[Path] | None = None,
         effort: str | None = None,
+        effort_switches: int | None = None,
         wait: bool = True,
         on_started: Callable[[str], None] | None = None,
+        still_current: Callable[[], bool] | None = None,
     ) -> InjectResult:
         async with self._backend_lifecycle_lock:
             if not await self._refresh_persistent_backend_if_idle():
@@ -1873,16 +2138,33 @@ class CodexAppServer:
             )
             if self.active_turn(thread_id) is not None:
                 return InjectResult(False, "Codex is already working on this thread")
+            # Asked before anything else is wrapped around the message.
+            carries_guide = holds_guide(message)
             if relocated is not None:
                 # Told once, in the guide block the transcript reader strips, so the
                 # turn still reads as the person's own message (#2524).
                 message = wrap_session_guide(relocation_notice(*relocated), message)
+            lost_guide = None if carries_guide else await self._lost_guide(thread_id)
+            if lost_guide is not None:
+                # Not taken, the turn still goes ahead and the next one tries again.
+                await self._add_guide(thread_id, lost_guide)
             params = {"threadId": thread_id, "input": _turn_input(message, images)}
             if relocated is not None:
                 params["cwd"] = relocated[1]
-            if effort is not None:
+            if effort is not None and (
+                effort_switches is None
+                or effort_switches >= self._effort_switches[thread_id]
+            ):
                 params["effort"] = effort
-            result = await self._request("turn/start", params)
+            if still_current is not None and not still_current():
+                return InjectResult(False, "shutdown turn superseded")
+            # The reader can finish this turn before the response resumes us.
+            # Another waiter may already have taken that result.
+            early = self._starting[thread_id] = {}
+            try:
+                result = await self._request("turn/start", params)
+            finally:
+                del self._starting[thread_id]
             if relocated is not None:
                 log.info(
                     "codex thread %s: %s is gone; resumed in %s",
@@ -1897,13 +2179,19 @@ class CodexAppServer:
                 # could run the same instruction twice.
                 raise AppServerError("Codex turn start response was ambiguous")
             turn_id = turn["id"]
-            self._active_turn[thread_id] = turn_id
+            if turn_id not in early:
+                self._note_turn(thread_id, turn_id)
             if on_started is not None:
                 on_started(turn_id)
+            # EOF may have followed the reply before this coroutine resumed.
+            self._save_drained()
             self._on_change(thread_id)
         if not wait:
             return InjectResult(True)
-        completed = await self._wait_for_turn(turn_id)
+        if turn_id in early:
+            completed = self._completed_turns.pop(turn_id, early[turn_id])
+        else:
+            completed = await self._wait_for_turn(turn_id)
         status = completed.get("status") if isinstance(completed, dict) else None
         if status in ("completed", "interrupted"):
             reason = None if status == "completed" else "turn interrupted"
@@ -1953,11 +2241,13 @@ class CodexAppServer:
         before_start: Callable[[], None] | None = None,
         on_started: Callable[[str], None] | None = None,
         require_idle: bool = False,
+        still_current: Callable[[], bool] | None = None,
     ) -> InjectResult:
         """Wait for the active turn, then start one ordinary follow-up turn."""
         await self.start()
         if self._is_web_only(thread_id):
             return InjectResult(False, WEB_ONLY_TURN_REFUSAL)
+        effort_switches = self._effort_switches[thread_id]
         async with self._thread_operation_lock(thread_id):
             active = self.active_turn(thread_id)
             if active is not None:
@@ -1980,7 +2270,9 @@ class CodexAppServer:
                 message,
                 images=images,
                 effort=effort,
+                effort_switches=effort_switches,
                 wait=False,
+                still_current=still_current,
                 on_started=on_started,
             )
 
@@ -2071,12 +2363,17 @@ class CodexAppServer:
         )
         return InjectResult(True)
 
+    async def _interrupt_turn(self, thread_id: str, turn_id: str) -> None:
+        # Even a timed-out explicit stop outranks a concurrent shutdown.
+        self._stop_requested[thread_id] = turn_id
+        await self._request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id})
+
     async def interrupt(self, thread_id: str) -> InjectResult:
         await self.start()
         turn_id = self.active_turn(thread_id)
         if thread_id not in self._owned or turn_id is None:
             return InjectResult(False, "there is no agentdeck-owned active turn")
-        await self._request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id})
+        await self._interrupt_turn(thread_id, turn_id)
         return InjectResult(True)
 
     async def answer(

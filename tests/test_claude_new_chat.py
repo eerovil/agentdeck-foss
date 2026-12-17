@@ -1598,6 +1598,31 @@ async def test_a_runtime_that_cannot_be_reached_is_still_offered_in_the_new_chat
     assert provider.offers_new_session(_account()) is True
 
 
+async def test_running_chats_are_counted_and_unknown_while_the_runtime_is_silent():
+    """#5598: every process counts, one with no session id yet too; no answer is None, never 0."""
+    up = [True]
+
+    def runtime(request):
+        if not up[0]:
+            raise httpx.ConnectError("no socket", request=request)
+        chats = {
+            "k1": {"session_id": "s1", "live": True},
+            "k2": {"session_id": "s2", "live": False},
+            "k3": {"session_id": None, "live": True},  # still starting
+            "k4": {"session_id": None, "live": False},
+            "k5": {"session_id": "s1", "live": True},  # two processes on one chat
+        }
+        return httpx.Response(200, json={"workers": chats})
+
+    provider = ClaudeCodeProvider()
+    assert provider.running_chats(_account()) is None
+    client = provider._workers[_account().key] = await _probed_client(runtime)
+    assert provider.running_chats(_account()) == 3
+    up[0] = False
+    await client.refresh()
+    assert provider.running_chats(_account()) is None
+
+
 async def test_a_runtime_that_serves_no_claude_workers_is_not_offered():
     """Workers switched off answer 404: never offered, so Start never says to retry (#2975)."""
 

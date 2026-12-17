@@ -133,6 +133,11 @@ def _drop_shipped_follow_ups(connection: sqlite3.Connection) -> None:
     connection.execute("DROP TABLE IF EXISTS shipped_follow_ups")
 
 
+def _drop_work_paused(connection: sqlite3.Connection) -> None:
+    """Drop ``work_paused``: pausing a Work was removed (#5707)."""
+    connection.execute("DROP TABLE IF EXISTS work_paused")
+
+
 def _widen_chat_review_heads(connection: sqlite3.Connection) -> None:
     """Key ``chat_review_heads`` by chat *and* pull request (#2637).
 
@@ -332,6 +337,21 @@ MIGRATIONS = (
             ("work_hidden", "questions", "TEXT"),
         ),
     ),
+    Migration(
+        26,
+        "the agent a stored message went to, the process that sent it, and when",
+        (
+            ("scheduled_messages", "sent_leg", "TEXT"),
+            ("scheduled_messages", "sent_by", "TEXT"),
+            ("scheduled_messages", "sent_at", "TEXT"),
+        ),
+    ),
+    Migration(
+        27,
+        "identify the final merge attempt that received a definitive rejection",
+        (("final_claim", "action", "TEXT"),),
+    ),
+    Migration(28, "drop work_paused", (), _drop_work_paused),
 )
 
 

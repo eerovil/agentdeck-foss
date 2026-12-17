@@ -1,0 +1,18 @@
+{#- The accounts page's "Accounts by hour" chart in the opened top bar (#5710, the owner's
+    ask). The panel is sent again with every host sample, so the bars are one path with no
+    text per hour; the link opens the full chart. -#}
+{% set c = usage_chart() %}
+{% if c %}
+<a class="week-chart usage-chart" href="/accounts#week-chart-title" aria-label="All accounts' weekly use over the last 7 days. Show the full chart">
+  <span class="week-chart-scale"><span>Bars: top = {{ c.bar_top | round(1) }}% per hour</span><span>Line: top = {{ c.line_top | int }}%</span></span>
+  <svg viewBox="0 -4 {{ c.width }} {{ c.height + 8 }}" preserveAspectRatio="none" aria-hidden="true">
+    {% for d in c.days %}<line class="week-chart-day" x1="{{ d.x }}" x2="{{ d.x }}" y1="-4" y2="{{ c.height }}"></line>{% endfor %}
+    <line class="week-chart-base" x1="0" x2="{{ c.width }}" y1="{{ c.height }}" y2="{{ c.height }}"></line>
+    <path class="week-chart-bar" d="{% for b in c.bars if b.used %}M{{ b.x }} {{ c.height }}v-{{ b.height | round(1) }}h3.2v{{ b.height | round(1) }}z{% endfor %}"></path>
+    {% for b in c.bars if b.fell %}<line class="week-chart-fell" x1="{{ b.fell_x }}" x2="{{ b.fell_x }}" y1="0" y2="{{ c.height }}"></line>{% endfor %}
+    {% if c.pace %}<path class="week-chart-over" d="{{ c.over }}"></path><path class="week-chart-under" d="{{ c.under }}"></path><polyline class="week-chart-pace" points="{{ c.pace }}"></polyline>{% endif %}
+    <polyline class="week-chart-line" points="{{ c.line }}"></polyline>
+  </svg>
+  <span class="week-chart-days" aria-hidden="true">{% for d in c.days if d.label_x is not none %}<span style="left: {{ (d.label_x / c.width * 100) | round(2) }}%">{{ d.label }}</span>{% endfor %}</span>
+</a>
+{% endif %}

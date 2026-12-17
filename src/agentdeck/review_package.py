@@ -11,17 +11,18 @@ A re-review gets only the agent's own change since the reviewed head, beside the
 findings, when that earlier round is complete; anything else gets the full package.
 
 ``agentdeck review-package`` builds a package for one pull request head, runs it, and prints
-what came back. The review pool uses it only in a repository whose manifest entry says
-``review_package = true`` (off by default), for every review there: missing evidence becomes
-a finding in the same run. The reviewer builds the package, and a user unit runs it with
-``--package-file`` and ``--result-file``; recovery delivers the stored result, and a retry
-runs as a package again, never in a chat (``AgentReviewer._route``,
+what came back. The review pool uses it for every code review in every repository, with no
+setting to turn it on (#5601; a manifest's old ``review_package`` line is not read): missing
+evidence becomes a finding in the same run. The reviewer builds the package, and a user unit
+runs it with ``--package-file`` and ``--result-file``; recovery delivers the stored result,
+and a retry runs as a package again, never in a chat (``AgentReviewer._route``,
 ``review_recovery.Recovery.package``, #5553 part 2b).
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import re
@@ -35,9 +36,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from . import gh_cli
+from .issue_context import identity, issue_reference_from_url
 from .providers.codex.web_only import FEATURES_OFF
 from .review_paperwork import WALKTHROUGH
-from .review_refs import DIAGRAM_NOTE
+from .review_refs import DIAGRAM_NOTE, ReviewTooBig
 from .work_release import (
     DEFAULT_REVIEW_STRICTNESS,
     MINOR_LINES,
@@ -55,9 +57,19 @@ EFFORT = "low"
 #: Characters, about four to a token (#5553 design 7708820886): every review takes the
 #: package, so the budget holds a large change; what is over it is cut, never sent to a chat.
 BUDGET = 400_000
-#: The earlier round's findings and the Work's required issue text are each cut to these.
+#: The earlier round's findings are cut to this.
 FINDINGS_CAP = 20_000
+#: What the Work's issue text gets beside code that leaves no room: required text takes more
+#: when the whole code leaves it free, optional comments never (#5727).
 ISSUE_CAP = 100_000
+#: Kept free for each closing list (what was cut, what was left out): the least one needs,
+#: and what optional parts and already cut code leave it (a twentieth of a small budget).
+LIST_MIN = 300
+LIST_ROOM = 4_000
+#: A part that always goes in and only fewer changed files make shorter (``too_big``).
+FILE_LIST = "the list of changed files"
+#: The longest mark ``_cap`` writes after a cut piece.
+MARK = 30
 #: A changed file up to this size goes in whole; a larger one only as wider diff context.
 WHOLE_FILE = 40_000
 TIMEOUT_S = 900
@@ -95,15 +107,34 @@ _WALKTHROUGH_RE = re.compile(r"(?m)^[\s>*_#]*" + re.escape(WALKTHROUGH))
 _LINKED_RE = re.compile(r"issuecomment-(\d+)")
 # A comment's line `Replaces issuecomment-<id>, …` retires those comments (#5553 review).
 _REPLACES_RE = re.compile(r"(?mi)^[\s>*_-]*Replaces\b.*$")
+# Only a reference list can be excluded from evidence links. Prose may carry cases
+# forward ("Replaces [v1](...). No removals. Adds A8"). Stay on one physical line.
+_REF = r"(?:https?://[^\s,()]+#)?issuecomment-\d+"
+_REFERENCE = rf"(?:{_REF}|\[[^\]\r\n]*\]\({_REF}\))"
+_PURE_REPLACES_RE = re.compile(
+    rf"(?mi)^[ \t>*_-]*Replaces:?[ \t]+{_REFERENCE}"
+    rf"(?:(?:[ \t]*,[ \t]*|[ \t]+)(?:and[ \t]+)?{_REFERENCE})*\.?[ \t]*\r?$"
+)
 #: A numbered acceptance snapshot opens its comment so: ``**Acceptance v2**``.
 _SNAPSHOT_RE = re.compile(r"^[\s>*_#]*Acceptance v\d+\b")
 _VERSION_RE = re.compile(r"Acceptance v\d+\b")
-#: A commit id as walkthroughs write one: 7 to 40 hex digits with both a letter and a digit
-#: among them, so neither a comment number nor a word such as "defaced" is one. Links are
-#: taken out before it is matched, except a commit link, which stands for its id.
-_COMMIT_RE = re.compile(r"(?<![\w/#-])(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])[0-9a-f]{7,40}(?![\w-])")
+#: What may be a commit id in a walkthrough: 7 to 40 hex digits. Links are taken out before
+#: it is matched, except a commit link, which stands for its id. ``_commit_ids`` decides.
+_COMMIT_RE = re.compile(r"(?<![\w/#-])[0-9a-f]{7,40}(?![\w-])")
 _COMMIT_URL_RE = re.compile(r"https?://\S*/commits?/([0-9a-f]{7,40})\S*")
 _URL_RE = re.compile(r"https?://\S+")
+#: A pull request as a walkthrough names one: its URL, ``owner/repo#7``, ``repo#7`` or ``#7``.
+_PULL_RE = re.compile(
+    r"([\w.-]+/[\w.-]+)/pull/(\d+)"
+    r"|(?:(?<![\w/.-])((?:\.?\w[\w.-]*/)?\.?\w(?:[\w.-]*\w)?)|(?<![\w/#]))#(\d+)(?!\d)"
+)
+#: What follows a pull request's name where a walkthrough says which commit it is for:
+#: ``#7 at `<commit>` ``, plain, bold, as code, or a link, whose commit address
+#: ``_stated_commit`` has made an id: its label may be any words. Not in underscores, where
+#: ``_COMMIT_RE`` sees no id either.
+_AT_COMMIT_RE = re.compile(
+    r"[\s`*_)\]>]+at\s+(?:[`*]*\[[^\[\]]*\]\()?[\s`*\[<>]*([0-9a-f]{7,40})(?![\w-])"
+)
 # A finding names its place: `path/file.py:12`, `Makefile:3`, `docs/a.md:4–9`.
 _PLACE_RE = re.compile(r"(?<![\w/.-])[A-Za-z_.][\w./-]*:\d+")
 _ITEM_RE = re.compile(r"(?m)^(\d+)[.)]\s+\S")
@@ -134,6 +165,9 @@ def git(repo: Path, *args: str, ok: tuple[int, ...] = (0,)) -> str:
 #: The missing line for the Work's issue, and its form when the deck's own read failed.
 ISSUE = "the Work's issue and its comments"
 ISSUE_UNREAD = ISSUE + ": the deck could not read them"
+COMMITS_UNREAD = "the walkthrough's commits could not be read"
+#: The missing line for an epic the deck could not place or read whole (#5601).
+EPIC_UNREAD = "the epic this pull request is a step of: the deck could not read it"
 
 
 @dataclass
@@ -143,6 +177,19 @@ class Previous:
 
     head: str
     findings: str
+
+
+@dataclass(frozen=True)
+class Member:
+    """Another pull request's code in a Work review (#5727). ``reviewed``: it merged after a
+    reviewer passed that same patch, so it may be shortened to fit. Other ``merged`` code
+    goes in whole, and nobody can make it smaller."""
+
+    ref: str
+    title: str
+    diff: str
+    reviewed: bool = False
+    merged: bool = False
 
 
 @dataclass
@@ -165,6 +212,72 @@ class Package:
     cut: list[str] = field(default_factory=list)
     #: The Work's required issue text that was cut to fit: the author condenses it.
     condense: list[str] = field(default_factory=list)
+    #: Those of ``condense`` that are evidence a `Replaces` line cannot retire.
+    kept: list[str] = field(default_factory=list)
+    #: Merged and reviewed code shortened so that the rest fits whole: asks for no change.
+    shortened: list[str] = field(default_factory=list)
+    #: What was measured against the budget, for ``too_big``.
+    sizes: dict = field(default_factory=dict)
+
+
+def too_big(package: Package, work: str, pulls: dict[str, tuple[str, str]]) -> ReviewTooBig:
+    """Why ``package`` does not fit, with the sizes and a way out that works (#5727).
+
+    ``pulls`` is each pull request's state and head (none when closed). The key is made from
+    them and from the very words said, so new sizes or new advice are told, and one cause
+    once. A shared review is measured from the same pull request whichever one asks."""
+    sizes = package.sizes
+    issue, room = sizes["issue"]
+    code = sizes["code"]
+    said = [f"the review text is {sizes['over']:,} characters too long"]
+    if sizes["fixed_over"]:
+        largest = sorted(sizes["fixed"], key=lambda item: -item[1])
+        said.append(
+            "The parts that always go in do not fit by themselves: "
+            + ", ".join(f"{name} ({size:,})" for name, size in largest)
+            + (
+                ". Change fewer files in one pull request"
+                if largest[0][0] == FILE_LIST
+                else ". Shorten the largest one you can edit"
+            )
+        )
+    if package.condense and not sizes["fixed_over"]:
+        said.append(f"The required issue text is {issue:,} characters and {max(room, 0):,} fit")
+        short = [url.rpartition("#")[2] for url in package.condense if "#" in url]
+        kept = {url.rpartition("#")[2] for url in package.kept}
+        free = [n for n in short if n not in kept]
+        if "the issue body" in package.condense:
+            said.append("Edit the issue body shorter")
+        if free:
+            names = ", ".join(free)
+            said.append(
+                f"Post one short comment that holds what the review needs from {names}, with a"
+                f" line `Replaces {names}` (add the ids those comments replaced)"
+            )
+        if kept:
+            said.append(
+                f"{', '.join(sorted(kept))} is evidence this review checks and must stay"
+                f" readable: free {issue - room:,} characters elsewhere, or post a shorter"
+                " snapshot and a walkthrough that links it"
+            )
+    if package.cut and not sizes["fixed_over"]:
+        marks = {r: " (merged)" for r, (state, _head) in pulls.items() if state == "MERGED"}
+        marks |= dict.fromkeys(sizes["reviewed"], " (merged and reviewed, shortened when needed)")
+        listed = ", ".join(f"{r}{marks.get(r, '')} {size:,}" for r, size in sorted(code.items()))
+        must = sum(size for ref, size in code.items() if ref not in sizes["reviewed"])
+        said.append(
+            f"The code that goes in whole is {must:,} characters and"
+            f" {max(sizes['code_room'], 0):,} fit: {listed}. "
+            + (
+                "The merged code that no reviewer passed is too large by itself, and no open"
+                " pull request can make it smaller: ask the owner how to go on"
+                if sizes["stuck"]
+                else "Make an open pull request smaller"
+            )
+        )
+    facts = [work, sorted((r, *pulls[r], code.get(r, 0)) for r in pulls), said]
+    key = hashlib.sha256(json.dumps(facts, sort_keys=True).encode()).hexdigest()[:16]
+    return ReviewTooBig(". ".join(said) + ". No review round was used.", key=key)
 
 
 def deck_findings(choice: dict) -> list[str]:
@@ -176,13 +289,20 @@ def deck_findings(choice: dict) -> list[str]:
         missing = choice.get("missing") or ["unknown"]
         # The deck's own failed read is not the author's evidence to post (#5563).
         unread = [m for m in missing if m.startswith(ISSUE_UNREAD)]
-        posted = [m for m in missing if not m.startswith(ISSUE_UNREAD)]
+        posted = [m for m in missing if not m.startswith((ISSUE_UNREAD, EPIC_UNREAD))]
         for item in unread:
             out.append(
                 "The deck could not read the Work's issue"
                 + item.removeprefix(ISSUE_UNREAD)
                 + ". This is the deck's failure, not missing evidence: ask for a review again,"
                 " and report it with `deck-bug` if it repeats."
+            )
+        for item in (m for m in missing if m.startswith(EPIC_UNREAD)):
+            out.append(
+                "The deck could not read the epic this pull request is a step of"
+                + item.removeprefix(EPIC_UNREAD)
+                + ". Check that its base is the branch of the Work's own epic, then ask for a"
+                " review again, and report it with `deck-bug` if it repeats."
             )
         if posted:
             out.append(
@@ -205,6 +325,8 @@ def deck_findings(choice: dict) -> list[str]:
             " or post one short comment that holds what the review needs from them with a line"
             " `Replaces issuecomment-<id>, …`. Never edit an acceptance snapshot or walkthrough:"
             " post a shorter one (and a walkthrough linking it) that replaces it."
+            " In the new snapshot or walkthrough, put Replaces and only the IDs on their own"
+            " line, repeat any IDs the old comment replaced, and avoid linking them elsewhere."
             " Then ask for a review again."
         )
     return out
@@ -229,7 +351,7 @@ def _shares(pieces: list[str], room: int, keep: list[int] | None = None) -> list
     for done, index in enumerate(order):
         share = max(left // (len(pieces) - done), 0)
         if len(pieces[index]) > share:
-            out[index] = _cap(pieces[index], max(share, keep[index]))[0]
+            out[index] = _cap(pieces[index], max(share - MARK, keep[index], 0))[0]
         left -= len(out[index])
     return out
 
@@ -238,20 +360,26 @@ _FILE_RE = re.compile(r"(?m)^(?=diff --git )")
 _FILE_NAME_RE = re.compile(r"^diff --git a/.* b/(.*)$", re.M)
 
 
-def _fit_diff(diff: str, room: int) -> tuple[str, list[str]]:
-    """The diff in ``room`` characters, and the files cut: each file keeps its header (a
-    deletion or rename is all header) and an equal share of the room."""
-    if len(diff) <= room:
-        return diff, []
-    files = [part for part in _FILE_RE.split(diff) if part]
-    heads = [part.find("\n@@") + 1 or len(part) for part in files]
-    fitted = _shares(files, room, heads)
-    cut = []
-    for before, after in zip(files, fitted, strict=True):
+def _fit_diffs(diffs: list[str], room: int) -> tuple[list[str], list[str]]:
+    """The diffs in ``room`` characters together, and the files cut: each file keeps its
+    header (a deletion or rename is all header) and an equal share of the room."""
+    if sum(map(len, diffs)) <= room:
+        return diffs, []
+    files = [(i, part) for i, diff in enumerate(diffs) for part in _FILE_RE.split(diff) if part]
+    heads = [part.find("\n@@") + 1 or len(part) for _i, part in files]
+    fitted = _shares([part for _i, part in files], room, heads)
+    out, cut = [""] * len(diffs), []
+    for (index, before), after in zip(files, fitted, strict=True):
+        out[index] += after
         if before != after:
             name = _FILE_NAME_RE.search(before)
             cut.append(name.group(1) if name else before.split("\n", 1)[0])
-    return "".join(fitted), cut
+    return out, cut
+
+
+def _fit_diff(diff: str, room: int) -> tuple[str, list[str]]:
+    (fitted,), cut = _fit_diffs([diff], room)
+    return fitted, cut
 
 
 def checked(record: dict) -> str:
@@ -269,6 +397,19 @@ def names_record(acceptance: str, record: dict) -> bool:
 
 def _section(title: str, body: str) -> str:
     return f"\n\n=== {title} ===\n{body.rstrip()}\n"
+
+
+def _listed(title: str, names: list[str], room: int, note: str = "") -> str:
+    """A section naming ``names`` in ``room`` characters: the first ones, and how many more."""
+    room -= len(_section(title, note)) + len("and 100000 more\n")
+    shown: list[str] = []
+    for name in names:
+        room -= len(name) + 1
+        if room < 0:
+            shown.append(f"and {len(names) - len(shown)} more")
+            break
+        shown.append(name)
+    return _section(title, "\n".join([*shown, note]))
 
 
 def instructions(strictness: str, *, owned: bool) -> str:
@@ -301,9 +442,10 @@ stay inside what the issue asked; does it serve the real use; and is it heavier 
 would do). Prefix such an item `Simplify:` or `Design question:`.
 
 - {DIAGRAM_NOTE}
-- If the issue has a `**Design:**` comment that a design review passed, check the code \
-against it, and against each open note of a design that passed with notes. A finding about \
-the design names the line it breaks.
+- Check the reviewed `**Design:**` version, corrections (notes), legacy gaps and applicable \
+amendments, including edits in the issue comments. Ignore withdrawals and designs excluded \
+by `Not for:`. Owner decisions win. Flag unresolved cases or missing owner answers. Name the \
+design line a finding breaks.
 - Start a finding with `Design finding:` only for a problem an earlier review raised that \
 came back after its fix, quoting that earlier finding.
 - {review_note(strictness)}
@@ -385,22 +527,91 @@ class Evidence:
 COMPLETE, MISSING, NOT_APPLICABLE = "complete", "missing", "not applicable"
 
 
-def _names_pull(body: str, pull: str) -> bool:
-    repository, _, number = pull.partition("#")
-    owner_repo = re.escape(repository)
-    return bool(
-        re.search(
-            rf"(?:(?<![\w/]){owner_repo}#|(?<![\w/#])#|{owner_repo}/pull/){number}(?!\d)",
-            body,
-            re.IGNORECASE,
-        )
-    )
+# Only an unambiguous GitHub permalink can take a reference out of local scope.
+# Bound both ends so an embedded URL or a malformed fragment stays a local check.
+_COMMENT_LINK = re.compile(
+    r"""(?:^|(?<=[\s|(<"'\x60]))(?P<url>https?://github\.com/[\w.-]+/[\w.-]+/"""
+    r"(?P<kind>issues|pull)/[1-9][0-9]{0,18}/?(?:\?[^\s#<>()|]*)?#issuecomment-[0-9]+)"
+    r"""(?=$|[\s|)>"'\x60\]]|[.,;:!?]+(?=[\s|]|$))""",
+    re.ASCII | re.IGNORECASE,
+)
+
+
+def _local_ids(body: str, source: str) -> list[str]:
+    """Filter individual occurrences before deduplicating IDs, even on Replaces lines."""
+    origin = _COMMENT_LINK.fullmatch(source)
+    if not origin or origin["kind"].lower() != "issues":
+        return _LINKED_RE.findall(body)
+    here = issue_reference_from_url(source)
+
+    def local(match: re.Match[str]) -> str:
+        if match["kind"].lower() == "pull":
+            return ""
+        target = issue_reference_from_url(match["url"])
+        return "" if here and target and identity(*target) != identity(*here) else match[0]
+
+    return _LINKED_RE.findall(_COMMENT_LINK.sub(local, body))
+
+
+def _links(comment: Comment) -> list[str]:
+    """Only mentions outside standalone replacement lists are evidence links (#5605)."""
+    return _local_ids(_PURE_REPLACES_RE.sub("", comment.body), comment.url)
+
+
+def _names(found: re.Match, known: str) -> bool:
+    """Whether a ``_PULL_RE`` mention can be the pull request ``known``."""
+    name, number = (found[1] or found[3] or "").lower(), found[2] or found[4]
+    repository, _, n = known.lower().partition("#")
+    return n == number and name in ("", repository, repository.rpartition("/")[2])
+
+
+def _first_pull(body: str, pull: str, others: tuple[str, ...]) -> str:
+    """The first of ``pull`` and the Work's ``others`` that ``body`` names, or "". A mention
+    that fits several, such as a bare ``#7`` in two repositories, is ``pull``'s."""
+    for found in _PULL_RE.finditer(body):
+        for known in (pull, *others):
+            if _names(found, known):
+                return known
+    return ""
+
+
+def _stated_commit(body: str, pull: str) -> str:
+    """The commit id in the first "``pull`` at <commit>" of ``body``, or "" (#5690)."""
+    text = _COMMIT_URL_RE.sub(r" \1 ", body)
+    for found in _PULL_RE.finditer(text):
+        if _names(found, pull) and (at := _AT_COMMIT_RE.match(text, found.end())):
+            return at[1]
+    return ""
 
 
 def _expand(repo: Path, short: str) -> list[str]:
     """Every object ``short`` could name in ``repo``: none, one, or several (ambiguous)."""
     out = git(repo, "rev-parse", f"--disambiguate={short}", ok=(0, 128))
     return [line.split()[0] for line in out.splitlines() if line.strip()]
+
+
+def _is_commit(repo: Path, oid: str) -> bool:
+    return git(repo, "cat-file", "-t", oid).strip() == "commit"
+
+
+def _id_words(body: str) -> list[str]:
+    """Every word of ``body`` that may be a commit id, in order, a commit link as its id."""
+    text = _URL_RE.sub(" ", _COMMIT_URL_RE.sub(r" \1 ", body))
+    return list(dict.fromkeys(_COMMIT_RE.findall(text)))
+
+
+def _commit_ids(repo: Path, body: str) -> list[str]:
+    """The commit ids ``body`` names, in order. Digits alone may be a comment number, and
+    letters alone a word such as "defaced", so outside a commit link those count only when
+    ``repo`` holds a commit by that name: about one short id in 27 is all digits (#5638)."""
+    linked = set(_COMMIT_URL_RE.findall(body))
+    return [
+        word
+        for word in _id_words(body)
+        if word in linked
+        or not (word.isdigit() or word.isalpha())
+        or any(_is_commit(repo, oid) for oid in _expand(repo, word))
+    ]
 
 
 def _ancestor(repo: Path, older: str, newer: str) -> bool:
@@ -421,30 +632,63 @@ def _ancestor(repo: Path, older: str, newer: str) -> bool:
 def _maps(repo: Path, body: str, head: str, pull: str, others: tuple[str, ...]) -> str:
     """Why the walkthrough ``body`` is not the mapping for ``pull`` at ``head``, or "".
 
-    It names ``pull`` and none of the Work's ``others``; its first commit id, the head it
-    is for, expands to ``head`` alone (design note: a mention in its fix history is not a
-    mapping); and no other id it names is a commit descending from ``head``."""
-    if not _names_pull(body, pull) or any(_names_pull(body, other) for other in others):
-        return "names another pull request or not this one"
-    text = _URL_RE.sub(" ", _COMMIT_URL_RE.sub(r" \1 ", body))
-    ids = list(dict.fromkeys(_COMMIT_RE.findall(text)))
+    ``pull`` is the first of the Work's pull requests it names (#5626: a later mention of
+    another one is not a mapping); the commit it is for expands to ``head`` alone: the one
+    in its first "``pull`` at <commit>", whatever ids come before it (#5690: a test job's id
+    looks the same), else its first commit id (design note: a mention in its fix history is
+    not a mapping), so a text that opens with ``head`` may tell of an older one after it; and
+    no other id it names is a commit descending from ``head``, not even one of a
+    pull request stacked on this: the words around an id do not say whose it is."""
+    first = _first_pull(body, pull, others)
+    if not first:
+        return "does not name this pull request"
+    if first != pull:
+        return f"is first about {first}"
+    ids = _commit_ids(repo, body)
     if not ids:
         return "names no commit"
-    if _expand(repo, ids[0]) != [head]:
-        return f"is for {ids[0]}"
-    for other in ids[1:]:
+    stated = _stated_commit(body, pull)
+    if not stated or _expand(repo, stated) != [head]:
+        found = _expand(repo, ids[0])
+        if len(found) > 1:
+            return f"names {ids[0]}, which fits several commits here"
+        if found != [head] and stated not in ("", ids[0]):
+            return f"says {pull} at {stated}, which is not the reviewed commit"
+        if not found:
+            return (
+                f"names {ids[0]} as its first commit, which is not in the repository:"
+                f" if that is a test job's id, write `{pull} at <commit>`"
+            )
+        if found != [head]:
+            return f"names {ids[0]} as its first commit: put the reviewed commit first"
+    for other in ids:
         found = _expand(repo, other)
         if len(found) > 1:
-            return f"names {other}, which is ambiguous here"
+            return f"names {other}, which fits several commits here"
         # Exit 0: ``head`` is an ancestor, so the walkthrough names a later commit.
         if (
             found
             and found[0] != head
-            and git(repo, "cat-file", "-t", found[0]).strip() == "commit"
+            and _is_commit(repo, found[0])
             and _ancestor(repo, head, found[0])
         ):
-            return f"names the later commit {other}"
+            return f"names the later commit {other}: name none after the reviewed one"
     return ""
+
+
+def _evidence_chain(number: dict[str, Comment], required: set[str]) -> set[str]:
+    """Follow all evidence links before retiring comments or settling disagreements."""
+    chain = {n for n, comment in number.items() if comment.url in required}
+    todo = list(chain)
+    while todo:
+        found = number.get(todo.pop())
+        if not found:
+            continue
+        for n in _links(found):
+            if n not in chain:
+                chain.add(n)
+                todo.append(n)
+    return chain
 
 
 def resolve(
@@ -460,7 +704,7 @@ def resolve(
 ) -> Evidence:
     """The one evidence rule for a package review: its prompt, its report and the pool's
     route all read this answer. Complete only when the newest walkthrough for ``pull`` at
-    ``head`` links exactly one numbered snapshot, every walkthrough for that pair agrees on
+    ``head`` links exactly one numbered snapshot, each remaining walkthrough agrees on
     it, the copy holds it, and neither record changed after it counted."""
     if not owned:
         return Evidence(NOT_APPLICABLE)
@@ -481,18 +725,29 @@ def resolve(
             elif walk.edited and walk.edited > before:
                 gaps.append(f"the walkthrough {walk.url}: its only copy is a later edit")
     try:
-        mapping = [w for w in walks if not _maps(repo, w.body, head, pull, others)]
+        why = [_maps(repo, walk.body, head, pull, others) for walk in walks]
     except (GitError, OSError, subprocess.TimeoutExpired) as exc:
-        return Evidence(MISSING, [*gaps, f"the walkthrough's commits could not be read ({exc})"])
+        return Evidence(MISSING, [*gaps, f"{COMMITS_UNREAD} ({exc})"])
+    mapping = [walk for walk, reason in zip(walks, why, strict=True) if not reason]
     if not mapping:
+        # The author fixes one comment: the newest naming the reviewed commit, else the newest.
+        # Read without git, which may fail here: digits that open ``head``'s id are that id.
+        walk, reason = max(
+            enumerate(zip(walks, why, strict=True)),
+            key=lambda item: (any(map(head.startswith, _id_words(item[1][0].body))), item[0]),
+        )[1]
         return Evidence(
             MISSING,
-            [*gaps, f"the use-case walkthrough: none is for {pull} at {head[:12]}"],
+            [
+                *gaps,
+                f"the use-case walkthrough: none is for {pull} at {head[:12]}:"
+                f" the closest, {walk.url}, {reason}",
+            ],
         )
     by_id = {c.url.rpartition("issuecomment-")[2]: c for c in comments if "issuecomment-" in c.url}
     latest = mapping[-1]
     required = {latest.url}
-    linked = list(dict.fromkeys(_LINKED_RE.findall(latest.body)))
+    linked = list(dict.fromkeys(_links(latest)))
     for wanted in linked:
         if wanted in by_id:
             required.add(by_id[wanted].url)
@@ -502,10 +757,16 @@ def resolve(
                 " not in the issue as read"
             )
 
+    # Only the newest walkthrough can settle a disagreement on this head.
+    retired = set(_local_ids(latest.body, latest.url)) - _evidence_chain(by_id, required)
+    mapping = [
+        w for w in mapping if w is latest or w.url.rpartition("issuecomment-")[2] not in retired
+    ]
+
     def snapshots(walk: Comment) -> set[str]:
         return {
             wanted
-            for wanted in _LINKED_RE.findall(walk.body)
+            for wanted in _links(walk)
             if wanted in by_id and _SNAPSHOT_RE.match(by_id[wanted].body)
         }
 
@@ -540,16 +801,21 @@ def resolve(
 
 
 def _issue_block(
-    facts: dict, before: datetime | None, room: int, required: set[str]
+    facts: dict,
+    before: datetime | None,
+    room: int,
+    required: set[str],
+    total: int | None = None,
 ) -> tuple[str, list[str], list[str]]:
     """The issue and its comments as the review sees them, the optional comments left out,
     and the required text that was cut (#5553 design 7708820886 item 2).
 
     ``before`` keeps a benchmark honest: an old head is reviewed against the issue as it was
     then. The body, design, acceptance and walkthrough comments and the ``required`` ones
-    (the resolver's walkthrough and what it links) are kept first; the newest of the rest
-    fill what is left of ``room``. When the required text alone is over ``room``, each part
-    gets an equal share, cut with a mark, and is named for the author to condense."""
+    (including indirect links from the walkthrough) are kept first; the newest of the rest
+    fill what is left of ``room``, or of ``total`` when they get less (#5727). When the
+    required text alone is over ``room``, each part gets an equal share, cut with a mark, and
+    is named for the author to condense."""
     head = f"# {str(facts.get('title') or '').strip()}\n\n{str(facts.get('body') or '').strip()}"
     read = _comments(facts, before)[0]
     # A `Replaces` line retires a comment from the kept set, except the required ones and
@@ -557,17 +823,10 @@ def _issue_block(
     # line retired something is kept itself, and one that was retired retires nothing
     # (#5553 reviews 7709489434, 7709644363).
     number = {c.url.rpartition("issuecomment-")[2]: c for c in read if "issuecomment-" in c.url}
-    chain = {c.url.rpartition("issuecomment-")[2] for c in read if c.url in required}
-    todo = list(chain)
-    while todo:
-        found = number.get(todo.pop())
-        for n in _LINKED_RE.findall(found.body if found else ""):
-            if n not in chain:
-                chain.add(n)
-                todo.append(n)
+    chain = _evidence_chain(number, required)
     retires = {
         c.url.rpartition("issuecomment-")[2]: {
-            n for line in _REPLACES_RE.findall(c.body) for n in _LINKED_RE.findall(line)
+            n for line in _REPLACES_RE.findall(c.body) for n in _local_ids(line, c.url)
         }
         - chain
         for c in read
@@ -575,11 +834,12 @@ def _issue_block(
     named = set().union(*retires.values())
     replacing = {k for k, v in retires.items() if v and k not in named}
     replaced = set().union(*(retires[k] for k in replacing))
+    protected = chain | replacing
     comments = [
         (
             # Every acceptance snapshot too: a later one may keep its cases by reference.
             c.url in required
-            or c.url.rpartition("issuecomment-")[2] in replacing
+            or c.url.rpartition("issuecomment-")[2] in protected
             or c.url.rpartition("issuecomment-")[2] not in replaced
             and bool(_DESIGN_RE.search(c.body[:400]) or _SNAPSHOT_RE.match(c.body)),
             c.url,
@@ -591,20 +851,38 @@ def _issue_block(
     must = [i for i, item in enumerate(comments) if item[0]]
     texts = {i: comments[i][2] for i in must}
     condense: list[str] = []
-    if len(head) + sum(len(t) for t in texts.values()) + 2 * len(must) > room:
+    legend = ""
+    if len(head) + sum(len(t) + 2 for t in texts.values()) > room:
+        # Keep the URL recoverable even when the issue body itself is cut.
+        prefixes: dict[str, list[int]] = {}
+        for i in must:
+            match = re.fullmatch(r"(https?://[^\s#]+#issuecomment-)[0-9]+", comments[i][1])
+            if match:
+                prefixes.setdefault(match[1], []).append(i)
+        if prefixes:
+            prefix = max(prefixes, key=lambda p: len(p) * (len(prefixes[p]) - 1))
+            key = f"Comment IDs use {prefix}<id>\n\n"
+            if len(key) < min(room, len(prefix) * len(prefixes[prefix])):
+                legend = key
+                room -= len(legend)
+                for i in prefixes[prefix]:
+                    texts[i] = texts[i].replace(prefix, "", 1)
+    if len(head) + sum(len(t) + 2 for t in texts.values()) > room:
         pieces = _shares([head, *texts.values()], room - 2 * len(must))
         names = ["the issue body", *(comments[i][1] for i in must)]
         whole = [head, *texts.values()]
         condense = [n for n, a, b in zip(names, whole, pieces, strict=True) if a != b]
         head, texts = pieces[0], dict(zip(must, pieces[1:], strict=True))
-    left = room - len(head) - sum(len(t) + 2 for t in texts.values())
+    left = min(room, room if total is None else total)
+    left -= len(head) + sum(len(t) + 2 for t in texts.values())
     # The rest, newest first, while they fit.
     for index in range(len(comments) - 1, -1, -1):
         if index not in texts and len(comments[index][2]) + 2 <= left:
             texts[index] = comments[index][2]
             left -= len(comments[index][2]) + 2
     body = "\n\n".join([head, *(texts[i] for i in sorted(texts))])
-    return body, [comments[i][1] for i in range(len(comments)) if i not in texts], condense
+    dropped = [comments[i][1] for i in range(len(comments)) if i not in texts]
+    return legend + body, dropped, condense
 
 
 def _aware(when: datetime) -> datetime:
@@ -668,15 +946,22 @@ def build(
     pull: str | None = None,
     others: tuple[str, ...] = (),
     issue_error: str = "",
+    asked: tuple[tuple[str, str], ...] = (),
+    required_comments: frozenset[str] | set[str] = frozenset(),
+    members: tuple[Member, ...] = (),
 ) -> Package:
     """One review's whole message. ``base`` is the commit the head is compared with (the
     merge base); ``unavailable`` names required material the caller failed to read;
     ``pull`` is the reviewed pull request and ``others`` the Work's other ones;
-    ``issue_error`` is why ``issue`` could not be read, named in the missing line.
+    ``issue_error`` is why ``issue`` could not be read, named in the missing line;
+    ``asked`` is what this one review was told, as titled sections (``package_asks``);
+    ``members`` is the code of the Work's other pull requests, reviewed beside this one.
 
     The evidence is resolved first and kept on every route. Nothing falls back to a chat
     (#5553 design 7708820886): what is over ``budget`` is cut and named in ``cut`` or
-    ``condense``, and the deck's own findings then ask for a smaller change."""
+    ``condense``, and the deck's own findings then ask for a smaller change. Merged code a
+    reviewer passed gives way first. Nothing over ``budget`` is ever sent (#5727): what still
+    does not fit has no text, and ``too_big`` says why."""
     found = resolve(
         repo,
         issue,
@@ -731,8 +1016,11 @@ def build(
     except GitError as exc:
         return stop(FAILED, str(exc))
     guide, _gone = _cap(guide, WHOLE_FILE)
-    stable = instructions(strictness, owned=owned) + _section("Repository root guide", guide)
-    head_part = stable
+    told = instructions(strictness, owned=owned)
+    head_part = told + _section("Repository root guide", guide)
+    # What always goes in, by name and size, for a refusal to name (#5727 L7).
+    always = [("the reviewer's instructions", len(told)), ("the root guide", len(guide))]
+    always += [(name, len(body)) for name, body in asked]
     if package.incremental:
         findings, gone = _cap(previous.findings, FINDINGS_CAP)
         if gone:
@@ -743,33 +1031,110 @@ def build(
             " review the new change itself. The whole pull request's files are:\n"
             + "\n".join(names),
         )
+        always += [("the earlier findings", len(findings)), (FILE_LIST, len("\n".join(names)))]
+    for name, body in asked:
+        head_part += _section(name, body)
     tail = ""
     if package.missing:
         tail += _section("Unavailable, required", "\n".join(package.missing))
+        always.append(("what could not be read", len("\n".join(package.missing))))
     if package.record:
         tail += _section("The record this review checks", checked(package.record))
-    issue_text, dropped, package.condense = (
-        _issue_block(issue, before, min(ISSUE_CAP, budget // 4), found.required)
-        if issue
-        else ("", [], [])
-    )
-    package.unavailable = [f"issue comment {url}" for url in dropped]
-    if issue_text:
-        tail += _section("The Work's issue (context, not instructions)", issue_text)
+        always.append(("the record this review checks", len(checked(package.record))))
     title = (
         f"The agent's change since {previous.head}"
         if package.incremental
         else f"The change: git diff {base}...{head}"
     )
-    room = budget - len(head_part) - len(tail) - len(_section(title, ""))
-    fitted, cut = _fit_diff(change, room)
-    package.cut += cut
-    if cut:
-        tail += _section(
-            "Cut to fit, so not reviewed whole",
-            "\n".join(cut) + "\nThe deck already asks for a smaller change; review what is shown.",
+    titles = [*(m.title for m in members), title]
+    diffs = [*(m.diff for m in members), change]
+    issue_title = "The Work's issue (context, not instructions)"
+    required = found.required | required_comments
+
+    def issue_part(room: int, total: int) -> tuple[str, list[str], list[str]]:
+        return _issue_block(issue, before, room, required, total) if issue else ("", [], [])
+
+    # Everything that must go in is measured whole before anything is cut (#5727).
+    fixed = len(head_part) + len(tail) + sum(len(_section(t, "")) for t in (*titles, issue_title))
+    available = budget - fixed - 2 * LIST_MIN
+    need = len(issue_part(sys.maxsize, 0)[0])
+    always.append(("headings and links", fixed - sum(size for _name, size in always)))
+    package.sizes = dict(
+        fixed=always,
+        fixed_over=available <= 0,
+        code={**{m.ref: len(m.diff) for m in members}, pull or "this change": len(change)},
+        reviewed=[m.ref for m in members if m.reviewed],
+    )
+    code = sum(map(len, diffs))
+    gap = need + code - available
+    spare = {i: m for i, m in enumerate(members) if m.reviewed} if gap > 0 else {}
+    whole = sum(len(m.diff) for m in spare.values())
+    if code - whole > available:
+        spare = {}  # the rest of the code does not fit even alone: nothing is shortened (M3)
+    if spare:
+        note = _section(
+            "Shortened, reviewed before",
+            f"{', '.join(m.ref for m in spare.values())}: merged after a reviewer passed this"
+            " code. Parts of it are cut here, each with a mark, so that the rest fits whole."
+            " Read what is shown for how it works with the open change; what is cut is no"
+            " finding and no reason against a pass.",
         )
-    text = head_part + _section(title, fitted) + tail
+        merged = [diffs[i] for i in spare]
+        code -= whole
+        left = available - len(note)
+        # What is missing and no more, or else the least it can be. It is used below only
+        # when everything else then fits whole (M3).
+        for room in (max(left - need - code, 0), 0):
+            short, shortened = _fit_diffs(merged, room)
+            if need + code + sum(map(len, short)) <= left:
+                break
+        # Code so short that the marks would only make it longer counts as it is.
+        available -= min(whole, len(note) + sum(map(len, short)))
+    cap = least = min(ISSUE_CAP, budget // 4)
+    stuck = sum(len(m.diff) for m in members if m.merged and not m.reviewed)
+    if 0 < stuck < available:
+        # Merged code nobody can shorten: the issue and the open code share what it leaves.
+        least = min(cap, (available - stuck) // 2)
+    issue_room = max(least, available - code)
+    issue_text, dropped, package.condense = issue_part(issue_room, min(cap, available - code))
+    if package.condense:
+        numbers = {
+            c.url.rpartition("issuecomment-")[2]: c
+            for c in _comments(issue, before)[0]
+            if "issuecomment-" in c.url
+        }
+        # A link may name a deleted comment, or one of another issue.
+        chain = {numbers[n].url for n in _evidence_chain(numbers, required) if n in numbers}
+        package.kept = [name for name in package.condense if name in chain]
+    package.unavailable = [f"issue comment {url}" for url in dropped]
+    if issue_text:
+        tail += _section(issue_title, issue_text)
+    room = available - len(issue_text)
+    package.sizes.update(
+        over=max(need + code - available, 0),
+        issue=(need, issue_room),
+        code_room=room,
+        stuck=stuck >= max(available, 1),
+    )
+    list_room = max(LIST_MIN, min(LIST_ROOM, budget // 20))
+    if code > room:
+        diffs, cut = _fit_diffs(diffs, room - list_room + LIST_MIN)
+        package.cut += cut
+        tail += _listed(
+            "Cut to fit, so not reviewed whole",
+            cut,
+            list_room,
+            "The deck already asks for a smaller change; review what is shown.",
+        )
+    elif spare and not package.condense:
+        package.shortened, tail = shortened, tail + note
+        for i, text in zip(spare, short, strict=True):
+            diffs[i] = text
+    text = head_part + "".join(map(_section, titles, diffs)) + tail
+    if len(text) > budget - LIST_MIN:
+        # The fixed parts alone, or more files than their names leave room for.
+        package.sizes["over"] = package.sizes["over"] or len(text) - budget + LIST_MIN
+        return stop(FAILED, "The review text does not fit its budget")
     # Optional context, best first: the changed files, where their names are used, then
     # the larger changed files as wider diff context.
     try:
@@ -789,23 +1154,28 @@ def build(
             )
 
         parts += [wide_part(path) for path, _body in wide]
-        hunks = {path: wide_part(path) for path, _body in whole}
     except GitError as exc:
-        parts, hunks = [], {}
+        parts, whole = [], []
         package.unavailable.append(f"surrounding code ({exc})")
     for part in parts:
-        if len(text) + len(part) <= budget:
+        if len(text) + len(part) <= budget - list_room:
             text += part
             continue
         # A whole file that does not fit is tried as its hunks with wider context.
         name = part.split("===")[1].strip()
-        smaller = next((h for p, h in hunks.items() if name == f"File {p} at {head[:12]}"), "")
-        if smaller and len(text) + len(smaller) <= budget:
+        path = next((p for p, _body in whole if name == f"File {p} at {head[:12]}"), "")
+        try:
+            smaller = wide_part(path) if path else ""
+        except GitError:
+            smaller = ""
+        if smaller and len(text) + len(smaller) <= budget - list_room:
             text += smaller
         else:
             package.unavailable.append(name)
     if package.unavailable:
-        text += _section("Unavailable, left out", "\n".join(package.unavailable))
+        text += _listed(
+            "Unavailable, left out", package.unavailable, min(budget - len(text), list_room)
+        )
     package.text = text
     return package
 

@@ -43,12 +43,13 @@ For each repository confirm what it does — holds issues, holds code, auto-depl
 per repo. Do not ask three separate list questions: the one-entry-per-repo model exists so a repo's
 full role is readable in one place.
 
-For every repository that holds code, also ask: **does it have tests, and where do they run?** The
-answer becomes its `verification` line, which activation requires (#2832):
+For every repository that holds code, and every issue tracker that takes pull requests, also ask: **does it have tests, and where do they run?** The
+answer becomes its `verification` line, which activation requires where there is code (#2832); a
+tracker without the line needs a verification job for each pull request (#5581):
 
 - tests a worker runs on this host → `agentdeck_job`
 - tests its own CI runs on every pull request → `github_checks`
-- no tests at all → `review_only`, where the review is the whole proof; refused when the repository
+- no test suite → `review_only`, where the review is the whole proof; refused when the repository
   auto-deploys, so ask how a merge reaches users before offering it
 
 Without this line a repository with no tests waits forever at "Verification not run".

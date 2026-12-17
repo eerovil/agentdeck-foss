@@ -71,12 +71,14 @@ class EpicBase:
     read; ``epic`` the epic as ``owner/repo#n`` when one opted in (with no ``branch``: it is in
     another repository); ``repositories`` the code repositories the branch is in when they are
     not the issue's own (#5250); ``problem`` why the deck could not read the parent or make the
-    branch, for the brief."""
+    branch, for the brief; ``parent`` the issue's parent as ``owner/repo#n``, whether or not it
+    opted in (#5594)."""
 
     branch: str = ""
     epic: str = ""
     problem: str = ""
     repositories: tuple[str, ...] = ()
+    parent: str = ""
 
     @property
     def start(self) -> str:
@@ -329,11 +331,12 @@ async def epic_base(repository: str, number: int, layout: Layout = NO_LAYOUT) ->
     if unread:
         log.warning("epic branch: the parent of %s#%s is unread: %s", repository, number, unread)
         return EpicBase(problem=f"its parent issue could not be read ({unread})")
-    epic, epic_number_ = _epic_of(parent, repository)
-    if not epic:
+    if parent is None:
         return NONE
+    above = _parent_ref(parent, repository)
+    epic, epic_number_ = _epic_of(parent, repository)
     if epic_number_ is None:
-        return EpicBase(epic=epic)
+        return EpicBase(epic=epic, parent=above)
     branch = branch_name(epic_number_)
     targets, elsewhere = code_repositories(repository, layout)
     if not targets:
@@ -341,6 +344,7 @@ async def epic_base(repository: str, number: int, layout: Layout = NO_LAYOUT) ->
             branch=branch,
             epic=epic,
             problem=f"{repository} holds no code and its project names no code checkout",
+            parent=above,
         )
     found = await asyncio.gather(
         *(_place(target, epic_number_, epic, layout) for target in targets)
@@ -352,8 +356,11 @@ async def epic_base(repository: str, number: int, layout: Layout = NO_LAYOUT) ->
             epic=epic,
             problem="; ".join(problems),
             repositories=targets if elsewhere else (),
+            parent=above,
         )
-    return EpicBase(branch=branch, epic=epic, repositories=targets if elsewhere else ())
+    return EpicBase(
+        branch=branch, epic=epic, repositories=targets if elsewhere else (), parent=above
+    )
 
 
 #: How much of the epic's own text a part's reviewer is handed (#5243); past it, a note.

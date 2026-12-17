@@ -93,6 +93,43 @@ def test_each_head_keeps_its_newest_verdict_whatever_the_order(tmp_path):
     assert issue_marks("eerovil/agentdeck#4", cache).verdicts == ()
 
 
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("action", ["edited", "deleted"])
+def test_spec_removal_survives_redelivery(tmp_path, reverse, action):
+    root, cache = tmp_path / "hooks", GitHubMetadataCache(tmp_path / "cache.sqlite3")
+    rows = [body(30, SPEC), body(30, "Gone", action=action)]
+    for row in reversed(rows) if reverse else rows:
+        deliver(root, row)
+    tailer = WebhookTailer(root, consumer="live")
+    service = IssueMarksService(root, cache=cache)
+    service.apply_batch(tailer.read())
+    tailer.commit()
+    assert issue_marks("eerovil/agentdeck#3", cache).spec is None
+    deliver(root, body(31, "Other comment", action="edited"))
+    if reverse:
+        deliver(root, body(32, "Other comment", action="deleted"))
+    service.apply_batch(tailer.read())
+    tailer.commit()
+    service = IssueMarksService(root, cache=GitHubMetadataCache(tmp_path / "cache.sqlite3"))
+    deliver(root, body(30, SPEC))
+    service.apply_batch(tailer.read())
+    tailer.commit()
+    assert issue_marks("eerovil/agentdeck#3", cache).spec is None
+    deliver(root, body(30, SPEC, action="edited"))
+    service.apply_batch(tailer.read())
+    tailer.commit()
+    assert issue_marks("eerovil/agentdeck#3", cache).spec is None
+    restored = json.loads(body(30, SPEC, action="edited"))
+    restored["comment"]["updated_at"] = "2026-10-29T08:01:00Z"
+    deliver(root, json.dumps(restored).encode())
+    service.apply_batch(tailer.read())
+    tailer.commit()
+    assert (issue_marks("eerovil/agentdeck#3", cache).spec is None) == (action == "deleted")
+    deliver(root, body(33, SPEC))
+    service.apply_batch(tailer.read())
+    assert issue_marks("eerovil/agentdeck#3", cache).spec.id == 33
+
+
 def test_a_running_service_says_look_again_only_when_a_work_may_read_differently(
     tmp_path, monkeypatch
 ):

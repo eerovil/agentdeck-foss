@@ -1,7 +1,7 @@
 {# The Work-first front page's live parts (#2219), most needing the owner first (#3818,
    replacing #3578's): `starred` (every starred Work, each also in its own group, #4121, #4745),
    `opened` (the Works last opened, each also in its own group, #4962), `needs` (Needs answer), `release`, `stuck`, `active`, `cleanup` (Issue
-   closed, Not started), `waiting`, `live`, `try` (Waiting for a try, #4210), `finished`, `paused`, `parked` (#4305), `stopped`, `created` (one page of Recently created, #5064). `part` picks one. The
+   closed, Not started), `waiting`, `live`, `try` (Waiting for a try, #4210), `finished`, `parked` (#4305), `stopped`, `created` (one page of Recently created, #5064). `part` picks one. The
    Work lists are keyed rows that `work_list.js`
    swaps by `data-work-id` and `data-work-rev`, so an unchanged row keeps focus; each part
    draws its own header, so its count moves with the push that changed it. `summary` is the
@@ -66,7 +66,7 @@
     its own chat too, even while it shows a child (#4949); its progress line opens the child. -#}
 {%- if item.card.chat_href %} data-chat-href="{{ item.card.chat_href }}"{% endif %}
 {%- endmacro -%}
-{%- macro row(item, hidden=false, group="", paused=false, older=false) -%}
+{%- macro row(item, hidden=false, group="", older=false) -%}
 {#- A Recently created row (#5064) is a way to the Work, like Show older's: no buttons. -#}
 {%- set bare = group == "created" -%}
 {%- set card = item.card -%}
@@ -81,9 +81,8 @@
     and every action is on its Work page. -#}
 {%- set idle = item.idle_days and not hidden and not older -%}
 {%- if older or idle or bare %}{% set side = [] %}
-{%- elif (item.trying or item.testing) and not hidden and not paused %}{% set side = item.tried %}
+{%- elif (item.trying or item.testing) and not hidden %}{% set side = item.tried %}
 {%- elif hidden %}{% set side = [item.bring_back] %}
-{%- elif paused %}{% set side = [item.resume] %}
 {%- elif item.section == "finished" %}{% set side = [item.archive] %}
 {%- elif op and op.category == "unstarted" %}{% set side = [item.start] %}
 {%- elif (op and op.category == "issue_closed") or item.finish_unproven %}{% set side = [item.finish] %}
@@ -127,7 +126,7 @@
       {%- set asked = item.map.questions[0] if item.map and item.map.questions else none -%}
       {%- set said = item.line or asked or named or not op %}<span class="fr-reason{% if asked or (op and card.question and op.reason == card.question) %} fr-asks{% endif %}">{{ asked.line if asked else item.line }}</span>{{ size(card, lead=said) }}</span>
       {#- The buttons' place ends the age's float, so both always share the last line. -#}
-      {%- set tried = (item.trying or item.testing) and not hidden and not paused -%}
+      {%- set tried = (item.trying or item.testing) and not hidden -%}
       {%- if not hidden and not (op and op.category == "issue_closed") and not item.finish_unproven %}<span class="fr-when">{{ use_dot(card.use) }}{{ age(card) }}<span class="fr-source fr-ref">{{ ref(item) }}</span>{{ room(side, tried) }}</span>
       {%- elif not hidden and card.use %}<span class="fr-when">{{ use_dot(card.use) }}{{ room(side, tried) }}</span>
       {%- else %}{{ room(side, tried) }}{% endif -%}
@@ -143,12 +142,11 @@
   {%- else %}<span class="fr-tree" data-work-tree>{{ item.progress }}</span>{% endif %}
   {%- endif %}
   {%- if older or idle or bare %}
-  {%- elif (item.trying or item.testing) and not hidden and not paused %}
+  {%- elif (item.trying or item.testing) and not hidden %}
   <span class="fr-side fr-tried">{% for button in item.tried %}{{ control(item.actor, button) }}{% endfor %}</span>
   {%- elif side %}
   <span class="fr-side">
     {%- if hidden %}{{ control(card, item.bring_back) }}
-    {%- elif paused %}{{ control(card, item.resume) }}
     {%- elif item.section == "finished" %}{{ control(card, item.archive) }}
     {%- elif op.category == "unstarted" %}{{ control(item.actor, item.start) }}
     {%- else %}{{ control(item.actor, item.finish) }}{% endif %}
@@ -256,13 +254,12 @@
 {%- endfor %}
 
 {%- elif part == "starred" %}
-{#- Every starred Work, whatever it is doing (#4121); its own group lists it too (#4745). A paused row
-    keeps its Resume unless it is idle (#4633). Its header and rows take no height while nothing is starred. #}
+{#- Every starred Work, whatever it is doing (#4121); its own group lists it too (#4745). Its header and rows take no height while nothing is starred. #}
 {%- if front.starred %}
 {{ head("starred", "Starred", front.starred | length, new=front.starred_new) }}
 {%- endif %}
 {%- for item in front.starred %}
-{{ put(row, item, group="starred", paused=item.section == "paused") }}
+{{ put(row, item, group="starred") }}
 {%- endfor %}
 
 {%- elif part == "opened" %}
@@ -273,7 +270,7 @@
 {{ head("opened", "Recently opened", items | length) }}
 {%- endif %}
 {%- for item in items %}
-{{ put(row, item, group="opened", paused=item.section == "paused") }}
+{{ put(row, item, group="opened") }}
 {%- endfor %}
 
 {%- elif part in front_group_parts or part in ("needs", "release", "stuck", "cleanup") %}
@@ -303,7 +300,7 @@
 {%- set rest = [
   ("working", "working now", front.active), ("waiting", "waiting", front.waiting),
   ("testing", "in testing", front.testing), ("live", "live checking", front.live),
-  ("try", "waiting for a try", front.trying), ("paused", "paused", front.paused),
+  ("try", "waiting for a try", front.trying),
   ("parked", "parked", front.parked), ("finished", "finished this week", front.recent),
 ] %}
 <span>Also on the deck:</span>
@@ -342,20 +339,6 @@
 {{ put(row, item, group="testing") }}
 {%- endfor %}
 
-{%- elif part == "paused" %}
-{#- The Works a person paused (#2548), each row with only Resume (#2566). #}
-{%- set items = front.paused %}
-{%- if items %}
-{{ head("paused", "Paused", items | length, "until you resume them") }}
-{%- for item in items %}
-{{ put(row, item, group="paused", paused=true) }}
-{%- endfor %}
-{%- endif %}
-{#- Hidden (#2238) is one link line to its own list. #}
-{%- if front.hidden %}
-<p class="work-more"><a href="/works?view=hidden" data-hidden-link>Hidden ({{ front.hidden | length }}) &rarr;</a></p>
-{%- endif %}
-
 {%- elif part == "parked" %}
 {#- The Works a person parked until they write (#4305): out of Waiting, which lists only what
     something automatic moves on. Each row opens its chat for that message. #}
@@ -366,6 +349,10 @@
 {%- for item in items %}
 {{ put(row, item, group="parked") }}
 {%- endfor %}
+{#- Hidden (#2238) is one link line to its own list. #}
+{%- if front.hidden %}
+<p class="work-more"><a href="/works?view=hidden" data-hidden-link>Hidden ({{ front.hidden | length }}) &rarr;</a></p>
+{%- endif %}
 
 {%- elif part == "hidden" %}
 {#- The Works Hide or Archive took off the front page (#2238), each with only Bring back. #}

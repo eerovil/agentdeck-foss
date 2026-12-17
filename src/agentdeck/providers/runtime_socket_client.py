@@ -14,6 +14,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import sys
+from pathlib import Path
+from urllib.parse import quote
 
 import httpx
 
@@ -22,6 +26,23 @@ from ..models import InjectResult
 from ..runtime_socket import runtime_socket_path  # noqa: F401 — re-exported
 
 log = logging.getLogger(__name__)
+
+#: Says which process sends, for the runtime's log (#5625): its program's name, pid and
+#: folder. Never its arguments, which may hold a token.
+SENDER_HEADER = "x-agentdeck-sender"
+# How long the deck waits for an agent's receipt list to answer (#5625).
+RECEIPT_READ_S = 20.0
+
+
+def _sender() -> str:
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = "?"
+    program = Path(sys.argv[0] if sys.argv else "").stem
+    if program == "__main__":  # ``python -m agentdeck.web_worker`` names its file instead
+        program = Path(sys.argv[0]).parent.name
+    return f"{quote(program) or '?'} pid={os.getpid()} cwd={quote(cwd)}"
 
 # The errors a request meets when its connection breaks before any answer comes
 # back: the socket could not be opened, or it was closed under the request. A
@@ -83,6 +104,7 @@ class RuntimeSocketClient:
             transport=self._new_transport(),
             base_url="http://agentdeck-runtime",
             timeout=httpx.Timeout(30.0, read=None),
+            headers={SENDER_HEADER: _sender()},
         )
 
     def _client(self) -> httpx.AsyncClient:
@@ -173,6 +195,11 @@ class RuntimeSocketClient:
 
     async def delivery_absent(self, session_id: str, key: str, delivery_id: str) -> bool:
         """Only a successful read of the original store can authorize a fenced replay."""
+        same, receipt = await self._receipt(session_id, key, delivery_id)
+        return same and receipt is None
+
+    async def _receipt(self, session_id: str, key: str, delivery_id: str) -> tuple[bool, object]:
+        """Whether the runtime still answers for this session, and its stored receipt."""
         provider = self.account.provider_id
         params = {"key": key, "delivery_id": delivery_id}
         if provider == "codex":
@@ -190,7 +217,7 @@ class RuntimeSocketClient:
         else:
             worker = data.get("worker")
             same = isinstance(worker, dict) and worker.get("session_id") == session_id
-        return same and data["receipt"] is None
+        return same, data["receipt"]
 
     async def delivery_spent(self, provider: str, session_id: str, delivery_id: str) -> bool:
         """Whether the runtime already holds a durable receipt for this delivery.
@@ -223,6 +250,32 @@ class RuntimeSocketClient:
             return response.json().get("receipt") is not None
         except (httpx.HTTPError, TypeError, ValueError, AttributeError):
             return False
+
+    async def delivered(self, session_id: str, delivery_id: str) -> bool:
+        """Whether the agent's receipt proves it got this message (#5625).
+
+        False on any doubt: no receipt, a refused, uncertain or half-written one, or a
+        runtime that is silent or no longer holds the session.
+        """
+        key = self.worker_key(session_id)
+        if key is None and self.account.provider_id == "codex":
+            key = session_id  # a Codex receipt is read by its thread; most have no worker
+        if not key:
+            return False
+        try:
+            async with asyncio.timeout(RECEIPT_READ_S):
+                same, receipt = await self._receipt(session_id, key, delivery_id)
+        except (httpx.HTTPError, TimeoutError, TypeError, ValueError) as exc:
+            log.info("no receipt answer for %s from %s: %s", delivery_id, session_id, exc)
+            return False
+        return (
+            same
+            and isinstance(receipt, dict)
+            and receipt.get("action") not in (None, "", "rejected", "uncertain")
+            and receipt.get("accepted", True) is True
+            and receipt.get("provider_write_state") != "unknown"
+            and not receipt.get("retryable_same_delivery")
+        )
 
     async def stop(self) -> None:
         await self._http.aclose()

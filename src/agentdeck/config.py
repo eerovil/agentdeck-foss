@@ -14,7 +14,7 @@ import tomllib
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, StrictBool, field_validator, model_validator
 
 from . import default_db, worker_limits
 from .github_webhook_log import KEEP_ROTATIONS, ROTATE_BYTES
@@ -697,12 +697,19 @@ class ReviewConfig(BaseModel):
     head (``agent_review``), on ``account`` (empty: the deck's first account of that provider).
     ``max_reviewers`` caps how many run at once host-wide; unset, none is capped (the owner's
     decision on #5500: a cap of two left older queued reviews unstarted for hours).
+
+    With ``codex`` and a ``pool_account`` every code review is one prepared call, in every
+    repository. Without the pool a code review could only be a chat, so none starts until
+    ``chat_reviews = true`` allows it (#5601): a missing or misspelt setting starts no chat.
     """
 
     reviewer: Literal["chatgpt", "claude", "codex", "off"] = "chatgpt"
     account: str = ""
     astra_design: bool = False
     pool_account: str = ""  # pool identity for managed Sol and Astra reviews
+    # Allow code review chats where there is no pool (#5601). Strict: only a real ``true``
+    # does; "yes" or 1 stops the config from loading, as any wrong value here does.
+    chat_reviews: StrictBool = False
     max_reviewers: int | None = None
     ledger_file: str = "~/.local/share/agentdeck/agent-reviews.json"
 
@@ -790,7 +797,8 @@ class SpeechConfig(BaseModel):
     ``small``, which took English speech for Finnish (#3417).
 
     ``idle_listen_seconds`` is how long voice mode listens with no words heard
-    before it waits for "Hey Jarvis" (#3424, #3425, #3476).
+    before it waits for "Hey Jarvis" (#3424, #3425, #3476). Where After replies listens
+    by itself after a reply it is 8 s, or this when shorter (#5628).
 
     ``skip_helper_when_clear`` sends a voice-mode phrase as heard, without waiting
     for the fast agent's cleanup, when speech recognition doubted none of its words

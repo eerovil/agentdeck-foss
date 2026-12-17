@@ -20,6 +20,7 @@ from ...models import (
     SNAPSHOT_CONTEXT_MANAGEMENT_V1,
     SNAPSHOT_DECK_ROLE_V1,
     SNAPSHOT_FORK_V1,
+    SNAPSHOT_MODEL_SWITCH_V1,
     SNAPSHOT_RELOCATE_V1,
     SNAPSHOT_ROLE_V1,
     WORKER_SNAPSHOT_CAPABILITIES,
@@ -69,10 +70,9 @@ class CodexWorkerRecord:
     effort: str | None = None
     command_artifacts: dict[str, Any] | None = None
     # Which guide text this thread was actually given. Codex takes
-    # `developerInstructions` at `thread/start` and offers no verb to replace
-    # them — `thread/resume` accepts history, path, roots, permissions, turn
-    # paging and permission profile, and nothing else — so without this a thread
-    # keeps whatever `providers/instructions.py` said on the day it was created.
+    # `developerInstructions` at `thread/start` and `thread/resume`, but shows a
+    # running conversation new ones only after its next compaction (#5703), so
+    # without this a thread keeps the old `providers/instructions.py` text until then.
     # None means "never told", which is what every record written before this
     # field existed says, so those threads refresh on their next turn.
     guide_fingerprint: str | None = None
@@ -127,6 +127,8 @@ class CodexWorkerHost:
         # each time; this is what makes the throttle below a real one rather than a value
         # that always looks fresh enough to skip the write.
         self._activity_saved: dict[str, float] = {}
+        self.inventory_complete = False
+        self._missing_inventory = False
         self._load_state()
         self._activity_saved = {
             key: record.last_activity_at for key, record in self._records.items()
@@ -156,12 +158,29 @@ class CodexWorkerHost:
     def _load_state(self) -> None:
         try:
             raw = json.loads(self._state_path.read_text())
+        except FileNotFoundError:
+            self._missing_inventory = True
+            return
         except (OSError, ValueError):
             return
-        for item in raw.get("workers", []):
+        # A partial load may still serve known workers, but cannot prove a
+        # thread is unkeyed for shutdown recovery (#5661).
+        if not isinstance(raw, dict) or not isinstance(raw.get("workers"), list):
+            return
+        self.inventory_complete = True
+        for item in raw["workers"]:
             try:
                 record = CodexWorkerRecord(**item)
             except TypeError:
+                self.inventory_complete = False
+                continue
+            if (
+                not isinstance(record.key, str)
+                or not record.key
+                or record.key in self._records
+                or (record.session_id is not None and not isinstance(record.session_id, str))
+            ):
+                self.inventory_complete = False
                 continue
             # A thread the poller started under its retired ``kanban`` role (#3741).
             record.role = stored_session_role(record.role)
@@ -175,6 +194,9 @@ class CodexWorkerHost:
         # Compact: this whole file is rewritten on every state change (#4143).
         temporary.write_text(json.dumps(payload, separators=(",", ":")))
         temporary.replace(self._state_path)
+        if self._missing_inventory:
+            self.inventory_complete = True
+            self._missing_inventory = False
         self.on_state_change()
 
     def _sync_result(self, record: CodexWorkerRecord) -> None:
@@ -245,11 +267,12 @@ class CodexWorkerHost:
         command_artifacts: dict[str, Any] | None = None,
         correlation: DeliveryCorrelation | None = None,
         automated: bool = False,
+        past_cap: bool = False,
     ) -> DeliverResult:
         """Idempotent work delivery onto this key's durable Codex thread.
 
-        ``automated`` is accepted for the shared contract and ignored: Codex workers
-        hold no account-local admission slot for it to bind.
+        ``automated`` and ``past_cap`` are accepted for the shared contract and ignored:
+        Codex workers hold no account-local admission slot for them to bind.
 
         ``delegated`` has no default here (see ``KeyedWorkerHost``): it decides the
         session's trust level, so every caller must state it.
@@ -969,7 +992,9 @@ class CodexWorkerHost:
                 # The app-server resumes a thread whose directory is gone in its
                 # repository when it starts the next turn (#2524).
                 SNAPSHOT_RELOCATE_V1,
-                        ],
+                # `/model` switches a chat's model and effort in place (#5721).
+                SNAPSHOT_MODEL_SWITCH_V1,
+            ],
             "live_count": sum(w["live"] for w in workers.values()),
         }
 

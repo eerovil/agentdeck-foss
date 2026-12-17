@@ -11,6 +11,7 @@ action id, so the runtime's receipts keep it from ever landing twice.
 
 import asyncio
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -32,6 +33,13 @@ from agentdeck.providers import PROVIDERS
 from agentdeck.providers.claude_code.worker_client import ClaudeWorkerClient
 from agentdeck.providers.codex.runtime_client import CodexRuntimeClient
 from agentdeck.providers.delivery import DeliveryReceipts
+from agentdeck.scheduled_messages import (
+    MAYBE_SENT_REASON,
+    RUNTIME_HOLD,
+    SCHEDULED_BATCH_PREFIX,
+    HeldAttachment,
+    ScheduledMessage,
+)
 
 KEY = "claude_code:test:sid"
 
@@ -376,6 +384,79 @@ def _app(tmp_path):
         )
     )
     return app
+
+
+@pytest.mark.parametrize("batch, disconnect", [(False, False), (False, True), (True, False)])
+async def test_failed_repeat_shows_only_the_uncertain_outcome(
+    tmp_path, monkeypatch, batch, disconnect
+):
+    app = _app(tmp_path)
+    provider = _Provider()
+
+    async def inject(*args, **kwargs):
+        result = await provider.inject(*args, **kwargs)
+        if disconnect:
+            raise ConnectionError("lost reply")
+        return result
+
+    monkeypatch.setattr(PROVIDERS["claude_code"], "inject", inject)
+    db = app.state.budget_db
+    db.ensure_session_chats((KEY,))
+    chat = db.chat_for_session(KEY).chat_id
+    service = app.state.scheduled_messages
+    now = datetime.now(UTC)
+    if batch:
+        for key in ("work-message:1", "work-message:2"):
+            db.record_scheduled_message(ScheduledMessage(key, chat, key, now, now))
+        message = ScheduledMessage(
+            f"{SCHEDULED_BATCH_PREFIX}one",
+            chat,
+            "both",
+            now,
+            now,
+            hold_reason=f"{SCHEDULED_BATCH_PREFIX}{KEY}\n",
+            sent_leg=KEY,
+            sent_by=service._owner,
+        )
+        assert db.form_scheduled_batch(message, ["work-message:1", "work-message:2"])
+    else:
+        image, note = tmp_path / "1-a.upload", tmp_path / "2-b.upload"
+        image.write_bytes(b"image")
+        note.write_text("hello")
+        message = ScheduledMessage(
+            "one",
+            chat,
+            "hello",
+            now,
+            now,
+            hold_reason=RUNTIME_HOLD,
+            attachments=(HeldAttachment(image, "image"), HeldAttachment(note, "file")),
+        )
+        db.record_scheduled_message(message)
+        assert db.claim_scheduled_message(message.id, KEY, service._owner)
+    await service.dispatch_due()
+    await service._chat_tasks[chat]
+    [shown] = db.load_visible_scheduled_messages(chat)
+    assert (shown.id, shown.reason) == (message.id, MAYBE_SENT_REASON)
+    if not batch:
+        assert shown.files[0].read_text() == "hello"
+        assert shown.images[0].read_bytes() == b"image"
+    status = app.state.injector.status(KEY)
+    [failed] = status.items
+    assert failed.state == "failed" and not unsent_messages(status)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        live = await client.get(f"/partials/sessions/{KEY}/inject-status")
+        page = await client.get(f"/sessions/{KEY}")
+        stale = await client.post(
+            f"/sessions/{KEY}/pending/{failed.id}/resend", headers={"origin": "http://test"}
+        )
+        assert "delete:.pending-message" in live.text
+        assert "May have been sent" in page.text
+        for response in (live, page, stale):
+            assert response.status_code == 200
+            assert "Send again" not in response.text and ">Not sent<" not in response.text
+    await _drain(app.state.injector, KEY)
+    assert provider.failures == 0 and provider.sent == []
 
 
 async def test_a_failed_send_is_a_not_sent_row_that_sends_again(tmp_path, monkeypatch):

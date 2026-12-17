@@ -132,7 +132,7 @@
     }
     function openEditingPanel() {
       // A disclosure someone deliberately opened to edit something: Default
-      // usage details, New chat, the effort menu. A reload closes
+      // usage details, New chat. A reload closes
       // it *and* discards whatever is in it (#726). `valueFields`, not a raw
       // query, so a panel holding nothing but reload-safe controls cannot hold
       // the update back for the page's whole life — collapsing a filter row
@@ -161,9 +161,7 @@
           if (field.files && field.files.length) return true;
         } else {
           // Selects are in here too: a picked account, model, effort or usage
-          // range is a "selected control". Only the effort menu sits inside a
-          // <details> that already holds the reload back — the continue-chat
-          // pickers and the /usage filters are bare forms on the page.
+          // range is a "selected control".
           var before = settled.has(field) ? settled.get(field) : markupValue(field);
           if (field.value !== before) return true;
         }

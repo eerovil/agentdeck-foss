@@ -896,7 +896,6 @@ def test_the_front_page_is_work_first(tmp_path):
         'id="front-waiting"',
         'id="front-live"',
         'id="front-finished"',
-        'id="front-paused"',
         'id="front-parked"',
         'id="front-stopped"',
         'id="work-other"',
@@ -2446,7 +2445,7 @@ def _loop_open_hook(event: str, args: tuple) -> None:
     _LOOP_OPENS.append((event, args[0] if args else None))
 
 
-def test_the_works_list_and_show_older_read_no_disk_on_the_event_loop(tmp_path):
+def test_the_works_list_and_show_older_read_no_disk_on_the_event_loop(tmp_path, monkeypatch):
     """#4845: ``/works`` and Show older make no SQLite statement and open no file on the
     event loop, the one loop that serves every request: each is read in a thread and handed
     in. ``os.stat`` (``Path.stat``, ``exists``, ``getmtime``) is watched too: an audit hook
@@ -2454,7 +2453,6 @@ def test_the_works_list_and_show_older_read_no_disk_on_the_event_loop(tmp_path):
     which runs ``visible_sessions``; a pull request wait with no Work named, on a chat in two Works,
     which looks up the chat's legs; another process's write to the wake-on file; and a Show
     older search, which builds rows."""
-    import gc
     import os
     import sqlite3
     import sys
@@ -2463,12 +2461,24 @@ def test_the_works_list_and_show_older_read_no_disk_on_the_event_loop(tmp_path):
     from agentdeck.wake_on import KIND_PULL_REQUEST, WakeOnRegistry, WakeRequest
 
     global _LOOP_OPENS
-    app = _archive(tmp_path, 12)
-    shared = _add(app, "claude_code:test:both", WORK, OTHER)
-    client = _client(app)
-    paths = ("/works", "/works/finished", "/works/finished?search=1&q=task")
-    for path in paths:  # first loads: templates, lazy imports, schema checks
-        assert client.get(path).status_code == 200
+    # Capture this app's connections as they open. Scanning the whole worker heap
+    # here made the cost depend on every test before this one (#5619).
+    connections = []
+    real_connect = sqlite3.connect
+
+    def connect(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        connections.append(conn)
+        return conn
+
+    with monkeypatch.context() as setup:
+        setup.setattr(sqlite3, "connect", connect)
+        app = _archive(tmp_path, 2)
+        shared = _add(app, "claude_code:test:both", WORK, OTHER)
+        client = _client(app)
+        paths = ("/works", "/works/finished", "/works/finished?search=1&q=task")
+        for path in paths:  # first loads: templates, lazy imports, schema checks
+            assert client.get(path).status_code == 200
 
     statements: list = []
 
@@ -2479,10 +2489,9 @@ def test_the_works_list_and_show_older_read_no_disk_on_the_event_loop(tmp_path):
             return
         statements.append(statement)
 
-    connections = [o for o in gc.get_objects() if isinstance(o, sqlite3.Connection)]
-    assert connections
+    assert app.state.app_state.db._conn in connections  # noqa: SLF001
     for conn in connections:
-        with contextlib.suppress(sqlite3.ProgrammingError):  # another test's, closed
+        with contextlib.suppress(sqlite3.ProgrammingError):  # already closed during setup
             conn.set_trace_callback(traced)
     sys.addaudithook(_loop_open_hook)
     _LOOP_OPENS = []
@@ -2516,7 +2525,10 @@ def test_the_works_list_and_show_older_read_no_disk_on_the_event_loop(tmp_path):
             )
             # A session change: the presentation's cache misses.
             _add(app, shared, WORK, OTHER, title=f"Both {path}")
-            assert client.get(path).status_code == 200
+            response = client.get(path)
+            assert response.status_code == 200
+            if path.startswith("/works/finished"):
+                assert _older_ids(response.text)
         # Every page's, not this pass's: Jinja's check that a template file did not change,
         # a ``stat`` per template rendered.
         import agentdeck.web as web

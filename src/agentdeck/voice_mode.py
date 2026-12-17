@@ -217,6 +217,28 @@ def without_voice_line(text: str) -> str:
     return hidden.removesuffix(VOICE_MARK).rstrip()
 
 
+def split_page_lines(text: str) -> tuple[str, str, str]:
+    """A stored message as the person gave it, the unheard and short-answer lines the page
+    put after it, and its instruction line (#5564). The page adds each as a paragraph of its
+    own, in this order (``dress``, voice_mode.js), so a line quoted within their own last
+    paragraph stays theirs. A form post turns its line ends into CRLF. A message of the
+    deck's lines alone holds no words of theirs."""
+    # The break in front lets a first paragraph be a line too.
+    words, instruction, cautions = "\n\n" + text.replace("\r\n", "\n").strip(), "", []
+    for line in (VOICE_LINE, VOICE_LINE_FI, *OLD_VOICE_LINES):
+        if words.endswith(f"\n\n{line}"):
+            words, instruction = words.removesuffix(line).rstrip(), line
+            break
+    if words.endswith(f"\n\n{SHORT_ANSWER_LINE}"):
+        words = words.removesuffix(SHORT_ANSWER_LINE).rstrip()
+        cautions.append(SHORT_ANSWER_LINE)
+    start = words.rfind(f"\n\n{_UNHEARD_HEAD}")
+    if start >= 0 and words.endswith((_UNHEARD_TAIL, *_OLD_UNHEARD_TAILS)):
+        cautions.insert(0, words[start:].strip())
+        words = words[:start].rstrip()
+    return words.lstrip(), "\n\n".join(cautions), instruction
+
+
 def deck_line(
     message_id: str,
     text: str,

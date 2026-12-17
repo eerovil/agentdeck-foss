@@ -75,10 +75,6 @@ HIDE = "hide"
 FINISH = "finish"
 # Approve spec (#5383): a posted spec waiting for its approval, approved from the deck.
 APPROVE_SPEC = "approve_spec"
-# A person's pause on the Work, and the end of it (#2548): the paused label on its issue,
-# offered from the Work's own state rather than from a category (``work_actions.pausable``).
-PAUSE = "pause"
-RESUME = "resume"
 # Adds the repository's ownership label to a Work's issue, so an agent starts on it (#3558).
 START = "start"
 
@@ -99,7 +95,7 @@ FRONT_ORDER = (
 )
 # Where each group sits among the front page's other groups (#3818), one keyed part each, the
 # page's order being ``start``, ``release``, ``stuck``, Working now, ``cleanup``, then Waiting,
-# Live checking, Recently finished and Paused. A category not named here is clean-up.
+# Live checking and Recently finished. A category not named here is clean-up.
 FRONT_PLACES = {
     NEEDS_ANSWER: "start",
     NEEDS_RETRY: "stuck",
@@ -290,6 +286,10 @@ def _derived(card: WorkCard, row_reason: str, made) -> OperatorAttention:
             NEEDS_ANSWER, row_reason, (*answer, MERGE, HIDE), ", ".join(card.targets),
             _review_url(card),
         )
+    if kind == "reviews_not_passed":
+        if card.derived.final_reviews:
+            return made(NEEDS_ANSWER, row_reason, OPEN)
+        return made(NEEDS_ANSWER, "Reviews not passed · " + row_reason, OPEN)
     if kind == "spec_wait" and card.derived.spec_rev:
         # A posted spec waiting for approval (#3247) is approved from the deck (#5383).
         return made(NEEDS_ANSWER, row_reason, APPROVE_SPEC, OPEN)

@@ -87,3 +87,17 @@ def latest(rows, verdicts, queued, starts, newest=""):
     known.add(newest)
     known.update(str(line.get("head") or "").removeprefix("comment-") for line in starts)
     return max((n for n in known if n), key=int, default="")
+
+
+def receipt(database, issue, number):
+    """Only a pool-bound command with a completed posting receipt counts."""
+    sql = """SELECT r.command FROM review_attempt a JOIN review_reply r USING(token)
+             JOIN work_actions w ON w.action_id=r.action_id
+             WHERE a.target=? AND a.head=? AND w.outcome='done'"""
+    try:
+        uri = Path(database).absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
+            row = db.execute(sql, ("design:" + issue.lower(), "comment-" + number)).fetchone()
+            return row[0] if row else ""
+    except (sqlite3.Error, OSError) as exc:
+        raise dr.Refused("Cannot read design receipts", 503, dr.UNREAD) from exc

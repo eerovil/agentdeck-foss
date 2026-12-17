@@ -67,6 +67,16 @@
     summarize(form);
   }
 
+  // A pick is for one Work (#5717): the next starts on Auto and the defaults again.
+  function resetAdvanced(form) {
+    ['[data-new-work-account]', '[data-new-work-model]', '[data-new-work-effort]']
+      .forEach(function (name) {
+        var select = form.querySelector(name);
+        if (select) select.value = '';
+      });
+    syncProvider(form);
+  }
+
   // Leaves only the options ``wanted`` keeps. They are taken out, not hidden: mobile Safari
   // shows a hidden option anyway. The first call keeps every option, to rebuild from later.
   function keepOnly(select, wanted) {
@@ -309,7 +319,9 @@
     if (xhr && xhr.getResponseHeader('X-AgentDeck-New-Work') === 'filed') {
       var select = form.querySelector('[data-new-work-repository]');
       if (select) remember(select.value);
-      // The next Work starts fresh: its project may be guessed again.
+      // The next Work starts fresh: on the default account, model and effort, and its
+      // project may be guessed again.
+      resetAdvanced(form);
       form._newWorkPicked = false;
       form._guessAsked = '';
       form._guessAsks = 0;

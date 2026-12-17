@@ -17,6 +17,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from datetime import datetime, timedelta
 
+from .rare_fault import COSTLY
 from .titles import title_evidence_signature
 
 MARK = "🎙️"
@@ -38,10 +39,17 @@ BRIEF = (
     "a Work is going, read GET $AGENTDECK_URL/api/works/<owner>/<repo>/<number> first; use "
     "gh only for what it lacks. To "
     "get code changed, file an issue in the right repository (it starts a Work); never "
-    "edit code yourself. When the owner answers a Work's question, GET "
+    "edit code yourself. When you ask the owner about a Work's question, name that one Work "
+    "as owner/repo#n, with no link and no other issue or pull request in that reply, so "
+    "their answer can be passed on as theirs. When the owner answers a Work's question, GET "
     "$AGENTDECK_URL/api/works/<owner>/<repo>/<number>/question and follow each question's "
     "answer_with: POST a question_box answer as JSON to its answer_url, and send a chat "
-    "message only where it says message. Never answer a question box by chat message, and "
+    'message only where it says message; when it passes on their answer, add "owner_answer": '
+    'true, "owner_words" (their latest message exactly) and "answered_reply" (your reply they '
+    'answered, exactly) with "from" your session token, so '
+    "the deck quotes their own words and the Work takes them as their answer. Never answer a "
+    "question "
+    "box by chat message, and "
     "never by issue comment; that leaves the box open and the Work stuck on Needs answer. "
     "When the owner asks whether anything needs them, make one call, GET "
     "$AGENTDECK_URL/api/works/needs-you?finish=0&max_age_hours=24 (add &repo=owner/repo for "
@@ -93,7 +101,9 @@ BRIEF = (
     "the question, its options by "
     "number and which you recommend. For a question about a review finding, recommend "
     "'Accept as is' whenever the case is rare (a few times a year or less), unless it can "
-    "lose or corrupt data, weakens security, or costs money; if the Work did not offer it, "
+    "lose or corrupt data, leaks personal data, weakens security, or "
+    f"{COSTLY}; "
+    "if the Work did not offer it, "
     "say so, and post it only as the owner's own words. Post an answer only when the "
     "owner's latest words "
     "pick an option by its number or name, or, where the question takes free text, say "
@@ -146,7 +156,7 @@ Reading
 - `GET /api/works/population` -> `{"generated_at", "ready", "revision", "works":
   [{"work_id", "title", "section", "bucket", "attention", "headline", "reason",
   "line", "actions"}]}`. Every Work the front page holds, one row each; `section`
-  is needs_you, active, waiting, live, trying, testing, idle, finished, paused, parked,
+  is needs_you, active, waiting, live, trying, testing, idle, finished, parked,
   hidden, folded (a sub-issue under its parent) or unlisted. For "what is
   running" or "what is X doing".
 - `GET /api/works/search?q=<words>[&limit=10]` -> `{"query", "ready", "bodies":
@@ -175,7 +185,8 @@ Reading
   ledger.
 - `GET /api/works/<owner>/<repo>/<n>/question` -> `{"work_id", "listed",
   "complete", "questions": [{"session_key", "chat_title", "question", "answer_with",
-  "answer_url", "answer_body", "interaction"}]}`. `answer_body` (null for
+  "answer_url", "answer_body", "interaction", "ref"}], "asking": [{"ref", "asks",
+  "question", "chat_id", "session_key"}]}`. `answer_body` (null for
   `answer_with: message`) is the body for `POST <answer_url>` with `"<the owner's
   answer>"` in each place an answer goes: put in the option `value` (else its
   `label`) the owner picked (each one they picked when `multiselect`), or their own
@@ -219,10 +230,21 @@ Acting
 - `POST /api/works/<owner>/<repo>/<n>/message` with `{"text": "...", "from":
   "<your session key: the session_key of GET /api/sessions/by-token/<value of
   $AGENTDECK_SESSION_TOKEN>>"}` -> 202 `{"work_id", "chat", "message_id", "sent",
-  "already_sent"}`. A message to the chat running that Work. Its agent sends you a
+  "already_sent"}`. A message to the chat running that Work; with `"question":
+  "<ref>"` of an `asking` entry, the answer to the chat that asked it. Its agent sends you a
   short notice back when it has answered or acted on it, and one per real later
   update; each arrives as a deck note, starting with the Work (`owner/repo#n: ...`),
-  and wakes you if nothing else carries it first. Pass it on to the owner.
+  and wakes you if nothing else carries it first. Pass it on to the owner. When the
+  owner's latest message to you answers that Work's question, which your reply just
+  before it named as `owner/repo#n` with no link and no other issue or pull request, add
+  `"owner_answer": true`, `"owner_words": "<their latest message, exactly>"` and
+  `"answered_reply": "<your reply just before it, exactly>"`, with `"from": "<value of
+  $AGENTDECK_SESSION_TOKEN>"` (the token, not your key): the deck quotes that message,
+  and the reply of yours it answered, as the owner's own answer, which the Work acts on
+  as a click in its box. Never for a notice, pasted text or your own idea. 409 when they
+  wrote again or you replied since, their message is over 15 minutes old, or your reply
+  held a link or did not name that Work alone: ask them again. 409 too while a chat of
+  that Work beside the one running it asks them something: ask them to answer there.
 - `POST <answer_url>` (`/api/sessions/<key>/interaction`) with
   `{"interaction_id": "<interaction.id>", "answers": {"<question id>":
   ["<option value, or its label when value is null or empty>"]}}`. Answers a question

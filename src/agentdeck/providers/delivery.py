@@ -200,6 +200,7 @@ class KeyedWorkerHost(Protocol):
         command_artifacts: dict[str, Any] | None = None,
         correlation: DeliveryCorrelation | None = None,
         automated: bool = False,
+        past_cap: bool = False,
     ) -> DeliverResult:
         """Idempotent keyed delivery: steer if live, revive if finished, else spawn.
 
@@ -208,7 +209,8 @@ class KeyedWorkerHost(Protocol):
 
         ``automated`` says no person sent this message — a revival, a restart nudge,
         a job notice — so a host with an account-local cap holds even a person's own
-        chat to it (#3009). A host with no such cap ignores it.
+        chat to it (#3009). ``past_cap`` is a Continue, which starts past the cap whatever
+        its role (#5598). A host with no such cap ignores both.
         """
         ...
 

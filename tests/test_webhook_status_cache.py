@@ -954,12 +954,12 @@ def test_an_issue_row_keeps_githubs_close_time_apart_from_its_last_update():
 
 
 def test_an_issue_row_carries_its_label_names_when_the_payload_has_them():
-    """#2548: a Work is paused by a label, and the deck reads it from this row."""
+    """#4305: a Work is parked by a label, and the deck reads it from this row."""
     base = {"title": "t", "state": "open", "updated_at": "2026-09-25T10:00:00Z"}
     row = WebhookStatusCacheService._issue_value(
-        {**base, "labels": [{"name": "agent"}, {"name": "Paused"}, {"id": 3}]}
+        {**base, "labels": [{"name": "agent"}, {"name": "Parked"}, {"id": 3}]}
     )
-    assert row["labels"] == ["agent", "Paused"]
+    assert row["labels"] == ["agent", "Parked"]
     assert "labels" not in WebhookStatusCacheService._issue_value(base)
     # #3731: its first assignee, which decides which of two decks works it.
     value = WebhookStatusCacheService._issue_value

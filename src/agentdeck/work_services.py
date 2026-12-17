@@ -34,6 +34,7 @@ from . import (
     epic_release,
     epic_release_press,
     review_findings,
+    review_history,
     review_paperwork,
     review_refs,
     round_checks,
@@ -41,10 +42,11 @@ from . import (
     work_published,
     work_release,
     work_rounds,
+    work_router,
 )
 from .epic_branch import epic_reader, part_checker, stack_reader
 from .epic_waits import StoredPart
-from .poller_ops import work_hold_labels, work_start_labels, work_unassigned_elsewhere
+from .poller_ops import work_start_labels, work_unassigned_elsewhere
 from .scheduled_messages import ScheduledMessage
 from .wake_on import (
     WakeOnRegistry,
@@ -69,7 +71,6 @@ from .work_router import (
     base_only_between,
     behind_base,
     design_asked,
-    design_limited,
     doc_only_base_merge,
     late_read,
     no_code_between,
@@ -122,8 +123,6 @@ class Hooks:
     interrupt: Callable[[str], Awaitable[bool]]
     #: Read back a finished Work's let-go chats (#3405).
     load_work: Callable[[str, int], Awaitable[object]]
-    #: Rebuild the Work overview, which the injector's paused-chat hold reads (#2956).
-    refresh_overview: Callable[[], Awaitable[object]]
     #: ``ScheduledMessageService.schedule`` and ``exists``.
     schedule: Callable[[ScheduledMessage], ScheduledMessage | None]
     exists: Callable[[str], bool]
@@ -139,6 +138,7 @@ class Hooks:
     #: services process holds only a copy of them, which cannot republish a chat.
     register_pull: Callable[[str, Any], Awaitable[bool]]
     complete: Callable[[], bool] = lambda: True
+    message_stored: Callable[[str], None] = lambda _: None
 
 
 def make_deck_claims(config) -> Callable[[str, str], bool]:
@@ -195,6 +195,8 @@ async def tell_design_dropped(
     token = str(line.get("token") or "")
     ref = IssueRef.parse(issue)
     if not key.startswith("design:") or ref is None or not comment or not token:
+        return None
+    if verdicts.request(issue).get("reply") or design_review.reviewed(verdicts.of(issue)):
         return None
     if not _still_actionable(issue, comment, verdicts.of(issue), running, newest_stopped):
         return None
@@ -365,7 +367,7 @@ def _review_pulls(state, db, work_id):
     return work_rounds.current(work_pulls(state, work_id), current)
 
 
-def _answer_reviews(registry, state, db, chat, pulls, work_id):
+def _answer_reviews(registry, state, db, chat, pulls, work_id, *, answer_at=None):
     if pulls is not None:
         pulls = {pull.lower() for pull in pulls}
         try:
@@ -375,21 +377,58 @@ def _answer_reviews(registry, state, db, chat, pulls, work_id):
         else:
             if len(current) == 1 and current[0] in pulls:
                 pulls.add(work_id.removeprefix("github_issue:"))
-    return registry.answer_reviews(chat, pulls)
+    if answer_at is None:
+        return registry.answer_reviews(chat, pulls)
+    return registry.answer_reviews(chat, pulls, answer_at=answer_at)
 
 
-def review_progress(config, db, issues, state, request):
+async def review_progress(config, db, issues, state, request):
     if not _validated_review_pool(config, work_reviewer(config)):
         return None
+    ref = request.repository, request.number
+    pull = f"{request.repository}#{request.number}"
+    # A cached PR identifies the number as a PR, never its current state.
+    try:
+        direct = bool((await asyncio.to_thread(issues.cached_pulls, [ref])).get(ref))
+    except Exception:
+        direct = False
+    if not direct:
+        try:
+            pulls = await asyncio.to_thread(_review_pulls, state, db, f"github_issue:{pull}")
+        except Exception:
+            return "Review progress unknown. Work registrations unreadable."
+        if len(pulls) > 1:
+            return await _held_progress(config, db, pulls) or (
+                "Review progress unknown. Multiple pull requests registered for this Work."
+            )
+        if pulls:
+            pull = pulls[0]
+    return (await _pull_progress(db, pull, await asyncio.to_thread(_review_starts, config)))[0]
+
+
+def _review_starts(config) -> dict[str, dict]:
+    return work_router.PendingActions(work_router.pending_path(config.github_webhook.path)).entries
+
+
+async def _pull_progress(db, pull, starts):
     from .review_pool import timeout_progress
 
-    return timeout_progress(
-        db.path,
-        issues,
-        request.repository,
-        request.number,
-        lambda work_id: _review_pulls(state, db, work_id),
-    )
+    repo, _, number = pull.partition("#")
+    facts = await review_refs.pull_facts(repo, int(number))
+    return await asyncio.to_thread(timeout_progress, db.path, pull, facts, starts)
+
+
+async def _held_progress(config, db, pulls) -> str:
+    """What holds a shared review back (#5727): the progress of each of the Work's pull
+    requests whose waiting start says why, once per reason; "" when none does."""
+    starts = await asyncio.to_thread(_review_starts, config)
+    found = {}
+    for pull in pulls:
+        if any(key.startswith(f"review:{pull}@") for key in starts):
+            text, hold = await _pull_progress(db, pull, starts)
+            if hold:
+                found.setdefault(hold["held"], text)
+    return " ".join(found.values())
 
 
 def design_chat_route(config, complete=lambda: True) -> design_review.ChatRoute:
@@ -572,6 +611,14 @@ class WorkServices:
                 raise
             except Exception:
                 log.exception("work services: reviewer sweep failed")
+            try:
+                # After a failed sweep too: a stuck review is still told (#5624).
+                if self.recovery:
+                    await self.recovery.notices()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("work services: review notices failed")
             await asyncio.sleep(REVIEWER_SWEEP_S)
 
     async def stop(self) -> None:
@@ -635,13 +682,14 @@ class WorkServices:
 #: Release calls that read the Work's registered pull requests right after the web wrote
 #: them (an epic's Release, #5261): the registrations are read again first, as for every
 #: router call, since the note of a new registration reaches this process later.
-RELOADS_FIRST = frozenset({"release_press", "prepare_release", "request_merge"})
+RELOADS_FIRST = frozenset({"release_press", "prepare_release", "request_merge", "final_action"})
 
 #: Every call the web may make, by target. Anything else is refused, so the socket runs
 #: nothing a page did not mean to.
 CALLS: dict[str, tuple[str, ...]] = {
     "release": (
         "evaluate",
+        "final_action",
         "request_merge",
         "withdraw_merge",
         "on_verdict",
@@ -703,6 +751,7 @@ def build(
     reviewer = work_reviewer(config)
     managed = _validated_review_pool(config, reviewer)
     verdicts = design_review.Verdicts.beside(config.review.ledger_path)
+    verdicts.database = db.path if managed else None
 
     # Late-bound: the release is made below, and a sweep runs only once the services start.
     design_stopped = DesignDropped.beside(
@@ -720,15 +769,6 @@ def build(
             work_id, review_policies, work_release.issue_labels
         )
 
-    def packaged(repository: str) -> bool | None:
-        """``[[repos]] review_package = true`` (#5553); None when the manifest cannot be read,
-        so the review waits instead of guessing a route (design 7708820886 item 1)."""
-        try:
-            return repository.lower() in review_policies.read(repository).review_package
-        except Exception:  # noqa: BLE001 - unknown, never off
-            log.exception("could not read the review route of %s", repository)
-            return None
-
     def round_pulls_of(issue: str) -> tuple[str, ...]:
         """The pull requests of ``issue``'s Work this round, as the release counts them."""
         return _review_pulls(state, db, "github_issue:" + issue)
@@ -745,7 +785,7 @@ def build(
             read_issue=agent_review.read_issue,
             read_epic=read_epic,
             strictness=strictness,
-            packaged=packaged,
+            chats=config.review.chat_reviews,
             work_pulls=round_pulls_of,
             **hooks.reviewer(),
         )
@@ -822,6 +862,10 @@ def build(
     ) -> object:
         if reviewer == agent_review.OFF:
             raise review_refs.ReviewOff(review_refs.REVIEWER_OFF_TEXT)
+        if not managed and len(_review_pulls(state, db, work)) > 1:
+            raise review_refs.ReviewBusy("A combined Work review needs a managed package reviewer.")
+        if agent_reviewer is None and not config.review.chat_reviews:
+            raise review_refs.ReviewError(agent_review.NO_REVIEW_CHATS)
         # Read before the reviewer reads its head: a push in between moves the head, and the
         # reviewer then drops the note as read for another head.
         epic = await epic_note(pull)
@@ -864,12 +908,6 @@ def build(
     # from its verdicts, pull request and label events, finished jobs and idle chats.
     switched_repositories = SwitchedRepositories(config.poller.root)
 
-    def release_paused(work_id: str) -> bool:
-        # Read live from the deck's own pause table (#2559), never the Work overview's
-        # snapshot, which nothing rebuilds while no dashboard watches. A label pause is the
-        # issue's label, which the release reads itself.
-        return bool(db is not None and work_id in db.paused_works())
-
     def work_finished(work_id: str) -> bool:
         # Someone pressed Finish (#2510). Unreadable is unfinished.
         if db is None:
@@ -881,18 +919,12 @@ def build(
         )
 
     def work_starred(work_id: str) -> bool:
-        # A person's star (#3116), read live like the pause above. Unreadable is unstarred.
+        # A person's star (#3116), read live from the deck's own table, never the overview's
+        # snapshot, which nothing rebuilds while no dashboard watches. Unreadable is unstarred.
         # Case-blind: a webhook may spell the repository otherwise than the Work page did.
         if db is None:
             return False
         return work_id.casefold() in {starred.casefold() for starred in db.starred_works()}
-
-    from .work_overview import carries_label
-
-    def paused_label_for(work_id: str) -> str:
-        """The paused label the Work's project manifest names, "" for none."""
-        repository = work_id.partition(":")[2].rpartition("#")[0]
-        return str(release.ports.policy(repository).paused_label or "")
 
     def cached_record(repository: str, number: int) -> dict | None:
         """The issue's cached record; None when it has none or the cache cannot be read."""
@@ -902,82 +934,11 @@ def build(
             log.debug("issue cache unreadable for %s#%s", repository, number, exc_info=True)
             return None
 
-    def cached_issue(work_id: str) -> dict | None:
-        ref = WorkRef.from_work_id(work_id)
-        if ref is None:
-            return None
-        return cached_record(ref.repository, ref.number)
-
-    def router_paused(work_id: str) -> bool:
-        # Paused on this deck, or by the label on the Work's cached issue (#2956): the way the
-        # Work card reads it, so a pull request event pauses no less than a comment does.
-        if release_paused(work_id):
-            return True
-        return carries_label(cached_issue(work_id), paused_label_for(work_id))
-
     async def reread_work_issue(repository: str, number: int) -> None:
         from .web.work_view import WORK_INPUTS_TOPIC
 
         if await issues.refresh_issue_records([(repository, number)], limit=1):
             state.bus.publish(WORK_INPUTS_TOPIC)
-
-    async def router_resume(work_id: str) -> bool:
-        """Resume a paused Work an automatic event reached (#2956): both of its pauses."""
-        from . import gh_cli
-
-        if db is not None and work_id in db.paused_works() and not db.resume_work(work_id):
-            return False
-        wanted = paused_label_for(work_id)
-        ref = WorkRef.from_work_id(work_id)
-        record = cached_issue(work_id)
-        if ref is not None and carries_label(record, wanted):
-            # Spelled as the issue carries it, which may differ in case from the manifest's.
-            label = next(
-                str(name).strip()
-                for name in record["labels"]
-                if str(name).strip().casefold() == wanted.strip().casefold()
-            )
-            # As the repository owner's non-human authority, like the Work page's Resume.
-            argv = [
-                "gh",
-                "issue",
-                "edit",
-                str(ref.number),
-                "--repo",
-                ref.repository,
-                "--remove-label",
-                label,
-            ]
-            try:
-                code, _out, err = await gh_cli.run_once(argv, timeout=30, repo=ref.repository)
-            except (OSError, TimeoutError):
-                log.warning(
-                    "work-router: removing %s from %s failed", label, work_id, exc_info=True
-                )
-                return False
-            if code != 0:
-                log.warning(
-                    "work-router: removing %s from %s: %s",
-                    label,
-                    work_id,
-                    err.decode("utf-8", "replace").strip(),
-                )
-                return False
-            await reread_work_issue(ref.repository, ref.number)
-        try:
-            # The injector holds a paused Work's chats by the overview's snapshot
-            # (``paused_hold``): it is fresh before any message to the Work goes out.
-            await hooks.refresh_overview()
-        except Exception:  # noqa: BLE001 -- resumed; the next pass shows it
-            log.warning("work overview refresh after resuming %s failed", work_id, exc_info=True)
-        if release.handles(work_id):
-            try:
-                # A verdict the release held as "paused" before this resume merges now, as
-                # the Work page's Resume makes it look again (``_wake_release``, #2956 review).
-                await release.evaluate(work_id)
-            except Exception:  # noqa: BLE001 -- resumed; the release catches up later
-                log.warning("work release of %s after resuming failed", work_id, exc_info=True)
-        return True
 
     def release_chat(work_id: str) -> str | None:
         ref = work_id.partition(":")[2]
@@ -1170,12 +1131,14 @@ def build(
         return True
 
     async def release_rerun(
-        work_id: str, repository: str, head: str, command: list[str] | None = None
+        work_id: str, repository: str, head: str, command: list[str] | None = None, branch: str = ""
     ) -> bool:
         client = hooks.runtime_http()
         if client is None:
             return False
         body: dict = {"work_id": work_id, "repository": repository, "head": head}
+        if branch:
+            body["branch"] = branch
         if command is not None:
             body["command"] = command  # a light or named test command (#4399, #5068)
         response = await client.post(
@@ -1212,19 +1175,12 @@ def build(
         issue = work_id.removeprefix("github_issue:")
         if design is None or "#" not in issue:
             return False
-        # Or the series limit stopped it until the owner answers (#4800): the gate refuses
-        # ``pre-review-done`` then too.
-        waiting = design_asked(
+        return design_asked(
             config.github_webhook.path,
             config.review.ledger_path,
             issue,
             time.time(),
             db.path if managed else None,
-        )
-        return (
-            waiting
-            if waiting is None
-            else waiting or design_limited(config.review.ledger_path, issue)
         )
 
     def release_live_answer(work_id: str) -> tuple[str, float] | None:
@@ -1272,7 +1228,6 @@ def build(
                 if record.shipped
             ],
             switched=switched_repositories,
-            paused=release_paused,
             starred=work_starred,
             policy=work_release.Policies(config.poller.root),
             pulls=round_pulls,
@@ -1316,7 +1271,9 @@ def build(
             verifying=release_verifying,
             refusal=work_event_refusal,
             review_event=state.record_review_event,
-            reviews=state.review_events,
+            reviews=lambda pull: review_history.current_checklists(
+                state.review_events(pull), pull, db.checklist_scope if db else None
+            ),
             strict_reviews=state.review_events_or_raise,
             forget_reviews=state.forget_review_events,
             pull_files=release_pull_files,
@@ -1338,8 +1295,10 @@ def build(
     release.store.on_change = lambda: state.bus.publish(WORK_INPUTS_TOPIC)
 
     # A verdict the release takes ends its chat's review waits without a second message (#3183).
-    def answer_reviews(chat, pulls, work_id):
-        return _answer_reviews(hooks.wake_registry, state, db, chat, pulls, work_id)
+    def answer_reviews(chat, pulls, work_id, *, answer_at=None):
+        return _answer_reviews(
+            hooks.wake_registry, state, db, chat, pulls, work_id, answer_at=answer_at
+        )
 
     release.on_review_answer = answer_reviews
 
@@ -1544,6 +1503,8 @@ def build(
         reviewer_off=reviewer == agent_review.OFF,
         # The agent goes through a short checklist before each review starts (#3880).
         pre_review=True,
+        checklist_scope=db.checklist_scope if db is not None else None,
+        checklist_wanted=db.checklist_wanted if db is not None else None,
         review_policy=(
             f"https://github.com/{config.chat_board.repository}/{REVIEW_POLICY_PATH}"
             if config.chat_board.repository
@@ -1559,13 +1520,16 @@ def build(
         # Where the manifest says ``check_tests = true``, Python code changed with no test, and
         # a head with no test run, refuse it too (#4326).
         # Before the first review, the helper checks' comment too (#4437).
-        paperwork=lambda repository, number, work, first=False: review_paperwork.check(
+        paperwork=lambda repository, number, work, first=False, final=False: review_paperwork.check(
             repository,
             number,
             work,
             tests=tests_checked(repository),
             helpers=first,
+            final=final,
         ),
+        # Evidence the package review would find missing refuses its start (#5626).
+        evidence=agent_reviewer.evidence_gaps if managed else None,
         design=design,
         design_chat=design_chat_route(config, hooks.complete) if design is not None else None,
         verification_rows=work_verification_rows,
@@ -1580,11 +1544,7 @@ def build(
         ),
         # Removing it from a Work's issue approves the spec its agent wrote (#3134).
         spec_only_label=lambda repository: release.ports.policy(repository).spec_only_label,
-        # A paused Work is resumed by its own automatic news (#2956): paused on this deck, or
-        # by the label its cached issue carries.
-        paused=router_paused,
         starred=work_starred,
-        resume=router_resume,
         # A person's comment reaches a Work's agent only from a Work-tier login (#2895 review).
         authorized=release.holds_work,
         # A merge re-reads its Work's issue, in case the close delivery was dropped (#2947).
@@ -1645,9 +1605,6 @@ def build(
         # ... and a reopen starts a new round, whose earlier merges count for nothing (#4585).
         start_round=start_reopened_round,
         earlier_pulls=earlier_pulls,
-        hold_labels=lambda repository: work_hold_labels(config.poller.root).get(
-            repository.lower(), ()
-        ),
         # ... and the deck keeps its lists from its tickets' answers (#3695).
         read_body=read_map_body,
         write_body=write_map_body,
@@ -1657,7 +1614,7 @@ def build(
         ready_pulls=router_ready_pulls,
         # Each head's review history is the router's own record too (#3955).
         review_event=state.record_review_event,
-        reviews=state.review_events,
+        reviews=state.review_events_or_raise if db else state.review_events,
         check=check,
         forget_reviews=state.forget_review_events,
         # Ship now, fix later (#4212).
@@ -1681,14 +1638,12 @@ def build(
     # from the cached issue lists, the same way the router would have (#2951).
     backstop = MissedStartBackstop(
         start_labels=lambda: work_start_labels(config.poller.root),
-        hold_labels=lambda: work_hold_labels(config.poller.root),
         backlog=issues.cached,
         reread=lambda repository, number: issues.refresh_issue_records(
             [(repository, number)], limit=1
         ),
         record=cached_record,
         owned=lambda repository, number: work_owner_of_issue(state, repository, number) is not None,
-        paused=release_paused,
         spent=work_start_spent,
         # Held while a blocker is open or unread (#4216), the same check as the router's.
         start_work=lambda repository, number, **kwargs: start_unless_blocked(
@@ -1709,10 +1664,19 @@ def build(
         reviewer=design_reviewer if enabled else None,
         design_dropped=design_stopped,
     )
+    router.restore_limit = db.restore_review_limit if db else None
     router.managed_reviews = managed
+    if db and not managed:
+        from .review_pool import Admission
+        from .state import REVIEWS_TOPIC
+
+        router.admission = Admission(db.path, round_pulls, lambda: state.bus.publish(REVIEWS_TOPIC))
+        if release:
+            release.admission = router.admission
     if managed:
         from .review_recovery import Recovery
 
+        agent_reviewer.pool.work_pulls = round_pulls
         router.review_pool = agent_reviewer.pool
         router.legacy_reviews = agent_reviewer._read
         services.recovery = Recovery(agent_reviewer, router, state, db, hooks, release)
@@ -1722,6 +1686,13 @@ def build(
         if check:
             check.review_pool = agent_reviewer.pool
             check.validate_review = services.recovery.validate_pass
+    if release and db and (release.review_pool or release.admission):
+        from .state import REVIEWS_TOPIC
+
+        release.final_pool = release.review_pool or release.admission
+        release.final_pool.publish = lambda: state.bus.publish(REVIEWS_TOPIC)
+        release.final_jobs = work_verification_rows
+        release.final_router = router
     router.filing_holds = services._filing_now
     return services
 

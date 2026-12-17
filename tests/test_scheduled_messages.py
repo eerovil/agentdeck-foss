@@ -55,6 +55,12 @@ async def test_dispatching_message_retries_with_stable_id_after_restart(tmp_path
     approval = replace(message, id="approve-spec:github_issue:o/r#1@30-ab:1", chat_id="chat-3")
     store.record_scheduled_message(approval)
     assert store.claim_scheduled_message(approval.id) is True
+    stale_prompt = replace(message, id="work-event:pre-review:o/r#1@head:old", chat_id="chat-4")
+    assert not stale_prompt.gatherable
+    store.record_scheduled_message(stale_prompt)
+    assert store.claim_scheduled_message(stale_prompt.id)
+    unsent = replace(stale_prompt, id="work-event:pre-review:o/r#1@head", chat_id="chat-5")
+    store.record_scheduled_message(unsent)
 
     class Injector:
         def __init__(self):
@@ -64,6 +70,9 @@ async def test_dispatching_message_retries_with_stable_id_after_restart(tmp_path
             assert text == "Wake up now"
             self.ids.append(kwargs["client_action_id"])
             return InjectResult(True)
+
+        def can_queue(self, _session_key):
+            return False
 
         async def wait_for_delivery(self, _session_key):
             return None
@@ -102,6 +111,8 @@ async def test_dispatching_message_retries_with_stable_id_after_restart(tmp_path
     await asyncio.gather(*service._chat_tasks.values())
 
     assert injector.ids == ["scheduled-action-789"]
+    assert store.scheduled_message_state(stale_prompt.id) == "failed"
+    assert store.scheduled_message_state(unsent.id) == "cancelled"
     stale = store.load_scheduled_message(approval.id)
     assert (stale.state, stale.reason) == ("failed", SPEC_APPROVAL_STALE_MID_SEND_REASON)
     assert delivering == ["codex:test:sid"]
@@ -960,10 +971,10 @@ async def test_a_batch_left_mid_send_goes_again_only_as_it_went_to_its_own_leg(t
             ) == [(BATCH_MOVED,)]
             (shown,) = store.load_visible_scheduled_messages("chat-1")
             assert (shown.id, shown.text, shown.reason) == (batch.id, "Two together", BATCH_MOVED)
-            # The old leg may have got it: the row says so, and asks no resend.
+            # The old leg may have got it: the row says so, and asks to look first.
             html = _held_html(shown)
             assert "May have been sent" in html and "Check the chat before" in html
-            assert ">Not sent</span>" not in html and "send it again" not in html
+            assert ">Not sent</span>" not in html and "Copy the text" not in html
 
     class _Refusing(_HeldInjector):
         async def start(self, *_args, **_kwargs):
@@ -1082,7 +1093,7 @@ async def test_a_row_left_mid_send_whose_files_are_gone_is_not_replayed(tmp_path
 
     (failed,) = store.load_visible_scheduled_messages("chat-1")
     assert (failed.state, failed.reason) == ("failed", ATTACHMENTS_LOST_MID_SEND_REASON)
-    assert not kept.exists()
+    assert kept.read_text() == "still here"
     assert injector.calls == []
 
 
@@ -1105,7 +1116,7 @@ async def test_a_held_row_left_mid_send_is_also_given_up_after_thirty_minutes(tm
 
     (failed,) = store.load_visible_scheduled_messages("chat-1")
     assert (failed.state, failed.reason) == ("failed", HOLD_EXPIRED_MID_SEND_REASON)
-    assert not note.exists()
+    assert note.read_text() == "hello"
     assert injector.calls == []
 
 
@@ -1161,3 +1172,28 @@ async def test_a_chat_change_landing_with_a_wake_still_releases_waiting_chats():
         assert waiting.done(), "the wait did not finish within 10 s"
         waiting.result()
     assert service._blocked == set()
+
+
+async def test_recovered_batch_never_replays_a_stale_checklist(tmp_path):
+    store = Db(tmp_path / "old-batch")
+    now = datetime.now(UTC)
+    leg = "codex:test:sid"
+    batch = ScheduledMessage(
+        id=f"{SCHEDULED_BATCH_PREFIX}{leg}",
+        chat_id="chat-1",
+        text="Two together",
+        due_at=now,
+        created_at=now,
+        state="dispatching",
+        hold_reason=f"{SCHEDULED_BATCH_PREFIX}{leg}\n",
+    )
+    keys = ["wake-on:1", "work-event:pre-review:o/r#2@head:old"]
+    for key in keys:
+        store.record_scheduled_message(replace(batch, id=key, state="scheduled", hold_reason=None))
+    assert store.form_scheduled_batch(batch, keys)
+    injector = _HeldInjector()
+    service = ScheduledMessageService(store, injector, _held_target(reachable={"up": True}))
+    await _sweep(service, now)
+    assert not injector.calls
+    assert all(store.scheduled_message_state(k) == "failed" for k in [*keys, batch.id])
+    store.close()

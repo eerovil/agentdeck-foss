@@ -1,12 +1,15 @@
-"""Ask the owner about a mechanism that keeps drawing review findings (#4498).
+"""Make the agent rethink a mechanism that keeps drawing review findings (#4498).
 
 A pull request whose review keeps coming back about the same piece of code is often building a
 mechanism that costs more than it saves: each round patches one more case of it. Once the
 findings of a third round, at a third head, cite a file that two earlier rounds' findings also
 cited, the message of that round's ``changes-needed`` verdict (never a findings message, nor a
-``minor`` or ``no-code`` verdict's) carries one more ask: put one question to the owner in its
-question box, keep, simplify or drop that mechanism, naming the simplest
-alternative. The agent fixes the findings meanwhile; the owner's answer is theirs alone.
+``minor`` or ``no-code`` verdict's) carries one more ask: decide whether to keep, simplify or
+drop that mechanism, and post the pick, its reason and the simplest alternative on the issue.
+The agent asks the owner only when its pick would take away something the owner chose, a user
+would notice, or that protects data, security or money. Until #5603 the owner was asked every
+time: 115 pull requests in four weeks, where the answer matched a marked recommendation 37
+times out of 41 (the owner's pick, 2026-12-15).
 
 A round is a ``findings``, ``changes`` or ``escalated`` event that kept its text, at a head
 other than the one being handed on now. A minor round is not one (#4596): a head that holds a
@@ -69,22 +72,32 @@ ASKED = "asked"
 
 MECHANISM_ASK = (
     "Mechanism check: these review findings cite `{path}`, as the findings of two earlier"
-    " rounds did ({rounds}). Fix the findings as usual. Then, as the last thing in"
-    " this turn, ask the owner one question about it in your question box. Its prompt opens"
-    ' with "Mechanism check: `{path}`" and asks whether to keep, simplify or drop the mechanism'
-    " in `{path}` these rounds keep patching. Offer three options, each with its likely"
-    " total cost counting the review rounds it starts, as this message says for a question"
-    " about a finding: Keep (as it is, fixing"
-    " findings as they come); Simplify, naming the simplest alternative you see: what stays,"
-    " what goes, and roughly how many lines; Drop (what the pull request does without it)."
-    " This is the owner's call, not yours: do not pick for them, do not answer it in prose or"
-    " on the issue, and do not skip it, even under a standing rule to apply the fix you"
-    " recommend. You may mark one option Recommended. Put this question, any other mechanism"
-    ' check in this message, and the findings\' "Design finding:" question if they carry one'
-    " and you have not asked it yet, in question boxes of at most four questions each, the"
-    " design finding first; when there are more than"
-    " four, open the next box right after the first is answered, in this same turn. Never drop"
-    " or merge a question to fit. Once they answer, post their pick on the issue and act on it."
+    " rounds did ({rounds}). If one of this round's findings is a"
+    ' "Design finding:" about the same mechanism, follow that finding\'s own steps, whose'
+    " question to the owner covers this check too, and skip the rest of this paragraph."
+    " Otherwise decide first, then fix the findings: keep, simplify or drop the mechanism in"
+    " `{path}` these rounds keep patching. The findings reached you before this message, so"
+    " fixes may be underway or pushed: pause those in `{path}` until you have decided, and do"
+    " not count work already done as a reason to keep it. Work out the simplest alternative"
+    " you see: what stays, what goes, roughly how many lines, what anyone would lose, and its"
+    " likely total cost counting the review rounds it starts. Simplify or drop when that"
+    " removes the code the rounds keep patching and costs less than going on; that the"
+    " findings can be fixed is not by itself a reason to keep it. Post a comment on the issue"
+    ' that opens with "Mechanism check: `{path}`" and gives your pick, the reason, and the'
+    " simplest alternative with its lines and what it would lose, so the owner can overrule"
+    " it. The decision is yours when you keep it, or when your pick takes away nothing the"
+    " owner chose (picked or wrote), nothing a user would notice, and no protection of data,"
+    " security or money: then do not ask, make the change in the same push as the fixes (a new"
+    " push when they are already pushed), and stop or take out any patch to code it removes."
+    " Only when your pick takes away one of those things, or you are unsure whether it does,"
+    " ask the owner: do not make the change yet, go on and fix the findings as usual, and as"
+    " the last thing in this turn put one question in your question"
+    ' box. Its prompt opens with "Mechanism check: `{path}`", says what would go away, and'
+    " offers Keep, Simplify and Drop, each with its likely total cost, your pick marked"
+    " Recommended. Put it and any other question you have to ask in question boxes of at most"
+    " four questions each, a design finding's first; when there are more than four, open the"
+    " next box right after the first is answered, in this same turn. Never drop or merge a"
+    " question to fit. Once they answer, post their pick on the issue and act on it."
 )
 
 

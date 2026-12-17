@@ -464,7 +464,6 @@ class _ManifestFacts:
     ownership_label: str = ""
     ownership_labels: tuple[str, ...] = ()
     spec_only_label: str = ""
-    paused_label: str = ""
     issue_repos: tuple[str, ...] = ()
     artifact_repos: tuple[str, ...] = ()
     borrowed: tuple[tuple[str, str], ...] = ()
@@ -477,9 +476,6 @@ class _ManifestFacts:
     # The repositories whose pre-review-done also checks the tests (``[[repos]] check_tests =
     # true``, #4326), as the manifest names them.
     tests_checked_repos: tuple[str, ...] = ()
-    # The repositories whose code reviews may run as one prepared package (``[[repos]]
-    # review_package = true``, #5553), as the manifest names them. Off by default.
-    review_package_repos: tuple[str, ...] = ()
     # The repositories with lighter review outside their guarded code (``[[repos]]
     # light_review = "guarded.json"``, ``light_review_limit``, #4399): ``(id, path, limit)``.
     light_review_repos: tuple[tuple[str, str, int], ...] = ()
@@ -557,7 +553,6 @@ def _manifest_facts(raw: dict) -> _ManifestFacts:
         if isinstance(item, str) and item.strip()
     ) or (DEFAULT_OWNERSHIP_LABEL,)
     spec_only = board.get("spec_only_label")
-    paused = board.get("paused_label")
     capabilities = raw.get("capabilities")
     capabilities = capabilities if isinstance(capabilities, dict) else {}
     policy = raw.get("policy")
@@ -583,7 +578,6 @@ def _manifest_facts(raw: dict) -> _ManifestFacts:
         ownership_label=ownership_labels[0],
         ownership_labels=ownership_labels,
         spec_only_label=spec_only.strip() if isinstance(spec_only, str) else "",
-        paused_label=paused.strip() if isinstance(paused, str) else "",
         issue_repos=issue_repos,
         releases_itself=bool(capabilities.get(AUTO_RELEASE)),
         merge_method=(
@@ -652,11 +646,6 @@ def _manifest_facts(raw: dict) -> _ManifestFacts:
             str(entry.get("id")).strip()
             for entry in (repos if isinstance(repos, list) else [])
             if isinstance(entry, dict) and entry.get("check_tests") is True and entry.get("id")
-        ),
-        review_package_repos=tuple(
-            str(entry.get("id")).strip()
-            for entry in (repos if isinstance(repos, list) else [])
-            if isinstance(entry, dict) and entry.get("review_package") is True and entry.get("id")
         ),
         light_review_repos=tuple(
             (
@@ -812,26 +801,6 @@ def work_unassigned_elsewhere(root: str | Path) -> frozenset[str]:
         if isinstance(claims, dict) and claims.get("unassigned") is False:
             found.update(_qualified(facts.org, repo).lower() for repo in facts.issue_repos)
     return frozenset(found)
-
-
-def work_hold_labels(root: str | Path) -> dict[str, frozenset[str]]:
-    """The labels that keep a project's Work from starting, by issue repository.
-
-    Lowercased ``owner/repo`` to its manifest's lowercased ``paused_label`` (#2951): a person
-    put it on the issue to hold it back, so the missed-start backstop leaves it alone. Not the
-    ``spec_only_label``: a spec-only issue starts an agent that writes the spec (#3134).
-    Manifest-only, as ``work_start_labels`` is.
-    """
-    base_root = Path(root).expanduser() / "instances"
-    found: dict[str, frozenset[str]] = {}
-    for instance in _instance_names(root):
-        facts = _manifest(base_root / instance / "poller.toml")
-        if not (facts.readable and facts.org):
-            continue
-        labels = frozenset({facts.paused_label.lower()} if facts.paused_label else ())
-        for repo in facts.issue_repos:
-            found.setdefault(_qualified(facts.org, repo).lower(), labels)
-    return found
 
 
 def work_evidence_repositories(root: str | Path) -> dict[str, str]:
@@ -1209,7 +1178,6 @@ def release_policies(root: str | Path) -> dict[str, object]:
             ),
             authorization=facts.authorization,
             spec_only_label=facts.spec_only_label,
-            paused_label=facts.paused_label,
             deploys=frozenset(
                 _qualified(facts.org, repo).lower() for repo in facts.deploy_repos
             ),
@@ -1226,9 +1194,6 @@ def release_policies(root: str | Path) -> dict[str, object]:
             ),
             tests_checked=frozenset(
                 _qualified(facts.org, repo).lower() for repo in facts.tests_checked_repos
-            ),
-            review_package=frozenset(
-                _qualified(facts.org, repo).lower() for repo in facts.review_package_repos
             ),
             published_labels=tuple(
                 (_qualified(facts.org, repo).lower(), label)

@@ -5,7 +5,7 @@
 // back as it was, and is remembered in this browser until the chat's cache changes,
 // which is when the chat has had a new turn. "New chat" turns the composer into the
 // first message of a new chat, the next part of the same one, started on the old
-// chat's account through Continue, with the effort picked in the box; the old chat stays
+// chat's account through Continue; the old chat stays
 // asleep. It posts to no issue, so that choice hides. Continue takes text only,
 // so an attached file stops the start until it is removed, and once the new chat runs the
 // box closes, so a second Send cannot start another chat or wake this one.
@@ -57,13 +57,6 @@
       if (!input.dataset.coldPlaceholder) input.dataset.coldPlaceholder = input.placeholder;
       input.placeholder = isNew ? 'What should the new chat do?' : input.dataset.coldPlaceholder;
       input.focus();
-    }
-    // The new chat starts on the new-chat default, not this chat's effort, so the blank
-    // choice says so while the box starts one.
-    var keep = form.querySelector('select[name="effort"] option[value=""]');
-    if (keep) {
-      if (!keep.dataset.coldText) keep.dataset.coldText = keep.textContent;
-      keep.textContent = isNew ? 'New-chat default' : keep.dataset.coldText;
     }
     // A new chat has no issue to post to, so the box is unticked before it hides.
     var post = form.querySelector('[data-issue-post-box]');
@@ -145,9 +138,6 @@
       message: text,
       result_id: 'inject-result'
     };
-    // The chosen effort carries to the new chat; "Keep current" sends nothing.
-    var effort = form.querySelector('select[name="effort"]');
-    if (effort && effort.value) values.effort = effort.value;
     window.htmx.ajax('POST', '/sessions/' + el.dataset.sessionKey + '/continue', {
       target: '#inject-result',
       swap: 'outerHTML',

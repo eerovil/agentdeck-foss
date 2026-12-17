@@ -15,7 +15,7 @@ from agentdeck import review_pool as rp
 from agentdeck import review_recovery as recovery
 from agentdeck.config import AppConfig
 from agentdeck.db import Db
-from agentdeck.models import TokenTotals
+from agentdeck.models import PullRequestRef, TokenTotals
 from agentdeck.review_refs import ReviewBusy
 
 ACCOUNT = "codex:test"
@@ -44,13 +44,34 @@ def enable(host):
         cutover.mark(path, "active")
 
 
-def prepare(host, target, head="abc", generation=""):
+def prepare(host, target, head="abc", generation="", **context):
     pool = host.pool
-    token = pool.request(target, head, generation, {})["token"]
+    token = pool.request(target, head, generation, context)["token"]
     choice = dict(model=rp.model_for(target), managed=target, pool=ACCOUNT, preparation="one")
+    if target == CODE:
+        choice["route"] = "package"
     pool.checkout(token, "/work", "/root")
     pool.bind(token, choice, "prompt")
     return token, choice
+
+
+async def test_a_code_review_with_no_package_route_starts_nothing(host, monkeypatch):
+    """#5601: the web's launch is the last gate, whatever the services process sent it."""
+    enable(host)
+    monkeypatch.setattr(rp, "current", AsyncMock(return_value=True))
+    monkeypatch.setattr(rp, "matches", lambda *_: True)
+    token, choice = prepare(host, CODE)
+    del choice["route"]
+    host.pool.bind(token, choice, "prompt")
+    units, chat = Mock(), AsyncMock()
+    monkeypatch.setattr(rp, "start_package", units)
+    app = SimpleNamespace(state=host)
+    started, why = await rp.launch(app, "/work", "prompt", token, choice, chat)
+    assert not started and "never as a chat" in why
+    chat.assert_not_called()
+    units.assert_not_called()
+    row = host.pool.get(token)
+    assert row["status"] == "refused" and not row["cost"]
 
 
 def reserve(host, args):
@@ -91,12 +112,15 @@ async def test_paused_queue_resumes_across_projects(host, monkeypatch, tmp_path)
     assert [m.text for m in scheduled] == ["AgentDeck review notice. handoff"]
     monkeypatch.setattr(rp, "current", AsyncMock(return_value=True))
     monkeypatch.setattr("agentdeck.agent_review.astra_choice", lambda *_: dict(account=ACCOUNT))
-    start = AsyncMock(return_value=(True, ""))
+    start, unit = AsyncMock(return_value=(True, "")), Mock(return_value=True)
+    monkeypatch.setattr(rp, "start_package", unit)
     for target, head, token in zip(targets, heads, tokens, strict=True):
         actual, choice = pool.plan(
             host.config, target, head, "", {}, intent=token if target == CODE else ""
         )
         assert actual == token
+        if target == CODE:
+            choice["route"] = "package"
         pool.checkout(token, "/work", "/root")
         pool.bind(token, choice, "prompt")
         assert (
@@ -105,7 +129,7 @@ async def test_paused_queue_resumes_across_projects(host, monkeypatch, tmp_path)
         with pool.write() as c:
             c.execute("UPDATE review_attempt SET cost=3000000000 WHERE token=?", (token,))
         pool.stopped(token)
-    assert start.await_count == 2
+    assert (start.await_count, unit.call_count) == (1, 1)
 
 
 @pytest.mark.parametrize("target", [DESIGN, CODE])
@@ -188,16 +212,18 @@ async def test_replay_and_unknown_launch(host, monkeypatch, target):
     app = SimpleNamespace(state=host)
     monkeypatch.setattr(rp, "current", AsyncMock(return_value=True))
     monkeypatch.setattr(rp, "matches", lambda *_: True)
-    start = AsyncMock(side_effect=TimeoutError)
+    start, unit = AsyncMock(side_effect=TimeoutError), Mock(side_effect=TimeoutError)
+    monkeypatch.setattr(rp, "start_package", unit)
+    code = target == CODE
 
     async def launch():
         return await rp.launch(app, "/work", "prompt", token, choice, start)
 
     with pytest.raises(TimeoutError):
         await launch()
-    assert await launch() == (True, "dispatching")
-    start.assert_awaited_once()
-    assert host.pool.settle(token, True)
+    assert await launch() == (True, "running" if code else "dispatching")
+    assert (start.await_count, unit.call_count) == ((0, 1) if code else (1, 0))
+    assert code or host.pool.settle(token, True)
     host.pool.stopped(token)
     assert host.pool.get(token)["status"] == "stopped"
 
@@ -205,7 +231,8 @@ async def test_replay_and_unknown_launch(host, monkeypatch, target):
 async def test_competing_dispatch_and_stale_target(host, monkeypatch):
     enable(host)
     token, choice = prepare(host, CODE)
-    start = AsyncMock(return_value=(True, ""))
+    start, unit = AsyncMock(return_value=(True, "")), Mock(return_value=True)
+    monkeypatch.setattr(rp, "start_package", unit)
 
     async def current(_, row):
         await asyncio.sleep(0)
@@ -222,7 +249,8 @@ async def test_competing_dispatch_and_stale_target(host, monkeypatch):
     stale = prepare(host, DESIGN)
     assert not (await launch(*stale))[0]
     assert host.pool.get(stale[0])["cost"] == 0
-    start.assert_awaited_once()
+    start.assert_not_awaited()
+    unit.assert_called_once()
 
 
 async def test_fence_and_interrupted_handoff(host, monkeypatch):
@@ -282,12 +310,20 @@ async def test_standalone_stop_late_verdict_and_shared_limit(
     from agentdeck import review_refs, work_router
 
     enable(host)
-    args = prepare(host, CODE)
+    head = "a" * 40
+    args = prepare(host, CODE, head)
     token = args[0]
     assert reserve(host, args) == "prepared"
     assert host.pool.dispatch(*args)
     assert host.pool.settle(token, True)
     host.pool.stopped(token)
+    for _ in range(count):
+        again = host.pool.claim_retry(CODE, head, "retry", parent=token)
+        args = prepare(host, CODE, head, generation=again)
+        token = args[0]
+        reserve(host, args)
+        assert host.pool.dispatch(*args)
+        host.pool.stopped(token)
     pending = work_router.PendingActions(tmp_path / "pending")
     router = SimpleNamespace(
         pending=pending,
@@ -295,17 +331,235 @@ async def test_standalone_stop_late_verdict_and_shared_limit(
         _has_verdict=Mock(side_effect=[False, verdict, verdict]),
         _again_count=lambda *args, **kwargs: count,
         _recover_verdict=AsyncMock(),
-        _escalate_missing=Mock(),
     )
     monkeypatch.setattr(
-        review_refs, "pull_facts", AsyncMock(return_value=dict(state="OPEN", headRefOid="abc"))
+        review_refs,
+        "pull_facts",
+        AsyncMock(return_value=dict(state="OPEN", isDraft=False, headRefOid=head)),
     )
     service = recovery.Recovery(host, router, None, None, None)
+    if not verdict:
+        key = f"findings:{CODE}:delivery"
+        pending.put(key, {"kind": "findings"}, 1)
+        with pytest.raises(work_router.AgainBusy, match="review evidence"):
+            await service.finish(host.pool.get(token), "")
+        assert host.pool.get(token)["status"] == "stopped"
+        assert not host.pool.rows("SELECT * FROM review_retry")
+        assert not host.pool.rows("SELECT 1 FROM review_alert")
+        pending.discard(key)
+        router._has_verdict = Mock(return_value=False)
     await service.finish(host.pool.get(token), "")
     assert host.pool.get(token)["status"] == expected
     assert bool(pending.entries) == (expected == "retried")
     assert bool(host.pool.rows("SELECT * FROM review_alert")) == (expected == "exhausted")
-    assert router._escalate_missing.called == (expected == "exhausted")
+    closes = [e for e in host.control_db.review_events(CODE) if e.kind == "escalated"]
+    assert len(closes) == int(expected == "exhausted")
+    if closes:
+        assert closes[0].data["request"] == token and closes[0].data["again"] == again
+        assert not closes[0].data["told"]
+        ident = closes[0].data["owner_alert"]
+        assert host.pool.save_answer(CODE, token, "late", f"/reviewed pass {head} {'d' * 64}")
+        monkeypatch.setattr(recovery, "deck_chat_session_key", lambda *_: "owner")
+        service.hooks = SimpleNamespace(exists=lambda _: False, schedule=Mock())
+        service.state = SimpleNamespace(chat_identity_key=lambda key: key)
+        service.db = host.control_db
+        service.notify()
+        service.hooks.schedule.assert_not_called()
+        assert not host.pool.rows("SELECT sent FROM review_alert WHERE id=?", (ident,))[0][0]
+
+
+@pytest.mark.parametrize("at_cap", [False, True])
+@pytest.mark.parametrize(
+    "race",
+    [
+        "pending",
+        "findings-only",
+        "saved",
+        "recorded",
+        "replacement",
+        "restart",
+        "restart-pending",
+        "restart-saved",
+        "restart-recorded",
+        "restart-dispatch",
+        "restart-replacement",
+        "invalid",
+    ],
+)
+async def test_last_read_serializes_stop_with_answer(host, tmp_path, monkeypatch, race, at_cap):
+    from agentdeck import work_router
+
+    enable(host)
+    head, current = "a" * 40, "b" * 40
+    pool, db = host.pool, host.control_db
+    if at_cap:
+        monkeypatch.setattr(work_router, "MAX_NO_VERDICT", 0)
+    args = prepare(host, CODE, head)
+    token = args[0]
+    reserve(host, args)
+    assert pool.dispatch(*args)
+    pool.stopped(token)
+    db.append_review_event(CODE, current, "waits", "linked", time.time(), {"on": head})
+    pending = work_router.PendingActions(tmp_path / "pending")
+    router = SimpleNamespace(
+        pending=pending,
+        _review_owner=lambda *_: ("", CODE),
+        _clock=time.time,
+        _history=db.review_events,
+        _has_verdict=lambda *_, **kw: False,
+        _recover_verdict=AsyncMock(),
+    )
+
+    async def live(*_):
+        if race in ("pending", "saved"):
+            assert pool.save_answer(CODE, token, "late", f"/reviewed pass {head} {'d' * 64}")
+            if race == "saved":
+                with pool.write() as c:
+                    c.execute("UPDATE review_answer SET processed=1")
+        elif race == "recorded":
+            db.append_review_event(CODE, head, "pass", "late", time.time(), {"request": token})
+        elif race == "findings-only":
+            assert pool.save_answer(
+                CODE, token, "findings", f"/claude Review of {CODE} at {head}\nPending delivery"
+            )
+            with pool.write() as c:
+                c.execute("UPDATE review_answer SET processed=3 WHERE token=?", (token,))
+            db.append_review_event(
+                CODE, head, "findings", "findings", time.time(), {"request": token}
+            )
+        elif race == "replacement":
+            db.append_review_event(CODE, head, "asked", "other", time.time(), {"request": "new"})
+        return dict(state="OPEN", headRefOid=current, isDraft=False)
+
+    monkeypatch.setattr(recovery.review_refs, "pull_facts", live)
+    service = recovery.Recovery(host, router, None, None, None)
+    if race == "invalid":
+        for fields in (
+            {},
+            {"isDraft": 0},
+            {"isDraft": "false"},
+            {"isDraft": None},
+            *({"isDraft": False, "headRefOid": value} for value in (None, 42, "abc", "z" * 40)),
+        ):
+            facts = dict(state="OPEN", headRefOid=current) | fields
+            monkeypatch.setattr(recovery.review_refs, "pull_facts", AsyncMock(return_value=facts))
+            with pytest.raises(ReviewBusy):
+                await service.finish(pool.get(token), "")
+            assert pool.get(token)["status"] == "stopped"
+            assert not pending.entries and not pool.rows("SELECT * FROM review_retry")
+            assert not pool.rows("SELECT * FROM review_alert")
+            assert not any(
+                e.kind == "escalated" or e.data.get("ended_without_verdict")
+                for e in db.review_events(CODE)
+            )
+        return
+    if race.startswith("restart"):
+        monkeypatch.setattr(service, "deliver_retries", Mock(side_effect=OSError))
+        with pytest.raises(OSError):
+            await service.finish(pool.get(token), "")
+        key = f"review:{CODE}@{current}"
+        if at_cap:
+            pending.put(key, {"kind": "review"}, time.time(), at=time.time() + 300)
+        restarted = recovery.Recovery(host, router, None, None, None)
+        if race == "restart-dispatch":
+            restarted.deliver_retries()
+            assert pending.entries[key]["next_at"] <= time.time()
+            followup = prepare(host, CODE, current, resume_stop=pending.entries[key]["resume_stop"])
+            reserve(host, followup)
+            assert pool.save_answer(CODE, token, "late", f"/reviewed pass {head} {'d' * 64}")
+            assert not pool.dispatch(*followup)
+            assert not any(e.kind == "dispatch" for e in db.review_events(CODE))
+            return
+        if race != "restart":
+            before = pending.entries.get(key)
+            race = race.removeprefix("restart-")
+            await live()
+            restarted.deliver_retries()
+            restarted.deliver_retries()
+            assert pending.entries.get(key) == before
+            return
+        restarted.deliver_retries()
+        first = pending.entries[key]
+        assert first["next_at"] <= time.time()
+        pending.put(key, {}, time.time(), at=time.time() + 300)
+        next_attempt = pending.entries[key]
+        restarted.deliver_retries()
+        assert pending.entries[key] == next_attempt
+        assert len(pool.rows("SELECT * FROM review_alert")) == int(at_cap)
+        assert len(pool.rows("SELECT * FROM review_retry")) == int(not at_cap)
+        return
+    await service.finish(pool.get(token), "")
+    if race == "findings-only":
+        assert pool.get(token)["status"] == ("exhausted" if at_cap else "retried")
+        rows = pool.rows("SELECT processed FROM review_answer WHERE token=?", (token,))
+        assert [r["processed"] for r in rows] == [3]
+        return
+    assert pool.get(token)["status"] == "stopped"
+    assert not pending.entries and not pool.rows("SELECT * FROM review_retry")
+    assert not pool.rows("SELECT * FROM review_alert")
+    assert not any(
+        e.kind == "escalated" or e.data.get("ended_without_verdict") for e in db.review_events(CODE)
+    )
+
+
+@pytest.mark.parametrize("receipt", [True, False])
+def test_exhaustion_owner_receipt_is_not_work_delivery(host, monkeypatch, receipt):
+    from agentdeck import work_router
+
+    enable(host)
+    monkeypatch.setattr(work_router, "MAX_NO_VERDICT", 0)
+    monkeypatch.setattr(recovery, "deck_chat_session_key", lambda *_: "owner")
+    pool = host.pool
+    head = "b" * 40
+    args = prepare(host, CODE, head)
+    reserve(host, args)
+    assert pool.dispatch(*args)
+    pool.stopped(args[0])
+    pool.claim_retry(CODE, head, "", parent=args[0], stop=(head, ""))
+    close = host.control_db.review_events(CODE)[-1]
+    ident = close.data["owner_alert"]
+    state = SimpleNamespace(chat_identity_key=lambda key: key)
+    db = host.control_db
+    reserve_message = db.reserve_scheduled_message
+    schedule = Mock()
+    hooks = SimpleNamespace(exists=lambda _: False, message_stored=schedule)
+    service = recovery.Recovery(host, None, state, db, hooks)
+    if receipt:
+        # Acceptance happened before recovery could mark the alert sent.
+        now = recovery.datetime.now(recovery.UTC)
+        reason = pool.rows("SELECT reason FROM review_alert WHERE id=?", (ident,))[0][0]
+        db.record_scheduled_message(
+            recovery.ScheduledMessage(
+                id=ident,
+                chat_id="owner",
+                text="AgentDeck review notice. " + reason,
+                created_at=now,
+                due_at=now,
+            )
+        )
+        assert pool.save_answer(CODE, args[0], "late", f"/reviewed pass {head} {'d' * 64}")
+    else:
+        import sqlite3
+
+        def refuse_while_answer_waits(_, message):
+            with sqlite3.connect(db.path, timeout=0) as writer:
+                with pytest.raises(sqlite3.OperationalError, match="locked"):
+                    writer.execute("BEGIN IMMEDIATE")
+            return None
+
+        monkeypatch.setattr(db, "reserve_scheduled_message", refuse_while_answer_waits)
+        service.notify()
+        assert not db.load_scheduled_message(ident)
+        assert not pool.rows("SELECT sent FROM review_alert WHERE id=?", (ident,))[0][0]
+        monkeypatch.setattr(db, "reserve_scheduled_message", reserve_message)
+    assert not close.data["told"]
+    restarted = recovery.Recovery(host, None, state, db, hooks)
+    restarted.notify()
+    restarted.notify()
+    assert schedule.call_count == int(not receipt)
+    assert db.load_scheduled_message(ident).chat_id == "owner"
+    assert pool.rows("SELECT sent FROM review_alert WHERE id=?", (ident,))[0][0]
+    assert not host.control_db.review_events(CODE)[-1].data["told"]
 
 
 async def test_delivery_keeps_original_design_checkout_and_one_code_request(
@@ -344,7 +598,9 @@ async def test_delivery_keeps_original_design_checkout_and_one_code_request(
         _design_chat=None,
         _owner_of_issue=lambda *_: True,
         _design_lock=lambda k: asyncio.Lock(),
-        _design=SimpleNamespace(verdicts=SimpleNamespace(of=lambda *args, **kwargs: {})),
+        _design=SimpleNamespace(
+            verdicts=SimpleNamespace(of=lambda *args, **kwargs: {}, request=lambda _: {})
+        ),
     )
     service = recovery.Recovery(host, router, None, None, None)
     with host.pool.write() as c:
@@ -386,7 +642,8 @@ def test_astra_unavailable_holds_both_rounds_without_substitution(host, monkeypa
     assert (
         len(host.pool.rows("SELECT * FROM review_attempt WHERE status='waiting' AND cost=0")) == 2
     )
-    assert len(host.pool.rows("SELECT * FROM review_alert")) == 1
+    # Told only if it lasts (#5624, test_review_trouble).
+    assert not host.pool.rows("SELECT * FROM review_alert")
 
 
 async def test_activation_proof_and_replay_after_database_commit(host, tmp_path, monkeypatch):
@@ -433,6 +690,10 @@ async def test_design_dispatch_checks_live_comment_and_prior_verdict(host, monke
     )
     monkeypatch.setattr(design_review, "read_comments", AsyncMock(return_value=[comment]))
     row = dict(target=DESIGN, head="comment-55")
+    assert not await rp.current(host.config, row)
+    store = design_review.Verdicts.beside(host.config.review.ledger_path)
+    store.freeze(DESIGN[7:], comment["url"], comment["body"])
+    comment["body"] = "**Design:**\nAmended"
     assert await rp.current(host.config, row)
     assert not await rp.current(host.config, dict(row, head="comment-54"))
     verdicts = design_review.Verdicts.beside(host.config.review.ledger_path)
@@ -521,6 +782,12 @@ async def test_stopped_design_authorization_and_exact_post_recovery(host, receip
     url = "https://github.com/owner/repo/issues/3#issuecomment-99"
     if receipt == "done":
         host.control_db.settle_work_action(action, "done", url)
+        from agentdeck import design_review as dr
+
+        store = dr.Verdicts(host.pool.path.with_name("design-verdicts.json"))
+        store.record(ref, "55", dr.WITHDRAWN)
+        store.database = host.pool.path
+        assert store.history(ref) == {"55": dr.PASS}
     wrapped = issue_post.reviewer_body(text, action_id=action)
     item = dict(body=wrapped, user=dict(login="other"), html_url=url)
     router = SimpleNamespace(
@@ -572,7 +839,8 @@ async def test_transfer_missing_owner_or_closed_design_does_not_block_siblings(
     payload = [[DESIGN, "comment-55"], ["owner/repo#8", "abc"], [CODE, "abc"]]
     with host.pool.write() as c:
         c.execute("INSERT INTO review_transfer VALUES('2',?,'queued')", (json.dumps(payload),))
-    await recovery.Recovery(host, router, None, None, None).transfer()
+    service = recovery.Recovery(host, router, None, None, None)
+    await service.transfer()
     assert len(pending.entries) == 1
     assert (
         json.loads(
@@ -580,7 +848,7 @@ async def test_transfer_missing_owner_or_closed_design_does_not_block_siblings(
         )
         == payload[1:2]
     )
-    assert "owner/repo#8" in host.pool.rows("SELECT reason FROM review_alert")[0][0]
+    assert list(service.troubles.why) == ["transfer:2:owner/repo#8"]
 
 
 async def test_closed_design_missing_from_open_inventory(host, tmp_path, monkeypatch):
@@ -686,6 +954,8 @@ def test_first_ask_replay_and_shared_last_retry_after_crash(host, tmp_path):
             assert pool.plan(host.config, CODE, head, "", {})[1] is None
             assert pool.claim_retry(CODE, head, "manual") == again
             assert pool.settle(args[0], not refused)
+        assert not pool.save_answer(CODE, parent, "late", "pass")
+        assert not pool.rows("SELECT * FROM review_answer WHERE action='late'")
         assert not pool.rows("SELECT * FROM review_retry")
         assert pool.claim_retry(CODE, head, "manual") is None
         pool.stopped(args[0])
@@ -783,6 +1053,37 @@ async def test_retained_pass_requires_live_diff_and_one_replacement(host):
     assert rh.standing_verdict(db.review_events(CODE)).key == "old"
 
 
+@pytest.mark.parametrize(
+    "commit,target,blocked",
+    [
+        ("a" * 40, CODE, True),
+        ("a" * 12, "repo#7", True),
+        ("a" * 40, "", True),
+        ("b" * 40, CODE, False),
+        ("a" * 40, "other/repo#7", False),
+        ("a" * 40, "owner/other#7", False),
+        ("a" * 40, "owner/repo#8", False),
+        ("abc", CODE, False),
+    ],
+)
+def test_completed_answer_only_blocks_its_own_retry(host, commit, target, blocked):
+    enable(host)
+    pool = host.pool
+    head = "a" * 40
+    args = prepare(host, CODE, head)
+    reserve(host, args)
+    assert pool.dispatch(*args)
+    pool.stopped(args[0])
+    again = pool.claim_retry(CODE, head, "retry")
+    retry = prepare(host, CODE, head, generation=again)
+    reserve(host, retry)
+    command = f"/reviewed pass {commit} {'d' * 64} {target}".strip()
+    assert pool.save_answer(CODE, args[0], "late", command)
+    with pool.write() as c:
+        c.execute("UPDATE review_answer SET processed=1")
+    assert pool.dispatch(*retry) is not blocked
+
+
 def test_pending_direct_answer_blocks_retry_even_after_preparation(host):
     enable(host)
     pool = host.pool
@@ -823,7 +1124,7 @@ async def test_stop_first_seen_during_suspension(host, tmp_path, monkeypatch, st
     router = SimpleNamespace(
         pending=work_router.PendingActions(tmp_path / "pending"),
         _review_owner=lambda *_: None,
-        _has_verdict=lambda *_: False,
+        _has_verdict=Mock(return_value=False),
         _again_count=lambda *args, **kwargs: 0,
         _recover_verdict=AsyncMock(),
     )
@@ -1512,7 +1813,8 @@ async def test_recovery_raises_no_unconfirmed_alarm_for_a_package_row(host, monk
     out.package = AsyncMock()
     await out.tick()
     out.package.assert_awaited_once()
-    assert not host.pool.rows("SELECT 1 FROM review_alert WHERE scope=?", (token,))
+    await out.troubles.send()
+    assert not host.pool.rows("SELECT 1 FROM review_trouble")
 
 
 def settled(host, head, verdict, findings=True, processed=1, body="\n1. Bug."):
@@ -1890,3 +2192,402 @@ async def test_the_door_refuses_a_not_checked_receipt_for_another_head_or_pull(
         "owner/repo", 3, text, f"pkg-{token}-receipt", token
     )
     assert answer == {"outcome": "failed", "detail": "Answer does not name this review"}
+
+
+def allow(c, work, live):
+    """The same for several pull requests reviewed together."""
+    from agentdeck import final_review
+
+    if row := final_review.frozen(c, work):
+        final_review.freeze(c, row)
+    c.execute(
+        "UPDATE work_review SET request='allowed',granted='allowed',token='',phase='waiting',"
+        "verdict='',inputs=? WHERE work=?",
+        (json.dumps(dict(inputs={}, granted_for=live)), work),
+    )
+
+
+def grant(db, work):
+    """One more review, as the owner allowed it before #5670 removed the button."""
+    from agentdeck import review_limit
+
+    limit = review_limit.decision(db.review_events(CODE))
+    assert limit.stopped
+    data = {"revision": limit.revision, "work": work}
+    db.append_review_event(
+        CODE, limit.head, review_limit.GRANT, "allow:" + limit.revision, time.time(), data
+    )
+
+
+def register_members(db, work, *members):
+    refs = [PullRequestRef(repo, int(n), work) for repo, n in (p.split("#") for p in members)]
+    assert db.register_chat_pull_requests("chat", ["chat"], refs)
+
+
+def prepare_work(pool, db, work, head, members):
+    from agentdeck import work_review_inputs
+
+    inputs = {}
+    for p in members:
+        db.append_review_event(
+            p,
+            head,
+            "checklist_done",
+            "check:" + p,
+            0,
+            dict(scope=db.checklist_scope(p), work=work, chat="chat"),
+        )
+        inputs[p] = dict(state="OPEN", head=head, base="main", digest=p)
+    with pool.write() as c:
+        return work_review_inputs.prepare(
+            c, work, work_review_inputs.snapshot(c, work, members), inputs, "strict"
+        )[0]
+
+
+@pytest.mark.parametrize("light", [True, False])
+def test_review_limit_serializes_sibling_claim_and_owner_grants(host, light):
+    from agentdeck import review_limit
+
+    enable(host)
+    db, pool = host.control_db, host.pool
+    work, sibling, head = "github_issue:owner/repo#3", "owner/repo#8", "a" * 40
+    members = (CODE, sibling)
+    register_members(db,work,*members)
+    pool.work_pulls = lambda _: members
+    if not light:
+        db.append_review_event(sibling, head, "pass", "pass", 1)
+    authorized = None if light else db.review_events(sibling)[0]
+
+    def state():
+        return review_limit.decision(db.review_events(CODE))
+
+    def fail(n):
+        for kind in ("asked", "findings", "changes"):
+            db.append_review_event(CODE, head, kind, f"{kind}:{n}", n)
+
+    fail(1)
+    assert not state().stopped
+    args = prepare(host, CODE, head)
+    assert reserve(host, args)
+    fail(2)
+    assert state().stopped and state().count == 2
+    assert not pool.dispatch(*args)
+    assert not pool.claim_merge(sibling, head, "main", authorized, light, work, members)
+    old = state().revision
+    for _ in range(2):
+        db.drop_review_events(CODE)
+        assert not state().stopped
+        db.restore_review_limit(CODE)
+        assert state().stopped and state().revision == old
+    from agentdeck import work_review
+
+    heads = {ref: ["OPEN", head] for ref in members}
+    shared = work_review.owner_limit(db.work_reviews()[work], heads)
+    assert shared.count == 2 and shared.stopped
+    with pool.write() as c:
+        allow(c, work, heads)
+    db.drop_review_events(CODE)
+    db.restore_review_limit(CODE)
+    assert work_review.decision(db.work_reviews()[work]).granted
+    # Permission to ask again cannot release a sibling with an independent pass.
+    assert not pool.claim_merge(sibling, head, "main", authorized, light, work, members)
+    fail(3)
+    assert state().stopped
+    db.append_review_event(CODE, head, "asked", "asked:4", 4)
+    db.append_review_event(CODE, head, "pass", "pass:4", 4)
+    assert state().count == 4 and not state().stopped
+
+
+def test_unknown_review_archive_never_grants_two_free_rounds(host):
+    from agentdeck import review_limit
+
+    db = host.control_db
+    work = "github_issue:owner/repo#3"
+
+    def state():
+        return review_limit.decision(db.review_events(CODE))
+
+    db.append_review_event(CODE, "a" * 40, "changes", "legacy", 1)
+    db.drop_review_events(CODE)
+    with db._lock, db._conn:
+        db._conn.execute("DELETE FROM review_limit_archive")
+    db.restore_review_limit(CODE)
+    assert state().stopped and state().kind == "unknown"
+    assert review_limit.decision(db.review_events(CODE), 2) == review_limit.Decision()
+    grant(db, work)
+    db.drop_review_events(CODE)
+    db.restore_review_limit(CODE)
+    assert state().granted
+    for kind in ("asked", "changes"):
+        db.append_review_event(CODE, "b" * 40, kind, kind, 2)
+    assert state().stopped
+
+
+def test_findings_hold_until_review_stops_and_do_not_spend_grant_on_missing_answer(host):
+    from agentdeck import review_limit
+
+    enable(host)
+    db, pool = host.control_db, host.pool
+    head = "b" * 40
+    work = "github_issue:owner/repo#3"
+    for kind in ("asked", "changes"):
+        db.append_review_event(CODE, "a" * 40, kind, kind, 1)
+    args = prepare(host, CODE, head)
+    reserve(host, args)
+    assert pool.dispatch(*args, unit="unit")
+    db.append_review_event(CODE, head, "findings", "report", time.time())
+
+    def state():
+        return review_limit.decision(db.review_events(CODE))
+
+    assert state().stopped
+    with pool.write() as c:
+        c.execute("UPDATE review_attempt SET status='done' WHERE token=?", (args[0],))
+    grant(db, work)
+    db.append_review_event(CODE, head, "asked", "again", time.time())
+    db.append_review_event(CODE, head, "escalated", "closed-no-verdict:missing", time.time())
+    assert state().granted and not state().can_repeat
+    assert not state().holds_merge
+    assert state().count == 2
+    db.append_review_event(CODE, "c" * 40, "asked", "changed", time.time())
+    db.append_review_event(CODE, "c" * 40, "changes", "failed", time.time())
+    assert state().stopped and state().count == 3
+
+
+@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize("light", [False, True])
+@pytest.mark.parametrize("when", ["pending", "failed", "after"])
+async def test_sibling_merge_cutoff(host, managed, light, when, monkeypatch):
+    from agentdeck import gh_cli, work_release
+
+    enable(host)
+    db = host.control_db
+    work, sibling, head = "github_issue:owner/repo#3", "owner/repo#8", "a" * 40
+    members = (CODE, sibling)
+    register_members(db,work,*members)
+    admission = host.pool if managed else rp.Admission(db.path, None)
+    admission.work_pulls = lambda _: members
+    from agentdeck import work_review
+
+    group = prepare_work(host.pool, db, work, head, members)
+    with host.pool.write() as c:
+        assert work_review.dispatch(c, group, "shared", CODE, 1)
+        work_review.event(c, group, CODE, "asked", "shared", 1)
+        work_review.complete(c, group, "shared", dict(verdict="pass"), True, 1)
+    authorized = db.review_events(sibling)[-1]
+    writes = []
+
+    def advance():
+        db.append_review_event(CODE, head, "asked", "second", 2)
+        if when != "pending":
+            db.append_review_event(CODE, head, "changes", "failure", 3)
+
+    async def preflight(*args, **kwargs):
+        if when != "after":
+            advance()
+        return 0, json.dumps(dict(sha=head, base="main", open="open"))
+
+    async def write(args):
+        if when == "after":
+            advance()
+        writes.append(args)
+        return 0, '{"merged":true}'
+
+    monkeypatch.setattr(gh_cli, "run", preflight)
+    monkeypatch.setattr(work_release, "_write", write)
+    guard = (admission, authorized, light, "main", None, work, members)
+    await work_release.merge(sibling, "merge", head, guard=guard)
+    assert len(writes) == int(when == "after")
+
+
+@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize("accepted", [False, True])
+@pytest.mark.parametrize("restore_first", [False, True])
+def test_close_during_dispatch_preserves_settlement(host, managed, accepted, restore_first):
+    from agentdeck import review_limit
+
+    enable(host)
+    db, pool = host.control_db, host.pool
+    work, head = "github_issue:owner/repo#3", "b" * 40
+    register_members(db,work,CODE)
+    direct = rp.Admission(db.path, lambda _: (CODE,))
+    for kind in ("asked", "changes"):
+        db.append_review_event(CODE, "a" * 40, kind, kind, 1)
+    if managed:
+        data = dict(scope=db.checklist_scope(CODE), work=work, chat="chat")
+        assert db.append_review_event(CODE, head, "checklist_done", "done", 2, data)
+        token = pool.request(CODE, head, "", dict(work=work, asked=False))["token"]
+        assert pool.bind_checklist(token, work, data["scope"])
+        args = prepare(host, CODE, head)
+        reserve(host, args)
+        assert pool.dispatch(*args)
+        assert token == args[0]
+    else:
+        token = direct.reserve_direct(work, CODE, head, "", 2)
+    assert token
+    db.drop_review_events(CODE)
+    if restore_first:
+        db.restore_review_limit(CODE)
+        assert review_limit.decision(db.review_events(CODE)).holds_merge
+        assert not direct.reserve_direct(work, CODE, "c" * 40, "", 3)
+    if managed:
+        assert pool.settle(token, accepted)
+        assert not pool.settle(token, not accepted)
+    else:
+        direct.settle_direct(CODE, token, "confirmed" if accepted else "", {})
+        direct.settle_direct(CODE, token, "" if accepted else "duplicate", {})
+    for _ in range(2):
+        db.restore_review_limit(CODE)
+        state = review_limit.decision(db.review_events(CODE))
+        assert not state.reserved and state.holds_merge == accepted
+        assert state.count == 1
+        db.drop_review_events(CODE)
+    db.restore_review_limit(CODE)
+    if accepted:
+        db.append_review_event(CODE, head, "changes", "failed", time.time())
+        state = review_limit.decision(db.review_events(CODE))
+        assert state.stopped and state.request == token and state.count == 2
+
+
+@pytest.mark.parametrize("first", ["answer", "retry", "refused"])
+def test_same_head_attempt_race(host, first):
+    from agentdeck import review_history, review_limit
+
+    db, head, work = host.control_db, "a" * 40, "github_issue:owner/repo#3"
+    register_members(db,work,CODE)
+    admission = rp.Admission(db.path, lambda _: (CODE,))
+    for n in (1, 2):
+        for kind in ("asked", "changes"):
+            db.append_review_event(CODE, head, kind, f"{kind}{n}", n)
+    grant(db, work)
+    c = admission.reserve_direct(work, CODE, head, "third", 3)
+    assert c
+    admission.settle_direct(CODE, c, "third", {"again": "third"})
+
+    def late():
+        return db.append_review_event(CODE, head, "pass", "late", 5, {"request": c})
+
+    if first == "answer":
+        assert late()
+    assert not admission.reserve_direct(work, CODE, "b" * 40, "nv1", 4)
+    retry = admission.reserve_direct(work, CODE, head, "nv1", 4)
+    if first == "answer":
+        assert not retry
+        assert review_history.standing_verdict(db.review_events(CODE)).kind == "pass"
+        return
+    assert retry
+    assert not late()
+    if first == "refused":
+        admission.settle_direct(CODE, retry)
+        assert late()
+        assert review_limit.decision(db.review_events(CODE)).request == c
+        return
+    admission.settle_direct(CODE, retry, "retry", {"again": "nv1"})
+    assert not late()
+    assert review_history.standing_verdict(db.review_events(CODE)) is None
+    assert review_limit.decision(db.review_events(CODE)).granted
+    assert db.append_review_event(CODE, head, "changes", "failed", 6, {"request": retry})
+    assert not late()
+    result = review_limit.decision(db.review_events(CODE))
+    assert result.stopped and result.count == 3 and result.request == retry
+
+
+@pytest.mark.parametrize("managed", [False, True])
+def test_pending_second_round_holds_sibling_start_until_pass(host, managed):
+    enable(host)
+    db, pool = host.control_db, host.pool
+    work, sibling, head = "github_issue:owner/repo#3", "owner/repo#8", "a" * 40
+    admission = pool if managed else rp.Admission(db.path, None)
+    admission.work_pulls = lambda _: (CODE, sibling)
+    register_members(db,work,CODE,sibling)
+    for n, kind in enumerate(("asked", "changes", "asked"), 1):
+        db.append_review_event(sibling, head, kind, str(n), n)
+    if managed:
+        args = prepare(host, CODE, head)
+        assert reserve(host, args)
+        with pool.write() as c:
+            c.execute("UPDATE review_attempt SET context=?", (json.dumps({"work": work}),))
+
+    def start():
+        if managed:
+            return pool.dispatch(*args, unit="unit")
+        return admission.reserve_direct(work, CODE, head, "", 5)
+
+    assert not start()
+    assert not db.review_events(CODE)
+    db.append_review_event(sibling, head, "pass", "4", 4)
+    # Even a legacy pass does not authorize an individual start.
+    assert not start()
+    if managed:
+        group = prepare_work(pool, db, work, head, (CODE, sibling))
+        assert set(group["inputs"]) == {CODE, sibling}
+        with pool.write() as c:
+            from agentdeck import work_review
+
+            # The pass leaves one review, so the Work's own starts with no permission (#5671).
+            assert work_review.dispatch(c, group, "third", CODE, 5)
+
+
+def test_single_admission_binds_the_confirmed_registration(host):
+    enable(host)
+    db, pool = host.control_db, host.pool
+    work = "github_issue:" + ISSUE
+    register_members(db, work, CODE)
+    scope = db.checklist_scope(CODE)
+    ctx = dict(work=work, checklist_scope=scope)
+    old = pool.request(CODE, HEAD, "", ctx)["token"]
+    assert not pool.bind_checklist(old, work, scope)
+    register_members(db, "github_issue:o/r#5", CODE)
+    register_members(db, work, CODE)
+    with pytest.raises(ReviewBusy):
+        pool.request(CODE, HEAD, "", ctx)
+    scope = db.checklist_scope(CODE)
+    ctx.update(checklist_scope=scope)
+    token = pool.request(CODE, HEAD, "", ctx)["token"]
+    assert token != old and pool.get(old)["status"] == "cancelled"
+    data = dict(scope=scope, work=work, chat="chat")
+    assert db.append_review_event(CODE, HEAD, "checklist_done", "fresh", 1, data)
+    assert pool.bind_checklist(token, work, scope)
+    args = packaged(host)
+    assert args[0] == token
+    reserve(host, args)
+    assert db.append_review_event(CODE, HEAD, "checklist_done", "later", 2, data)
+    assert not pool.dispatch(*args)
+
+
+@pytest.mark.parametrize("transfer", ["handoff", "late", "unowned"])
+def test_pre_upgrade_automatic_preparation_cannot_start_without_confirmation(host, transfer):
+    enable(host)
+    db, pool = host.control_db, host.pool
+    work = "github_issue:" + ISSUE
+    if transfer == "unowned":
+        work = "github_issue:" + CODE
+    else:
+        register_members(db, work, CODE)
+    ctx = dict(work=work, asked=False, force_full=False, since=1, seq=0)
+    pool.request(CODE, HEAD, "", ctx)
+    args = packaged(host)
+    reserve(host, args)
+    if transfer != "late":
+        register_members(db, "github_issue:o/r#5", CODE)
+    else:
+        # Even a new confirmation cannot authorize evidence prepared before it.
+        data = dict(scope=db.checklist_scope(CODE), work=work, chat="chat")
+        assert db.append_review_event(CODE, HEAD, "checklist_done", "later", 2, data)
+    assert not pool.dispatch(*args, unit="unit")
+    assert pool.get(args[0])["status"] == "prepared"
+    assert not any(e.kind in ("asked", "dispatch") for e in db.review_events(CODE))
+
+
+@pytest.mark.parametrize("issue", [ISSUE, CODE])
+def test_registered_automatic_review_with_pre_review_off_starts_once(host, issue):
+    enable(host)
+    db, pool = host.control_db, host.pool
+    work = "github_issue:" + issue
+    register_members(db, work, CODE)
+    pool.request(CODE, HEAD, "", dict(work=work, asked=False, checklist_required=False))
+    args = packaged(host, issue)
+    reserve(host, args)
+    assert pool.dispatch(*args, unit="unit")
+    assert not pool.dispatch(*args, unit="unit")
+    assert sum(e.kind == "asked" for e in db.review_events(CODE)) == 1

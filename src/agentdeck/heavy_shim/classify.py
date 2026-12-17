@@ -14,6 +14,7 @@ system interpreter with no AgentDeck on its path and loads this file directly.
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
 import socket
@@ -298,10 +299,54 @@ def runtime_is_up() -> bool:
     return True
 
 
-def queue_advice(command: str, cwd: str) -> str:
-    """The refusal text. Identical on both halves on purpose: a worker that
-    meets this under Codex and under Claude Code is told to do the same thing.
-    """
+_WRAPPER_FALLBACK = (
+    "Queue the original test script with its original arguments. "
+    "The container command may depend on temporary files."
+)
+
+
+def _wrapper_advice(hint: str, cwd: str) -> str:
+    """The wrapper owns the temporary image and mount. Never suggest replaying them."""
+    from pathlib import Path
+
+    if not hint.endswith("\n"):
+        return _WRAPPER_FALLBACK
+    argv = hint[:-1].split("\n")
+    cli = os.path.expanduser("~/agentdeck/.venv/bin/agentdeck")
+    if not argv[0].startswith("./") or not os.path.isabs(cwd):
+        return _WRAPPER_FALLBACK
+    if any(not part.isprintable() for part in [cwd, cli, *argv]):
+        return _WRAPPER_FALLBACK
+    root = Path(cwd).resolve(strict=True)
+    script = (root / argv[0]).resolve(strict=True)
+    if not (
+        script.is_relative_to(root) and script.is_file() and os.access(script, os.R_OK | os.X_OK)
+    ):
+        return _WRAPPER_FALLBACK
+    submit = shlex.join([cli, "job", "submit", "--cwd", cwd, "--", *argv])
+    return (
+        "This test run needs a queue slot. Submit the script again so it can recreate "
+        "the container. Nothing has been submitted. For a completion message, workers "
+        "without a bound chat must add --session-token with their own token before "
+        "the -- separator.\n\n"
+        f"    {submit}\n\n"
+        "With a linked chat you will receive the result. Otherwise keep the job ID "
+        "and read its log. If submission times out, check the job list. If still "
+        "unclear, treat acceptance as unknown. Do not resubmit."
+    )
+
+
+def queue_advice(command: str, cwd: str | None = None) -> str:
+    """Shared by the hook, PATH shim and generated Python guard."""
+    hint = os.environ.get("AGENTDECK_TEST_WRAPPER_ARGV")
+    if hint is not None and runs_in_container(command):
+        try:
+            return _wrapper_advice(hint, cwd if cwd is not None else os.getcwd())
+        except (OSError, RuntimeError, ValueError):
+            # The cwd or script may have disappeared, or a symlink may loop.
+            return _WRAPPER_FALLBACK
+    if cwd is None:
+        cwd = os.getcwd()
     advice = (
         "This host runs whole test suites through AgentDeck's queue, because several "
         "of them at once take the machine down (issue #1287).\n\n"

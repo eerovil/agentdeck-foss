@@ -39,8 +39,10 @@ import hashlib
 import inspect
 import logging
 import sqlite3
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from itertools import count
 from typing import Any
 
 from .providers.instructions import EPIC_RESEARCH
@@ -57,9 +59,6 @@ SWEEP_EVERY = 60.0
 WAKE_AFTER = timedelta(hours=1)
 #: The message each chat that was a keeper leg gets once after the cut-over (#5092).
 CUTOVER_PREFIX = "keeper-cutover:"
-#: Ids of the keeper chat mode's needs-you messages, still read so a stop told is not
-#: told again (``needs_ids``).
-_OLD_NEEDS_PREFIX = "keeper:needs:"
 
 WAKE_TEXT = (
     "Hourly wake (#5092): the person turned on this epic's hourly wake, and this chat has been"
@@ -465,27 +464,29 @@ def asked_text(stop_row: Any, chat_id: str, epic: str = "") -> str:
     page = getattr(stop_row, "page", "")
     where = f" Work page {page}." if page else ""
     head = f"Sub-issue {stop_row.issue} of this Work ({stop_row.title})"
+    # Both checks read this one question by its ref, from the list this relay itself is told
+    # from: the Work may ask several, each closing by itself (#5535 review 12). They count only
+    # a ``complete`` read: this is sent once, and a pass whose read failed can leave one out.
+    ref = relay_digest(stop_row)
+    check = (
+        f" Before you tell the person, read GET $AGENTDECK_URL/api/works/{path}/question: if"
+        f' its `complete` is true and no `asking` entry has the `ref` "{ref}", this question no'
+        " longer asks, so tell them nothing, whatever else this Work asks."
+    )
     if stop_row.asks == "box":
         return (
-            f"{head} asks the person in a question box{quoted}.{where} Before you tell the"
-            f" person, read GET $AGENTDECK_URL/api/works/{path}/question: if its"
-            " `complete` is true and it lists no question, it no longer asks, so tell them"
-            " nothing."
+            f"{head} asks the person in a question box{quoted}.{where}{check} Its box is the"
+            f' `questions` entry with the `ref` "{ref}"; with no such entry, answer no box for'
+            " it and send the person to the Work."
             + recommend(epic, work_id)
             + answer_for_owner(chat_id, work_id)
         )
-    # Checked by the category this relay is sent on, not ``section``, which says folded for a
-    # sub-issue under its listed parent (#5280), nor /question, whose list of chat questions
-    # has another source (#5060). Both checks count only a ``complete`` read: this is sent once,
-    # and a pass whose read failed can leave out a question that still waits.
     return (
-        f"{head} asks the person in its own chat{quoted}.{where} No question box waits."
-        f" Before you tell the person, read GET $AGENTDECK_URL/api/works/{path}: if its"
-        f" `complete` is true and its `attention` is not {EPIC_NEEDS_CATEGORY}, it no longer"
-        " asks, so tell them nothing; `section` can say folded while it still asks, so"
-        " do not judge by it. When the person answers it to you (#5110), pass their answer on: POST"
+        f"{head} asks the person in its own chat{quoted}.{where} No question box waits for"
+        f" it.{check} When the person answers it to you (#5110), pass their answer on: POST"
         f' $AGENTDECK_URL/api/works/{path}/message with {{"text": "<their answer, said'
-        f' to be theirs>", "from": "<your own session key>"}}.'
+        f' to be theirs>", "from": "<your own session key>", "question": "{ref}"}}: the deck'
+        " sends it to the chat that asked."
     )
 
 
@@ -502,8 +503,11 @@ def recommend(epic: str, work_id: str) -> str:
         f' {{"step": "{step}", "question_key": "<its key from question_keys>",'
         ' "option": "<an option label>", "why": "<one line>", "from":'
         ' "<your session token>"}. Use the session token from this chat\'s instructions'
-        " (expand the variable if given one), never the session key. If the token is missing"
-        " or empty, report the missing token and skip the PUT. It answers nothing: the"
+        " (its \"Your own session key\" line), never the session key: a Claude chat is given a"
+        " shell variable to expand, a Codex chat the token itself and no variable, so an empty"
+        " variable there is not a missing token. If your instructions give no token, or a"
+        " Claude chat's variable is empty, report the missing token, print no token and skip"
+        " the PUT. It answers nothing: the"
         " person still picks, in that box or by telling you."
     )
 
@@ -518,46 +522,89 @@ def answer_for_owner(chat_id: str, work_id: str) -> str:
         " question or for this Work's sub-issues until they take it back, and never a question"
         " that merges, deploys, spends money or quota, deletes data or goes against something"
         " they chose. To answer one: read GET $AGENTDECK_URL/api/works/"
-        f"{path}/question, put their answer in place of each placeholder in its"
-        f' answer_body, add "for_owner_by": "{chat_id}" and POST it to $AGENTDECK_URL'
-        " plus its answer_url; the deck marks it as given by this chat for them. Then say in"
+        f"{path}/question, in the `questions` entry with this question's `ref` put their"
+        " answer in place of each placeholder in its answer_body, add"
+        f' "for_owner_by": "{chat_id}" and POST it to $AGENTDECK_URL plus its answer_url; the'
+        " deck marks it as given by this chat for them."
+        " Then say in"
         " your reply which questions you answered and with what. Name each remaining choice."
         " For ordinary question boxes without secrets, point to Steps asking you in this"
         " chat for a direct click. Keep the step link as a fallback."
     )
 
 
-#: The id an epic's own chat is told a sub-issue's stop under (#5028).
+#: The id an epic's own chat is told a sub-issue's question under (#5535): one per chat and
+#: question, ``~<n>`` added once per time an unsent one was withdrawn (``untold_id``).
+EPIC_ASK_PREFIX = "epic-ask:"
+#: The same before #5535, keyed on the stop: only read to withdraw one still unsent.
 EPIC_NEEDS_PREFIX = "epic-needs:"
 #: The Needs you category an epic's chat is told of: a sub-issue asking the person.
 EPIC_NEEDS_CATEGORY = "needs_answer"
 
 
-def needs_digest(stop_row: Any) -> str:
-    """One stop's digest, shared by the keeper's and the epic chat's message ids."""
-    return hashlib.sha256(str(stop_row.key).encode()).hexdigest()[:12]
+def relay_digest(stop_row: Any) -> str:
+    """The digest an epic relay is told under (#5535): the question's own name, so a stop
+    re-dated by a flicker out of Needs answer and back (a pass that could not read the boxes)
+    tells nothing new. ``relay_chat`` tells no question without one."""
+    work_id = str(getattr(stop_row, "work_id", "")).casefold()
+    return hashlib.sha256(f"{work_id}?{stop_row.question_key}".encode()).hexdigest()[:12]
 
 
-def needs_ids(message_id: str) -> tuple[str, str]:
-    """Both ids a stop can be told under: a stop told either way is not told again."""
-    digest = message_id.rpartition(":")[2]
-    return (f"{_OLD_NEEDS_PREFIX}{digest}", f"{EPIC_NEEDS_PREFIX}{digest}")
+def each_question(stops: Iterable[Any]) -> Iterator[Any]:
+    """Each stop, then its Work's other questions as stops of their own (#5535 review 11):
+    the relay tells and keeps each by itself."""
+    for stop_row in stops:
+        yield stop_row
+        yield from getattr(stop_row, "also_asking", ())
+
+
+def chat_digest(chat_id: str) -> str:
+    """The chat a relay is told to, in its id (#5535 review): a question told to one epic
+    chat does not count as told to another (its sub-issue moved, its epic changed owner)."""
+    return hashlib.sha256(str(chat_id).encode()).hexdigest()[:8]
+
+
+def untold_id(messages: Any, message: ScheduledMessage) -> ScheduledMessage:
+    """The relay under the first of its ids not withdrawn unsent (#5535 review): a cancelled
+    id is never stored again, so a question whose relay a pass withdrew while its sub-issue
+    flickered out of Needs answer is told under ``<id>~1`` once it asks again."""
+    base, found = message.id, message.id
+    for n in count(1):
+        if messages.state_of(found) != "cancelled":
+            break
+        found = f"{base}~{n}"
+    return message if found == base else replace(message, id=found)
+
+
+def relay_key_of(message_id: str) -> str:
+    """``<chat digest>:<question digest>`` of an ``epic-ask:`` id, without its ``~<n>``."""
+    return message_id.removeprefix(EPIC_ASK_PREFIX).partition("~")[0]
+
+
+def relay_keys(
+    stops: Iterable[Any],
+    parents: Mapping[str, str],
+    owner: Callable[[str], str | None],
+    identity: Callable[[str], str] = lambda key: key,
+) -> set[str]:
+    """Each question asking now, as ``relay_key_of`` its relay would read (#5535 review):
+    settled or not, for keeping a relay already told to that same chat."""
+    by_child = {work_id.casefold(): parent for work_id, parent in parents.items()}
+    keys: set[str] = set()
+    for stop_row in each_question(stops):
+        chat_id = relay_chat(stop_row, by_child, owner, identity)[1]
+        if chat_id:
+            keys.add(f"{chat_digest(chat_id)}:{relay_digest(stop_row)}")
+    return keys
 
 
 def needs_told(messages: Any, message: ScheduledMessage) -> bool:
-    """Whether the chat was already told this stop (#5028): under either of its ids, not
-    counting a keeper's message its stop cancelled before it was sent, or by a needs-you
-    wait's own message (``wake-on:<id>:<digest>``, the same digest) to the same chat."""
-    for other in needs_ids(message.id):
-        state = messages.state_of(other)
-        if state is not None and state != "cancelled":
-            return True
-    digest = message.id.rpartition(":")[2]
-    since = datetime.now(UTC) - timedelta(days=30)
-    return any(
-        found.endswith(f":{digest}")
-        for found in messages.ids_since(message.chat_id, "wake-on:", since)
-    )
+    """Whether the chat was already told this question (#5028, #5535): under its own id, not
+    counting one withdrawn before it was sent. A needs-you wait's own message never counts:
+    it names a stop, not a question, so it could hide a second one (the owner's pick,
+    Simplify, #5535 review 7). A relay from before #5535, keyed on its stop, is not read: a
+    question still asking at that deploy may be told once more (the owner's pick, #5535)."""
+    return messages.state_of(message.id) not in (None, "cancelled")
 
 
 def relay_chat(
@@ -570,12 +617,15 @@ def relay_chat(
     or ``("", None)``; one test for the relay and for what it hides from the person
     (``work_view.epic_asks``, #5110), so the two cannot drift. Only a move into Needs answer
     with a recorded time (a row with none never counts as new), only a real question (a box,
-    or its chat's reply ending on one, ``NeedsYouStop.asks``, #5060), and never to a chat
-    that is itself one of the sub-Work's. ``by_child`` maps a casefolded Work id to its open
-    parent's."""
+    or its chat's reply ending on one, ``NeedsYouStop.asks``, #5060), only once it has a name
+    (else it would be told again when it gets one: the person sees it until then, #5535
+    review 18), and never to a chat that is itself one of the sub-Work's. ``by_child`` maps
+    a casefolded Work id to its open parent's."""
     if getattr(stop_row, "category", "") != EPIC_NEEDS_CATEGORY:
         return "", None
     if not getattr(stop_row, "stopped_at", 0.0) or not getattr(stop_row, "asks", ""):
+        return "", None
+    if not getattr(stop_row, "question_key", ""):
         return "", None
     parent = by_child.get(str(getattr(stop_row, "work_id", "")).casefold())
     chat_id = owner(parent) if parent else None
@@ -599,27 +649,26 @@ def epic_needs_messages(
     question (a box, or its chat's reply ending on one, ``NeedsYouStop.asks``, #5060), and
     only once it settled (``settled``). ``parents`` maps a Work id to its open parent's,
     ``owner`` gives a Work's owning chat. A chat that is itself one of the sub-Work's is not
-    told."""
+    told. Each is told once per question (``relay_digest``, #5535)."""
     now = datetime.now(UTC).timestamp() if now is None else now
     by_child = {work_id.casefold(): parent for work_id, parent in parents.items()}
     out: list[ScheduledMessage] = []
-    for stop_row in stops:
+    for stop_row in each_question(stops):
         parent, chat_id = relay_chat(stop_row, by_child, owner, identity)
         if not chat_id:
             continue
         if not settled(stop_row, now, later):
             continue
-        out.append(
-            _message(
-                chat_id,
-                f"{EPIC_NEEDS_PREFIX}{needs_digest(stop_row)}",
-                asked_text(stop_row, chat_id, parent) + " The deck does not show the person"
-                " this question on its own: you are how they hear of it (#5110). Unless you"
-                " answered it for them, end your reply with it as a question to the person,"
-                " with your recommendation, and end your turn. The deck sends one message"
-                " each time a sub-issue starts asking the person.",
-            )
+        message = _message(
+            chat_id,
+            f"{EPIC_ASK_PREFIX}{chat_digest(chat_id)}:{relay_digest(stop_row)}",
+            asked_text(stop_row, chat_id, parent) + " The deck does not show the person"
+            " this question on its own: you are how they hear of it (#5110). Unless you"
+            " answered it for them, end your reply with it as a question to the person,"
+            " with your recommendation, and end your turn. The deck sends one message"
+            " each time a sub-issue starts asking the person.",
         )
+        out.append(message)
     return out
 
 

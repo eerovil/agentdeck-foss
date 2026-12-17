@@ -254,9 +254,10 @@ class Report:
 # What proves a pull request (#2364), named on every code repository (#2832). ``github_checks``
 # is for a repository whose CI owns the suite: its checks on the exact head are the verification,
 # and no reported check is not green.
-# ``review_only`` is for a repository with no tests at all (#2729): a review pass on the exact
-# head is all the proof there is. It loosens a release gate, so it is refused on a repository
-# that deploys, and its pull requests merge before the others in the same release.
+# ``review_only`` is for a repository with no test suite (#2729), an issue tracker that takes
+# pull requests included (#5581): a review pass on the exact head is all the proof there is. It
+# loosens a release gate, so it is refused on a repository that deploys, and its pull requests
+# merge before the others in the same release.
 VERIFICATION_AGENTDECK_JOB = "agentdeck_job"
 VERIFICATION_GITHUB_CHECKS = "github_checks"
 VERIFICATION_REVIEW_ONLY = "review_only"
@@ -327,9 +328,6 @@ class Board:
     # Which label limits a worker to writing a specification on the issue (#2128). Empty keeps
     # the feature off for manifests that predate it.
     spec_only_label: str = ""
-    # Which label pauses a card (#2548): while an issue carries it the engine starts, revives
-    # and releases nothing on it. Empty keeps the feature off.
-    paused_label: str = ""
 
     @property
     def accepted_ownership_labels(self) -> tuple[str, ...]:
@@ -776,9 +774,6 @@ AUTO_RELEASE = "auto_release"
 #: A ``[[repos]]`` switch the deck's router alone reads (#4326): pre-review-done there also
 #: refuses a head with no test run, or Python code changed with no test.
 CHECK_TESTS = "check_tests"
-#: A ``[[repos]]`` switch the deck's reviewer alone reads (#5553): every code review there,
-#: retries too, runs as one prepared package with no tools; none goes to a chat.
-REVIEW_PACKAGE = "review_package"
 #: ``[[repos]]`` keys the deck's light review alone reads (#4399): the guarded list's path
 #: (a non-empty string) and the review point's limit (a positive integer, beside it only).
 LIGHT_REVIEW = "light_review"
@@ -1091,7 +1086,7 @@ def _parse_board(manifest_raw: dict, report: Report) -> Board:
             "or drop it entirely to keep status in status:* labels",
         )
         return Board(org="", project_number=0)
-    for key in ("org", "ownership_label", "spec_only_label", "paused_label"):
+    for key in ("org", "ownership_label", "spec_only_label"):
         if key in manifest_raw:
             # Two spellings of one fact is a mistake somebody has to notice here rather than at
             # 3am, when the two disagree and only one of them is the one the engine reads.
@@ -1141,7 +1136,6 @@ def _parse_board(manifest_raw: dict, report: Report) -> Board:
             continue
         names[role] = value
     labels, spec_only = _parse_labels(raw, "manifest.board", report)
-    paused = _parse_paused_label(raw, "manifest.board", report, (*labels, spec_only))
     return Board(
         org=org,
         project_number=number,
@@ -1149,7 +1143,6 @@ def _parse_board(manifest_raw: dict, report: Report) -> Board:
         ownership_label=labels[0],
         ownership_labels=labels,
         spec_only_label=spec_only,
-        paused_label=paused,
     )
 
 
@@ -1169,11 +1162,9 @@ def _parse_boardless(raw: dict, report: Report) -> Board:
         )
         org = ""
     labels, spec_only = _parse_labels(raw, "manifest", report)
-    paused = _parse_paused_label(raw, "manifest", report, (*labels, spec_only))
     semantic_labels = (
         *(("ownership_label", label) for label in labels),
         ("spec_only_label", spec_only),
-        ("paused_label", paused),
     )
     for key, value in semantic_labels:
         if value.lower().startswith(STATUS_LABEL_PREFIX):
@@ -1190,17 +1181,16 @@ def _parse_boardless(raw: dict, report: Report) -> Board:
         ownership_label=labels[0],
         ownership_labels=labels,
         spec_only_label=spec_only,
-        paused_label=paused,
     )
 
 
 def _parse_labels(raw: dict, location: str, report: Report) -> tuple[tuple[str, ...], str]:
     """The ownership and specification labels in a Manifest.
 
-    ``automerge_label`` is no longer read (#2502). An installed Manifest that still names it
-    keeps loading: ignoring it switches the label's merge path off, which is the point, while
-    refusing it would halt every instance still running such a Manifest until it is applied
-    again.
+    ``automerge_label`` (#2502) and ``paused_label`` (#5707) are no longer read. An installed
+    Manifest that still names one keeps loading: ignoring it switches the label off, which is
+    the point, while refusing it would halt every instance still running such a Manifest until
+    it is applied again.
     """
     configured = raw.get("ownership_label", DEFAULT_OWNERSHIP_LABEL)
     values = [configured] if isinstance(configured, str) else configured
@@ -1236,29 +1226,6 @@ def _parse_labels(raw: dict, location: str, report: Report) -> tuple[tuple[str, 
         )
         spec_only = ""
     return labels, spec_only
-
-
-def _parse_paused_label(
-    raw: dict, location: str, report: Report, taken: tuple[str, ...]
-) -> str:
-    """The label that pauses a card (#2548), or "" when the Manifest names none."""
-    paused = raw.get("paused_label", "")
-    if not isinstance(paused, str):
-        report.add(
-            f"{location}.paused_label",
-            "is not a string",
-            "name the label that pauses a card, or drop the line to leave the feature off",
-        )
-        return ""
-    paused = paused.strip()
-    if paused and paused.casefold() in {label.casefold() for label in taken if label}:
-        report.add(
-            f"{location}.paused_label",
-            "reuses another control label",
-            "give pausing its own label",
-        )
-        return ""
-    return paused
 
 
 def _parse_repos(raw: object, report: Report) -> tuple[Repo, ...]:
@@ -1358,15 +1325,6 @@ def _parse_repos(raw: object, report: Report) -> tuple[Repo, ...]:
                 "set it only where a pull request's review should wait for a test run and a "
                 "changed test",
             )
-        # Read by the deck's reviewer alone (#5553), as ``check_tests`` is.
-        packaged = entry.get(REVIEW_PACKAGE, False)
-        if not isinstance(packaged, bool) or (packaged and not flags["holds_code"]):
-            report.add(
-                f"{location}.{REVIEW_PACKAGE}",
-                "must be true or false, and true only on a repository that holds code",
-                "set it only where a pull request's first review may run as one prepared "
-                "package with no tools",
-            )
         # Read by the deck alone (#4399), as ``check_tests`` is: a pull request that stays
         # outside the guarded list merges on its tests and bench verdict, with no reviewer.
         light = entry.get(LIGHT_REVIEW)
@@ -1448,16 +1406,18 @@ def _parse_repos(raw: object, report: Report) -> tuple[Repo, ...]:
                 "set holds_code = true, or drop auto_deploys",
             )
         if repo.verification == VERIFICATION_REVIEW_ONLY and (
-            repo.auto_deploys or not repo.holds_code
+            repo.auto_deploys or not (repo.holds_code or repo.holds_issues)
         ):
-            # Review alone releases here (#2729). A deploy would put an untested change in
-            # front of users on the merge, and a repository holding no code has no pull
-            # request to excuse — either way the gate would be loosened for nothing it needs.
+            # Review alone releases here (#2729), and a deploy would put an untested change in
+            # front of users on the merge. A tracker holding no code may say it (#5581): it takes
+            # pull requests too (guides, evidence, its manifest), with no suite to run. One that
+            # only holds artifacts is pushed to, with no pull request to excuse.
             report.add(
                 f"{location}.verification",
                 f"{repo_id!r} cannot be review_only: it "
-                + ("auto-deploys" if repo.auto_deploys else "holds no code"),
-                "use review_only only on a code repository with no tests that does not deploy",
+                + ("auto-deploys" if repo.auto_deploys else "holds neither code nor issues"),
+                "use review_only only on a code repository or issue tracker with no test suite "
+                "that does not deploy",
             )
         if repo.prohibits_closing_keywords and not repo.holds_code:
             # The policy governs pull request descriptions, and pull requests are opened in the

@@ -233,42 +233,114 @@ def test_a_finished_handoff_alone_needs_nobody():
 def test_a_needs_you_wake_on_tells_the_question_and_knows_the_work_s_own_chats():
     """#3446: one waiting question leaves the row's words empty; the wake still quotes it,
     and every leg of the Work's chats maps to the durable chat a registration is keyed by."""
+    from dataclasses import replace
     from types import SimpleNamespace
 
     from agentdeck.web.work_view import needs_you_stops
     from agentdeck.work_story import FrontSections, front_row
 
-    ask = _ask("claude_code:alt:leg2", question="Which colour?")
+    ask = _ask("claude_code:alt:leg2", question="Which colour?", question_key="box-da5a")
     row = front_row(_work(pull=True, attention=(ask,)), current=True)
     assert row.reason == "" and row.attention.label == "Needs answer"
     overview = SimpleNamespace(front=FrontSections(needs_you=(row,)))
     [stop] = needs_you_stops(overview, identity=lambda key: f"chat-of:{key.rsplit(':', 1)[-1]}")
     assert stop.reason == "Which colour?" and stop.issue == row.card.source_label
     assert stop.chats == ("chat-of:leg2",) and stop.stopped_at == 0.0
+    # #5535: which question asks, so an epic is told once per question, not per stop.
+    assert stop.question_key == "box-da5a"
+    # A chat's question is named by its record or its box only, so it has one name however
+    # it is read, and is asked of an epic only under it (#5535 reviews 5 to 9). One with no
+    # record yet, or a box known only from the transcript, waits for it.
+    from agentdeck.web.work_view import asked_questions
+
+    work = _work()
+    texted = _ask("c:a:leg", question="A or B?", question_ids=("text:c:a:leg:A or B?",))
+    unread = _ask("c:a:leg", question="A or B?", question_key="chat:c:a:leg:interaction:7")
+    parked = _ask("c:a:leg", question="A or B?", question_key="chat:c:a:leg:trailing:7")
+    record = ("chat", "A or B?", "chat:c:a:leg:trailing:7", "c:a:leg")
+    assert asked_questions(work, (texted,)) == asked_questions(work, (unread,)) == []
+    assert asked_questions(work, (parked,)) == [record]
     # #5060: how it asks, for the relay to an epic's chat: a question in the chat's text is
     # answered by a message, one with an interaction in its box; an approval asks nothing.
-    from agentdeck.web.work_view import stop_asks
-
     assert stop.asks == "chat"
-    boxed = _ask(question="Which colour?", interaction="question")
-    assert stop_asks(_work(attention=(boxed,)), (boxed,)) == ("box", "Which colour?")
-    assert stop_asks(_work(attention=(_approval(),)), (_approval(),)) == ("", "")
+    boxed = _ask(question="Which colour?", interaction="question", question_key="i-1")
+    box = ("box", "Which colour?", "i-1", boxed.session_key)
+    assert asked_questions(work, (boxed,)) == [box]
+    assert asked_questions(work, (_approval(),)) == []
+    # #5535 review 10: one chat's question with no name hides no other chat's, in either
+    # order, and the stop's words and name are the same question's. One behind it still asks.
+    for unnamed in (texted, unread):
+        assert asked_questions(work, (unnamed, boxed)) == [box]
+        assert asked_questions(work, (boxed, unnamed)) == [box]
+    assert asked_questions(work, (parked, boxed)) == [record, box]
+    other = _ask("c:a:two", question="Other?")
+    other_named = _ask("c:a:two", question="Other?", question_key="chat:c:a:two:trailing:1")
+    row = front_row(_work(pull=True, attention=(other, boxed, parked)), current=True)
+    [both] = needs_you_stops(SimpleNamespace(front=FrontSections(needs_you=(row,))))
+    assert (both.asks, both.reason, both.question_key, both.asker) == box
+    [behind] = both.also_asking
+    assert (behind.asks, behind.reason, behind.question_key, behind.asker) == record
+    assert behind.key == both.key and behind.also_asking == ()
+    # Review 17: a question whose words the deck does not know borrows no other chat's.
+    for wordless in (replace(boxed, question=""), replace(parked, question="")):
+        row = front_row(_work(pull=True, attention=(wordless, other_named)), current=True)
+        [quiet] = needs_you_stops(SimpleNamespace(front=FrontSections(needs_you=(row,))))
+        assert (quiet.reason, quiet.asker) == ("", wordless.session_key)
+        assert [each.reason for each in quiet.also_asking] == ["Other?"]
     # An approval whose chat's last reply also asked something is still no question box.
     approving = SimpleNamespace(derived=None, question="Shall I run it?")
-    assert stop_asks(approving, (_approval(),)) == ("", "")
+    assert asked_questions(approving, (_approval(),)) == []
+
     # A Work the deck runs: its derived state decides.
-    asked = SimpleNamespace(kind="asked_in_chat", summary='answer in the chat: "A or B?"')
-    deck_run = SimpleNamespace(derived=asked, question="")
-    assert stop_asks(deck_run, ()) == ("chat", "A or B?")
-    question = SimpleNamespace(kind="question", summary="", approval_href="")
-    assert stop_asks(SimpleNamespace(derived=question, question="Ship it?"), ()) == (
-        "box", "Ship it?"
-    )
-    mac = SimpleNamespace(kind="question", summary="", approval_href="/mac/1")
-    assert stop_asks(SimpleNamespace(derived=mac, question=""), ()) == ("", "")
-    for other in ("spec_wait", "review_escalated", "live_failed", "unfinished"):
-        derived = SimpleNamespace(kind=other, summary="x")
-        assert stop_asks(SimpleNamespace(derived=derived, question=""), ()) == ("", ""), other
+    def deck_run(kind, words="", **fields):
+        fields.setdefault("summary", "x")
+        fields.setdefault("owner", "c:a:leg")
+        derived = SimpleNamespace(kind=kind, **fields)
+        return SimpleNamespace(derived=derived, question=words, work_id="github_issue:o/r#1")
+
+    # The turn that asked it is part of its name: the same words in a later turn, after an
+    # answer, are a new question; the same turn under a re-dated stop is not (#5535 review).
+    said, turn = 'answer in the chat: "A or B?"', datetime(2026, 12, 1, tzinfo=UTC)
+    asked = deck_run("asked_in_chat", summary=said, at=turn)
+    named = ("chat", "A or B?", f"text:github_issue:o/r#1:{turn.timestamp():.3f}:A or B?",
+             "c:a:leg")
+    assert asked_questions(asked, ()) == [named]
+    # The status speaks for its own chat only (review 11): that chat's record is the same
+    # question, another chat's stands beside it, in its text as in a box, after a leg change too.
+    texts = _ask("c:a:two", question="C or D?", question_key="chat:c:a:two:trailing:3")
+    second = ("chat", "C or D?", "chat:c:a:two:trailing:3", "c:a:two")
+    assert asked_questions(asked, (parked, texts, boxed)) == [named, second, box]
+    moved = _ask("c:b:leg", question="A or B?", question_key="chat:c:b:leg:trailing:7")
+    legs = {"c:a:leg": "chat-1", "c:b:leg": "chat-1"}
+    assert asked_questions(asked, (moved,), lambda key: legs.get(key, key)) == [
+        (*named[:3], "chat-1")
+    ]
+    later = deck_run("asked_in_chat", summary=said, at=turn + timedelta(hours=1))
+    assert asked_questions(later, ())[0][2] != named[2]
+    untimed = deck_run("asked_in_chat", summary=said)
+    assert asked_questions(untimed, ()) == [("chat", "A or B?", "", "c:a:leg")]
+    # The deck's own question box: its box's ids, not its words, the same with its chat's
+    # card or without, also for a box of several questions. Its turn is not another chat's.
+    # Its words are its own status's: the Work's last words may be another chat's (review 16).
+    own = deck_run("question", "C or D?", summary="Ship it?", question_ids=("c:q1", "c:q2"),
+                   at=turn)
+    card = _ask("c:a:leg", question="Ship it?", interaction="question",
+                question_key="questions-9", question_ids=("c:q1", "c:q2"))
+    ship = ("box", "Ship it?", "c:q1,c:q2", "c:a:leg")
+    for waiting in ((), (card,), (texted,), (unread,)):
+        assert asked_questions(own, waiting) == [ship]
+    assert asked_questions(own, (texts, card, boxed)) == [ship, second, box]
+    plain = deck_run("question", "C or D?", summary="Ship it?", at=turn)
+    assert asked_questions(plain, ()) == [("box", "Ship it?", "", "c:a:leg")]
+    assert asked_questions(plain, (texted,)) == []
+    assert asked_questions(plain, (parked, boxed)) == [record, box]
+    assert asked_questions(plain, (boxed,)) == [("box", "Ship it?", "", "c:a:leg"), box]
+    # A status with nothing to relay asks nothing itself, and hides no other chat's question.
+    mac = deck_run("question", approval_href="/mac/1")
+    kinds = ("spec_wait", "review_escalated", "live_failed", "not_live")
+    for status in (mac, *(deck_run(kind) for kind in kinds)):
+        assert asked_questions(status, (parked,)) == [("", "", "", "")]
+        assert asked_questions(status, (parked, boxed, texts)) == [("", "", "", ""), box, second]
     # #4358: where a Work is now, for the note once it no longer needs the owner.
     from agentdeck.web.work_view import needs_you_where
 
@@ -606,6 +678,25 @@ def test_an_answered_question_stops_asking_before_the_chat_replies(tmp_path):
     state.reconcile_open_question(session, (TranscriptEvent(1, "assistant", "Which branch?"),))
     app.state.assistant.config.enabled = True
     app.state.assistant.view = _insight()
+    # #5535 review 9: told to an epic only under its record's name. Without the record, and
+    # once answered, it asks the epic nothing, whatever time the chat's last message has.
+    from agentdeck.web.work_view import _attention, asked_questions
+
+    def told():
+        items = _attention(app, app.state.assistant.view.insights, None, {})
+        return asked_questions(_work(attention=items), items)
+
+    asker = "claude_code:test:worker"
+    named = [("chat", "Which branch?", f"chat:{asker}:trailing:1", asker)]
+    assert told() == named
+    record = state.open_questions.pop(session.key)
+    for minute in (0, 1):
+        session.last_message_at = NOW + timedelta(minutes=minute)
+        assert session.question == "Which branch?" and told() == []
+    state.reconcile_open_question(session, ())  # what each sweep of the chat does
+    assert told() == named
+    state.open_questions[session.key] = record
+
     client = _client(app)
     url = work_href(WORK.work_id)
 
@@ -618,6 +709,7 @@ def test_an_answered_question_stops_asking_before_the_chat_replies(tmp_path):
     assert session.question == "Which branch?"  # the interval the review found
     assert state.open_question_for(session.key).answered_seq == 2
 
+    assert told() == []
     answered = client.get(url).text
     assert 'data-wd-attention-kind="chat_stopped"' in answered
     assert "Needs your answer" not in answered and "data-wd-answer" not in answered
@@ -1148,20 +1240,22 @@ def test_a_message_on_a_fully_merged_checked_work_starts_a_round(tmp_path, monke
 @pytest.mark.parametrize(
     ("outputs", "result", "send_state"),
     [
+        # `_merged` arguments: its clock is read when the test runs, not at collection (#5630).
         # The answer to a Waiting-for-a-try belongs to the round it was asked in.
-        ((_merged(),), "needs_person", 202),
-        ((_merged(),), "not_live", 202),
+        ((dict(),), "needs_person", 202),
+        ((dict(),), "not_live", 202),
         # Merged, not yet checked live: "how is it going?" stays in its round.
-        ((_merged(),), "", 202),
+        ((dict(),), "", 202),
         # The next pull request is already open.
-        ((_merged(), _merged(2301, "open")), "verified", 202),
+        ((dict(), dict(number=2301, state="open")), "verified", 202),
         # The check was recorded before the newest merge.
-        ((_merged(), _merged(2301, hours=-1)), "verified", 202),
+        ((dict(), dict(number=2301, hours=-1)), "verified", 202),
         # A message the chat did not take starts nothing.
-        ((_merged(),), "verified", 422),
+        ((dict(),), "verified", 422),
     ],
 )
 def test_a_message_mid_round_starts_no_round(tmp_path, monkeypatch, outputs, result, send_state):
+    outputs = [_merged(**output) for output in outputs]
     assert _send_after(tmp_path, monkeypatch, outputs, result, send_state=send_state) is None
 
 
@@ -1880,11 +1974,6 @@ def test_a_star_folded_under_a_parent_brings_the_parent_row_to_starred():
     )
     recent = render_work_front(templates, shown, "finished")
     assert f'data-work-id="{done.card.work_id}"' in recent and "fr-headline" not in recent
-    # A starred paused row keeps its Resume in Starred.
-    paused = _star(replace(rows[11], section="paused", attention=None))
-    held = WorkOverview(front=front_sections([paused]))
-    assert 'value="resume"' in render_work_front(templates, held, "starred")
-    assert 'value="resume"' in render_work_front(templates, held, "paused")
 
 
 def test_a_work_idle_over_48_hours_is_one_line_on_the_front_page():
@@ -1932,19 +2021,21 @@ def test_a_work_idle_over_48_hours_is_one_line_on_the_front_page():
     assert idle_days(row(hour, section="finished", finished=now - 90 * hour), now) == 0
     assert idle_days(row(95 * hour, section="finished", finished=now - 90 * hour), now) == 3
 
-    def html(item, part="paused"):
+    def html(item, part="finished"):
         overview = WorkOverview(front=front_sections([item], now=now))
         return render_work_front(templates, overview, part)
 
-    old, fresh = row(90 * hour, section="paused"), row(hour, section="paused")
+    old, fresh = (
+        row(ago, section="finished", finished=now - ago) for ago in (90 * hour, hour)
+    )
     assert "fr-idle" in html(old) and '<span class="fr-idle-age">3d</span>' in html(old)
-    assert "fr-line" not in html(old) and 'value="resume"' not in html(old)
-    assert "fr-idle" not in html(fresh) and 'value="resume"' in html(fresh)
+    assert "fr-line" not in html(old) and ">Archive<" not in html(old)
+    assert "fr-idle" not in html(fresh) and ">Archive<" in html(fresh)
     assert "fr-idle-age" in html(stop, "stopped") and "fr-line" not in html(stop, "stopped")
     # The day is in the revision, so a row crossing it is sent again.
     revisions = {
-        front_sections([item], now=now).paused[0].revision
-        for item in (old, replace(old, card=replace(old.card, last_activity=now - 120 * hour)),
+        front_sections([item], now=now).finished[0].revision
+        for item in (old, row(120 * hour, section="finished", finished=now - 120 * hour),
                      fresh)
     }
     assert len(revisions) == 3
@@ -2142,15 +2233,14 @@ def test_a_job_line_says_how_long_it_has_queued_or_run():
     assert _job_line(WorkJob("running", "pytest -q", None), at) == "pytest -q"
 
 
-def test_a_paused_or_finished_work_is_never_working():
-    """#2590: only a pause a person made and a finished Work outweigh a chat mid-turn."""
+def test_a_finished_work_is_never_working():
+    """#2590: only a finished Work outweighs a chat mid-turn."""
     from dataclasses import replace
 
     chats = (_chat("c:a:worker", "Worker", working=True),)
     work = _work(pull=True, chats=chats)
     assert work_status(work).headline == "Working"
 
-    assert work_status(replace(work, paused=True, label_paused=True)).headline == "Paused"
     assert work_status(replace(work, work_state="done")).headline == "Done"
 
 
@@ -2252,7 +2342,8 @@ def test_a_parent_row_folds_its_children_and_leads_with_the_one_that_needs_you()
 def test_a_parent_row_with_working_children_is_active_and_redraws_when_one_moves():
     from dataclasses import replace
 
-    from agentdeck.work_story import IN_PROGRESS
+    from agentdeck.work_derived import DerivedInputs, derived_status
+    from agentdeck.work_story import IN_PROGRESS, NEEDS_YOU, front_row
     from agentdeck.work_tree import fold
 
     rows, parents = _tree_rows()
@@ -2264,6 +2355,17 @@ def test_a_parent_row_with_working_children_is_active_and_redraws_when_one_moves
     moved = {**rows, 13: replace(rows[13], card=replace(rows[13].card, title="Renamed"))}
     [again] = fold(list(moved.values()), parents=parents)
     assert again.revision != row.revision
+
+    # #5745: a child whose live check failed asks for the parent only once its agent waits on
+    # nothing; while its own rerun is under way the parent does not need the person.
+    failed = DerivedInputs(
+        live_result="failed", live_line="live check failed: disk full", ended_at=NOW
+    )
+    for waits, section in (((("the rerun", None),), IN_PROGRESS), ((), NEEDS_YOU)):
+        derived = derived_status(replace(failed, waits=waits), now=NOW)
+        child = front_row(replace(rows[13].card, derived=derived), current=False)
+        [parent] = fold([rows[10], child], parents=parents)
+        assert (parent.section, child.section) == (section, section)
 
 
 def test_a_tree_folds_to_its_root_survives_a_cycle_and_drops_a_hidden_child():

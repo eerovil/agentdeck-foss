@@ -45,6 +45,7 @@ failed row. Pure: the queue carries the plan out and records results.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
@@ -56,6 +57,7 @@ __all__ = [
     "DIRTY",
     "FLAKY",
     "MOVED",
+    "TMP_FULL_EXIT",
     "UNKNOWN_SCOPE",
     "MAX_RERUNS",
     "RERUN",
@@ -70,6 +72,7 @@ __all__ = [
     "not_run",
     "runs_pytest",
     "superseded_by",
+    "tmp_filled",
     "unfollowable_tree",
 ]
 
@@ -90,9 +93,12 @@ MAX_FOLLOWED_FAILURES = 10
 # Exit code of a pytest that stopped before any test: a conftest that does not import, or a
 # test id it cannot find.
 _PYTEST_COULD_NOT_START = 4
+# What ``scripts/kube_pytest.sh`` exits with when the pod's temp space filled up under the
+# suite (#5676). Tests ran, but which of them failed says nothing about the commit.
+TMP_FULL_EXIT = 74
 # Exit codes of a run that ended without a test result: no room on the cluster (75), the
 # connection to the pod dropped before pytest started (69, #2475), or killed (143 SIGTERM,
-# 137 SIGKILL, as a shell or as a signal).
+# 137 SIGKILL, as a shell or as a signal). A full temp space is ``tmp_filled``.
 _INCOMPLETE_EXITS = frozenset({69, 75, 137, 143, -9, -15})
 # Options that let pytest stop before it reached every test, so its failure list does not
 # say the rest passed.
@@ -323,11 +329,12 @@ def _forgiven(test: str, kind: str, commit: str, job_id: str) -> dict:
     return {"test": str(test), "kind": kind, "commit": commit, "job_id": job_id}
 
 
-def _submitted(job: dict) -> float:
+def _submitted(job: dict) -> float | None:
     try:
-        return float(job.get("submitted_at") or 0.0)
-    except (TypeError, ValueError):
-        return 0.0
+        value = float(job.get("submitted_at"))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) else None
 
 
 def _work(job: dict) -> str:
@@ -335,50 +342,54 @@ def _work(job: dict) -> str:
     return str(job.get("work_id") or "").strip().casefold()
 
 
-def _claims(job: dict) -> tuple[str, str]:
-    """The head and repository a verification tests: what it read when it started, or before
-    that what its checkout was at when it was submitted (``submitted_workspace``)."""
-    tested = _tested(job)
-    if tested.head:
-        return tested.head, tested.repository.lower()
-    submitted = job.get("submitted_workspace")
-    if not isinstance(submitted, dict):
-        return "", ""
-    return str(submitted.get("head") or ""), str(submitted.get("repository") or "").lower()
+def _claims(job: dict) -> tuple[str, str, str]:
+    """Never borrow a submitted branch after a failed or inconsistent execution read."""
+    tested = job.get("tested_workspace")
+    row = tested if tested is not None else job.get("submitted_workspace")
+    if not isinstance(row, dict):
+        return "", "", ""
+    branch = job.get("tested_branch") if tested is not None else row.get("branch")
+    head, repository = row.get("head"), row.get("repository")
+    if not all(
+        isinstance(v, str) and v and not any(c.isspace() for c in v)
+        for v in (head, repository, branch)
+    ):
+        return "", "", ""
+    return head, repository.lower(), branch
 
 
 def superseded_by(verification: object, jobs: Iterable[dict]) -> dict | None:
-    """The newest later verification of the same Work and repository at another head (#5186).
+    """Newest later verification of another commit on this Work's same known branch.
 
-    The queue's own rows say the Work moved on: the same ``work_id``, the same repository, a
-    different head, submitted after this one. A resubmission of the same head is not a move.
-    A poller Run's verification is never superseded: its card waits on every follow-up's
-    message (``awaited_run_job``), and the poller judges its own heads. Without a Work or a
-    known head, nothing.
+    Poller Run cards still wait for every follow-up message (#5186).
     """
     if not isinstance(verification, dict) or verification.get("run_id"):
         return None
     work = _work(verification)
-    head, repository = _claims(verification)
+    head, repository, branch = _claims(verification)
     if not work or not head or not repository:
         return None
     since = _submitted(verification)
+    if since is None:
+        return None
     newest: dict | None = None
     for job in jobs:
         if not isinstance(job, dict) or job.get("purpose") != "verification":
             continue
-        other_head, other_repository = _claims(job)
+        other_head, other_repository, other_branch = _claims(job)
+        submitted = _submitted(job)
         if (
             job.get("id") == verification.get("id")
             or _work(job) != work
             or other_repository != repository
             or not other_head
             or other_head == head
-            or _submitted(job) <= since
+            or branch != other_branch
+            or submitted is None
+            or submitted <= since
         ):
             continue
-        if newest is None or _submitted(job) > _submitted(newest):
-            newest = job
+        newest, since = job, submitted
     return newest
 
 
@@ -432,10 +443,25 @@ def no_test_result(job: object) -> bool:
     return isinstance(job, dict) and _incomplete(job)
 
 
+def tmp_filled(job: dict) -> bool:
+    """Whether the queue recorded that a pod's temp space filled up under this run (#5676).
+
+    The exit code alone is not enough: another command may exit 74 for its own failure. The
+    queue checks who said it once, when the job ends, and keeps the answer as the class.
+    """
+    return (
+        str(job.get("state") or "") == "failed"
+        and job.get("exit_code") == TMP_FULL_EXIT
+        and job.get("result_class") == "infrastructure"
+    )
+
+
 def _incomplete(job: dict) -> bool:
     if bool(job.get("failures_complete")):
         return False
     if str(job.get("state") or "") == "interrupted":
+        return True
+    if tmp_filled(job):
         return True
     return str(job.get("state") or "") == "failed" and job.get("exit_code") in _INCOMPLETE_EXITS
 

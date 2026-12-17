@@ -1,7 +1,7 @@
 """The one Work action route and its controls (#2237, #2324, #2419).
 
 Merge is the deck's own release of a Work it runs (#2895); the Poller's board commands were
-retired with its cards (#3025). Every write (Merge, Close issue, a review, Pause) runs only
+retired with its cards (#3025). Every write (Merge, Close issue, a review) runs only
 while the Work's operator attention still offers it, and every press is reserved under its
 client action id before its one external write: a replay answers with what that press did, a
 second press inside the window is refused unless the first is known to have failed, and a
@@ -121,11 +121,6 @@ def test_works_close_is_offered_only_while_the_work_waits_for_a_try():
     for other in (_idle(), _ready()):
         with pytest.raises(Refused, match="not offered"):
             plan("tried_ok", other, operator_attention(other, work_status(other)))
-    # A paused Work offers only Resume, so Works, close is neither shown nor run (review).
-    paused = replace(work, paused=True)
-    assert tried_buttons(paused) == ()
-    with pytest.raises(Refused, match="not offered"):
-        plan("tried_ok", paused, None)
 
 
 def test_merge_is_a_confirmed_form():
@@ -151,8 +146,20 @@ def test_merge_is_refused_for_a_work_the_deck_does_not_release():
 
 def test_the_writes():
     assert WRITES == {
-        "close", "agent_review", "chatgpt_review", "merge", "pause", "resume", "approve_merge",
-        "withdraw_merge", "start", "ship_now", "tried_ok", "release", "approve_spec",
+        "close",
+        "agent_review",
+        "chatgpt_review",
+        "merge",
+        "approve_merge",
+        "withdraw_merge",
+        "start",
+        "ship_now",
+        "tried_ok",
+        "release",
+        "approve_spec",
+        "final_approve",
+        "final_ship",
+        "final_decline",
     }
 
 
@@ -190,7 +197,7 @@ def test_an_epics_one_button_is_release():
 
 
 def test_merge_when_ready_and_withdraw_follow_the_releases_press():
-    """#3320: offered from the release's own state on a Work not yet ready, like Pause."""
+    """#3320: offered from the release's own state on a Work not yet ready."""
     work = _idle()
     attention = operator_attention(work, work_status(work))
     assert plan("approve_merge", work, attention, approval="offered").kind == "deck_merge"
@@ -222,8 +229,6 @@ def test_merge_when_ready_and_withdraw_follow_the_releases_press():
     assert plan("merge", tested, None, deck_release=True).kind == "deck_merge"
     with pytest.raises(Refused, match="Merge is offered instead"):
         plan("approve_merge", tested, None, approval="offered")
-    with pytest.raises(Refused, match="not offered"):
-        plan("merge", replace(tested, paused=True), None, deck_release=True)
     # #5109: under a headline that hides In testing (a question, or a turn on the tester's
     # fault) Merge when ready waits: it would merge their fix before they see it. A press made
     # before the hand-over can still be withdrawn.
@@ -242,8 +247,10 @@ def test_merge_when_ready_and_withdraw_follow_the_releases_press():
         (_ready, "close", 409),
         (_reviewing, "hide", 422),  # a link or unknown id is not a write
         (_reviewing, "rm -rf", 422),
+        (_reviewing, "pause", 422),  # removed (#5707), as a page open since before may ask
+        (_reviewing, "resume", 422),
     ],
-    ids=["close-not-offered", "hide", "garbage"],
+    ids=["close-not-offered", "hide", "garbage", "pause", "resume"],
 )
 def test_an_action_the_work_does_not_offer_now_is_refused(work, action, status):
     with pytest.raises(Refused) as refused:
@@ -256,11 +263,9 @@ def test_a_work_that_needs_nobody_offers_nothing():
     work = _idle()
 
     assert operator_attention(work, work_status(work)) is None
-    for action in WRITES - {"pause"}:
+    for action in WRITES:
         with pytest.raises(Refused):
             plan(action, work, None)
-    # Pause is offered from the Work's own state, on any unfinished Work (#2559).
-    assert plan("pause", work, None).kind == "deck_pause"
 
 
 @private_feature(_chat_review)
@@ -332,6 +337,8 @@ def test_a_recent_press_holds_its_action_unless_it_is_known_to_have_failed():
     assert recent_press((_press(outcome="failed"),), "close") is None
     assert recent_press((_press(ago_s=RECENT_ACTION_S + 1),), "close") is None
     assert recent_press((_press("chatgpt_review"),), "close") is None
+    # A press made before its button was removed still reads in words (#5707).
+    assert [_press(old).label for old in ("pause", "resume")] == ["Pause", "Resume"]
 
 
 # --- the deck's Merge presses (#2396) -------------------------------------------------------------
@@ -662,11 +669,19 @@ def test_chatgpt_review_is_the_existing_review_workflow(tmp_path, monkeypatch):
     asked: list[tuple[str, bool]] = []
 
     async def open_review(
-        config, target, *, start=True, pulls=(), board=None, releases=None, earlier=None,
+        config,
+        target,
+        *,
+        start=True,
+        pulls=(),
+        board=None,
+        releases=None,
+        earlier=None,
         shipped=None,
         pressed=False,
         read_epic=None,
         strictness=None,
+        ledger=None,
     ):
         asked.append((target, start))
         assert pulls == (f"{ORG}/agentdeck#7",), "the open pull request rides along (#2637)"
@@ -697,11 +712,19 @@ def test_agent_review_opens_the_review_chat_and_starts_a_claude_reviewer_on_it(
     started: list[tuple[int, str]] = []
 
     async def open_review(
-        config, target, *, start=True, pulls=(), board=None, releases=None, earlier=None,
+        config,
+        target,
+        *,
+        start=True,
+        pulls=(),
+        board=None,
+        releases=None,
+        earlier=None,
         shipped=None,
         pressed=False,
         read_epic=None,
         strictness=None,
+        ledger=None,
     ):
         asked.append((target, start))
         assert pulls == (f"{ORG}/agentdeck#7",)
@@ -734,11 +757,19 @@ def test_agent_review_leaves_a_chat_someone_already_holds(tmp_path, monkeypatch)
     app, _gh, _ = _route_app(tmp_path, monkeypatch)
 
     async def open_review(
-        config, target, *, start=True, pulls=(), board=None, releases=None, earlier=None,
+        config,
+        target,
+        *,
+        start=True,
+        pulls=(),
+        board=None,
+        releases=None,
+        earlier=None,
         shipped=None,
         pressed=False,
         read_epic=None,
         strictness=None,
+        ledger=None,
     ):
         return chat_review.ReviewOutcome(
             f"{ORG}/agentdeck", 5, "u", 12, False, note="#12 is in-progress"
@@ -953,6 +984,27 @@ def test_a_spoken_merge_of_a_work_in_testing_presses_its_merge(tmp_path, monkeyp
     answer = _say(_client(app)).json()
     assert (answer["state"], answer["button"]) == ("sent", "Merge"), answer
     assert presses == [(WORK.work_id, False)]
+
+
+def test_a_spoken_merge_carries_the_final_offer_it_approves(tmp_path, monkeypatch):
+    """#5738: the spoken Merge names the offer as the page's own button does."""
+
+    def fixed(**extra):
+        rows = (_final_row(open=[], complete=True),)
+        return _work_of(
+            derived=_derived("ready", "Ready", pr=9, final_reviews=rows, final_clear=True), **extra
+        )
+
+    app, _ = _spoken_app(tmp_path, monkeypatch, fixed)
+    sent = []
+
+    async def final_action(work_id, pull, body, *, owner):
+        sent.append((pull, body["generation"], body["offer"], body["action"], owner))
+        return {"ok": True}
+
+    app.state.work_release.final_action = final_action
+    assert _say(_client(app)).json()["state"] == "sent"
+    assert sent == [("a/b#9", "g", "o", "approve", True)]
 
 
 def test_a_spoken_merge_is_refused_without_the_owners_words_or_one_work(tmp_path, monkeypatch):
@@ -1614,7 +1666,6 @@ def test_ship_now_is_offered_at_findings_and_ships_through_the_router(tmp_path, 
     from agentdeck.work_actions import ship_now_control
 
     two = SimpleNamespace(
-        paused=False,
         outputs=(
             SimpleNamespace(repository="a/b", number=1, head="1" * 40),
             SimpleNamespace(repository="a/b", number=2, head="2" * 40),
@@ -1699,7 +1750,7 @@ def test_ship_now_is_offered_at_findings_and_ships_through_the_router(tmp_path, 
     assert _shippable(snapshot, split) == (f"a/b#9@{old}",)
     assert _ship_findings(snapshot, split, (f"a/b#9@{old}",)) == (("a/b#9", "1. off"),)
     button = ship_now_control(
-        SimpleNamespace(paused=False, outputs=split.outputs), True, (f"a/b#9@{old}",),
+        SimpleNamespace(outputs=split.outputs), True, (f"a/b#9@{old}",),
         (("a/b#9", "1. off"),),
     )
     assert button.confirmed == f"a/b#9@{old}"
@@ -1954,15 +2005,15 @@ async def test_a_work_chat_presses_its_works_button_on_a_phone_not_beside_the_wo
                                       service_workers="block")
         await page.goto(base + f"/sessions/{worker}")
         row = page.locator("[data-session-work-actions]")
-        pause = row.locator('button[data-front-action="pause"]')
-        await pause.wait_for()
+        hide = row.locator('button[data-front-action="hide"]')
+        await hide.wait_for()
         await _no_overflow(page, 390, "#session-action-bar")
         if screenshot_dir:
             await page.locator("#session-action-bar").screenshot(
                 path=str(Path(screenshot_dir) / "issue-2972-chat-work-actions-390.png")
             )
-        await pause.click()
-        await row.locator(".work-action-result").get_by_text("Paused").wait_for()
+        await hide.click()
+        await row.locator(".work-action-result").get_by_text("Hidden").wait_for()
 
         desk = await browser.new_page(viewport={"width": 1440, "height": 900},
                                       service_workers="block")
@@ -1971,8 +2022,7 @@ async def test_a_work_chat_presses_its_works_button_on_a_phone_not_beside_the_wo
         assert not await desk.locator("[data-session-work-actions]").is_visible()
         await browser.close()
 
-    (press,) = app.state.control_db.load_work_actions(_work.work_id)
-    assert press.action == "pause"
+    assert list(app.state.control_db.hidden_works()) == [_work.work_id]
 
 
 @pytest.mark.browser
@@ -2039,15 +2089,15 @@ def _retry_chat_app(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_a_work_chat_shows_its_works_buttons_under_the_chips(tmp_path, monkeypatch):
     """#2972: a chat its Work owns offers that Work's buttons under the Issue/PR chips, posting
-    to the Work's own action route, with its own answer slot; a chat no Work owns offers none."""
+    to the Work's own route, with its own answer slot; a chat no Work owns offers none."""
     app, work, worker, manual, _card = _retry_chat_app(tmp_path, monkeypatch)
     await app.state.work_overview.refresh()
     client = _client(app)
 
     page = client.get(f"/sessions/{worker}").text
     row = page.split('id="session-action-bar"', 1)[1].split("data-session-work-actions", 1)[1]
-    assert f'hx-post="{work_href(work.work_id)}/action"' in row
-    assert 'data-front-action="pause"' in row and 'value="pause"' in row
+    assert f'hx-post="{work_href(work.work_id)}/visibility"' in row
+    assert 'data-front-action="hide"' in row and 'data-front-action="pause"' not in row
     assert 'class="work-action-result"' in row
     # The header already links up to the Work, so Inspect is not repeated here.
     assert 'data-front-action="inspect"' not in row
@@ -2062,13 +2112,13 @@ def test_a_work_chat_adds_nothing_before_the_works_are_read(tmp_path, monkeypatc
     assert "data-session-work-actions" not in _client(app).get(f"/sessions/{worker}").text
 
 
-def test_chat_work_actions_drops_links_to_the_same_chat_and_adds_pause(tmp_path):
+def test_chat_work_actions_drops_links_to_the_same_chat(tmp_path):
     from types import SimpleNamespace
 
     from agentdeck.web import work_view
     from agentdeck.work_actions import ActionButton
 
-    card = SimpleNamespace(work_id="w", paused=False, href="/works/w")
+    card = SimpleNamespace(work_id="w", href="/works/w")
     overview = SimpleNamespace(cards=(card,), front=SimpleNamespace(hidden=()))
     app = SimpleNamespace(state=SimpleNamespace(work_overview=SimpleNamespace(overview=overview)))
     offered = (
@@ -2078,13 +2128,11 @@ def test_chat_work_actions_drops_links_to_the_same_chat_and_adds_pause(tmp_path)
         ActionButton("close", "Close issue"),
     )
     stub = SimpleNamespace(where_href="")
-    pause = ActionButton("pause", "Pause")
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(work_view, "work_status", lambda _card: stub)
         patch.setattr(work_view, "waiting_story", lambda *_a: None)
         patch.setattr(work_view, "operator_attention", lambda *_a: object())
         patch.setattr(work_view, "buttons", lambda *_a, **_k: offered)
-        patch.setattr(work_view, "pause_control", lambda _card: pause)
         named, shown = work_view.chat_work_actions(app, "w", ("/chats/c1", "/sessions/k"))
         app.state.work_overview.overview = SimpleNamespace(
             cards=(card,), front=SimpleNamespace(hidden=(SimpleNamespace(card=card),))
@@ -2095,9 +2143,9 @@ def test_chat_work_actions_drops_links_to_the_same_chat_and_adds_pause(tmp_path)
 
     assert named is card
     assert [(b.action, b.href) for b in shown] == [
-        ("open", "/chats/other"), ("close", ""), ("pause", "")
+        ("open", "/chats/other"), ("close", "")
     ]
-    assert [b.action for b in when_hidden][-2:] == ["unhide", "pause"]
+    assert [b.action for b in when_hidden][-1:] == ["unhide"]
 
 
 # --- a press acted on reads in the past tense (#2460) -------------------------------------------
@@ -2316,7 +2364,8 @@ class _SpecGitHub:
         if "pr list" in path:
             answer = self.pulls
         elif "/comments?" in path:
-            answer = [self.later]
+            assert "since=2026-12-13T06:50:59Z" in path
+            answer = [self.later, *getattr(self, "extra_pages", [])]
         elif "issues/comments/30" in path:
             answer = self.comment
         else:
@@ -2335,7 +2384,7 @@ def _spec_app(tmp_path, monkeypatch):
     monkeypatch.setattr(gh_cli, "run", github)
     store = Db(tmp_path / "messages.db")
     app.state.scheduled_messages = ScheduledMessageService(store, None, lambda _chat: None)
-    policy = SimpleNamespace(spec_only_label="spec-only", paused_label="on-hold")
+    policy = SimpleNamespace(spec_only_label="spec-only")
     app.state.work_release = SimpleNamespace(
         ports=SimpleNamespace(policy=lambda repo: policy), handles=lambda work_id: False
     )
@@ -2389,7 +2438,7 @@ def test_a_press_sends_one_approval_and_a_repeat_sends_nothing_more(tmp_path, mo
     ((row_id, chat_id, text, state),) = _approvals(store)
     assert row_id.endswith(f"@{_spec_rev()}:1") and (chat_id, state) == ("chat-w", "scheduled")
     assert "pressed Approve spec" in text and "remove the `spec-only` label" in text
-    assert "no `on-hold`, `paused` or `parked` label" in text
+    assert "no `parked` label" in text
     assert row_id in text and "updated_at 2026-12-13T06:51:00Z" in text
     # The deck itself wrote nothing to GitHub: its agent removes the label and leaves the trace.
     assert github.writes.calls == []
@@ -2417,16 +2466,13 @@ def test_a_press_from_an_older_card_or_a_work_that_no_longer_waits_sends_nothing
         (lambda g: g.comment.update(body=SPEC_BODY + "\nedited"), "edited"),
         (lambda g: g.issue.update(labels=[{"name": "agent"}]), "no longer carries"),
         (lambda g: g.issue.update(state="closed"), "closed"),
-        (lambda g: g.issue["labels"].append({"name": "paused"}), "paused"),
-        # The project's own paused label (helper checks of #5386).
-        (lambda g: g.issue["labels"].append({"name": "On-Hold"}), "paused"),
+        (lambda g: g.issue["labels"].append({"name": "Parked"}), "is parked"),
         (lambda g: g.pulls.append({"number": 9, "title": "x", "body": "Refs #5"}),
          "pull request for it is open"),
         (lambda g: setattr(g, "fail", True), "could not check the spec on GitHub"),
     ],
     ids=[
-        "comment-since", "edited", "label-off", "closed", "paused", "project-paused", "pull-open",
-        "unread",
+        "comment-since", "edited", "label-off", "closed", "parked", "pull-open", "unread",
     ],
 )
 def test_github_read_live_at_the_press_refuses_a_spec_that_moved_on(
@@ -2479,6 +2525,10 @@ def test_the_agent_acts_on_an_approval_only_while_its_chat_still_runs_the_work(
     app, github, _, store = _spec_app(tmp_path, monkeypatch)
     monkeypatch.setattr(deps, "resolve_chat_key", lambda request, key: (key, None))
     monkeypatch.setattr(app.state.app_state, "chat_identity_key", lambda key: key, raising=False)
+    from test_issue_latest_comment import repeat_row
+
+    monkeypatch.setattr(work_router, "configured_own_logins", lambda: frozenset({"deck-bot"}))
+    github.extra_pages = [[repeat_row()]]
     client = _client(app)
     _post(client, "approve_spec", "press-0001", confirmed=_spec_rev())
     sent = spec_approval.attempt_id(WORK.work_id, _spec_rev(), 1)
@@ -2488,6 +2538,19 @@ def test_the_agent_acts_on_an_approval_only_while_its_chat_still_runs_the_work(
         return client.post(url, json={"id": message_id, "from": sender}).json()
 
     assert claim() == {"work_id": WORK.work_id, "go": True, "why": ""}
+    from test_issue_latest_comment import malformed_repeat
+
+    for second in (False, True):
+        github.extra_pages = [[dict(repeat_row(), body=malformed_repeat(second))]]
+        assert claim()["go"] is False
+    github.extra_pages = [[repeat_row()]]
+    github.extra_pages.append([{"id": 31, "created_at": github.comment["created_at"]}])
+    assert claim()["go"] is False
+    github.extra_pages.pop()
+    github.comment["updated_at"] = "2026-12-13T06:51:01Z"
+    assert claim()["go"] is False
+    github.fail = True
+    assert claim()["go"] is False
     assert claim(sender="chat-other")["go"] is False
     assert claim(message_id=sent.replace(":1", ":7"))["go"] is False
     monkeypatch.setattr(
@@ -2496,14 +2559,14 @@ def test_the_agent_acts_on_an_approval_only_while_its_chat_still_runs_the_work(
     assert claim() == {
         "work_id": WORK.work_id,
         "go": False,
-        "why": "this chat no longer runs the Work, or it is paused",
+        "why": "this chat no longer runs the Work",
     }
 
 
-def test_an_unreadable_store_or_pause_refuses_and_a_failed_store_is_never_made_again(
+def test_an_unreadable_store_refuses_and_a_failed_store_is_never_made_again(
     tmp_path, monkeypatch
 ):
-    """Unread is never "not approved" or "not paused" (helper checks of #5386); an error while
+    """Unread is never "not approved" (helper checks of #5386); an error while
     storing may have stored the row, so that press settles as uncertain."""
     import sqlite3
 
@@ -2535,9 +2598,875 @@ def test_an_unreadable_store_or_pause_refuses_and_a_failed_store_is_never_made_a
     assert "may have stored the approval" in unsure.text
     _post(client, "approve_spec", "press-0002", confirmed=_spec_rev())
     assert len(tried) == 1
-    # The claim, unread, never says go; nor does a pause it cannot read.
+    # The claim, unread, never says go.
     url = f"/api/works/{ORG}/agentdeck/5/approve-spec/claim"
     claim = {"id": f"approve-spec:{WORK.work_id}@{_spec_rev()}:1", "from": "chat-w"}
     monkeypatch.setattr(store, "load_scheduled_message", locked)
     assert client.post(url, json=claim).json()["go"] is False
     assert real_load is not None
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"user": {"login": "person"}},
+        {"user": {"login": "another[bot]"}},
+        {"updated_at": None},
+        {"updated_at": "2026-10-29T08:00:01Z"},
+        "reply",
+        "malformed",
+        {"body": "Reported again:\n\n<!-- claude-bot -->"},
+        {"id": None},
+    ],
+)
+def test_unproven_repeat_refuses_approval(tmp_path, monkeypatch, change):
+    from test_issue_latest_comment import repeat_row
+
+    from agentdeck import work_router
+
+    app, github, _, store = _spec_app(tmp_path, monkeypatch)
+    monkeypatch.setattr(work_router, "configured_own_logins", lambda: frozenset({"deck-bot"}))
+    if isinstance(change, str):
+        from test_issue_latest_comment import malformed_repeat
+
+        change = {"body": malformed_repeat(change == "malformed")}
+    github.extra_pages = [[dict(repeat_row(31), **change)], [repeat_row()]]
+    response = _post(_client(app), "approve_spec", confirmed=_spec_rev())
+    assert response.status_code == 409 and _approvals(store) == []
+
+
+async def test_two_presses_overlap_on_verified_repeats(tmp_path, monkeypatch):
+    import asyncio
+
+    from test_issue_latest_comment import repeat_row
+
+    from agentdeck import work_router
+    from agentdeck.web.routes_works import _approve_spec
+
+    app, github, _, store = _spec_app(tmp_path, monkeypatch)
+    monkeypatch.setattr(work_router, "configured_own_logins", lambda: frozenset({"deck-bot"}))
+    github.extra_pages = [[repeat_row(), repeat_row(33)]]
+    both = asyncio.Barrier(2)
+
+    async def read(argv, **kwargs):
+        if "pr list" in " ".join(argv):
+            await both.wait()
+        return await github(argv, **kwargs)
+
+    monkeypatch.setattr(gh_cli, "run", read)
+    work = _spec_wait()
+    step = plan(
+        "approve_spec", work, operator_attention(work, work_status(work)), confirmed=_spec_rev()
+    )
+    request = SimpleNamespace(app=app)
+    async with asyncio.timeout(3):
+        results = await asyncio.gather(*(_approve_spec(request, step, "", "gh") for _ in range(2)))
+    assert sorted(result for result, _ in results) == ["done", "done"]
+    assert len(_approvals(store)) == 1
+
+
+def _final_row(**changes):
+    return {
+        "ref": "a/b#9",
+        "generation": "g",
+        "offer": "o",
+        "decision": "",
+        "open": [{"id": "1"}],
+        "incomplete": False,
+        **changes,
+    }
+
+
+@pytest.mark.parametrize(
+    "rows,offered",
+    [
+        ([{}], {"final_approve", "final_ship", "final_decline"}),
+        ([{"open": []}], {"final_approve", "final_decline"}),
+        ([{"decision": "decline"}], {"final_approve", "final_ship"}),
+        ([{"decision": "approve"}], set()),
+        ([{"offer": ""}], set()),
+        ([{}, {"ref": "a/b#10", "offer": "p"}], set()),
+        ([{"open": []}, {"ref": "a/b#10"}], {"final_approve", "final_ship", "final_decline"}),
+    ],
+)
+def test_the_final_choices_fit_the_offer_shown(rows, offered):
+    """#5670: what the card draws is what the press accepts; no extra review is offered."""
+    from fastapi.templating import Jinja2Templates
+
+    from agentdeck.web import render
+
+    templates = Jinja2Templates(directory=str(Path(render.__file__).parent / "templates"))
+    render.register_filters(templates)
+    rows = [_final_row(**row) for row in rows]
+    for row in rows:
+        row.update(head="c" * 40, report="r", fixed=[], status="Ready")
+        row["open"] = [
+            dict(i, description="Focus moves", reason="Needs redesign", risk="Lost input")
+            for i in row["open"]
+        ]
+    work = _work_of(derived=replace(_derived("waiting", "Ready"), final_reviews=tuple(rows)))
+    template = templates.get_template("partials/work_final_review.html")
+    html = template.render(card=work, review_place="work")
+    attention = operator_attention(work, work_status(work))
+    if any(row["open"] for row in rows):
+        assert "1. Focus moves" in html and "Needs redesign" in html and "Lost input" in html
+    last = rows[-1]
+    confirmed = f"{last['ref']}|{last['generation']}|{last['offer']}"
+    for action in ("final_approve", "final_ship", "final_decline", "final_grant", "allow_review"):
+        assert (f'value="{action}"' in html) == (action in offered), action
+        if action in offered:
+            assert plan(action, work, attention, confirmed=confirmed).kind == action
+        with pytest.raises(Refused):
+            plan(action, work, attention, confirmed="a/b#9|g|old")
+        if action not in offered:
+            with pytest.raises(Refused):
+                plan(action, work, attention, confirmed=confirmed)
+
+
+@pytest.mark.asyncio
+async def test_a_chat_page_shows_and_follows_its_works_final_review(tmp_path, monkeypatch):
+    """#5683: the Work page's panel, on load and on the chat's stream, for the Work its address
+    names: it appears, changes and goes, and no other Work of the shared chat shows there."""
+    import asyncio
+    import html as markup
+    import re
+    from urllib.parse import quote
+
+    from test_work_ui import OTHER, _add, _app
+    from test_work_ui import WORK as NAMED
+
+    from agentdeck.web import routes_sse
+    from agentdeck.web.routes_sse import _session_stream
+    from agentdeck.web.work_view import WORKS_TOPIC
+
+    app = _app(tmp_path)
+    chat = _add(app, "claude_code:test:shared", NAMED, OTHER, title="Shared chat")
+    service = app.state.work_overview
+    await service.refresh()
+    first = service.overview
+
+    def show(**reviews):
+        """Every named Work's card with one final report at that offer, and a publish."""
+        cards = []
+        for card in first.cards:
+            name = "named" if card.work_id == NAMED.work_id else "other"
+            if name in reviews:
+                row = _final_row(
+                    ref=f"a/{name}#9", offer=reviews[name], head="c" * 40, report="r",
+                    fixed=[], status="Ready",
+                    open=[dict(id="1", description="d", reason="r", risk="k")],
+                )
+                derived = replace(_derived("waiting", "Ready"), final_reviews=(row,))
+                card = replace(card, derived=derived)
+            cards.append(card)
+        service.overview = replace(first, cards=tuple(cards))
+        app.state.app_state.bus.publish(WORKS_TOPIC)
+
+    path = f"/sessions/{chat}?work={quote(NAMED.work_id, safe='')}"
+    client = _client(app)
+    show(other="o")
+    page = client.get(path).text
+    assert 'sse-swap="final-review"' in page and "Accept and merge" not in page
+    show(named="one", other="o")
+    page = client.get(path).text
+    slot = page.split('id="session-final-review"', 1)[1].split("</details>", 1)[0]
+    assert "a/named#9" in slot and "a/other#9" not in page
+    # Under an open question, next to the message box, so a tall one never hides it.
+    places = ["pending-interaction-slot", "step-questions-slot", "session-final-review"]
+    order = [page.index(f'id="{name}"') for name in places]
+    assert order == sorted(order)
+    assert f'hx-post="{work_href(NAMED.work_id)}/action"' in slot
+    assert 'value="a/named#9|g|one"' in slot and "data-final-choose" in slot
+    for action in ("final_approve", "final_ship", "final_decline"):
+        assert f'value="{action}"' in slot
+    stream_url = markup.unescape(re.search(r'sse-connect="(/events/sessions/[^"]+)"', page)[1])
+    assert stream_url.endswith("&work=" + quote(NAMED.work_id))
+
+    class Page:
+        query_params: dict = {}
+        headers: dict = {}
+
+        async def is_disconnected(self):
+            return False
+
+    Page.app = app
+
+    async def pushed(stream):
+        async with asyncio.timeout(5):
+            async for event in stream:
+                if event.startswith("event: final-review\n"):
+                    return event
+
+    # The review ended between the page load and the connect: the first push clears the page.
+    show(other="o")
+    stream = _session_stream(Page(), chat, work=NAMED.work_id)
+    assert await pushed(stream) == "event: final-review\ndata: \n\n"
+    show(named="one", other="o")
+    assert "a/named#9|g|one" in await pushed(stream)
+    # What moved only the other Work sends nothing: the next push is this Work's change.
+    show(named="one", other="o2")
+    show(named="two", other="o2")
+    changed = await pushed(stream)
+    assert "a/named#9|g|two" in changed and "a/other" not in changed
+    # A change read in the pass that moves the chat to another account still arrives.
+    state, moves = app.state.app_state, []
+    same = state.chat_identity_key(chat)
+
+    async def moved(*_, **asked):
+        moves.append(asked["to_key"])
+        shown = routes_sse.resolve_session(SimpleNamespace(app=app), chat)
+        return shown, SimpleNamespace(offset=0, seq=0, html=""), None, []
+
+    with monkeypatch.context() as patch:
+        patch.setattr(routes_sse, "_migrate_leg", moved)
+        patch.setattr(state, "chat_identity_key", lambda _, same=same: same)
+        patch.setattr(state, "chat_reachable_leg_key", lambda _: "claude_code:test:leg2")
+        show(named="three")
+        state.bus.publish(next(iter(routes_sse._CHAT_VIEW_TOPICS)))
+        assert "a/named#9|g|three" in await pushed(stream)
+        assert moves == ["claude_code:test:leg2"]
+    show()
+    assert await pushed(stream) == "event: final-review\ndata: \n\n"
+    await stream.aclose()
+
+    # A chat that left the Work shows none of it, nor the Work it is still in.
+    show(named="one", other="o")
+    service.overview = replace(
+        service.overview,
+        projection=SimpleNamespace(works_for_chat=lambda _: (OTHER,), works=()),
+    )
+    stream = _session_stream(Page(), chat, work=NAMED.work_id)
+    assert await pushed(stream) == "event: final-review\ndata: \n\n"
+    await stream.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_chat_shows_the_final_review_of_a_work_the_front_page_dropped(
+    tmp_path, monkeypatch
+):
+    """#5683: idle for over a week, the Work is on no overview card; its chat still offers what
+    its Work page does, on load and on the stream, and one with no final review builds nothing."""
+    import asyncio
+    import sqlite3
+    import time
+    from datetime import timedelta
+    from urllib.parse import quote
+
+    from test_work_ui import NOW, PullRequestRef, _add, _app, _board
+    from test_work_ui import WORK as issue
+
+    from agentdeck import final_review as fr
+    from agentdeck.review_pool import Admission
+    from agentdeck.state import chat_topic
+    from agentdeck.web import routes_sse, routes_works, work_view
+    from agentdeck.work_release import Pull
+
+    app = _app(tmp_path, board=_board())
+    monkeypatch.setattr(work_view, "_switched", lambda *_: True)
+    monkeypatch.setattr(routes_sse, "WORK_PAGE_MIN_INTERVAL_S", 0.02)
+
+    async def unread(*_):
+        return False
+
+    monkeypatch.setattr(work_view, "_reread_issue", unread)
+    state, db, head = app.state.app_state, app.state.control_db, "b" * 40
+    chat = _add(app, "claude_code:test:old", issue, last_activity=NOW - timedelta(days=9))
+    state.set_pull_requests(chat, (PullRequestRef(issue.repository, 91),))
+    row = {"state": "OPEN", "headRefOid": head, "baseRefName": "master", "isDraft": False}
+    app.state.issues.cached_pulls = lambda wanted: {ref: row for ref in wanted}
+    pull = issue.repository + "#91"
+    pool = Admission(db.path, lambda _: [pull], lambda: state.bus.publish("reviews"))
+    for old in ("a" * 40, head):
+        for kind in ("asked", "findings", "changes"):
+            data = {"request": old, "text": "Keep the draft when the page refreshes."}
+            db.append_review_event(pull, old, kind, kind + old, time.time(), data)
+    await app.state.work_overview.refresh()
+    assert not app.state.work_overview.overview.cards
+
+    builds, real = [], routes_works.load_work_detail
+
+    async def counted(*args, **kwargs):
+        builds.append(args)
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(routes_works, "load_work_detail", counted)
+    client = _client(app)
+    path = f"/sessions/{chat}?work={quote(issue.work_id, safe='')}"
+    assert 'class="final-review"' not in client.get(path).text and not builds
+
+    class Page:
+        query_params: dict = {}
+        headers: dict = {}
+
+        async def is_disconnected(self):
+            return False
+
+    Page.app = app
+    stream = routes_sse._session_stream(Page(), chat, work=issue.work_id)
+
+    async def pushed():
+        async with asyncio.timeout(5):
+            async for event in stream:
+                if event.startswith("event: final-review\n"):
+                    return event
+
+    assert await pushed() == "event: final-review\ndata: \n\n" and not builds
+    # Stored with nothing but the ``reviews`` topic to say so: the overview does not move.
+    pr = Pull(pull, "OPEN", False, head)
+    asked = fr.prepare(pool, issue.work_id, pr)
+    state.bus.publish("reviews")
+    shown = await pushed()
+    assert 'class="final-review"' in shown and 'value="final_approve"' not in shown
+    with pool.write() as c:
+        fixed = [dict(id="3", description="Kept the draft on refresh.")]
+        body = dict(
+            generation=asked["generation"], action="report", head=head, fixed=fixed, open=[]
+        )
+        report = fr.submit(c, issue.work_id, pr, "diff", body)
+        fr.save(c, pull, head, report | dict(checked=True, offer="o", status="Ready"))
+    state.bus.publish("reviews")
+    shown = await pushed()
+    assert 'value="final_approve"' in shown
+    for page in (client.get(path).text, client.get(work_href(issue.work_id)).text):
+        assert 'value="final_approve"' in page
+
+    # A read that fails leaves the chat's page as it is, and its load opens without the review.
+    failed = asyncio.Event()
+
+    async def broken(*_, **__):
+        failed.set()
+        raise RuntimeError("no answer")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(routes_works, "load_work_detail", broken)
+        state.bus.publish("reviews")
+        page = client.get(path)
+        slot = page.text.split('id="session-final-review"', 1)[1].split("</div>", 1)[0]
+        assert page.status_code == 200 and slot.endswith("data-hold-in-use>")
+        failed.clear()
+        following = asyncio.create_task(pushed())
+        await asyncio.wait_for(failed.wait(), 5)
+        await asyncio.sleep(0.02)
+        assert not following.done()
+    # So does a failed look at whether a final review is stored.
+    failed.clear()
+
+    def unreadable(*_):
+        failed.set()
+        raise sqlite3.OperationalError("database is locked")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "_query_or_raise", unreadable)
+        state.bus.publish("reviews")
+        await asyncio.wait_for(failed.wait(), 5)
+        await asyncio.sleep(0.02)
+        assert not following.done()
+    # The chat's own change alone is followed too: no other topic says this one.
+    db._conn.execute("DELETE FROM review_events WHERE pull = ?", (pull,))
+    db._conn.commit()
+    state.bus.publish(chat_topic(chat))
+    assert await following == "event: final-review\ndata: \n\n"
+    await stream.aclose()
+
+
+@pytest.mark.parametrize("incomplete", [False, True])
+def test_a_final_review_on_the_card_is_the_only_place_for_ship_now(incomplete):
+    """#5670: also one that waits for nothing because its review text was cut."""
+    from agentdeck.work_actions import ship_now_refusal
+
+    work = _work_of(derived=_derived("reviews_not_passed", "Reviews not passed"))
+    assert not ship_now_refusal(work, True, ["a/b#9"])
+    rows = (_final_row(incomplete=incomplete, offer=""),)
+    work = _work_of(derived=replace(work.derived, final_reviews=rows))
+    assert "final review decides" in ship_now_refusal(work, True, ["a/b#9"])
+
+
+@pytest.mark.parametrize("kind", ["ready", "testing", "question"])
+def test_merge_approves_the_final_offer_its_button_was_drawn_for(kind):
+    """#5738: every finding fixed, so the ordinary Merge shows, and the panel has no choices."""
+    from fastapi.templating import Jinja2Templates
+
+    from agentdeck.web import render
+
+    templates = Jinja2Templates(directory=str(Path(render.__file__).parent / "templates"))
+    render.register_filters(templates)
+    row = _final_row(
+        ref="a/b#9", generation="g", offer="o", decision="", head="c" * 40, report="r",
+        fixed=[dict(id="1", description="Fixed focus")], open=[], complete=True,
+    )
+    derived = _derived(
+        kind, "Ready", final_reviews=(row,), final_clear=True,
+        **({"ready_pr": 9} if kind == "question" else {"pr": 9}),
+    )
+    work = _work_of(derived=derived)
+    attention = operator_attention(work, work_status(work))
+    shown = [*tried_buttons(work), *buttons(work, attention)]
+    merge = next(b for b in shown if b.action == "merge")
+    assert merge.confirmed == "a/b#9|g|o" and "no one has reviewed the fixes" in merge.confirm
+    step = plan("merge", work, attention, deck_release=True, confirmed=merge.confirmed)
+    assert (step.kind, step.body) == ("final_approve", merge.confirmed)
+    for stale in ("", "a/b#9|g|older"):
+        with pytest.raises(Refused):
+            plan("merge", work, attention, deck_release=True, confirmed=stale)
+    for kept in ((), (row,)):  # ready by a review since: not what that page asked
+        ordinary = _work_of(derived=_derived("ready", "Ready", pr=9, final_reviews=kept))
+        offered = operator_attention(ordinary, work_status(ordinary))
+        with pytest.raises(Refused):
+            plan("merge", ordinary, offered, deck_release=True, confirmed=merge.confirmed)
+        assert plan("merge", ordinary, offered, deck_release=True).kind == "deck_merge"
+    html = templates.get_template("partials/work_final_review.html").render(
+        card=work, review_place="work"
+    )
+    assert "Fixed focus" in html and "no further review" in html
+    assert "<form" not in html and "data-final-choose" not in html
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_no_stop_offers_an_extra_review(shared):
+    derived = _derived(
+        "reviews_not_passed", "Reviews not passed", review_rev="a|rev", shared_review=shared
+    )
+    work = _work_of(derived=derived)
+    attention = operator_attention(work, work_status(work))
+    shown = buttons(work, attention)
+    assert [b.action for b in shown] == ["open", "hide"]
+    with pytest.raises(Refused):
+        plan("allow_review", work, attention, confirmed="a|rev")
+
+
+@pytest.mark.browser
+@pytest.mark.asyncio
+@pytest.mark.parametrize("final", [True, False, "joint"])
+async def test_reviews_not_passed_on_phone(tmp_path, monkeypatch, final):
+    import time
+
+    from conftest import async_playwright
+    from test_web import _live_server
+    from test_work_ui import WORK as issue
+    from test_work_ui import PullRequestRef, _add, _app, _board
+
+    app = _app(tmp_path, board=_board())
+    from agentdeck.web import work_view
+
+    monkeypatch.setattr(work_view, "_switched", lambda *_: True)
+    worker = _add(app, "claude_code:test:worker", issue, title="Worker chat")
+    app.state.app_state.set_pull_requests(
+        worker,
+        tuple(
+            PullRequestRef(issue.repository, n) for n in ((91, 92) if final == "joint" else (91,))
+        ),
+    )
+    row = {"state": "OPEN", "headRefOid": "b" * 40, "baseRefName": "master", "isDraft": False}
+    app.state.issues.cached_pulls = lambda wanted: {ref: row for ref in wanted}
+    db = app.state.control_db
+    pull = issue.repository + "#91"
+    second = [issue.repository + "#92"] if final == "joint" else []
+    if second:
+        db.register_chat_pull_requests(
+            worker,
+            [worker],
+            [PullRequestRef(issue.repository, n, issue.work_id) for n in (91, 92)],
+        )
+    if final:
+        from agentdeck import final_review as fr
+        from agentdeck.review_pool import Admission
+
+        pool = Admission(
+            db.path, lambda _: [pull, *second], lambda: app.state.app_state.bus.publish("reviews")
+        )
+    for head in ("a" * 40, "b" * 40):
+        for kind in ("asked", "findings", "changes"):
+            data = {"text": "Keep the draft when the page refreshes."} if kind == "findings" else {}
+            if final:
+                data["request"] = head
+            for ref in (pull, *second):
+                db.append_review_event(ref, head, kind, ref + kind + head, time.time(), data)
+    await app.state.work_overview.refresh()
+    shots = os.environ.get("AGENTDECK_SCREENSHOT_DIR")
+    async with _live_server(app) as base, async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        page = await browser.new_page(
+            viewport={"width": 390, "height": 844}, service_workers="block"
+        )
+        await page.add_init_script(
+            "document.addEventListener('htmx:sseOpen', () => { window.__sseOpen = true; }, true)"
+        )
+        await page.goto(base + "/")
+        card = page.locator(f'[data-work-id="{issue.work_id}"]').first
+        assert "Reviews not passed" in await card.inner_text(timeout=3000)
+        if final:
+            from unittest.mock import AsyncMock
+
+            from agentdeck.work_release import Pull
+
+            await page.wait_for_function("() => window.__sseOpen === true", timeout=5000)
+            pr = Pull(pull, "OPEN", False, head)
+            state = fr.prepare(pool, issue.work_id, pr)
+            with pool.write() as c:
+                report = fr.submit(
+                    c,
+                    issue.work_id,
+                    pr,
+                    "diff",
+                    dict(
+                        generation=state["generation"],
+                        action="report",
+                        head=head,
+                        fixed=[dict(id="3", description="Kept the draft on refresh.")],
+                        open=[
+                            dict(
+                                id="1",
+                                description="Focus can move after a refresh.",
+                                reason="Changing keyboard handling needs another review.",
+                                risk="Typing could go into the wrong field.",
+                            )
+                        ],
+                    ),
+                )
+                report["checked"] = True
+                fr.save(c, pull, head, report)
+            beside = {}
+            for ref in second:
+                other = fr.prepare(pool, issue.work_id, Pull(ref, "OPEN", False, head))
+                with pool.write() as c:
+                    empty = dict(
+                        generation=other["generation"],
+                        action="report",
+                        head=head,
+                        fixed=[],
+                        open=[],
+                    )
+                    other = fr.submit(
+                        c, issue.work_id, Pull(ref, "OPEN", False, head), "diff", empty
+                    )
+                    other["checked"] = True
+                    fr.save(c, ref, head, other)
+                beside[ref] = other
+
+            def offered():
+                """What the second pull request's report says now, after each publish."""
+                with pool.write() as c:
+                    return {ref: fr.read(c, issue.work_id, ref)[1] for ref in second}
+
+            members = {
+                pull: dict(
+                    head=head,
+                    base="",
+                    state="OPEN",
+                    generation=state["generation"],
+                    report=report["report"],
+                    proof="test",
+                )
+            }
+            for ref, other in beside.items():
+                members[ref] = dict(
+                    members[pull], generation=other["generation"], report=other["report"]
+                )
+            states = {pull: report, **offered()}
+            fr.publish(pool, issue.work_id, states, members, "Final tests failed")
+            await app.state.work_overview.refresh()
+            await card.get_by_text("Final tests failed", exact=False).first.wait_for(timeout=5000)
+            assert not await card.locator(".final-review").count()
+            # The chat a phone opens from the row (#5683), left open through every change below.
+            phone = await browser.new_page(
+                viewport={"width": 390, "height": 844}, service_workers="block"
+            )
+            monkeypatch.setattr(app.state.config.inject, "enabled", True)
+            monkeypatch.setattr(app.state.injector, "can_queue", lambda _: True)
+            await phone.goto(base + "/")
+            await phone.locator(f'[data-work-id="{issue.work_id}"] .fr-body').first.click()
+            in_chat = phone.locator("#session-final-review .final-review")
+            line = in_chat.locator("summary")
+            await line.filter(has_text="Final tests failed").wait_for(timeout=5000)
+            assert "/works/" not in phone.url
+            assert await in_chat.get_attribute("data-final-choose") is None
+            await line.click()
+            box = phone.locator('.inject-form textarea[name="message"]')
+            await box.fill("half a thought")
+            long_chat = """() => {
+                const tall = document.createElement('div');
+                tall.style.height = '2000px';
+                document.querySelector('.transcript').prepend(tall);
+            }"""
+            await phone.evaluate(long_chat)
+            place = await phone.evaluate(
+                "() => { const pane = document.querySelector('.session-detail');"
+                " pane.scrollTop = 400; return pane.scrollTop; }"
+            )
+            assert place == 400
+            # Where the text stands on the screen: the browser moves scrollTop itself to hold
+            # it still when something above it loads late.
+            stands = "() => document.querySelector('.transcript > div').getBoundingClientRect().top"
+            place = await phone.evaluate(stands)
+            with pool.write() as c:
+                report = fr.submit(
+                    c,
+                    issue.work_id,
+                    pr,
+                    "diff",
+                    dict(
+                        report,
+                        action="report",
+                        open=[dict(report["open"][0], risk="Typing could change the wrong field.")],
+                    ),
+                )
+                report["checked"] = True
+                fr.save(c, pull, head, report)
+            members[pull]["report"] = report["report"]
+            fr.publish(pool, issue.work_id, {pull: report, **offered()}, members, "")
+            await app.state.work_overview.refresh()
+            choice = "Merge tested changes? · 1 open"
+            await card.locator(".fr-body").filter(has_text=choice).wait_for(timeout=5000)
+            assert await card.get_attribute("data-front-section") == "needs_you"
+            assert not await page.locator(".final-review").count()
+            names = ["Accept and merge", "Ship now, fix later", "Keep held"]
+            await line.filter(has_text="Merge tested").wait_for(timeout=5000)
+            assert await in_chat.get_attribute("data-final-choose") is not None
+            assert await in_chat.evaluate("e => e.open")
+            assert await in_chat.locator("button").all_inner_texts() == names
+            for button in await in_chat.locator("button").all():
+                assert (await button.bounding_box())["height"] >= 44
+            assert "Typing could change" in await in_chat.inner_text()
+            assert await box.input_value() == "half a thought"
+            assert await box.evaluate("e => e === document.activeElement")
+            assert abs(place - await phone.evaluate(stands)) <= 1
+            for part in ("#session-action-bar", "[data-session-final-review]"):
+                await _no_overflow(phone, 390, part)
+            if shots:
+                await in_chat.scroll_into_view_if_needed()
+                await phone.screenshot(path=f"{shots}/{'joint-' if second else ''}chat-open.png")
+            await line.click()
+            # On a fresh load the choice is in sight, unopened.
+            await phone.goto(base + "/")
+            await phone.locator(f'[data-work-id="{issue.work_id}"] .fr-body').first.click()
+            await line.wait_for()
+            assert phone.url.startswith(base + "/chats/")
+            assert not await in_chat.evaluate("e => e.open")
+            await phone.wait_for_timeout(300)
+            seen = await in_chat.bounding_box()
+            assert seen["height"] <= 48
+            assert await in_chat.evaluate(
+                "e => { const r = e.getBoundingClientRect();"
+                " return e.contains(document.elementFromPoint(r.left + 20, r.top + 20)); }"
+            )
+            # A question that arrives for a reader further up brings it into sight too, with the
+            # whole question above the message box.
+            await phone.evaluate(long_chat)
+            asked = await phone.evaluate(
+                """async () => {
+                     const pane = document.querySelector('.session-detail');
+                     document.body.dispatchEvent(new Event('pointerdown', {bubbles: true}));
+                     pane.scrollTop = 200;
+                     for (let n = 5; n--;) await new Promise(requestAnimationFrame);
+                     if (pane.scrollTop > 400) return 'did not stay up';
+                     const slot = document.getElementById('pending-interaction-slot');
+                     slot.innerHTML = '<section id="pending-interaction" style="height:300px">' +
+                       '<form data-agentdeck-action="interaction"></form></section>';
+                     slot.dispatchEvent(new Event('htmx:afterSwap', {bubbles: true}));
+                     for (let last = -1, still = 0; still < 10; last = pane.scrollTop) {
+                       await new Promise(requestAnimationFrame);
+                       still = pane.scrollTop === last ? still + 1 : 0;
+                     }
+                     const place = e => document.querySelector(e).getBoundingClientRect();
+                     const line = place('#session-final-review .final-review');
+                     return [place('#pending-interaction').bottom <= line.top,
+                             line.bottom <= place('.inject-form').top,
+                             place('#pending-interaction').top >= pane.getBoundingClientRect().top];
+                   }"""
+            )
+            assert asked == [True, True, True]
+            # So it is under an open question taller than the screen.
+            await phone.evaluate(
+                "() => { document.getElementById('pending-interaction-slot').innerHTML ="
+                " '<div style=\"height:1500px\"></div>';"
+                " const pane = document.querySelector('.session-detail');"
+                " pane.scrollTop = pane.scrollHeight; }"
+            )
+            assert await in_chat.evaluate(
+                "e => { const r = e.getBoundingClientRect();"
+                " return e.contains(document.elementFromPoint(r.left + 20, r.top + 20)); }"
+            )
+            if shots:
+                await phone.screenshot(path=f"{shots}/{'joint-' if second else ''}chat.png")
+            # Reconnect with the old markup and revision but no change to the review (#5699).
+            height = (await card.bounding_box())["height"]
+            await card.evaluate("""row => {
+                row.dataset.workRev = row.dataset.workRev.replace(/:summary$/, '');
+                row.insertAdjacentHTML('beforeend', '<details class="final-review">Old</details>');
+                htmx.reconnectSSE(row.closest('[sse-connect]'), true);
+            }""")
+            await card.locator(".final-review").wait_for(state="detached", timeout=5000)
+            assert (await card.bounding_box())["height"] <= height + 2
+            await _no_overflow(page, 390)
+            if shots:
+                await card.screenshot(path=f"{shots}/{'joint-' if second else ''}decision.png")
+            await page.goto(base + "/inbox")
+            assert choice in await card.inner_text()
+            assert not await page.locator(".final-review").count()
+            await page.close()
+            desktop = await browser.new_page(
+                viewport={"width": 1280, "height": 900}, service_workers="block"
+            )
+            await desktop.goto(base + "/")
+            desktop_row = desktop.locator(f'[data-work-id="{issue.work_id}"]').first
+            assert choice in await desktop_row.inner_text()
+            assert not await desktop.locator(".final-review").count()
+            if shots:
+                await desktop_row.screenshot(path=f"{shots}/desktop.png")
+            await desktop_row.locator(".fr-body").click()
+            await desktop.wait_for_url(base + work_href(issue.work_id), timeout=3000)
+            panel = desktop.locator("#work-status .final-review")
+            await panel.locator("summary").click(timeout=3000)
+            assert "Typing could change" in await panel.inner_text()
+            assert await panel.locator("button").all_inner_texts() == names
+            if shots:
+                await panel.screenshot(path=f"{shots}/desktop-work.png")
+            await desktop.close()
+            page = await browser.new_page(
+                viewport={"width": 390, "height": 844}, service_workers="block"
+            )
+            await page.goto(base + work_href(issue.work_id))
+            panel = page.locator("#work-status .final-review")
+            await panel.locator("summary").click(timeout=3000)
+            await _no_overflow(page, 390)
+            if shots:
+                await panel.screenshot(path=f"{shots}/{'joint-' if second else ''}findings.png")
+            action = AsyncMock(return_value={"ok": True})
+            monkeypatch.setattr(app.state.work_release, "final_action", action, raising=False)
+            approve = panel.locator("form:has([value=final_approve])")
+            await approve.locator("[name=confirmed]").evaluate("e => e.value += 'stale'")
+            await approve.locator("button").click()
+            await (
+                page.locator(".work-action-result")
+                .filter(has_text="review changed")
+                .first.wait_for(timeout=4000)
+            )
+            assert not action.await_count
+            async with page.expect_response(
+                lambda r: r.url.endswith("/action"), timeout=4000
+            ) as response:
+                await panel.get_by_role("button", name="Keep held").click()
+            receipt = await response.value
+            assert receipt.status == 200
+            assert action.await_args.args[2]["action"] == "decline"
+            posted = receipt.request.post_data
+            replay = await page.request.post(
+                receipt.url,
+                data=posted,
+                headers={
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Origin": base,
+                },
+            )
+            assert replay.ok and action.await_count == 1
+            assert page.url.endswith(work_href(issue.work_id))
+            # A hold redraws the open page once the pressed button loses focus, and leaves the
+            # two merge choices.
+            await page.evaluate("() => document.activeElement.blur()")
+
+            def stored():
+                with pool.write() as c:
+                    return fr.read(c, issue.work_id, pull)[1]
+
+            # A reader at the end of a long chat sees the line as it appears there.
+            await phone.evaluate(long_chat)
+            await phone.evaluate(
+                "() => { const pane = document.querySelector('.session-detail');"
+                " document.getElementById('session-final-review').innerHTML = '';"
+                " pane.scrollTop = pane.scrollHeight; }"
+            )
+            # With no review and no answer to show, its place takes no room.
+            assert not await phone.locator("[data-session-final-review]").is_visible()
+            await phone.wait_for_timeout(100)
+            old = stored()
+            assert fr.decide(pool, issue.work_id, pull, old["generation"], old["offer"], "decline")
+            held = stored()
+            fr.publish(pool, issue.work_id, {pull: held, **offered()}, members, "")
+            await app.state.work_overview.refresh()
+            await panel.locator("summary").filter(has_text="Held by owner").wait_for(timeout=5000)
+            if not await panel.evaluate("e => e.open"):
+                await panel.locator("summary").click()
+            assert await panel.locator("button").all_inner_texts() == names[:2]
+            await _no_overflow(page, 390)
+            await line.filter(has_text="Held by owner").wait_for(timeout=5000)
+            assert await in_chat.get_attribute("data-final-choose") is None
+            await phone.wait_for_function(
+                "() => { const pane = document.querySelector('.session-detail');"
+                " return pane.scrollHeight - pane.clientHeight - pane.scrollTop <= 2; }",
+                timeout=2000,
+            )
+            await line.click()
+            assert await in_chat.locator("button").all_inner_texts() == names[:2]
+            # A press answers under the chat's own panel; a stale one is refused there.
+            await in_chat.locator("form:has([value=final_approve]) [name=confirmed]").evaluate(
+                "e => e.value += 'stale'"
+            )
+            await in_chat.get_by_role("button", name="Accept and merge").click()
+            await (
+                phone.locator("[data-session-final-review] > .work-action-result")
+                .filter(has_text="review changed")
+                .wait_for(timeout=4000)
+            )
+            assert action.await_count == 1
+            if shots:
+                await panel.screenshot(path=f"{shots}/held.png")
+            # With a question box open in the chat, only the detail pages show choices. All three
+            # pages show the question, and the release gets a press made from the chat.
+            from agentdeck.models import Capability, InteractionQuestion, PendingInteraction
+            from agentdeck.providers import PROVIDERS
+
+            asking = PendingInteraction(
+                "ask", "question", "t", None, "Timing",
+                questions=(InteractionQuestion("q1", "Timing", "Which day suits you?"),),
+            )
+            provider = PROVIDERS["claude_code"]
+            monkeypatch.setattr(
+                provider, "pending_interaction",
+                lambda _, session: asking if session.key == worker else None,
+            )
+            state = app.state.app_state
+            chat = state.sessions[worker]
+            state.update_session(
+                replace(chat, capabilities=chat.capabilities | {Capability.INTERACT})
+            )
+            await app.state.work_overview.refresh()
+            for shown, path, where in (
+                (page, "/", f'[data-work-id="{issue.work_id}"]'),
+                (page, work_href(issue.work_id), "#work-status"),
+                (phone, phone.url, "#session-final-review"),
+            ):
+                await shown.goto(path if path.startswith("http") else base + path)
+                panel = shown.locator(where).first.locator(".final-review")
+                if path == "/":
+                    assert not await panel.count()
+                else:
+                    await panel.locator("summary").filter(has_text="Held by owner").wait_for()
+                    if not await panel.evaluate("e => e.open"):
+                        await panel.locator("summary").click()
+                    assert await panel.locator("button").all_inner_texts() == names[:2]
+                asked = phone.locator("#pending-interaction") if shown is phone else page
+                await asked.get_by_text("Which day suits you?").first.wait_for(timeout=3000)
+                await _no_overflow(
+                    shown, 390, *(["[data-session-final-review]"] if shown is phone else [])
+                )
+                if shots:
+                    name = {"/": "front"}.get(path, "chat" if shown is phone else "work")
+                    await shown.screenshot(path=f"{shots}/question-{name}.png")
+            assert await phone.locator("#pending-interaction form input[type=text]").count()
+            async with phone.expect_response(lambda r: r.url.endswith("/action")) as pressed:
+                await panel.get_by_role("button", name="Accept and merge").click()
+            assert (await pressed.value).status == 200
+            assert action.await_args.args[2]["action"] == "approve"
+            await browser.close()
+            return
+        if shots:
+            await page.screenshot(path=f"{shots}/list.png")
+        monkeypatch.setattr(app.state.work_release, "handles", lambda _: True, raising=False)
+        await page.goto(base + work_href(issue.work_id))
+        assert "Reviews not passed" in await page.inner_text("body")
+        assert await page.locator("[data-work-ship-now]").count()
+        assert not await page.get_by_text("Allow one more review").count()
+        await _no_overflow(page, 390)
+        if shots:
+            await page.screenshot(path=f"{shots}/work.png")
+        await browser.close()

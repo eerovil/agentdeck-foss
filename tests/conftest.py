@@ -25,7 +25,7 @@ import tempfile
 import time
 import uuid
 import warnings
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 
 import pytest
@@ -314,6 +314,7 @@ def pytest_collection_finish(session: pytest.Session) -> None:
 def pytest_runtest_protocol(item: pytest.Item, nextitem):
     if _timings is None:
         yield
+        drop_passed_files(item)
         _leftover_files.collect_if_many()
         return
     _timings.start(item.nodeid)
@@ -321,7 +322,40 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem):
         yield
     finally:
         _timings.stop(item.nodeid)
+    drop_passed_files(item)
     _leftover_files.collect_if_many()
+
+
+#: What a test's own fixtures made under the base temp, removed once it has passed.
+_OWN_FILES = pytest.StashKey[list[Path]]()
+#: The tests that failed in any phase, so their files stay for whoever reads the failure.
+_failed_tests: set[str] = set()
+
+
+def drop_passed_files(item: pytest.Item) -> None:
+    """Remove a finished test's files unless it failed (#5676).
+
+    A test pod's temp space is 2 GiB of memory, and keeping every test's files filled it: a
+    test database is about 1 MB and a full run makes thousands. pytest's own
+    `tmp_path_retention_policy` does this for its own `tmp_path`, which `_fresh_dir` replaced,
+    and it removes them before the other fixtures have finished. `-o
+    tmp_path_retention_policy=all` keeps everything, as pytest's own does.
+    """
+    paths = item.stash.get(_OWN_FILES, [])
+    if item.nodeid in _failed_tests or item.config.getini("tmp_path_retention_policy") == "all":
+        return
+    for path in paths:
+        if path.is_dir():
+            shutil.rmtree(path, ignore_errors=True)
+            continue
+        for suffix in ("", "-wal", "-shm", "-journal"):  # SQLite's own files beside it
+            with suppress(OSError):
+                Path(f"{path}{suffix}").unlink()
+
+
+def _own(request: pytest.FixtureRequest, path: Path) -> Path:
+    request.node.stash.setdefault(_OWN_FILES, []).append(path)
+    return path
 
 
 class LeftoverFiles:
@@ -364,6 +398,8 @@ _leftover_files = LeftoverFiles()
 
 def pytest_runtest_logreport(report: pytest.TestReport) -> None:
     note_slow_test(report)
+    if report.failed:
+        _failed_tests.add(report.nodeid)
     if _timings is not None:
         _timings.report(report.nodeid, report.when, report.outcome)
 
@@ -668,9 +704,10 @@ def _fresh_dir(factory: pytest.TempPathFactory, group: str, name: str) -> Path:
 def tmp_path(request, tmp_path_factory) -> Path:
     """pytest's `tmp_path` — unique per test, named after it — without the listing.
 
-    See `_fresh_dir`. This run keeps every directory, as pytest's default retention does.
+    See `_fresh_dir`. Removed once the test has passed (`drop_passed_files`).
     """
-    return _fresh_dir(tmp_path_factory, "tests", re.sub(r"[\W]", "_", request.node.name)[:30])
+    name = re.sub(r"[\W]", "_", request.node.name)[:30]
+    return _own(request, _fresh_dir(tmp_path_factory, "tests", name))
 
 
 @pytest.fixture(autouse=True)
@@ -693,7 +730,7 @@ def _no_live_issue_refresh(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _no_live_guesses(monkeypatch, tmp_path_factory):
+def _no_live_guesses(request, monkeypatch, tmp_path_factory):
     """Never let a page ask the real Claude CLI for a guess (#3367).
 
     New work's project guess asks Haiku once typing pauses; in a test that would spend
@@ -714,12 +751,13 @@ def _no_live_guesses(monkeypatch, tmp_path_factory):
     monkeypatch.setattr(voice_helper, "start_process", no_agent)
     monkeypatch.setattr(voice_helper, "_agents", {})
     monkeypatch.setattr(voice_helper, "_voice_on", {})
-    monkeypatch.setattr(voice_helper, "LOG_DIR", tmp_path_factory.mktemp("voice-log"))
+    voice_log = _own(request, tmp_path_factory.mktemp("voice-log"))
+    monkeypatch.setattr(voice_helper, "LOG_DIR", voice_log)
     # Live prototyping's records (#3569) are files under the home directory too.
     from agentdeck import live_prototype
 
     monkeypatch.setattr(
-        live_prototype, "LIVE_DIR", tmp_path_factory.mktemp("live-prototypes")
+        live_prototype, "LIVE_DIR", _own(request, tmp_path_factory.mktemp("live-prototypes"))
     )
 
 
@@ -897,7 +935,7 @@ def _isolate_agent_github_credential(tmp_path, _fake_agent_github_token, monkeyp
 
 
 @pytest.fixture(autouse=True)
-def _isolate_github_metadata_cache(tmp_path_factory, monkeypatch):
+def _isolate_github_metadata_cache(request, tmp_path_factory, monkeypatch):
     """Keep this host's real GitHub metadata cache out of rendered pages (#2424).
 
     Every deck link to an issue is looked up there for its newest comment, and the real
@@ -908,7 +946,7 @@ def _isolate_github_metadata_cache(tmp_path_factory, monkeypatch):
     """
     # The cache makes its own directory, and only when a test actually uses it.
     path = tmp_path_factory.getbasetemp() / "github-cache" / f"{next(_FRESH_DIRS)}.sqlite3"
-    monkeypatch.setenv("AGENTDECK_GITHUB_CACHE", str(path))
+    monkeypatch.setenv("AGENTDECK_GITHUB_CACHE", str(_own(request, path)))
 
 
 @pytest.fixture(autouse=True)
@@ -938,7 +976,7 @@ def _isolate_runtime_socket(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _isolate_deck_database(tmp_path_factory, monkeypatch):
+def _isolate_deck_database(request, tmp_path_factory, monkeypatch):
     """Keep this host's live deck database out of every default config (#3153).
 
     `AppConfig()` with no history section names the live deck's database, and opening
@@ -949,7 +987,7 @@ def _isolate_deck_database(tmp_path_factory, monkeypatch):
     """
     path = tmp_path_factory.getbasetemp() / "deck-db" / f"{next(_FRESH_DIRS)}.db"
     path.parent.mkdir(exist_ok=True)
-    monkeypatch.setattr("agentdeck.default_db.DEFAULT_DB_PATH", str(path))
+    monkeypatch.setattr("agentdeck.default_db.DEFAULT_DB_PATH", str(_own(request, path)))
 
 
 @pytest.fixture(autouse=True)
@@ -1082,6 +1120,7 @@ TIME_WARN_ENV = "AGENTDECK_TEST_TIME_WARN"
 _CAP_EXEMPT = pytest.StashKey[bool]()
 _LIMITS = pytest.StashKey[tuple[float | None, float | None]]()
 _TIMINGS = pytest.StashKey[list[tuple[float, float]]]()
+_WHOLE = pytest.StashKey[list[tuple[float, float]]]()
 _SLOW_PROPERTY = "agentdeck_over_time_warning_s"
 _slow_tests: dict[str, float] = {}
 
@@ -1160,13 +1199,74 @@ def _clock() -> tuple[float, ...]:
     )
 
 
-def since(start: tuple[float, ...]) -> tuple[float, float]:
-    """(wall, waited for a CPU) seconds since `start`, a `_clock()` reading."""
+def _elapsed(start: tuple[float, ...]) -> tuple[float, ...]:
+    return tuple(now - then for then, now in zip(start, _clock(), strict=True))
+
+
+#: How many deploys one test body may run: the most any test ran when their time stopped
+#: counting (#5600). A count, unlike seconds, is the same on a crowded pod.
+MAX_DEPLOYS_PER_TEST = 5
+#: What each deploy of the test body running now took on every `_clock()` counter; None
+#: outside a body, where fixtures deploy without a limit.
+_deploys: list[tuple[float, ...]] | None = None
+
+
+#: Whether the test running now tried one deploy too many, in either of its runs. Read when
+#: the test is reported, because the error it raises can be lost: in a second run, or behind
+#: a skip, an expected failure or the body's own `except`.
+_too_many_deploys = False
+TOO_MANY_DEPLOYS = (
+    f"more than {MAX_DEPLOYS_PER_TEST} deploys in one test (#5600): start it from a "
+    f"fixture that has already deployed, or split it."
+)
+
+
+@contextmanager
+def deploy_off_the_clock():
+    """Run one `scripts/deploy-live.sh`, or a step of it, without charging it to the cap.
+
+    Only for `tests/test_deploy_live.py`. A deploy starts over a hundred processes, and a
+    crowded pod stretched its 0.2 s several times over, so those tests went over the cap
+    one at a time. The owner chose to count deploys instead of timing them (#5600). The
+    rest of the body is still timed, and the slow-tests list still shows the whole time.
+    """
+    global _too_many_deploys
+    if _deploys is None:
+        yield
+        return
+    if len(_deploys) >= MAX_DEPLOYS_PER_TEST:
+        _too_many_deploys = True
+        pytest.fail(TOO_MANY_DEPLOYS)
+    start = _clock()
+    try:
+        yield
+    finally:
+        _deploys.append(_elapsed(start))
+
+
+def _charged(took: tuple[float, ...], deploys=()) -> tuple[float, float]:
+    """(wall, waited for a CPU) seconds of `took`, an `_elapsed()` reading, less `deploys`."""
     wall, own, ran, children, machine_run, machine_wait = (
-        now - then for then, now in zip(start, _clock(), strict=True)
+        total - sum(parts) for total, *parts in zip(took, *deploys, strict=True)
     )
     wait_per_run = machine_wait / machine_run if machine_run > 0 else 0.0
     return wall, charged_wait(own, children, wait_per_run, wall - ran - children)
+
+
+def since(start: tuple[float, ...]) -> tuple[float, float]:
+    """(wall, waited for a CPU) seconds since `start`, a `_clock()` reading."""
+    return _charged(_elapsed(start))
+
+
+def without_and_with(
+    start: tuple[float, ...], deploys: list[tuple[float, ...]]
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    """`since(start)` without its deploys, for the cap, and with them, for the slow list.
+
+    Both from one reading of the clock: a second one would add the first one's own cost.
+    """
+    took = _elapsed(start)
+    return _charged(took, deploys), _charged(took)
 
 
 def unloaded_s(wall: float, waited: float) -> float:
@@ -1206,56 +1306,75 @@ def over_time_cap(nodeid: str, timings: list[tuple[float, float]], cap: float) -
 _RERUN_RAISES = (Exception, pytest.fail.Exception, pytest.skip.Exception, pytest.xfail.Exception)
 
 
-def retimed(run) -> tuple[float, float] | None:
-    """Run a test body once more and time it; None when that run raised.
+def retimed(run) -> tuple[tuple[float, float], tuple[float, float]] | None:
+    """Run a test body once more and time it, without its deploys and with them.
+
+    None when that run raised.
 
     A second run that raises proves nothing about the test's speed — its fixtures
     were built for one run — so the caller never fails the test on it.
     """
+    global _deploys
+    # Put back after: `tests/test_time_cap.py` calls this inside a body being timed itself.
+    outer, _deploys = _deploys, []
     start = _clock()
     try:
         run()
+        return without_and_with(start, _deploys)
     except _RERUN_RAISES:
         return None
-    return since(start)
+    finally:
+        _deploys = outer
 
 
 # `trylast`, so this wraps the body inside pytest's own output capture: the second run then
 # sees the capture `capsys` and `capfd` read, as the first did, rather than none at all.
 @pytest.hookimpl(hookwrapper=True, trylast=True)
 def pytest_runtest_call(item: pytest.Item):
+    global _deploys, _too_many_deploys
     # Read before the body runs, so a test that sets a variable itself does not move its own limit.
     limits = (None, None)
     if not item.stash.get(_CAP_EXEMPT, False):
         limits = (seconds_from_env(TIME_CAP_ENV), seconds_from_env(TIME_WARN_ENV))
+    # Before the early return: deploys are counted on every run, timed or not.
+    _deploys, _too_many_deploys = [], False
     if limits == (None, None):
         yield
+        _deploys = None
         return
     start = _clock()
     outcome = yield
-    timings = [since(start)]
+    charged, with_deploys = without_and_with(start, _deploys)
+    timings, whole = [charged], [with_deploys]
+    _deploys = None
     cap = limits[0]
-    if outcome.excinfo is None and cap is not None and unloaded_s(*timings[0]) > cap:
+    if outcome.excinfo is None and cap is not None and unloaded_s(*charged) > cap:
         # Once more, with the same fixtures.
         again = retimed(item.runtest)
         if again is None:
             limits = (None, limits[1])
         else:
-            timings.append(again)
+            timings.append(again[0])
+            whole.append(again[1])
     item.stash[_LIMITS] = limits
     item.stash[_TIMINGS] = timings
+    item.stash[_WHOLE] = whole
 
 
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo):
     outcome = yield
     report = outcome.get_result()
+    if call.when == "call" and _too_many_deploys and not report.failed:
+        report.outcome = "failed"
+        report.longrepr = TOO_MANY_DEPLOYS
+        vars(report).pop("wasxfail", None)  # Set on an expected failure, which this is not.
     if call.when != "call" or not report.passed or _LIMITS not in item.stash:
         return
     cap, warn = item.stash[_LIMITS]
     timings = item.stash[_TIMINGS]
     reason = over_time_cap(item.nodeid, timings, cap) if cap is not None else None
-    took = min(unloaded_s(wall, waited) for wall, waited in timings)
+    took = min(unloaded_s(wall, waited) for wall, waited in item.stash[_WHOLE])
     if reason is not None:
         report.outcome = "failed"
         report.longrepr = reason

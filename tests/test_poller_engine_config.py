@@ -900,6 +900,37 @@ def test_a_repo_may_hold_code_without_holding_issues(tmp_path):
     assert draft.manifest.auto_deploy_repos() == frozenset({"store"})
 
 
+def test_review_only_fits_a_tracker_but_never_a_repository_that_deploys(tmp_path):
+    """A tracker holds no code and still takes pull requests, with no suite to run (#5581)."""
+    tracker = 'workspace = "store"\n'
+    draft = _inspect(
+        tmp_path, manifest=_MANIFEST.replace(tracker, tracker + 'verification = "review_only"\n')
+    )
+    assert draft.ok, draft.report.render()
+    assert draft.manifest.review_only_repos() == {"issues"}
+    # Unnamed, it keeps the stricter rule.
+    assert _inspect(tmp_path).manifest.review_only_repos() == frozenset()
+
+    deploying = _inspect(
+        tmp_path,
+        manifest=_MANIFEST.replace(
+            'verification = "agentdeck_job"', 'verification = "review_only"'
+        ),
+    )
+    assert _locations(deploying) == ["manifest.repos[0].verification"]
+    assert "auto-deploys" in deploying.report.render()
+
+    artifacts = _inspect(
+        tmp_path,
+        manifest=_MANIFEST.replace(
+            f'id = "issues"\nholds_issues = true\n{tracker}',
+            'id = "issues"\nholds_artifacts = true\nverification = "review_only"\n',
+        ),
+    )
+    assert "manifest.repos[1].verification" in _locations(artifacts)
+    assert "holds neither code nor issues" in artifacts.report.render()
+
+
 @pytest.mark.parametrize(
     ("verification", "value", "ok"),
     [
@@ -929,7 +960,7 @@ def test_checks_required_only_beside_a_verification_job(tmp_path, verification, 
     ("repo", "value", "ok"),
     [("fork", "true", True), ("fork", '"yes"', False), ("issues", "true", False)],
 )
-@pytest.mark.parametrize("key", ["auto_release", "check_tests", "review_package"])
+@pytest.mark.parametrize("key", ["auto_release", "check_tests"])
 def test_a_repository_may_merge_on_its_own_only_with_code(tmp_path, repo, value, ok, key):
     """#4172: the deck's release reads ``auto_release`` per repository; the engine keeps no
     field for it and refuses only what the deck could misread or a repo with no pull requests.
@@ -941,6 +972,20 @@ def test_a_repository_may_merge_on_its_own_only_with_code(tmp_path, repo, value,
     assert draft.ok is ok, draft.report.render()
     if not ok:
         assert any(p.location.endswith(f".{key}") for p in draft.report.problems)
+
+
+@pytest.mark.parametrize("value", ["true", "false", '"yes"'])
+def test_an_old_review_package_line_loads_on_any_repository(tmp_path, value):
+    """#5601: every code review is prepared whatever the manifest says, so the line #5553 asked
+    for is read by nobody and refused nowhere, on a repository that holds no code too."""
+    manifest, overlay = _with_fork()
+    for repo in ("issues", "fork"):
+        manifest = manifest.replace(
+            f'id = "{repo}"\n', f'id = "{repo}"\nreview_package = {value}\n', 1
+        )
+    assert manifest.count("review_package") == 2
+    draft = _inspect(tmp_path, manifest=manifest, overlay=overlay)
+    assert draft.ok, draft.report.render()
 
 
 @pytest.mark.parametrize(
@@ -1811,22 +1856,10 @@ def test_an_issue_only_repo_cannot_declare_a_pull_request_body_policy(tmp_path):
     assert "manifest.repos[1].closing_keywords" in _locations(draft)
 
 
-def test_a_project_may_name_a_paused_label(tmp_path):
-    draft = _board(tmp_path, 'paused_label = " paused "')
+def test_a_manifest_that_still_names_a_paused_label_loads(tmp_path):
+    """#5707: nothing reads it, so an installed manifest or overlay keeps loading with it."""
+    draft = _board(tmp_path, 'ownership_label = "agent"\npaused_label = "Agent"')
     assert draft.ok, draft.report.render()
-    assert draft.manifest.board.paused_label == "paused"
-    assert _board(tmp_path, "").manifest.board.paused_label == ""
+    assert not hasattr(draft.manifest.board, "paused_label")
 
 
-@pytest.mark.parametrize(
-    "line",
-    [
-        'ownership_label = ["agent", "claude"]\npaused_label = "Agent"',
-        'spec_only_label = "spec-only"\npaused_label = "SPEC-ONLY"',
-        "paused_label = 3",
-    ],
-)
-def test_the_paused_label_may_not_reuse_another_control_label(tmp_path, line):
-    draft = _board(tmp_path, line)
-    assert not draft.ok
-    assert draft.manifest.board.paused_label == ""

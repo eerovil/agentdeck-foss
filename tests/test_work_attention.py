@@ -263,7 +263,7 @@ def test_close_issue_is_offered_without_any_pull_request():
 @pytest.mark.parametrize(
     "extra",
     [
-        {"paused": True}, {"scheduled": True}, {"has_sub_issues": True},
+        {"scheduled": True}, {"has_sub_issues": True},
         {"labels": ("wayfinder:map",)}, {"awaiting_finish": True}, {"work_state": "done"},
         {"derived": _derived("question")}, {"derived": _derived("stalled")},
         {"derived": _derived("spec_wait")}, {"derived": _derived("review_escalated")},

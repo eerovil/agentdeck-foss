@@ -246,7 +246,7 @@ def _done_bar(html: str) -> str:
 def _session_action_bar(html: str) -> str:
     """The bottom-of-transcript PR and Deckhand action row."""
     body = html.split('id="session-action-bar"', 1)[1]
-    return body.split('id="pending-interaction-slot"', 1)[0]
+    return body.split('id="worker-exit-slot"', 1)[0]
 
 
 
@@ -821,11 +821,7 @@ async def test_chat_model_preference_is_stored_on_the_chat_and_survives_the_leg(
         cleared = await client.post(f"/sessions/{key}/model-preference", data={})
         after_clear = stored()
 
-    assert 'id="session-model-preference"' in detail.text
-    # Collapsed by default, so it costs no vertical space on a phone until asked for.
-    assert '<details id="session-model-preference"' in detail.text
-    assert "No preference" in detail.text
-    assert "next leg boundary" in detail.text
+    assert 'id="session-model-preference"' not in detail.text
 
     assert "Saved" in saved.text
     assert 'value="opus"' in saved.text and "selected" in saved.text
@@ -1073,14 +1069,20 @@ async def test_a_rejected_meter_credential_reads_as_sign_in_again(tmp_path):
     app = _app_with_state(tmp_path)
     state = app.state.app_state
     _seed_meters(app)
-    state.mark_usage_credential_rejected(
-        "claude_code:test", "401 for claude_code:test (credential from host auth.json)"
-    )
+    # The number as each row draws it. A bare "42%" also matches the week chart's day
+    # labels, which move with the clock: `left: 41.42%` one hour a day (#5729).
+    meter = ('<b class="mini-pct">42%</b>', "width: 42.0%", '<span class="bar-pct">42%</span>')
 
     async with _client(app) as client:
+        live = _limit_bars((await client.get("/chats")).text)
+        state.mark_usage_credential_rejected(
+            "claude_code:test", "401 for claude_code:test (credential from host auth.json)"
+        )
         bars = _limit_bars((await client.get("/chats")).text)
 
-    assert "42%" not in bars  # the frozen number is gone, not merely greyed out
+    assert [m for m in meter if m not in live] == []
+    # the frozen number is gone, not merely greyed out
+    assert [m for m in meter if m in bars] == []
     assert "data-since" not in bars  # and so is the timestamp that aged it
     assert "sign in again to read usage" in bars
     assert "no usage data yet" not in bars  # a different, non-actionable silence
@@ -1765,6 +1767,8 @@ async def test_a_billing_cycle_account_shows_its_cycle_and_no_empty_rolling_rows
     claude_block = panel.split(">test</a>", 1)[1].split(">curs</a>", 1)[0]
     assert kinds(cycle_block) == ["mo"]
     assert kinds(claude_block) == ["5h", "7d"]
+    # #5710: an account with no week meter is not in the shared chart, nor counted as left out.
+    assert app.state.app_state.usage_gap_memo[1].accounts == 1
     # Collapsed line: a provider with one window gets the same labeled compact row,
     # so the figure is not an unexplained bare percentage.
     assert '<b class="mini-pct">63%</b>' in panel
@@ -1835,6 +1839,17 @@ async def test_host_usage_fits_collapsed_header_with_both_windows(tmp_path):
             sampled_at=datetime.now(UTC),
         )
     )
+    now = datetime.now(UTC)
+    for key in ("claude_code:test", "claude_code:alt", "codex:codex"):
+        snap = UsageSnapshot(
+            account_key=key,
+            five_hour_pct=100.0,
+            five_hour_resets_at=now + timedelta(hours=2),
+            seven_day_pct=100.0,
+            seven_day_resets_at=now + timedelta(days=6, hours=23),
+            fetched_at=now,
+        )
+        app.state.app_state.set_usage(snap)
     async with _client(app) as client:
         response = await client.get("/chats")
 
@@ -1863,6 +1878,23 @@ async def test_host_usage_fits_collapsed_header_with_both_windows(tmp_path):
                             ).display,
                             clientWidth: usage.clientWidth,
                             scrollWidth: usage.scrollWidth,
+                            gap: usage.querySelector('.mini-gap .mini-pct').textContent,
+                            gapRight: usage.querySelector('.mini-gap .mini-pct')
+                              .getBoundingClientRect().right,
+                            hint: (() => {
+                              const at = usage.querySelector('.mini-gap').getBoundingClientRect();
+                              return document.elementFromPoint(
+                                (at.left + at.right) / 2, (at.top + at.bottom) / 2).title;
+                            })(),
+                            chartWidth: usage.querySelector('.mini-gap svg')
+                              .getBoundingClientRect().width,
+                            hostLeft: host.getBoundingClientRect().left,
+                            names: Math.max(...Array.from(usage.querySelectorAll(
+                              '.mini-label, .mini-window-kind'
+                            )).map(name => name.getBoundingClientRect().width)),
+                            letters: Array.from(usage.querySelectorAll('.mini-short'))
+                              .filter(short => getComputedStyle(short).display !== 'none')
+                              .map(short => short.textContent),
                             compactWindows: Array.from(
                               usage.querySelectorAll('.mini-acct:first-of-type .mini-window')
                             ).map(window => ({
@@ -1878,7 +1910,15 @@ async def test_host_usage_fits_collapsed_header_with_both_windows(tmp_path):
     for width, size in zip(widths, metrics, strict=True):
         assert size["hostRight"] < size["usageRight"]
         assert size["height"] < 40
-        assert size["hostDisplay"] == "flex"
+        assert size["hostDisplay"] == ("grid" if width <= 480 else "flex")
+        # #5710: the widest number there is, with a chart beside it still wide enough to read.
+        assert size["gap"] == "+167h" and size["gapRight"] <= size["hostLeft"]
+        assert size["chartWidth"] >= 24
+        assert "ahead of even use" in size["hint"]
+        # #5710, the owner's ask: a phone has one letter for a name, never both.
+        assert (size["names"] <= 1) == (width <= 480)
+        phone_letters = ["t", "a", "c", "C", "M"]
+        assert size["letters"] == (phone_letters if 340 < width <= 480 else [])
         if width <= 480:
             assert size["scrollWidth"] <= size["clientWidth"]
             assert size["caretDisplay"] == "none"
@@ -1903,8 +1943,7 @@ async def test_mobile_session_header_emphasizes_current_account(tmp_path):
         browser = await playwright.chromium.launch()
         page = await browser.new_page(viewport={"width": 320, "height": 800})
         await page.set_content(html)
-        metrics = await page.evaluate(
-            """() => {
+        read = """() => {
                 const accounts = [...document.querySelectorAll('.mini-acct')];
                 const current = document.querySelector('.mini-acct[aria-current="true"]');
                 return {
@@ -1919,13 +1958,23 @@ async def test_mobile_session_header_emphasizes_current_account(tmp_path):
                         accounts.find(account => account !== current)
                             .querySelector('.mini-label')
                     ).fontWeight),
+                    boldLetters: accounts.filter(account => {
+                        const letter = getComputedStyle(account.querySelector('.mini-short'));
+                        return letter.display !== 'none' && letter.fontWeight === '800';
+                    }).map(account => account === current),
+                    underlined: accounts.filter(account => [
+                        ...account.querySelectorAll('.mini-pct')
+                    ].some(pct => getComputedStyle(pct).textDecorationLine === 'underline'))
+                        .map(account => account === current),
                     headerHeight: document.querySelector('.usage-mini')
                         .getBoundingClientRect().height,
                     overflow: document.documentElement.scrollWidth
                         - document.documentElement.clientWidth,
                 };
             }"""
-        )
+        metrics = await page.evaluate(read)
+        await page.set_viewport_size({"width": 390, "height": 800})
+        wider = await page.evaluate(read)
         await browser.close()
 
     assert metrics["accountCount"] == 2
@@ -1933,6 +1982,10 @@ async def test_mobile_session_header_emphasizes_current_account(tmp_path):
     assert metrics["currentLabel"] == "test"
     assert metrics["currentWeight"] == 800
     assert metrics["otherWeight"] == 400
+    # #5710: the phone's name for it is a bold letter; with no room for letters, its
+    # figures are underlined.
+    assert (wider["boldLetters"], wider["underlined"]) == ([True], [])
+    assert (metrics["boldLetters"], metrics["underlined"]) == ([], [True])
     assert metrics["headerHeight"] < 40
     assert metrics["overflow"] == 0
 
@@ -5664,6 +5717,15 @@ _BOTTOM_GAP = """() => {
   const root = document.querySelector('.session-detail');
   return root.scrollHeight - root.clientHeight - root.scrollTop;
 }"""
+# The chat changes height and the browser moves the view with it, in one frame: the scroll
+# event comes before the resize observer's (#5683). Answers with the gap two frames later.
+_SHIFT_WITH_HEIGHT = """async (height) => {
+  const root = document.querySelector('.session-detail');
+  document.querySelector('.transcript .ev').style.minHeight = height + 'px';
+  root.scrollTop = root.scrollHeight - root.clientHeight - 600;
+  for (let i = 0; i < 4; i++) await new Promise(requestAnimationFrame);
+  return root.scrollHeight - root.clientHeight - root.scrollTop;
+}"""
 
 
 @pytest.mark.browser
@@ -5737,6 +5799,7 @@ async def test_opening_a_chat_lands_on_its_newest_message_before_the_picture_arr
                      requestAnimationFrame(() => requestAnimationFrame(resolve)))"""
             )
             settled = await page.evaluate(_BOTTOM_GAP)
+            shifted = await page.evaluate(_SHIFT_WITH_HEIGHT, 900)
 
             # Someone typing owns the view: later growth must not move it.
             await page.locator("#inject-message").focus()
@@ -5778,7 +5841,44 @@ async def test_opening_a_chat_lands_on_its_newest_message_before_the_picture_arr
                 "() => document.querySelector('.session-detail').scrollTop"
             )
 
+            # A question taller than the pane is shown from its top, also while following.
+            question_top = await page.evaluate(
+                """async () => {
+                     const frames = async n => {
+                       while (n--) await new Promise(requestAnimationFrame);
+                     };
+                     document.body.dispatchEvent(new Event('agentdeck:optimistic-send'));
+                     await frames(3);
+                     const slot = document.querySelector('#pending-interaction-slot');
+                     slot.innerHTML = '<section id="pending-interaction" style="height:1500px">' +
+                       '<form data-agentdeck-action="interaction"></form></section>';
+                     slot.dispatchEvent(new Event('htmx:afterSwap', {bubbles: true}));
+                     const root = document.querySelector('.session-detail');
+                     for (let last = -1, still = 0; still < 10; last = root.scrollTop) {
+                       await frames(1);
+                       still = root.scrollTop === last ? still + 1 : 0;
+                     }
+                     const top = slot.firstChild.getBoundingClientRect().top -
+                       root.getBoundingClientRect().top;
+                     slot.innerHTML = '';
+                     return top;
+                   }"""
+            )
+
+            # A finger on the page makes the same move theirs, while a send is followed too.
+            await page.evaluate(
+                """async () => {
+                     document.body.dispatchEvent(new Event('agentdeck:optimistic-send'));
+                     for (let i = 0; i < 3; i++) await new Promise(requestAnimationFrame);
+                     document.body.dispatchEvent(new Event('pointerdown', {bubbles: true}));
+                   }"""
+            )
+            dragged = await page.evaluate(_SHIFT_WITH_HEIGHT, 1300)
+
             results["in place" if opened_in_place else "as a page"] = {
+                "shifted": shifted,
+                "dragged": dragged,
+                "questionTop": question_top,
                 "waiting": waiting,
                 "newestVisible": newest_visible,
                 "settled": settled,
@@ -5798,6 +5898,9 @@ async def test_opening_a_chat_lands_on_its_newest_message_before_the_picture_arr
         assert result["newestVisible"], f"opened {how}: {result}"
         # And the picture landing does not leave the reader above the end.
         assert result["settled"] <= 4, f"opened {how}: {result}"
+        assert result["shifted"] <= 4, f"opened {how}: {result}"
+        assert result["dragged"] >= 500, f"opened {how}: {result}"
+        assert abs(result["questionTop"]) <= 4, f"opened {how}: {result}"
         # A caret in the composer, and a scroll away, both end the follow.
         assert result["stillTypingAt"] == result["typingAt"], f"opened {how}: {result}"
         assert result["stillReading"] == result["reading"], f"opened {how}: {result}"
@@ -6058,15 +6161,6 @@ async def test_mobile_session_composer_is_compact():
           <input class="image-input" type="file">
           <div class="composer-actions">
             <span class="composer-hint">Enter to send</span>
-            <details class="effort-menu">
-              <summary>Effort</summary>
-              <div class="effort-menu-panel">
-                <label for="inject-effort">Reasoning effort</label>
-                <select id="inject-effort">
-                  <option>Keep current</option><option>High</option>
-                </select>
-              </div>
-            </details>
             <div class="composer-controls">
               <button class="stop-button" type="submit" form="interrupt-form">Stop</button>
               <button>Send</button>
@@ -6089,26 +6183,12 @@ async def test_mobile_session_composer_is_compact():
                 const picker = form.querySelector('.image-picker');
                 const actions = form.querySelector('.composer-actions');
                 const indicator = form.querySelector('#inject-result');
-                const effort = form.querySelector('.effort-menu');
                 const stop = form.querySelector('.stop-button').getBoundingClientRect();
                 const send = form.querySelector('.composer-controls button:last-child')
                   .getBoundingClientRect();
                 const main = document.querySelector('main');
-                const closedHeight = form.getBoundingClientRect().height;
-                const closedByDefault = !effort.open;
-                effort.open = true;
-                const openHeight = form.getBoundingClientRect().height;
-                const panelVisible = effort.querySelector('.effort-menu-panel')
-                  .getBoundingClientRect().height > 0;
-                effort.open = false;
-                effort.remove();
-                const noEffortHeight = form.getBoundingClientRect().height;
                 return {
-                    formHeight: closedHeight,
-                    noEffortHeight,
-                    openHeight,
-                    closedByDefault,
-                    panelVisible,
+                    formHeight: form.getBoundingClientRect().height,
                     textareaHeight: textarea.getBoundingClientRect().height,
                     // ＋ sits inside the box, and the tools row runs under it (#4313).
                     pickerInBox: picker.parentElement.classList.contains('composer-box')
@@ -6129,9 +6209,6 @@ async def test_mobile_session_composer_is_compact():
         await browser.close()
 
     assert metrics["formHeight"] < 145
-    assert metrics["formHeight"] == metrics["noEffortHeight"] == metrics["openHeight"]
-    assert metrics["closedByDefault"]
-    assert metrics["panelVisible"]
     assert metrics["textareaHeight"] == 38
     assert metrics["pickerInBox"]
     assert metrics["hintHidden"] == "none"
@@ -12019,6 +12096,7 @@ async def test_session_page_uses_the_same_render_as_each_live_fragment(
         "tools": "tool-activity",
         "related-links": "session-related-links",
         "use-info": "session-use-numbers",
+        "chat-model": "session-model",
         "interaction": "pending-interaction-slot",
         "worker-exit": "worker-exit-slot",
         "step-questions": "step-questions-slot",
@@ -12048,6 +12126,7 @@ def test_live_fragment_signatures_ignore_tool_age_only(tmp_path):
         "tools",
         "related-links",
         "use-info",
+        "chat-model",
         "interaction",
         "worker-exit",
         "step-questions",
@@ -12138,6 +12217,7 @@ async def test_session_sse_primes_and_pushes_each_live_fragment(
             "tools",
             "related-links",
             "use-info",
+            "chat-model",
             "worker-exit",
             "step-questions",  # even empty, to clear a stale panel on reconnect
             "needs_you",  # the top bar's list, once per connection (#3239)
@@ -13021,6 +13101,10 @@ async def test_account_index_is_always_reachable_and_lists_configured_accounts(t
     alt = app.state.app_state.usage["claude_code:alt"]
     two_hours_ago = alt.fetched_at - timedelta(hours=2)
     app.state.db.record_usage(replace(alt, seven_day_pct=2.0, fetched_at=two_hours_ago))
+    # #5710: read every ten minutes in between, so all 5 points fall in the last hour.
+    for minutes in range(10, 120, 10):
+        at = alt.fetched_at - timedelta(minutes=minutes)
+        app.state.db.record_usage(replace(alt, seven_day_pct=2.0, fetched_at=at))
 
     async with _client(app) as client:
         dashboard = await client.get("/chats")
@@ -13035,6 +13119,26 @@ async def test_account_index_is_always_reachable_and_lists_configured_accounts(t
     assert '<a href="/accounts">Manage accounts' in settings.text
     assert index.status_code == 200
     assert index.text.count('class="account-card"') == 3
+    # #5710: 21% used where three weeks are each 3/7 gone: a mean of 36% of
+    # a week, so 60 hours behind, with 5% used in the last hours. The 1h, 5h and 24h percentages are
+    # gone everywhere.
+    bar, opened = _limit_bars(dashboard.text).split('<div class="limit-bars">')
+    small = bar.split('class="mini-gap"')[1].split("</span>\n  <a")[0]
+    assert '<b class="mini-pct">−60h</b>' in small and "title=" not in small
+    # The words are on the button that covers the line, as that is what the pointer meets.
+    words = bar.split('class="usage-mini-toggle"')[1].split("</button>")[0]
+    assert "5% used, even use is 9%" in words and "−60h: behind even use" in words
+    assert "of 3 accounts" not in bar
+    assert 'class="week-chart-under" d="M' in small and 'class="week-chart-over" d=""' in small
+    for text in (dashboard.text, index.text):
+        assert 'class="usage-rate"' not in text and "Will the weeks last?" not in text
+    # The same chart, smaller, in the opened panel: one bar for the hour alt rose in.
+    chart = opened.split('class="week-chart usage-chart" href="/accounts#week-chart-title"')[1]
+    chart = chart.split("</a>")[0]
+    assert "Line: top = 300%" in chart and "Bars: top = 5.0% per hour" in chart
+    assert chart.split(' d="')[1].split('"')[0].count("v-100.0h3.2v100.0z") == 1
+    assert 'class="week-chart-line"' in chart and 'class="week-chart-pace"' in chart
+    assert all('class="week-chart-under" d="M' in text for text in (chart, index.text))
     # #5167: every account's week meter added up by hour, the line topping at 300%.
     assert "Accounts by hour" in index.text and "Claude accounts" not in index.text
     assert "Line: top = 300%" in index.text
@@ -13071,7 +13175,34 @@ async def test_account_index_is_always_reachable_and_lists_configured_accounts(t
     pushed = await _until(stream, "event: usage")
     assert "event: account-usage-claude_code:codex" in pushed
     assert pushed.count('class="account-card-usage"') == 3
+    assert "account-usage-all" not in pushed
+    # This app's own charts, though a second app was made and drawn since.
+    assert pushed.count(">−60h</b>") == 1 and "Line: top = 300%" in pushed
     await stream.aclose()
+    # A new reading changes the number at once. An account with an old reading or no reset
+    # time is left out and said to be; with none known there is no small chart.
+    state = app.state.app_state
+    for label in ("main", "alt", "codex"):
+        snap = state.usage[f"claude_code:{label}"]
+        state.set_usage(replace(snap, seven_day_pct=100.0, fetched_at=datetime.now(UTC)))
+    async with _client(app) as client:
+        full = _limit_bars((await client.get("/chats")).text)
+    assert '<b class="mini-pct crit">+96h</b>' in full
+    assert "in about 96 h, if no week resets first" in full
+    old = datetime.now(UTC) - timedelta(seconds=state.usage_stale_after_s + 60)
+    for label, change, left in (
+        ("alt", {"fetched_at": old}, "2 of 3 accounts"),
+        ("main", {"seven_day_resets_at": None}, "1 of 3 accounts"),
+        ("codex", {"seven_day_pct": None}, None),
+    ):
+        key = f"claude_code:{label}"
+        state.usage[key] = replace(state.usage[key], **change)
+        state.usage_changed()
+        async with _client(app) as client:
+            part = _limit_bars((await client.get("/chats")).text)
+        # In the tooltip, and as text in the opened bar: a phone has no tooltip.
+        assert part.count(left or "of 3 accounts") == (2 if left else 0)
+        assert ("mini-gap" in part) == bool(left)
     stream = routes_sse._stream(_EventsRequest(app, view="account", key="claude_code:alt"))
     pushed = await _until(stream, "event: usage")
     assert "event: account-capacity" in pushed and 'id="account-capacity"' in pushed

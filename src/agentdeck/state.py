@@ -329,6 +329,11 @@ class AppState:
         # (seconds) — data age, not a single failed poll (issue #6). Resolved
         # from the poll interval at app startup; this is the safe default.
         self.usage_stale_after_s: float = 300.0
+        # (worked out at, value) of the top bar's small all-accounts chart (#5710), dropped
+        # on every usage change; ``web.render.usage_gap`` fills it.
+        self.usage_gap_memo: tuple[datetime, Any] | None = None
+        # The same for the opened top bar's chart, kept by age alone.
+        self.usage_chart_memo: tuple[datetime, Any] | None = None
         self.host_stats: HostStats | None = None
         # The last container sweep (#4884, ``web.container_sweep.Report``); None until one ran.
         self.container_report: Any = None
@@ -579,6 +584,7 @@ class AppState:
 
     def usage_changed(self) -> None:
         """Announce that consumers should render the current usage state."""
+        self.usage_gap_memo = None
         self.bus.publish("usage")
 
     def deployment_changed(self) -> None:
@@ -1563,6 +1569,8 @@ class AppState:
         key: str,
         at: float | None = None,
         data: dict | None = None,
+        *,
+        light_record: dict | None = None,
     ) -> bool:
         """Append one event to ``pull``'s review history at ``head`` (#3957); a stored key
         adds nothing. A new one wakes the Work cards, which read it (#3956). Whether the event
@@ -1570,10 +1578,13 @@ class AppState:
         if self.db is None or not pull or len(head or "") != 40 or not key:
             return False
         when = at if at is not None else datetime.now(UTC).timestamp()
-        if self.db.append_review_event(pull, head, kind, key, when, data):
+        if self.db.append_review_event(
+            pull, head, kind, key, when, data, light_record=light_record
+        ):
             self.bus.publish(REVIEWS_TOPIC)
             return True
-        return self.db.has_review_event(key)
+        # A previous checklist key cannot prove this light round was saved.
+        return light_record is None and self.db.has_review_event(key)
 
     def forget_review_events(self, pull: str) -> None:
         """Drop ``pull``'s review history: it merged or closed."""
@@ -1665,36 +1676,42 @@ class AppState:
         return tuple(refs.values())
 
     def set_pull_requests(
-        self, session_key: str, refs: Iterable[PullRequestRef]
+        self, session_key: str, refs: Iterable[PullRequestRef], *, mode="replace", infer=False
     ) -> tuple[PullRequestRef, ...]:
         """Replace one session's registered PRs and publish on change.
 
         A pull request given with no Work keeps the Work it was registered for (#3392), so
         replacing the list never forgets which Work an earlier registration named.
         """
-        before = self.pull_requests_for(session_key)
-        recorded = {ref.identity: ref.work_id for ref in before}
-        deduped: dict[tuple[str, int], PullRequestRef] = {}
-        for ref in refs:
-            if not ref.work_id and recorded.get(ref.identity):
-                ref = replace(ref, work_id=recorded[ref.identity])
-            deduped.setdefault(ref.identity, ref)
-        current = tuple(deduped.values())
+        previous = self.pull_requests_for(session_key)
         keys = self.chat_session_keys(session_key)
-        if [(ref, ref.work_id) for ref in current] == [(ref, ref.work_id) for ref in before]:
-            return current
+        leg = self.chat_current_session_key(session_key)
         if self.db is not None:
+            before, current = self.db.edit_chat_pulls(leg, keys, refs, mode, infer=infer)
+            stored = self.db.load_session_pull_requests_or_raise()
             for key in keys:
-                self.db.delete_session_pull_requests(key)
-            for ref in current:
-                self.db.record_session_pull_request(
-                    self.chat_current_session_key(session_key), ref
-                )
-        for key in keys:
-            self.session_pull_requests.pop(key, None)
-        if current:
-            self.session_pull_requests[self.chat_current_session_key(session_key)] = current
-        self._republish_chat(session_key)
+                if key in stored:
+                    self.session_pull_requests[key] = stored[key]
+                else:
+                    self.session_pull_requests.pop(key, None)
+        else:
+            before = self.pull_requests_for(session_key)
+            recorded = {ref.identity: ref for ref in before}
+            result = {} if mode == "replace" else recorded.copy()
+            for ref in refs:
+                if mode == "remove":
+                    result.pop(ref.identity, None)
+                elif mode != "replace" or ref.identity not in result:
+                    result[ref.identity] = ref if ref.work_id else recorded.get(ref.identity, ref)
+            current = tuple(result.values())
+            for key in keys:
+                self.session_pull_requests.pop(key, None)
+            if current:
+                self.session_pull_requests[leg] = current
+        if [(p.identity, p.work_id) for p in previous] != [
+            (p.identity, p.work_id) for p in self.pull_requests_for(session_key)
+        ]:
+            self._republish_chat(session_key)
         # Each Work whose registered set moved gets its published label synced (#4794).
         work_published.request(work_published.changed_works(before, current))
         return current
@@ -1737,31 +1754,18 @@ class AppState:
         return list(learned.values())
 
     def add_pull_request(
-        self, session_key: str, ref: PullRequestRef
+        self, session_key: str, ref: PullRequestRef, *, infer=False
     ) -> tuple[PullRequestRef, ...]:
         """Register one PR, keeping an existing registration of it in place.
 
         Naming a Work for a pull request already registered records that Work (#3392).
         """
-        refs = list(self.pull_requests_for(session_key))
-        for index, item in enumerate(refs):
-            if item.identity == ref.identity:
-                if ref.work_id:
-                    refs[index] = replace(item, work_id=ref.work_id)
-                return self.set_pull_requests(session_key, refs)
-        return self.set_pull_requests(session_key, (*refs, ref))
+        return self.set_pull_requests(session_key, (ref,), mode="add",infer=infer)
 
     def remove_pull_request(
         self, session_key: str, ref: PullRequestRef
     ) -> tuple[PullRequestRef, ...]:
-        return self.set_pull_requests(
-            session_key,
-            tuple(
-                item
-                for item in self.pull_requests_for(session_key)
-                if item.identity != ref.identity
-            ),
-        )
+        return self.set_pull_requests(session_key, (ref,), mode="remove")
 
     def _with_pull_requests(
         self, session: Session, chats: ChatSnapshot | None = None

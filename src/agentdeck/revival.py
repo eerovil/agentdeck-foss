@@ -245,9 +245,12 @@ class Survivor:
     reason: str
     last_delivery_at: float
     background_tasks: frozenset[str] = frozenset()
+    shutdown_turn: str | None = None
 
     def delivery_id(self, boot_stamp: float) -> str:
         """Stable at-most-once identity for this boot's revival turn."""
+        if self.shutdown_turn:
+            return f"revive:{self.session_key}:turn:{self.shutdown_turn}"
         return f"revive:{self.session_key}:{int(boot_stamp)}"
 
 
@@ -415,6 +418,7 @@ class SessionCandidate:
     # transient service and can outlive the runtime with their turns intact.
     live: bool
     last_activity: float
+    shutdown_turn: str | None = None
 
 
 def find_session_survivors(
@@ -434,7 +438,7 @@ def find_session_survivors(
     for candidate in sorted(candidates, key=lambda item: item.session_key):
         if candidate.session_key in exclude or candidate.live:
             continue
-        if not candidate.mid_turn:
+        if not candidate.mid_turn and not candidate.shutdown_turn:
             continue
         if now - candidate.last_activity > ttl_s:
             continue
@@ -446,6 +450,7 @@ def find_session_survivors(
                 worker_key="",
                 reason=SESSION_CUT_OFF,
                 last_delivery_at=candidate.last_activity,
+                shutdown_turn=candidate.shutdown_turn,
             )
         )
     return survivors
@@ -481,7 +486,7 @@ def revival_looped(
     """
     if previous is None:
         return False
-    if survivor.reason == CUT_OFF and previous_exit_clean is True:
+    if (survivor.reason == CUT_OFF or survivor.shutdown_turn) and previous_exit_clean is True:
         return False
     if survivor.reason == SESSION_CUT_OFF:
         return True
@@ -501,36 +506,55 @@ class RuntimeExitMarker:
         self.path = Path(path)
 
     def claim(self) -> bool | None:
+        return self.claim_turns(0)[0]
+
+    def claim_turns(self, ttl_s: float) -> tuple[bool | None, dict[str, str]]:
         """Read the previous exit and mark this boot running. None if unknown."""
-        previous = self._read()
-        self._write(clean=False)
-        return previous
-
-    def mark_clean(self) -> None:
-        self._write(clean=True)
-
-    def _read(self) -> bool | None:
         try:
             raw = json.loads(self.path.read_text())
         except FileNotFoundError:
-            return None
+            raw = None
         except (OSError, ValueError):
             log.warning("revival: ignoring unreadable exit marker at %s", self.path)
-            return None
-        clean = raw.get("clean") if isinstance(raw, dict) else None
-        return clean if isinstance(clean, bool) else None
+            raw = None
+        replaced = self._write(clean=False)
+        if not isinstance(raw, dict) or not isinstance(raw.get("clean"), bool):
+            return None, {}
+        turns = raw.get("codex_turns")
+        if (
+            replaced
+            and (raw["clean"] or raw.get("stopping") is True)
+            and isinstance(turns, dict)
+            and 0 <= time.time() - _stamp(raw.get("stamped_at")) < ttl_s
+        ):
+            return raw["clean"], {
+                key: turn for key, turn in turns.items() if isinstance(turn, str) and turn
+            }
+        return raw["clean"], {}
 
-    def _write(self, *, clean: bool) -> None:
-        payload = {"clean": clean, "stamped_at": time.time()}
+    def mark_stopping(self, turns: dict[str, str]) -> None:
+        self._write(clean=False, turns=turns, stopping=True)
+
+    def mark_clean(self, turns: dict[str, str] | None = None) -> None:
+        self._write(clean=True, turns=turns)
+
+    def _write(
+        self, *, clean: bool, turns: dict[str, str] | None = None, stopping: bool = False
+    ) -> bool:
+        payload = {"clean": clean, "stamped_at": time.time(), "codex_turns": turns or {}}
+        if stopping:
+            payload["stopping"] = True
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             temporary = self.path.with_name(self.path.name + ".tmp")
             temporary.write_text(json.dumps(payload, indent=1))
             temporary.replace(self.path)
+            return True
         except OSError:
             # A marker we cannot write reads as unknown next boot, which errs
             # towards the crash wording. It must never stop the runtime booting.
             log.exception("revival: could not write the exit marker at %s", self.path)
+            return False
 
 
 class RevivalLedger:

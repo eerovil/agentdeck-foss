@@ -15,12 +15,11 @@ so an old row's delivery fence is never re-armed. Two presses at once store one 
 (``INSERT OR IGNORE`` under the same id). The press record (``work_actions``) is only a receipt.
 
 **Checks before it counts.** The press reads GitHub live and stores nothing unless the issue is
-open, still carries the label and no paused or parked label, no open pull request names it, and
+open, still carries the label and no parked label, no open pull request names it, and
 the spec comment is unchanged and still the newest comment; a failed read refuses. Before the
 row is handed to the chat (``still_wanted``, waiting and recovered rows alike) the deck checks
-the same chat still owns the Work, it is not paused, and its cached spec is the same. On
-receipt the agent asks the deck once more whether it still owns the Work (``claim``), checks
-the issue itself, and only then acts.
+the same chat still owns the Work and its cached spec is the same. On
+receipt the agent asks the deck to check ownership and GitHub again (``claim``) before acting.
 """
 
 from __future__ import annotations
@@ -31,7 +30,7 @@ import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from .scheduled_messages import (
@@ -42,6 +41,7 @@ from .scheduled_messages import (
     SPEC_APPROVAL_PREFIX,
     ScheduledMessage,
 )
+from .spec_comments import is_spec, repeat
 from .work import WorkRef
 
 log = logging.getLogger(__name__)
@@ -145,7 +145,6 @@ def message_text(
     updated_at: str,
     message_id: str,
     label: str,
-    paused_label: str = "paused",
 ) -> str:
     issue = f"{ref.repository}#{ref.number}"
     claim = f"$AGENTDECK_URL/api/works/{ref.repository}/{ref.number}/approve-spec/claim"
@@ -153,13 +152,12 @@ def message_text(
         f"AgentDeck: a person pressed Approve spec on AgentDeck for the spec of issue {issue}: "
         f"{url} (comment {comment_id}, updated_at {updated_at}).\n\n"
         "Before you touch anything, check that it still holds:\n"
-        f"1. `curl -s -X POST {claim} -H 'Content-Type: application/json' -d "
+        f"`curl -s -X POST {claim} -H 'Content-Type: application/json' -d "
         f'\'{{"id": "{message_id}", "from": "<your session key>"}}\'` answers '
-        '`"go": true` (this chat still runs the Work and it is not paused).\n'
-        f"2. On GitHub, issue {issue} is open, still carries the `{label}` label and no "
-        f"`{paused_label}`, `paused` or `parked` label, has no open pull request for it, "
-        "the spec comment's "
-        f"`updated_at` is still {updated_at}, and no comment came after it.\n\n"
+        '`"go": true`. The claim checks ownership and GitHub for you. '
+        f"It requires an open issue with `{label}` and no "
+        "`parked` label, no open PR, the unchanged spec "
+        "and no later comments except verified repeat reports.\n\n"
         f"If all of it holds: remove the `{label}` label, post one short comment on the issue "
         "saying the spec was approved by a person's press on AgentDeck, then build that spec "
         "as an ordinary Work. If the label is already off and you are already building this "
@@ -194,7 +192,7 @@ def _names_issue(pull: dict, number: int) -> bool:
 
 
 async def live_check(
-    gh: str, ref: WorkRef, rev: str, label: str, *, paused_label: str = "paused", read=_read_json
+    gh: str, ref: WorkRef, rev: str, label: str, *, read=_read_json
 ) -> Live:
     """Read the issue, its spec comment, the comments after it and its open pull requests live;
     ``NotEligible`` unless the spec the card showed still waits. A failed read refuses too."""
@@ -208,7 +206,12 @@ async def live_check(
         comment = await read([gh, "api", f"repos/{repo}/issues/comments/{comment_id}"], repo)
         if not isinstance(issue, dict) or not isinstance(comment, dict):
             raise ValueError("unexpected shape")
-        since = str(comment.get("created_at") or "")
+        created = datetime.fromisoformat(comment["created_at"])
+        updated = datetime.fromisoformat(comment["updated_at"])
+        if created.tzinfo is None or updated.tzinfo is None or comment["id"] != comment_id:
+            raise ValueError("invalid spec identity")
+        # GitHub's since is exclusive, including for replies in the very same second.
+        since = (created.astimezone(UTC) - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
         later = await read(
             [
                 gh,
@@ -240,6 +243,10 @@ async def live_check(
     except Exception as exc:  # noqa: BLE001 -- unread proves nothing: refuse
         log.warning("spec approval: live read of %s failed", ref.work_id, exc_info=True)
         raise NotEligible(f"the deck could not check the spec on GitHub ({exc})") from None
+    if not isinstance(issue.get("labels"), list) or not all(
+        isinstance(item, dict) and isinstance(item.get("name"), str) for item in issue["labels"]
+    ):
+        raise NotEligible("could not check issue labels")
     names = {
         str(item.get("name") or "").casefold()
         for item in issue.get("labels") or ()
@@ -249,22 +256,39 @@ async def live_check(
         raise NotEligible("its issue is closed")
     if label.casefold() not in names:
         raise NotEligible(f"its issue no longer carries the {label} label")
-    if names & {paused_label.casefold(), "paused", "parked"}:
-        raise NotEligible("its issue is paused or parked")
+    if "parked" in names:
+        raise NotEligible("its issue is parked")
     if revision(comment_id, str(comment.get("body") or "")) != rev:
         raise NotEligible("the spec was edited since this card was drawn; read it again")
-    pages = later if isinstance(later, list) else []
-    rows = [row for page in pages for row in (page if isinstance(page, list) else [page])]
-    if any(isinstance(row, dict) and int(row.get("id") or 0) > comment_id for row in rows):
-        raise NotEligible("someone commented on the issue after the spec; read it again")
-    if any(isinstance(p, dict) and _names_issue(p, ref.number) for p in pulls or ()):
+    from .work_router import configured_own_logins
+
+    if not is_spec(comment.get("body")) or not isinstance(later, list) or not later:
+        raise NotEligible("could not check the spec on GitHub")
+    own = configured_own_logins()
+    seen_spec = False
+    for page in later:
+        if not isinstance(page, list):
+            raise NotEligible("could not read later comments")
+        for row in page:
+            if not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] <= 0:
+                raise NotEligible("could not read later comments")
+            seen_spec |= row["id"] == comment_id
+            if row["id"] > comment_id and not repeat(row, own):
+                raise NotEligible("someone commented on the issue after the spec; read it again")
+    if not seen_spec:
+        raise NotEligible("could not confirm the spec on this issue")
+    if not isinstance(pulls, list) or any(
+        not isinstance(p, dict) or not p.get("number") for p in pulls
+    ):
+        raise NotEligible("could not read pull requests")
+    if any(_names_issue(p, ref.number) for p in pulls):
         raise NotEligible("a pull request for it is open")
     return Live(str(comment.get("html_url") or ""), str(comment.get("updated_at") or ""))
 
 
 def still_wanted(app: Any, message: ScheduledMessage) -> bool:
-    """Whether an approval row is still to be handed to its chat: the same chat owns the Work,
-    it is not paused on this deck, and its cached newest own note is the same spec. True for
+    """Whether an approval row is still to be handed to its chat: the same chat owns the Work
+    and its cached newest own note is the same spec. True for
     every other message; an unreadable check is not sent."""
     parsed = parse(message.id)
     if parsed is None:
@@ -284,39 +308,42 @@ def still_wanted(app: Any, message: ScheduledMessage) -> bool:
 
 
 def owner_holds(app: Any, ref: WorkRef, chat_id: str) -> bool:
-    """The chat ``chat_id`` still owns the Work and the Work is not paused on this deck."""
+    """The chat ``chat_id`` still owns the Work."""
     from .work_router import owner_of_issue
 
     owner = owner_of_issue(app.state.app_state, ref.repository, ref.number)
-    if owner is None or owner[0] != chat_id:
-        return False
-    control = getattr(app.state, "control_db", None)
-    # Unreadable raises: a pause the deck cannot read is not read as no pause.
-    paused = control.paused_works(strict=True) if control is not None else {}
-    return ref.work_id not in paused
+    return owner is not None and owner[0] == chat_id
 
 
 def cached_revision(app: Any, ref: WorkRef, chat_id: str) -> str:
     """The revision of the owning chat's newest own note on the issue, when it is a spec and
-    the issue's newest known comment; "" otherwise."""
-    from .issue_latest_comment import newest_comment_id
-    from .work_signals import SPEC_MARKER
+    the issue's newest relevant comment; "" otherwise."""
+    note = posted_note(app, ref, chat_id)
+    return revision(note.comment_id, note.body) if note else ""
+
+
+def posted_note(app: Any, ref: WorkRef, chat_id: str):
+    """Use original webhook evidence, never the chat's clock-adjusted display times."""
+    from .issue_latest_comment import comment_positions
 
     store = getattr(app.state, "control_db", None)
     notes = store.chat_notes(chat_id) if store is not None else []
-    mine = [
-        note
-        for note in notes
-        if note.repository == ref.repository.casefold()
-        and note.number == ref.number
-        and not note.is_pull
-    ]
-    note = max(mine, key=lambda note: note.comment_id, default=None)
-    if note is None or SPEC_MARKER not in note.body:
-        return ""
-    if newest_comment_id(f"{ref.repository}#{ref.number}") != note.comment_id:
-        return ""
-    return revision(note.comment_id, note.body)
+    raw, relevant = comment_positions(f"{ref.repository}#{ref.number}")
+    if not raw or not relevant:
+        return None
+    found = None
+    for note in notes:
+        if (
+            note.repository != ref.repository.casefold()
+            or note.number != ref.number
+            or note.is_pull
+        ):
+            continue
+        if note.comment_id > raw:
+            return None
+        if note.comment_id == relevant and is_spec(note.body):
+            found = note
+    return found
 
 
 def new_row(chat_id: str, message_id: str, text: str) -> ScheduledMessage:

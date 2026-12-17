@@ -25,6 +25,8 @@
     var cancelledSendFollow = false;
     var followingInitial = false;
     var ownScrollTop = null;
+    var ownScrollHeight = null;
+    var readerActed = false;
     var scrollGeneration = 0;
     var observedQueueIds = new Set();
     var observedActionIds = new Set();
@@ -48,11 +50,17 @@
       return root === window ? window.scrollY : root.scrollTop;
     }
 
+    function scrollHeight() {
+      var root = scrollRoot();
+      return (root === window ? document.documentElement : root).scrollHeight;
+    }
+
     function toBottom() {
       var root = scrollRoot();
       if (root === window) window.scrollTo(0, document.documentElement.scrollHeight);
       else root.scrollTo(0, root.scrollHeight);
       ownScrollTop = scrollTop();
+      ownScrollHeight = scrollHeight();
     }
 
     function scheduleToBottom(generation) {
@@ -95,6 +103,14 @@
         return;
       }
 
+      // The chat changed height before the resize observer said so, and the browser
+      // moved the view to match (#5683). Until the reader has touched the page, that
+      // is no one leaving: go to the new end.
+      if (following() && !readerActed && scrollHeight() !== ownScrollHeight) {
+        scheduleToBottom(scrollGeneration);
+        return;
+      }
+
       // A real position change is the source of truth. This also catches
       // scrollbar dragging and browser/keyboard scrolling that do not produce
       // wheel or touch events.
@@ -109,6 +125,10 @@
     if (detail) {
       detail.addEventListener('scroll', onScroll, { passive: true, signal: signal });
     }
+    ['pointerdown', 'wheel', 'keydown'].forEach(function (name) {
+      window.addEventListener(name, function () { readerActed = true; },
+        { capture: true, passive: true, signal: signal });
+    });
     window.addEventListener('wheel', function (event) {
       if (event.deltaY < 0) cancelFollow();
     }, { passive: true, signal: signal });
@@ -177,19 +197,26 @@
       });
     }
 
+    // The Work's final review (#5683) grows under the transcript, so a reader at the end
+    // keeps the end in view; one reading it opened is left where they are.
+    function followsSwap(target) {
+      return target.matches('.transcript') ||
+        (target.id === 'session-final-review' && !target.querySelector('details[open]'));
+    }
+
     function beforeTranscriptSwap(event) {
-      if (!event.target.matches('.transcript')) return;
+      delete event.target._agentdeckFollowSwap;
+      if (!followsSwap(event.target)) return;
       var composerFocused = document.activeElement &&
         document.activeElement.closest('.inject-form');
       event.target._agentdeckFollowSwap = {
         generation: scrollGeneration,
-        enabled: followingSend || (atBottom() && !composerFocused),
+        enabled: following() || (atBottom() && !composerFocused),
       };
     }
 
     function afterTranscriptSwap(event) {
-      if (!event.target.matches('.transcript')) return;
-      reconcilePendingMessages();
+      if (event.target.matches('.transcript')) reconcilePendingMessages();
       var swap = event.target._agentdeckFollowSwap;
       delete event.target._agentdeckFollowSwap;
       if (swap && swap.enabled) scheduleToBottom(swap.generation);
@@ -213,9 +240,15 @@
       var pane = root.getBoundingClientRect();
       var box = section.getBoundingClientRect();
       var delta = 0;
-      if (box.bottom > pane.bottom) delta = box.bottom - pane.bottom;
+      // Down to the chat's end, so the message box does not cover the widget and the final
+      // review under it (#5683) stays in view.
+      var form = root.querySelector('.inject-form');
+      var floor = form ? Math.min(pane.bottom, form.getBoundingClientRect().top) : pane.bottom;
+      if (box.bottom > floor) delta = root.scrollHeight - root.scrollTop - root.clientHeight;
       if (box.top - delta < pane.top) delta = box.top - pane.top;
       if (!delta) return;
+      // This scroll is meant to leave the end, so it ends the follow as a reader's would.
+      ownScrollHeight = scrollHeight();
       root.scrollTo({ top: root.scrollTop + delta, behavior: 'smooth' });
     }
 

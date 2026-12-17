@@ -476,7 +476,7 @@ class GitHubMetadataCache:
         cadence and wants no query per key (#2219). A key never fetched is absent.
 
         A failed read is empty unless ``strict``, which raises it instead: a caller that
-        reads absence as a fact (an issue not closed, no paused label) must be able to
+        reads absence as a fact (an issue not closed, no parked label) must be able to
         tell "none" from "could not read" (#3553). ``wait_s`` is how long it waits out a
         writer, ``LOOP_WAIT_S`` unless given.
         """
@@ -501,6 +501,28 @@ class GitHubMetadataCache:
                 raise
             return {}
         return found
+
+    def peek_prefix(
+        self, prefix: str, *, holding: Iterable[str], wait_s: float | None = None
+    ) -> dict[str, Any]:
+        """The last shared value of each key that starts with ``prefix`` and whose stored JSON
+        holds one of the texts ``holding``, in one indexed read (#5594). A failed read raises."""
+        texts = tuple(holding)
+        if not texts:
+            return {}
+        end = prefix[:-1] + chr(ord(prefix[-1]) + 1)
+        try:
+            with self._connect(wait_s) as connection:
+                rows = connection.execute(
+                    "SELECT key, payload FROM github_metadata_v1"
+                    " WHERE key >= ? AND key < ? AND fetched_at > 0"
+                    f" AND ({' OR '.join(['instr(payload, ?) > 0'] * len(texts))})",
+                    (prefix, end, *texts),
+                ).fetchall()
+        except sqlite3.Error:
+            self._discard_connection()
+            raise
+        return {str(key): self._decode(payload) for key, payload in rows}
 
     def offer(self, key: str, metadata: GitHubMetadata) -> bool:
         """Store a value produced without a fetch, as if it had just been fetched.

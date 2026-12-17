@@ -109,7 +109,7 @@ async def test_the_resolver_reads_only_a_stale_record(tmp_path, monkeypatch):
     assert resolver.cached_issues(refs)[(REF.repository, REF.number)]["state"] == "closed"
 
     # A cache that cannot be read says so, rather than answering "no record": the overview
-    # would read every closed or paused Work as open and stopped (#3553).
+    # would read every closed or parked Work as open and stopped (#3553).
     def locked(*_args, **_kwargs):
         raise sqlite3.OperationalError("database is locked")
 

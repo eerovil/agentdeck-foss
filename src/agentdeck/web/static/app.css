@@ -80,6 +80,7 @@ body {
    nothing at all while the queue is idle. */
 #job-queue-slot { display: contents; }
 #mac-runner-slot { display: contents; }
+#session-model { display: contents; }
 /* The top bar's new Needs you list (#3239). Its wrapper and slot draw nothing, so the
    icon sits in the row like its neighbours; the panel hangs below the bar, adding no
    height to it. Lit in the accent blue while something is new: a thing for you to look
@@ -407,7 +408,13 @@ main { padding: 12px; max-width: 760px; margin: 0 auto; }
 .session-work-actions { flex: 1 0 100%; display: flex; flex-direction: column; align-items: center;
   margin: 0 0 10px; }
 .session-work-actions-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; }
-.front-columns .session-work-actions { display: none; }
+.front-columns :is(.session-work-actions, .session-final-review) { display: none; }
+/* The Work's final review in its chat (#5683): one closed line, coloured while it waits for a choice. */
+.session-final-review:not(:has(> :not(:empty))) { display: none; }
+.session-final-review .final-review { border: 1px solid var(--line); border-radius: 10px; margin: 0 0 8px; }
+.session-final-review .final-review > summary { cursor: pointer; font-size: .9rem; }
+.session-final-review .final-review[data-final-choose] { border-color: var(--warn); }
+.session-final-review .final-review[data-final-choose] > summary { color: var(--warn); font-weight: 700; }
 /* Finished pull requests folded behind one chip (#2711). Closed it is one chip like its
    neighbours; opened, it takes a line of its own with its chips wrapped under the summary. */
 .pr-fold { text-align: center; }
@@ -456,6 +463,7 @@ a.acct.host-acct .acct-label > :first-child { color: var(--remote); }
 .mini-acct.stale { opacity: .55; }
 .mini-label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .03em; }
 .mini-acct.active .mini-label { color: var(--fg); font-weight: 800; }
+.mini-short { display: none; color: var(--muted); font-size: 10px; text-transform: uppercase; }
 .mini-pct { font-weight: 700; color: var(--live); font-variant-numeric: tabular-nums; }
 .mini-pct.warn { color: var(--warn); }
 .mini-pct.crit { color: var(--crit); }
@@ -463,6 +471,11 @@ a.acct.host-acct .acct-label > :first-child { color: var(--remote); }
 .mini-window { display: inline-flex; align-items: baseline; gap: 2px; white-space: nowrap; }
 .mini-window .mini-pct { font-size: 10px; }
 .mini-window-kind { color: var(--muted); font-size: 8px; font-variant-numeric: tabular-nums; }
+/* All accounts' last five hours (#5710): takes the line's spare width, never its height. */
+.mini-gap { display: inline-flex; align-items: center; gap: 5px; flex: 1 1 60px; min-width: 0;
+  max-width: 190px; }
+.mini-gap svg { display: block; flex: 1 1 0; min-width: 24px; width: 100%; height: 22px; }
+.mini-gap .mini-pct { font-size: 12px; }
 /* Projected overspend (#1137): a window burning faster than it can last. Kept
    visible at phone width — unlike the secondary percentage it is an alarm, and
    it is the reason to open the panel. */
@@ -473,19 +486,36 @@ a.acct.host-acct .acct-label > :first-child { color: var(--remote); }
 .mini-caret { margin-left: auto; color: var(--muted); font-size: 11px; transition: transform .15s ease; }
 body:not(.usage-open) .mini-caret { transform: rotate(-90deg); }
 
-/* Keep the collapsed summary on one phone-width line. Each account's window
-   percentages remain visible in their compact stack even at the narrowest width. */
+/* A phone's collapsed summary is numbers with one letter each for a name (#5710, the
+   owner's ask): the names stay for a screen reader, and the opened panel shows them in the
+   same order. The ⚠ and ! marks stay too. */
 @media (max-width: 480px) {
-  .usage-mini { gap: 4px; padding-right: 2px; }
+  .usage-mini { gap: 8px; padding-right: 2px; }
+  .usage-mini .mini-label, .usage-mini .mini-window-kind { position: absolute; width: 1px;
+    height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .mini-acct { flex: none; gap: 3px; white-space: nowrap; }
-  .mini-acct .mini-label { font-size: 10px; }
-  .mini-host { flex: none; gap: 3px; margin-left: auto; white-space: nowrap; }
+  .mini-short { display: inline; }
+  .mini-acct.active .mini-short { color: var(--fg); font-weight: 800; }
+  .mini-host { flex: none; display: grid; grid-template-columns: auto auto; gap: 1px 3px;
+    margin-left: auto; line-height: 1; white-space: nowrap; }
+  .mini-host .mini-pct { font-size: 10px; }
   .mini-caret { display: none; }
+}
+/* The narrowest phones have no room for the letters beside three signed-out marks, so the
+   chat's own account is underlined instead of having a bold letter. */
+@media (max-width: 340px) {
+  .usage-mini .mini-short { display: none; }
+  .usage-mini .mini-acct.active .mini-pct { text-decoration: underline; }
+  .mini-host { grid-template-columns: auto; }
 }
 
 /* limit bars (expanded detail — hidden until body.usage-open) */
 .limit-bars { display: none; flex-wrap: wrap; gap: 10px; margin-top: 6px; }
 body.usage-open .limit-bars { display: flex; }
+.usage-left-out { margin: 0; font-size: 12px; }
+.usage-chart { flex: 1 1 100%; min-width: 0; color: inherit; text-decoration: none; }
+.usage-chart.week-chart svg { height: 80px; }
+.usage-chart .week-chart-days { display: block; margin-top: 2px; }
 .acct { flex: 1 1 240px; background: var(--panel2); border-radius: var(--radius); padding: 8px 10px; }
 .acct.stale { opacity: .55; }
 .acct.active .acct-label > :first-child { color: var(--fg); font-weight: 800; }
@@ -1262,7 +1292,7 @@ details.ev.deck-notice > .ev-text, details.deck-notes > .ev-text { margin-top: 4
 .continue-chat button { flex: none; padding: 8px 12px; border: 0; border-radius: 8px;
   color: white; background: var(--remote); font-weight: 600; }
 .continue-chat button:disabled { opacity: .55; }
-.continue-actions { display: flex; flex: none; gap: 6px; }
+.continue-actions { display: flex; flex: none; gap: 6px; min-width: 0; margin: 0; padding: 0; border: 0; }
 .continue-actions button[name="mode"][value="handoff"] {
   color: var(--remote); background: var(--panel2); border: 1px solid var(--remote); }
 .continue-chat .inject-result { min-height: 0; margin: 7px 0 0; }
@@ -1351,19 +1381,6 @@ details.ev.deck-notice > .ev-text, details.deck-notes > .ev-text { margin-top: 4
   font-size: 12px; pointer-events: none; }
 .image-input { position: absolute; width: 1px !important; height: 1px; padding: 0 !important;
   margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0 !important; }
-.effort-menu { position: relative; flex: none; }
-.effort-menu summary { display: flex; align-items: center; height: 29px; box-sizing: border-box;
-  padding: 0 9px; border: 1px solid var(--line); border-radius: 8px;
-  color: var(--muted); background: var(--panel2); font-size: 12px; font-weight: 600;
-  cursor: pointer; list-style: none; }
-.effort-menu summary::-webkit-details-marker { display: none; }
-.effort-menu[open] summary { color: var(--fg); border-color: var(--remote); }
-.effort-menu-panel { position: absolute; right: 0; bottom: calc(100% + 6px); z-index: 2;
-  min-width: 180px; padding: 9px; border: 1px solid var(--line); border-radius: 8px;
-  background: var(--panel); box-shadow: 0 8px 24px color-mix(in srgb, #000 28%, transparent); }
-.inject-form .effort-menu-panel label { margin-bottom: 6px; color: var(--muted); font-size: 12px; }
-.effort-menu-panel select { width: 100%; padding: 6px 8px; border: 1px solid var(--line);
-  border-radius: 7px; color: var(--fg); background: var(--panel2); font: inherit; }
 /* "Also post to issue" (#2416): the chip shows the issue and lights up while ticked, so
    the state is visible after typing, when the placeholder is gone. Same collapsed height as
    the other composer menus; the panel opens over the transcript. */
@@ -1408,8 +1425,6 @@ details.ev.deck-notice > .ev-text, details.deck-notes > .ev-text { margin-top: 4
 .held-messages:empty { display: none; }
 .held-message .ev-head { gap: 8px; }
 .held-message-note { margin-top: 4px; color: var(--muted); font-size: 11px; }
-/* Quick phrases share the effort menu's collapsed chip so the composer's
-   default height is unchanged; only the open panel is wider. */
 /* Deliberately not `position: relative`: the panel is anchored to the sticky
    `.inject-form` so it spans the composer's width instead of hanging off a
    30px chip and running past the left edge of a phone. */
@@ -1621,7 +1636,7 @@ details.ev.deck-notice > .ev-text, details.deck-notes > .ev-text { margin-top: 4
 .side-view[hidden] { display: none; }
 .session-detail.side-mode .transcript-stage > :not(.side-view) { display: none; }
 .session-detail.side-mode > :is(.detail-meta, .detail-controls, .continue-chat, .todos,
-  #assistant-session-details, #subagent-activity, .session-action-bar, .wm-strip) { display: none; }
+  #assistant-session-details, #subagent-activity, .session-action-bar, .session-final-review, .wm-strip) { display: none; }
 .session-detail.side-mode { display: flex; flex-direction: column; }
 .session-detail.side-mode > .transcript-stage { flex: 1 0 auto; }
 .side-view-head { display: flex; align-items: center; gap: 8px; padding: 0 0 6px; }
@@ -1977,7 +1992,7 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
   /* While the keyboard is up (mobile_session_stack.js), the pills and the Work's buttons
      step out and the spare room under the chat goes, so the chat runs down to the box. A
      pill is pressed with the keyboard closed (#3810). */
-  .session-detail.keyboard-up .session-action-bar { display: none; }
+  .session-detail.keyboard-up :is(.session-action-bar, .session-final-review) { display: none; }
   .session-detail.keyboard-up .transcript-stage { padding-bottom: 6px; }
   .session-detail.keyboard-up .inject-form { margin-top: 4px; }
   /* The box's own rows (#4313): the box, then the tools under it, then attachments. A
@@ -1993,7 +2008,7 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
   .inject-form .composer-controls :is(button[type="submit"], .stop-button) { width: 30px;
     height: 30px; padding: 0; }
   .inject-form .side-switch button { padding: 3px 8px; }
-  .inject-form :is(.speech-button, .phrase-menu summary, .effort-menu summary) {
+  .inject-form :is(.speech-button, .phrase-menu summary) {
     padding-top: 4px; padding-bottom: 4px; }
   /* While typing, the tools row steps out too and Send moves inside the box, so the box
      is all that is left above the keyboard. Stop waits in the tools row, which Back brings
@@ -2476,19 +2491,23 @@ body.local-file-page main { width: min(1100px, 100%); }
 .account-default-actions button { padding: 8px 14px; border: 0; border-radius: 8px;
   color: white; background: var(--remote); font: inherit; font-weight: 650; }
 .account-save-ok { grid-column: 1 / -1; margin: 0; color: var(--live); font-size: 12px; }
+.account-move-note { grid-column: 1 / -1; margin: 0; font-size: 12px; }
 .account-capacity.stale { opacity: .65; }
 .week-chart { margin: 0; }
 .week-chart svg { display: block; width: 100%; height: 120px; overflow: visible; }
 .week-chart line { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-stroke; }
-.week-chart .week-chart-pace { fill: none; stroke: var(--muted); stroke-dasharray: 4 3;
+.week-chart-pace { fill: none; stroke: var(--muted); stroke-dasharray: 4 3;
   vector-effect: non-scaling-stroke; }
+/* Between use and even use (#5710): over it, and under it. */
+.week-chart-over { fill: var(--crit); opacity: .4; }
+.week-chart-under { fill: var(--live); opacity: .3; }
 .week-chart .week-chart-now { stroke: var(--remote); stroke-dasharray: 3 3; }
 .week-chart-bar { fill: var(--remote); }
 .week-chart .week-chart-fell { stroke: var(--crit); stroke-width: 1.5; }
 .week-chart-nav { display: flex; justify-content: space-between; margin-bottom: 4px; }
 .week-chart-scale { display: flex; justify-content: space-between; margin-bottom: 2px;
   color: var(--muted); font-size: 10px; }
-.week-chart .week-chart-line { fill: none; stroke: var(--fg); stroke-width: 1.5; opacity: .7;
+.week-chart-line { fill: none; stroke: var(--fg); stroke-width: 1.5; opacity: .7;
   vector-effect: non-scaling-stroke; }
 .week-chart-days { position: relative; height: 16px; margin-top: 4px; color: var(--muted);
   font-size: 10px; }
@@ -2806,6 +2825,8 @@ body.local-file-page main { width: min(1100px, 100%); }
 .op-form { display: inline; margin: 0; }
 button.fr-action { background: none; font: inherit; font-size: .75rem; font-weight: 600; line-height: inherit;
   cursor: pointer; }
+.final-review .op-form button.fr-action { min-height: 44px; margin-block: .25rem;
+  white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
 button.fr-action:disabled { opacity: .5; cursor: progress; }
 .fr-acts { position: relative; display: inline-flex; align-items: center; gap: .25rem; }
 .fr-more > summary { list-style: none; padding: 0 .3rem; color: var(--warn); font-weight: 700; cursor: pointer; }
@@ -2828,13 +2849,13 @@ button.fr-action:disabled { opacity: .5; cursor: progress; }
 /* A Work hidden from Needs you (#2238): one muted line on its page, with Bring back. */
 .wd-hidden { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin: 0 0 .4rem; color: var(--muted);
   font-size: .78rem; }
-/* Pause or Resume (#2548): at the end of the status headline, so the section keeps its height. */
-.wd-pause { margin-left: auto; text-transform: none; letter-spacing: normal; font-weight: 400; }
-/* Merge when ready, Merge approved and Withdraw (#3320): after Pause; a button on one line. */
+/* Finish (#3187): at the end of the status headline, so the section keeps its height. */
+.wd-finish { margin-left: auto; text-transform: none; letter-spacing: normal; font-weight: 400; }
+/* Merge when ready, Merge approved and Withdraw (#3320): at the headline's end; a button on one line. */
 .wd-merge-approval { text-transform: none; letter-spacing: normal; font-weight: 400; }
 .wd-merge-approval button { white-space: nowrap; }
 .wd-mark + .wd-merge-approval { margin-left: auto; }
-/* Star (#3116): after Pause on the same line; at the line's end itself when there is no Pause. */
+/* Star (#3116): after the other buttons on the same line; at the line's end itself when there are none. */
 .wd-star { margin-left: .4rem; text-transform: none; letter-spacing: normal; font-weight: 400; }
 .wd-mark + .wd-star { margin-left: auto; }
 /* A starred Work's front-page row leads its title with a star, on the same line. */
@@ -2972,7 +2993,7 @@ a.fs-item:hover .fs-words, a.fs-item:focus-visible .fs-words { text-decoration: 
 .fr-group-mark { width: .45rem; height: .45rem; border-radius: 50%; background: var(--cat); flex: none; }
 .fr-group-label { color: var(--cat); }
 .fr-group-working .fr-group-label, .fr-group-waiting .fr-group-label,
-.fr-group-finished .fr-group-label, .fr-group-paused .fr-group-label,
+.fr-group-finished .fr-group-label,
 .fr-group-live .fr-group-label, .fr-group-parked .fr-group-label,
 .fr-group-opened .fr-group-label { color: var(--fg); }
 .fr-group-count { color: var(--muted); font-weight: 400; }
@@ -3026,6 +3047,9 @@ a.fr-group-note:hover, a.fr-group-note:focus-visible { color: var(--fg); }
 .fr-later-open { margin-left: auto; }
 .fr-later { display: flex; flex-wrap: wrap; gap: .3rem; margin: .25rem 0; }
 .fr-later[hidden] { display: none; }
+.fr-later-picks { display: contents; }
+.fr-later-picks:disabled .fr-later-pick { cursor: progress; }
+.fr-later-picks:disabled .fr-later-pick:not([data-fr-going]) { opacity: .45; }
 .fr-later-at { color: var(--muted); font-variant-numeric: tabular-nums; }
 .fr-later-result { flex-basis: 100%; }
 .fr-later-result:empty { display: none; }

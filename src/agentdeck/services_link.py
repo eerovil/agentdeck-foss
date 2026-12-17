@@ -47,6 +47,7 @@ from .work_router import (
     PendingActions,
     SwitchedRepositories,
     handed_over_path,
+    owner_of_issue,
     owner_of_pull,
     pending_path,
     review_hold,
@@ -281,12 +282,19 @@ class RouterLink:
         repository = repository.lower()
 
         def owner() -> Owner | None:
-            found = owner_of_pull(self._state, repository, number)
-            if found is None or f"{HANDED_OVER}{work_id_of(found)}" in self.handed_over:
-                return None
-            return found
+            return self._working(owner_of_pull(self._state, repository, number))
 
         return runs_pull(self.switched, owner, repository)
+
+    def owner_of_issue(self, repository: str, number: int) -> Owner | None:
+        """``WorkRouterService._owner_of_issue``, from the web's own chats (#5694)."""
+        return self._working(owner_of_issue(self._state, repository, number))
+
+    def _working(self, owner: Owner | None) -> Owner | None:
+        """``owner``, unless its Work's issue went to another deck, as the router's own."""
+        if owner is None or f"{HANDED_OVER}{work_id_of(owner)}" in self.handed_over:
+            return None
+        return owner
 
     def review_hold(self, pull: str, head: str = "") -> dict | None:
         """``WorkRouterService.review_hold``, read from the router's pending file (#5532)."""
@@ -295,6 +303,8 @@ class RouterLink:
     def pre_review_held(self, pull: str) -> bool:
         """Whether ``owner/repo#n``'s review waits on its agent's checklist (#3880)."""
         events = self._state.review_events(pull.lower())
+        if self._state.db:
+            events = review_history.current_checklists(events, pull, self._state.db.checklist_scope)
         return self.pre_review_on and review_history.checklist_waits(events)
 
     @contextlib.contextmanager
@@ -391,7 +401,6 @@ class ReleaseLink:
         ports = work_release.Ports(
             press_is_review=work_reviewer(config) == "off",
             switched=SwitchedRepositories(config.poller.root),
-            paused=lambda work_id: False,
             policy=work_release.Policies(config.poller.root),
             pulls=_not_in_the_web,
             chat=_not_in_the_web,
@@ -452,6 +461,9 @@ class ReleaseLink:
 
     async def evaluate(self, *args: Any, **kwargs: Any) -> str:
         return await self._call("evaluate", args, kwargs)
+
+    async def final_action(self, *args, **kwargs):
+        return await self._call("final_action", args, kwargs)
 
     async def request_merge(self, *args: Any, **kwargs: Any) -> str:
         return await self._call("request_merge", args, kwargs)

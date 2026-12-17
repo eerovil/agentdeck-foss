@@ -61,6 +61,8 @@ class ClaudeWorkerClient(RuntimeSocketClient):
         self._on_session_token = on_session_token or (lambda _token, _session_id: None)
         # session_id -> worker snapshot fields used by provider capabilities.
         self._owned: dict[str, dict] = {}
+        # Live workers in the last snapshot, one still waiting for its session id included.
+        self._live_workers = 0
         # Which cut-off chats the runtime still owes a revival (#3008); None from a runtime
         # that does not say, which promises none.
         self._revival: dict | None = None
@@ -145,6 +147,7 @@ class ClaudeWorkerClient(RuntimeSocketClient):
 
     def _ingest(self, data: object) -> bool:
         owned: dict[str, dict] = {}
+        live_workers = 0
         workers = data.get("workers", {}) if isinstance(data, dict) else {}
         raw_capabilities = (
             data.get(SNAPSHOT_CAPABILITIES_KEY, []) if isinstance(data, dict) else []
@@ -156,6 +159,7 @@ class ClaudeWorkerClient(RuntimeSocketClient):
             for key, worker in workers.items():
                 if not isinstance(worker, dict):
                     continue
+                live_workers += bool(worker.get("live"))
                 session_id = worker.get("session_id")
                 if isinstance(session_id, str):
                     session_token = worker.get("session_token")
@@ -218,6 +222,7 @@ class ClaudeWorkerClient(RuntimeSocketClient):
             or revival != self._revival
         )
         self._owned = owned
+        self._live_workers = live_workers
         self._capabilities = capabilities
         self._revival = revival if isinstance(revival, dict) else None
         if changed:
@@ -300,6 +305,12 @@ class ClaudeWorkerClient(RuntimeSocketClient):
     def live(self, session_id: str) -> bool:
         entry = self._owned.get(session_id)
         return bool(entry and entry["live"])
+
+    def running_chats(self) -> int | None:
+        """How many chats have a process now; None while the runtime does not answer (#5598)."""
+        if not self.available:
+            return None
+        return self._live_workers
 
     def turn_cut_off(self, session_id: str) -> bool:
         """The chat's process is gone with a turn still owed: a runtime death cut it off.
@@ -386,6 +397,7 @@ class ClaudeWorkerClient(RuntimeSocketClient):
         role: SessionRole | None = None,
         session_token: str | None = None,
         fork_from: ForkFrom | None = None,
+        past_cap: bool = False,
     ) -> InjectResult:
         """Spawn primitive — addressed by the internal worker ``key`` because the
         session id does not exist until the runtime assigns one. Only
@@ -413,6 +425,9 @@ class ClaudeWorkerClient(RuntimeSocketClient):
         if fork_from is not None:
             payload["fork_session_id"] = fork_from.session_id
             payload["fork_at"] = fork_from.ref
+        if past_cap:
+            # A runtime from before #5598 ignores it and keeps the role's own rule.
+            payload["past_cap"] = True
         return await self._post("deliver", payload, fence="delivery_id")
 
     async def send(

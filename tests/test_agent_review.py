@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -12,7 +13,7 @@ import pytest
 from agentdeck import agent_review
 from agentdeck.config import ReviewConfig
 from agentdeck.poller_engine.intake import CommandKind, parse_control, parse_verdicts
-from agentdeck.review_refs import ReviewBusy, ReviewError
+from agentdeck.review_refs import ReviewBusy, ReviewError, ReviewTooBig
 from agentdeck.work_release import findings_target
 from agentdeck.work_router import covers
 
@@ -78,8 +79,10 @@ class _Deck:
         cap: int | None = 1,
         on_stopped=None,
         strictness=None,
+        chats=True,
     ):
         return agent_review.AgentReviewer(
+            chats=chats,
             kind=kind,
             max_reviewers=cap,
             ledger=tmp_path / "agent-reviews.json",
@@ -257,8 +260,7 @@ async def test_a_stopped_design_reviewer_is_handed_over_by_a_sweep_with_no_start
     await reviewer.start_design(
         "owner/repo#3", "https://github.com/owner/repo/issues/3#issuecomment-55", earlier=earlier
     )
-    # The last round's reviewer is handed the design whose gaps it rechecks (#4463).
-    assert "This is the last round" in deck.started[0][2] and earlier in deck.started[0][2]
+    assert "one design review" in deck.started[0][2] and "last round" not in deck.started[0][2]
     await reviewer.start(PULL, WORK)
     design, code = (started[3] for started in deck.started)
     deck.alive.update({design: True, code: False})
@@ -651,7 +653,7 @@ async def test_a_start_that_cannot_happen_leaves_the_head_pending(tmp_path):
             assert agent_review.ONE_CHAT in text and agent_review.SOLO in text
 
     deck.checkout = None
-    with pytest.raises(ReviewError, match="no checkout"):
+    with pytest.raises(ReviewError, match="no checkout.*git clone --no-checkout https"):
         await reviewer.start(PULL, WORK)
     deck.pull["isDraft"] = True
     with pytest.raises(ReviewError, match="no ready head"):
@@ -674,6 +676,19 @@ async def test_a_pull_request_in_another_repository_is_checked_out_from_that_one
     await reviewer.start(PULL, WORK)
     ((_kind, cwd, _text, _token),) = deck.started
     assert cwd.parent == elsewhere / ".worktrees"
+
+    # #5743: the clone an agent was told to make serves a review too, after every other folder.
+    made = tmp_path / "agent-reviews-clones" / "owner" / "repo"
+    made.mkdir(parents=True)
+    deck.origins[made] = deck.origins[elsewhere]
+    assert await reviewer.root_of("owner/repo", PULL) == elsewhere
+    deck.others = []
+    assert await reviewer.root_of("owner/repo", PULL) == made
+    deck.origins[made] = "https://github.com/owner/other"
+    with pytest.raises(
+        ReviewError, match="is owner/other.*Move .*agent-reviews-clones/owner/repo away"
+    ):
+        await reviewer.root_of("owner/repo", PULL)
 
 
 def test_origin_urls_name_their_repository():
@@ -786,6 +801,24 @@ async def test_an_epic_release_note_reaches_the_brief_only_for_its_own_base_and_
         await reviewer.start(PULL, WORK, epic=stale, again=True)
         assert "X\n" not in deck.started[-1][2].split("</issue>")[0][-5:]
         assert agent_review.EPIC_SCOPE not in deck.started[-1][2]
+
+
+def test_a_package_is_told_what_a_chat_brief_is():
+    """#5601: the note, the whole epic and the release scope; nothing asked adds nothing. The
+    scope keeps the package's own verdict form, and an epic over the chat's cut is not cut."""
+    from agentdeck.epic_branch import EPIC_BODY_CHARS, EpicPart
+
+    at = dict(issue="owner/repo#3", base="epic/5")
+    asks = partial(agent_review.package_asks, **at)
+    assert asks("", None, "") == () == agent_review.epic_unread(None)
+    part = EpicPart(epic="owner/repo#5", title="E", body="x" * EPIC_BODY_CHARS + " LAST RULE")
+    note, epic, release = asks("check the lock", part, "STEPS")
+    assert note[1] == "check the lock" and "one step of that epic" in epic[1]
+    assert "LAST RULE" in epic[1] and "cut for length" not in epic[1] and "`gh`" not in epic[1]
+    cut = agent_review.epic_copy(part, **at)[1]
+    assert "LAST RULE" not in cut and "cut for length" in cut
+    assert agent_review.epic_unread(part) == ()
+    assert release[1].endswith("STEPS") and "verdict line names no head" in release[1]
 
 
 @pytest.mark.asyncio
@@ -919,6 +952,11 @@ def test_astra_needs_a_listed_account_with_fresh_room(tmp_path, monkeypatch):
         assert choice() is None
     listed.clear()
     assert choice() is None
+    # #5601: a code review of a repository no project gives an account runs on the pool's.
+    publish("a")
+    assert agent_review.astra_choice(config, "owner/repo", "codex:b")["account"] == "codex:b"
+    listed = None  # a project that did not read still waits: it may name another account
+    assert agent_review.astra_choice(config, "owner/repo", "codex:b") is None
 
 
 @pytest.mark.asyncio
@@ -965,7 +1003,7 @@ async def test_managed_review_choices_and_lost_web_reply(tmp_path, monkeypatch, 
     monkeypatch.setattr(
         agent_review,
         "astra_choice",
-        lambda _, repo: dict(account="codex:test", effort="low", repository=repo),
+        lambda _, repo, undeclared: dict(account="codex:test", effort="low", repository=repo),
     )
 
     async def current(_, row):
@@ -973,13 +1011,15 @@ async def test_managed_review_choices_and_lost_web_reply(tmp_path, monkeypatch, 
 
     monkeypatch.setattr(rp, "current", current)
     app = SimpleNamespace(state=SimpleNamespace(config=cfg, control_db=db))
-    choices = []
+    choices, chats = [], []
 
     async def inject(kind, path, text, token, *, astra):
-        choices.append((astra["model"], astra["effort"]))
-        return await deck.start(kind, path, text, token)
+        chats.append(astra["model"])
+        return True, ""
 
     async def start(kind, path, text, token, *, astra):
+        choices.append((astra["model"], astra["effort"]))
+        await deck.start(kind, path, text, token)
         assert (await rp.launch(app, path, text, token, astra, inject))[0]
         raise TimeoutError
 
@@ -996,25 +1036,38 @@ async def test_managed_review_choices_and_lost_web_reply(tmp_path, monkeypatch, 
             await manager.start(PULL, work, intent=row["token"])
         assert not choices and not db.review_events(PULL)
     deck.pull["isDraft"] = False
-    # An unread package switch waits, starting nothing, never picking the chat (#5553).
-    manager._packaged = lambda repo: None
-    with pytest.raises(agent_review.ReviewBusy, match="route of owner/repo is unknown"):
-        await manager.start(PULL, work, intent=row["token"])
-    assert not choices and not deck.started
     # A routed choice is what the ledger line keeps (#5553): its sweep reads the route there.
-    manager._packaged = lambda repo: True
+    # No setting of the repository is asked on the way (#5601).
+    units = []
+    monkeypatch.setattr(rp, "start_package", lambda config, row, choice: units.append(row) or True)
+
+    url = "https://github.com/owner/repo/issues/3#issuecomment-"
+    if target != PULL:
+        store = agent_review.Verdicts.beside(manager._ledger)
+
+        async def edited(*args):
+            return dict(body="Issue", comments=[dict(url=url + "54", body="**Design:**\nEdited B")])
+
+        manager._read_issue = edited
+        store.freeze(target, url + "54", "**Design:**\nOriginal A")
+        store.record(target, "54", "notes", f"Design review of {target}: notes 54\nUse timeout T")
 
     async def route(choice, *args):
-        return dict(choice, route="marked")
+        if target != PULL:
+            evidence = args[-2][-1][1]
+            assert "Original A" in evidence and "Use timeout T" in evidence
+        return dict(choice, route="package")
 
     manager._route = route
     await manager.start(PULL, work, intent=row["token"], note="superseded note")
     _, _, brief, token = deck.started[0]
-    assert next(x for x in manager._read() if x["token"] == token)["astra"]["route"] == "marked"
+    assert next(x for x in manager._read() if x["token"] == token)["astra"]["route"] == "package"
     assert f"deck-request {target} --session-token {token} --body-file <file>" in brief
     assert token == row["token"] and brief.count(token) == 1
     assert "check the base change" in deck.started[0][2]
     assert "superseded note" not in deck.started[0][2]
+    if target != PULL:
+        assert "Original A" in brief and "Use timeout T" in brief and "Edited B" in brief
     assert next(e for e in db.review_events(PULL) if e.kind == "asked").data["digest"] == DIGEST
     url = "https://github.com/owner/repo/issues/3#issuecomment-"
     await manager.start_design("owner/repo#3", url + "55")
@@ -1028,12 +1081,41 @@ async def test_managed_review_choices_and_lost_web_reply(tmp_path, monkeypatch, 
     with pytest.raises(ReviewBusy, match="cap"):
         await manager.start_design("owner/repo#3", url + "57")
     assert len(choices) == 3
-    for line in deck.started[:2]:
-        deck.alive[line[-1]] = False
+    manager.pool.run_ended(deck.started[0][-1], "failed", "the run ended")
+    deck.alive[deck.started[1][-1]] = False
     await manager.start(PULL, WORK)
     await manager.start_design("owner/repo#3", url + "57")
     assert len(choices) == 5
+    # Only the design reviews were chats (#5601).
+    assert chats == [rp.ASTRA] * 3 and len(units) == 2
     db.close()
+
+
+async def test_no_pool_starts_no_code_review_chat_unless_chats_are_allowed(tmp_path):
+    """#5601: a missing or misspelt ``pool_account`` leaves a reviewer with no pool. Its code
+    review could only be a chat, so it starts none and says which setting is missing; a
+    design review there is still a chat."""
+    for kind in ("claude", "codex"):
+        deck = _Deck(tmp_path)
+        reviewer = deck.reviewer(tmp_path / kind, kind=kind, chats=False)
+        with pytest.raises(ReviewError, match="pool_account.*chat_reviews = true"):
+            await reviewer.start(PULL, WORK)
+        assert deck.started == [] and deck.git_calls == []
+        await reviewer.start_design(
+            "owner/repo#3", "https://github.com/owner/repo/issues/3#issuecomment-55"
+        )
+        assert len(deck.started) == 1
+    # Neither a missing section nor a misspelt key allows chats.
+    from agentdeck.config import ReviewConfig
+
+    for section in ({}, {"reviewer": "codex", "pool_acount": "codex:a"}, {"chat_review": True}):
+        config = ReviewConfig.model_validate(section)
+        assert not config.chat_reviews and not config.pool_account
+    # Only a real true does: a value that merely looks like yes or no is refused.
+    for value in ("yes", "true", "false", 1, 0, 1.0):
+        with pytest.raises(ValueError, match="chat_reviews"):
+            ReviewConfig.model_validate({"chat_reviews": value})
+    assert ReviewConfig.model_validate({"chat_reviews": True}).chat_reviews
 
 
 def test_a_projects_checkout_is_a_candidate_however_many_chats_are_open(tmp_path, monkeypatch):
@@ -1079,3 +1161,335 @@ def test_a_design_reviews_fallback_asks_for_its_own_repositorys_checkout(tmp_pat
     assert asked == []  # no number: no Work chat is looked up
     assert hooks["checkout_of"]("owner/code#7") == [tmp_path]
     assert asked == [(state, "owner/code", 7)]
+
+
+_CODE = 'id = "repo"\nholds_issues = true\nholds_code = true\n'
+_NO_CODE = 'id = "repo"\nholds_issues = true\n'
+
+
+@pytest.mark.parametrize("pinned", ["", "codex:work"])
+@pytest.mark.parametrize(
+    ("case", "org", "repo", "account"),
+    [
+        ("no setting", "owner", _CODE, "codex:work"),
+        ("holds no code", "owner", _NO_CODE, "codex:work"),
+        ("turned off", "owner", _CODE + "review_package = false\n", "codex:work"),
+        ("unreadable setting", "owner", _NO_CODE + 'review_package = "ye"\n', "codex:work"),
+        ("holds no issues", "owner", 'id = "repo"\nholds_code = true\n', "codex:pool"),
+        ("no project declares it", "acme", _CODE, "codex:pool"),
+        ("no project at all", "", "", "codex:pool"),
+        ("build fails", "owner", _CODE, "codex:work"),
+        ("too big", "owner", _CODE, ""),
+        ("too big and unread", "owner", _CODE, ""),
+        ("unreadable manifest", "owner", "id = [\n", ""),
+        ("a long epic", "owner", _CODE, "codex:work"),
+        ("epic read fails", "owner", _CODE, "codex:work"),
+        ("epic not placed", "owner", _CODE, "codex:work"),
+        ("epic parts unread", "owner", _CODE, "codex:work"),
+    ],
+)
+async def test_every_repository_gets_a_prepared_review_and_no_chat(
+    tmp_path, monkeypatch, case, org, repo, account, pinned
+):
+    """#5601: from the router's ask to the web's launch, over the real pool, account choice
+    and manifests on disk. No setting, a wrong one or a failed build leads to a chat; an
+    unreadable manifest waits, with the reason the Work shows. ``review.account`` pins the
+    projects' accounts and never holds a repository that runs on the pool's. An epic reaches
+    the package whole, and what the deck could not read of it stops a pass."""
+    import time
+    from types import SimpleNamespace
+
+    from agentdeck import review_cutover, review_package
+    from agentdeck import review_pool as rp
+    from agentdeck.config import AppConfig
+    from agentdeck.db import Db
+    from agentdeck.epic_branch import EPIC_BODY_CHARS, EpicPart
+    from agentdeck.epic_release import Note
+
+    rules = "x" * EPIC_BODY_CHARS + " LAST RULE"
+    epics = {
+        "a long epic": (EpicPart(epic="o/r#5", body=rules), ""),
+        "epic read fails": (OSError("HTTP 502"), "HTTP 502"),
+        "epic not placed": (EpicPart(problem="it has no parent epic"), "no parent epic"),
+        "epic parts unread": (
+            EpicPart(epic="o/r#5", body=rules, parts_problem="HTTP 503"),
+            "HTTP 503",
+        ),
+    }
+    epic, unread = epics.get(case, (None, ""))
+
+    async def read_epic(*_args):
+        if isinstance(epic, Exception):
+            raise epic
+        return epic
+
+    root = tmp_path / "poller"
+    (root / "instances").mkdir(parents=True)
+    if org:
+        instance = root / "instances" / "site"
+        instance.mkdir()
+        (instance / "poller.toml").write_text(f'org = "{org}"\n\n[[repos]]\n{repo}')
+        (instance / "overlay.toml").write_text('[worker]\naccount = "codex:work"\n')
+    cfg = AppConfig(
+        accounts=[
+            dict(provider="codex", label=label, config_dir=str(tmp_path))
+            for label in ("work", "pool")
+        ]
+    )
+    cfg.poller.root = str(root)
+    cfg.usage.shared_cache_dir = str(tmp_path / "usage")
+    cfg.review.reviewer = "codex"
+    cfg.review.pool_account = "codex:pool"
+    cfg.review.account = pinned
+    cfg.review.ledger_file = str(tmp_path / "agent-reviews.json")
+    cfg.chat_board.nudge_state_file = str(tmp_path / "nudges")
+    with review_cutover.fence(cfg.chat_board, True) as path:
+        review_cutover.mark(path, "active")
+
+    async def current(_, row):
+        return True
+
+    def build(*args, **kwargs):
+        told.append(kwargs["asked"])
+        if case == "build fails":
+            raise RuntimeError("git broke")
+        if case.startswith("too big"):
+            sizes = dict(issue=(0, 0), code={}, code_room=0, over=7, fixed_over=True)
+            sizes["fixed"] = [("the root guide", 450_000)]
+            unread = ["the epic's comments"] * case.endswith("unread")
+            return review_package.Package(review_package.FAILED, sizes=sizes, missing=unread)
+        return real_build(*args, **kwargs) if epic else fine
+
+    fine = review_package.Package(review_package.PACKAGE, text="the package")
+    real_build = review_package.build
+    facts = {"title": "T", "body": "", "comments": []}
+    units, chats, told = [], [], []
+    monkeypatch.setattr(rp, "current", current)
+    monkeypatch.setattr(rp, "start_package", lambda _, row, choice: units.append(choice) or True)
+    monkeypatch.setattr(review_package, "git", lambda *a, **k: "f" * 40 + "\n")
+    monkeypatch.setattr(review_package, "read_issue", lambda issue: (facts, ""))
+    monkeypatch.setattr(review_package, "build", build)
+
+    async def chat(*args, **kwargs):
+        chats.append(args)
+        return True, ""
+
+    db = Db(tmp_path / "db")
+    app = SimpleNamespace(state=SimpleNamespace(config=cfg, control_db=db))
+    deck = _Deck(tmp_path)
+    deck.now = time.time()
+    base = deck.pull["baseRefName"] = "epic/5" if epic else "main"
+    manager = deck.reviewer(tmp_path, kind="codex", chats=False)
+    manager._read_epic = read_epic
+    manager.pool = rp.Pool(db.path, cfg.review.pool_account)
+    manager.pool.activate()
+    manager.policy = cfg
+
+    async def start(kind, path, text, token, *, astra):
+        return await rp.launch(app, path, text, token, astra, chat)
+
+    manager._start = start
+    try:
+        if account:
+            scope = Note(PULL.lower(), base, HEAD, "EPIC-NOTE-TEXT\n")
+            await manager.start(PULL, WORK, note="check the lock", epic=scope)
+            # What the agent asked and the release's scope reach the package too.
+            ((note, *step, release),) = told
+            assert note[1] == "check the lock" and "EPIC-NOTE-TEXT" in release[1]
+            assert len(step) == bool(epic) and "cut for length" not in str(step)
+            ((token, prompt),) = manager.pool.rows("SELECT token,choice FROM review_attempt")
+            choice = json.loads(prompt)
+            if epic:
+                said = [f for f in review_package.deck_findings(choice) if "read the epic" in f]
+                assert [unread in f for f in said] == [True] * bool(unread)
+                whole = "LAST RULE" in rp.package_files(cfg, token)[0].read_text()
+                assert whole == ("LAST RULE" in getattr(epic, "body", ""))
+            assert (choice["route"], choice["account"]) == ("package", account)
+            run = manager.pool.run(token)
+            if case == "build fails":
+                assert units == [] and run["state"] == "failed" and "git broke" in run["reason"]
+            else:
+                assert len(units) == 1 and run["state"] != "failed"
+        else:
+            # #5727: a text too big for even one pull request uses no round: it waits.
+            too_big = "root guide .450,000.* No review round was used"
+            why = {"too big": too_big, "too big and unread": "input. the epic's comments"}
+            why = why.get(case, "waiting for an eligible")
+            with pytest.raises(ReviewBusy, match=why) as refused:
+                await manager.start(PULL, WORK)
+            # A part that was not read comes before any size, which may be wrong without it.
+            assert isinstance(refused.value, ReviewTooBig) == (case == "too big")
+            assert units == []
+            rows = manager.pool.rows("SELECT status FROM review_attempt")
+            assert {row["status"] for row in rows} <= {"waiting"}
+        assert chats == [] and deck.started == []
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_evidence_gaps_read_a_head_the_checkout_lacks(tmp_path, monkeypatch):
+    """#5626: the check before a review fetches the head, then answers by the review's own
+    rule; whatever it cannot read is no gap, and it holds no place and writes no ledger."""
+    import subprocess
+
+    from agentdeck import review_package
+
+    def run(cwd, *args):
+        done = subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+            cwd=cwd,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return done.stdout.strip()
+
+    origin, clone = tmp_path / "origin", tmp_path / "clone"
+    origin.mkdir()
+    run(origin, "init", "-q", "-b", "main")
+    run(origin, "commit", "-q", "--allow-empty", "-m", "base")
+    run(tmp_path, "clone", "-q", str(origin), str(clone))
+    run(origin, "commit", "-q", "--allow-empty", "-m", "change")
+    head = run(origin, "rev-parse", "HEAD")
+    run(origin, "update-ref", "refs/pull/7/head", head)
+
+    deck = _Deck(tmp_path)
+    deck.checkout = clone
+    manager = deck.reviewer(tmp_path)
+    manager._work_pulls = lambda issue: (PULL, "owner/repo#8")
+    real, failing = agent_review.git, []
+
+    async def git(*args, cwd):
+        if args[:2] == ("remote", "get-url"):
+            return 0, "https://github.com/owner/repo.git"
+        return (1, "no route") if args[0] in failing else await real(*args, cwd=cwd)
+
+    manager._git = git
+    link = "https://github.com/owner/repo/issues/3#issuecomment-"
+
+    def issue(opening):
+        bodies = ("**Acceptance v1**", f"Use-case walkthrough: {opening}, against {link}1")
+        times = dict(created_at="2026-12-01T09:00:00Z", updated_at="2026-12-01T09:00:00Z")
+        comments = [
+            dict(times, html_url=f"{link}{n}", body=body, user={"login": "agent"})
+            for n, body in enumerate(bodies, 1)
+        ]
+        return {"title": "T", "body": "", "comments": comments}, ""
+
+    answer = [issue(f"#7 at `{head}`, see #8")]
+    monkeypatch.setattr(review_package, "read_issue", lambda ref: answer[0])
+
+    async def gaps(at=head, *, final=False):
+        return await manager.evidence_gaps("Owner/repo#7", at, "Owner/repo#3", final=final)
+
+    assert await gaps() == []
+    answer[0] = issue(f"#8 at `{head}`, then #7")
+    (gap,) = await gaps()
+    assert gap.endswith(f"the closest, {link}2, is first about owner/repo#8")
+    assert run(clone, "cat-file", "-t", head) == "commit"
+    # Not checked: a head pushed past, no fetch, commits unread, the issue unread, out of
+    # time.
+    assert await gaps("f" * 40) == []
+    failing.append("fetch")
+    assert await gaps() == []
+    failing.clear()
+    answer[0] = issue(f"#7 at `{head}`")
+    with monkeypatch.context() as patch:
+        patch.setattr(review_package, "_expand", lambda *a: 1 / 0)
+        assert await gaps() == []
+
+        def unread(*args):
+            raise review_package.GitError("git broke")
+
+        patch.setattr(review_package, "_expand", unread)
+        assert await gaps() == []
+    answer[0] = issue("#8")
+    with monkeypatch.context() as patch:
+        patch.setattr(agent_review, "EVIDENCE_LIMIT_S", 0)
+        assert await gaps() == []
+        assert await gaps(final=True) == ["Final review evidence could not be checked"]
+    await asyncio.gather(*manager._checks)
+    # #5743: no copy here of a repository the review reads is a gap, with the command that
+    # makes one; the deck then finds the copy that command made.
+    deck.checkout, answer[0] = None, issue(f"#7 at `{head}`")
+    (gap,) = await gaps()
+    assert await gaps(final=True) == [gap]
+    command = re.search("`git (.+)`", gap).group(1).split()
+    assert command[:3] == ["clone", "--no-checkout", "https://github.com/owner/repo.git"]
+    run(tmp_path, *command[:2], str(origin), command[3])
+    assert await gaps() == []
+    assert await manager.root_of("Owner/repo", PULL) == Path(command[3]).resolve()
+    states = {"owner/second": "OPEN", "owner/third": "CLOSED", "owner/fourth": None}
+
+    async def read_pull(repository, number):
+        return {"state": states[repository]} if states[repository] else None
+
+    manager._read_pull = read_pull
+    manager._work_pulls = lambda issue: (PULL, *(f"{name}#8" for name in states))
+    for state in ("OPEN", "MERGED"):
+        states["owner/second"] = state
+        (gap,) = await gaps()
+        assert "https://github.com/owner/second.git" in gap
+    # A read that hangs, in any place, hides no gap already known: the Work's own or another's.
+    hung = asyncio.Event()
+
+    async def slow_read(repository, number):
+        if repository != "owner/second":
+            await hung.wait()
+        return {"state": "OPEN"}
+
+    manager._read_pull = slow_read
+    with monkeypatch.context() as patch:
+        patch.setattr(agent_review, "EVIDENCE_LIMIT_S", 5)
+        for order in (("second", "third"), ("third", "second")):
+            manager._work_pulls = lambda issue, order=order: (
+                PULL,
+                *(f"owner/{n}#8" for n in order),
+            )
+            for final in (False, True):
+                (gap,) = await asyncio.wait_for(gaps(final=final), 2)
+                assert "https://github.com/owner/second.git" in gap
+        manager._clones = tmp_path / "none"
+        (gap,) = await asyncio.wait_for(gaps(), 2)
+        assert "https://github.com/owner/repo.git" in gap
+        manager._clones = Path(command[3]).parents[1]
+    hung.set()
+
+    # Nor does one that fails first, at the state read or at the lookup of the copy.
+    def broken_lookup(ref):
+        if ref.startswith("owner/third"):
+            raise OSError("no folder")
+        return []
+
+    async def broken_read(repository, number):
+        if repository == "owner/third":
+            raise OSError("no gh")
+        await asyncio.sleep(0.02)
+        return {"state": states["owner/second"]}
+
+    unchecked, lookup = ["Final review evidence could not be checked"], manager._checkout_of
+    manager._read_pull = broken_read
+    for checkout_of, alone in ((lookup, []), (broken_lookup, unchecked)):
+        manager._checkout_of = checkout_of
+        for order in (("second", "third"), ("third", "second")):
+            manager._work_pulls = lambda issue, order=order: (
+                PULL,
+                *(f"owner/{n}#8" for n in order),
+            )
+            states["owner/second"] = "OPEN"
+            for final in (False, True):
+                (gap,) = await gaps(final=final)
+                assert "https://github.com/owner/second.git" in gap
+            states["owner/second"] = "CLOSED"
+            assert await gaps() == []
+            assert await gaps(final=True) == alone
+    manager._checkout_of = lookup
+    manager._read_pull = read_pull
+    manager._work_pulls = lambda issue: (PULL, *(f"{name}#8" for name in states))
+    states["owner/second"] = "CLOSED"
+    assert await gaps() == []
+    deck.checkout, answer[0] = clone, (None, "gh api exited 4")
+    assert await gaps() == []
+    assert await gaps(final=True) == ["Final review evidence could not be checked"]
+    assert deck.started == [] and not (tmp_path / "agent-reviews.json").exists()

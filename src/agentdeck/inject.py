@@ -244,6 +244,9 @@ class QueuedMessage:
     # has to cross faster than the chat can ever cross it — which is how a chat
     # whose turn died silently sat in Deckhand's Working group for good (#2003).
     counts_as_work: bool = True
+    # The same id was handed over before, so a failure now does not mean it was not sent.
+    # The chat's held row says that; this queue never shows it as "Not sent" (#5625).
+    repeat: bool = False
     # Whether `on_handover` has already fired for this item. Two paths can be the
     # first to learn the provider took the send — the transcript event arriving,
     # and the provider call returning — and either may come first, so the flag is
@@ -272,6 +275,11 @@ class QueuedMessage:
         return tuple(
             media_type_for_suffix(image.suffix) or "" for image in self.images
         )
+
+    @property
+    def failed_repeat(self) -> bool:
+        """Only the stored message can report this outcome. The first send may have arrived."""
+        return self.repeat and self.state == "failed"
 
     @property
     def is_pending(self) -> bool:
@@ -346,7 +354,8 @@ def unsent_messages(status: InjectionStatus | None) -> list[QueuedMessage]:
     for item in reversed(status.items):
         if item.state != "failed":
             break
-        unsent.append(item)
+        if not item.failed_repeat:
+            unsent.append(item)
     return unsent[::-1]
 
 
@@ -480,11 +489,6 @@ class InjectionService:
     ):
         self.config = config
         self.pending_events = pending_events
-        # Why the deck sends nothing to this session now, or None (#2559): a person paused a
-        # Work it belongs to. Set by the app once its Work overview exists; consulted before a
-        # message is queued and again before one is taken off the queue, so a paused Work
-        # starts no new turn. A steer into the turn already running is not a new turn.
-        self.held: Callable[[str], str | None] = lambda _session_key: None
         self._on_change = on_change or (lambda _session_key: None)
         self._on_sent = on_sent or (lambda _session_key: None)
         self._on_send_failed = on_send_failed or (lambda _session_key: None)
@@ -692,7 +696,6 @@ class InjectionService:
         if (
             replay
             and self.config.enabled
-            and not self.held(key)
             and Capability.INJECT in target.session.capabilities
         ):
             item.state = "queued"
@@ -700,7 +703,7 @@ class InjectionService:
         elif replay:
             item.state = "failed"
             item.accepted_at = None
-            item.reason = self.held(key) or "The original session cannot receive this result yet"
+            item.reason = "The original session cannot receive this result yet"
         self._snapshot(key)
 
     def find_item(self, session_key: str, action_id: str) -> QueuedMessage | None:
@@ -741,6 +744,19 @@ class InjectionService:
             item.is_pending and not item.is_unacknowledged
             for item in self._items.get(session_key, ())
         )
+
+    def take_queued_efforts(self, session_key: str) -> list[tuple[QueuedMessage, str]]:
+        """Take the effort off every message still waiting here, and return what it was.
+
+        A switch of the chat's effort is newer than theirs (#5721); the caller puts
+        them back when the switch was refused.
+        """
+        taken = []
+        for item in self._items.get(session_key, ()):
+            if item.state == "queued" and item.effort:
+                taken.append((item, item.effort))
+                item.effort = None
+        return taken
 
     def discard(self, session_key: str, item_id: int) -> bool:
         """Forget one optimistic row the agent took and never wrote down.
@@ -1250,6 +1266,7 @@ class InjectionService:
         client_action_id: str | None = None,
         allow_over_budget: bool = False,
         counts_as_work: bool = True,
+        repeat: bool = False,
         dispatch=None,
     ) -> InjectResult:
         revival = self._revivals.get(session.key)
@@ -1257,9 +1274,6 @@ class InjectionService:
             await revival.wait()
         if not self.config.enabled:
             return InjectResult(False, "message injection is disabled")
-        held = self.held(session.key)
-        if held:
-            return InjectResult(False, held)
         if Capability.INJECT not in session.capabilities and not self.can_queue(session.key):
             return InjectResult(False, "this session cannot be injected safely")
         message = message.strip()
@@ -1326,6 +1340,7 @@ class InjectionService:
             effort=effort,
             allow_over_budget=allow_over_budget,
             counts_as_work=counts_as_work,
+            repeat=repeat,
             dispatch=dispatch,
         )
         self._next_id += 1
@@ -1383,14 +1398,11 @@ class InjectionService:
             await revival.wait()
         if not self.config.enabled:
             return InjectResult(False, "message injection is disabled")
-        held = self.held(session.key)
-        if held:
-            return InjectResult(False, held)
         if Capability.INJECT not in session.capabilities and not self.can_queue(session.key):
             return InjectResult(False, "this session cannot be injected safely")
         source = self._items.get(source_key, [])
         item = next((queued for queued in source if queued.id == item_id), None)
-        if item is None or item.state != "failed":
+        if item is None or item.state != "failed" or item.failed_repeat:
             return InjectResult(False, "this message is no longer waiting to be sent again")
         if item.dispatch and item.dispatch.payload:
             return InjectResult(False, "the original Mac delivery is still being checked")
@@ -1422,20 +1434,21 @@ class InjectionService:
     ) -> None:
         # Files the provider took, or may have taken: see ``_defer_cleanup``.
         kept_files: set[Path] = set()
+
+        def cleanup(item: QueuedMessage, *, accepted: bool = False) -> None:
+            # A failed repeat leaves the original uploads with the uncertain held row.
+            if item.repeat and not accepted:
+                return
+            cleanup_uploaded_files(
+                [*item.images, *(path for path in item.files if path not in kept_files)]
+            )
+
         try:
             while True:
                 items = self._items.get(session.key, [])
                 item = next((queued for queued in items if queued.state == "queued"), None)
                 if item is None:
                     break
-                held = self.held(session.key)
-                if held:
-                    # Queued before the Work was paused: never sent, so dropping it is safe.
-                    item.state = "failed"
-                    item.reason = held
-                    cleanup_uploaded_files([*item.images, *item.files])
-                    self._snapshot(session.key)
-                    continue
                 transcript_offset = transcript_seq = 0
                 cursor = getattr(provider, "transcript_cursor", None)
                 if cursor is not None:
@@ -1462,6 +1475,7 @@ class InjectionService:
                 ):
                     self._on_sent(session.key)
                 self._snapshot(session.key)
+                accepted = False
                 try:
                     kwargs = {"images": list(item.images)} if item.images else {}
                     if item.effort:
@@ -1512,13 +1526,9 @@ class InjectionService:
                             transcript_offset,
                             transcript_seq,
                         )
+                    accepted = result.accepted
                 finally:
-                    cleanup_uploaded_files(
-                        [
-                            *item.images,
-                            *(path for path in item.files if path not in kept_files),
-                        ]
-                    )
+                    cleanup(item, accepted=accepted)
                 self._finish_delivery(session.key, item, result)
                 # No cursor means no way to read the transcript, and the resend
                 # is only ever made on transcript evidence.
@@ -1536,7 +1546,7 @@ class InjectionService:
                         if pending.state == "queued":
                             pending.state = "failed"
                             pending.reason = "not sent because the previous turn failed"
-                            cleanup_uploaded_files([*pending.images, *pending.files])
+                            cleanup(pending)
                     self._snapshot(session.key)
                     break
         except asyncio.CancelledError:
@@ -1544,12 +1554,7 @@ class InjectionService:
                 if item.state in ("queued", "running"):
                     item.state = "failed"
                     item.reason = "injection cancelled"
-                    cleanup_uploaded_files(
-                        [
-                            *item.images,
-                            *(path for path in item.files if path not in kept_files),
-                        ]
-                    )
+                    cleanup(item)
             self._note_send_failed(session.key)
             self._snapshot(session.key, "failed")
             raise
@@ -1559,12 +1564,7 @@ class InjectionService:
                 if item.state in ("queued", "running"):
                     item.state = "failed"
                     item.reason = str(exc)
-                    cleanup_uploaded_files(
-                        [
-                            *item.images,
-                            *(path for path in item.files if path not in kept_files),
-                        ]
-                    )
+                    cleanup(item)
             self._note_send_failed(session.key)
             self._snapshot(session.key, "failed")
         finally:
@@ -1703,6 +1703,7 @@ class InjectionService:
         sandbox: str | None = None,
         role: str | None = None,
         worker_key: str | None = None,
+        past_cap: bool = False,
     ) -> InjectResult:
         """Start a session, optionally under a token the caller minted.
 
@@ -1776,6 +1777,7 @@ class InjectionService:
                     role=role,
                     worker_key=worker_key,
                     notes_key=notes_key,
+                    past_cap=past_cap,
                 ),
                 name=f"new-session:{account.key}",
             )
@@ -1829,6 +1831,7 @@ class InjectionService:
         role: str | None = None,
         worker_key: str | None = None,
         notes_key: str | None = None,
+        past_cap: bool = False,
     ) -> InjectResult | None:
         """Spawn the session; return the provider's answer, ``None`` if it raised.
 
@@ -1846,6 +1849,9 @@ class InjectionService:
                 kwargs["effort"] = effort
             if allow_over_budget:
                 kwargs["allow_over_budget"] = True
+            # Only the Continue button asks for this (#5598).
+            if past_cap:
+                kwargs["past_cap"] = True
             # Only a side chat sends these (#2485), so every other start keeps
             # calling providers exactly as before.
             if fork_from is not None:
@@ -2447,7 +2453,11 @@ class InjectionService:
         items = self._items.get(session_key, [])
         active = next((item for item in items if item.state == "running"), None)
         queued = any(item.state == "queued" for item in items)
-        last = items[-1] if items else None
+        # A failed repeat is not this queue's failure to show (``QueuedMessage.repeat``).
+        last = next(
+            (item for item in reversed(items) if not item.failed_repeat),
+            None,
+        )
         if active is not None:
             state = "running"
         elif queued:
@@ -2455,7 +2465,7 @@ class InjectionService:
         elif last is not None:
             state = last.state
         else:
-            state = fallback
+            state = "complete" if items else fallback
         reason = last.reason if last is not None and last.state == "failed" else None
         self._remember(
             session_key,

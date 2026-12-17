@@ -61,6 +61,7 @@ from agentdeck.jobs import (
     NOTIFY_HOST_BUSY_GIVE_UP_S,
     QUEUED,
     QUEUED_TTL_S,
+    REMOTE_LANES,
     RUNNING,
     SPILL_PAUSE_S,
     UNREACHABLE_SKIP_S,
@@ -69,6 +70,7 @@ from agentdeck.jobs import (
     JobError,
     JobQueue,
     NotifyOutcome,
+    _can_start_here,
     _Running,
     default_lane,
     job_message,
@@ -1210,6 +1212,99 @@ async def test_an_unreachable_cluster_is_skipped_for_a_while_and_the_retry_goes_
         lost.write_text(line + "\n", encoding="utf-8")
         assert queue._mark_if_unreachable(other, 69) is None, line
     assert queue._skipped_lanes() == frozenset()
+
+
+TMP_FULL_LINE = (
+    "kube_pytest: pytest exited 1, but the pod's temp space (/tmp, 2Gi) filled up, "
+    "so this is not a test failure"
+)
+
+
+async def test_a_pod_whose_temp_space_filled_up_is_retried_here_and_names_no_failure(tmp_path):
+    """#5676: exit 74 says the pod's /tmp filled up. The failures it printed are not the
+    commit's, and another pod would fill up too, so the one retry runs on this host; a lane
+    the submitter named is kept."""
+    worktree = _fake_worktree(tmp_path)
+    summary = "=== short test summary info ===\nFAILED tests/test_a.py::test_b - disk is full"
+    _profile_runner(
+        worktree,
+        f"echo '{summary}'\necho '=== 1 failed, 2 passed in 1.00s ==='\necho \"{TMP_FULL_LINE}\"\n"
+        "exit 74\n",
+    )
+    local = worktree / ".venv" / "bin" / "python"
+    local.parent.mkdir(parents=True)
+    local.write_text("#!/bin/bash\necho '=== 3 passed in 1.00s ==='\n", encoding="utf-8")
+    local.chmod(0o755)
+    queue = _queue(tmp_path)
+    await queue.start()
+
+    async def verify(**placed) -> tuple[Job, Job]:
+        job = queue.submit(
+            command=["pytest", "-q"], cwd=str(worktree), lane=KUBE, purpose=VERIFICATION,
+            run_id="gen-1", work_id="github_issue:eerovil/agentdeck#1", **placed,
+        )
+        first = await _settle(queue, job.id)
+        retry = await _wait_for(
+            lambda: next((row for row in queue.list() if row.follows == first.id), None),
+            what="the retry to be submitted",
+        )
+        return queue.get(first.id), await _settle(queue, retry.id)
+
+    first, retry = await verify(lane_defaulted=True)
+    named, again = await verify()
+    # A checkout this host cannot run it from keeps its one retry, in a pod: a bare pytest
+    # needs the checkout's virtualenv, and so does the path select_suite.py prints.
+    local.unlink()
+    bare = await verify(lane_defaulted=True)
+    await queue.stop()
+
+    assert (bare[1].lane in REMOTE_LANES, bare[1].exit_code) == (True, 74)
+    assert not _can_start_here(str(worktree), [".venv/bin/pytest", "-q"])
+    assert (first.exit_code, first.failures, first.failures_complete) == (74, (), False)
+    assert first.result_class == "infrastructure"
+    said = job_message(first)
+    assert "gave no test result: the test pod's temp space filled up" in said
+    assert "do not fix or recheck them" in said and "Failing tests" not in said
+    assert (retry.lane, retry.state) == (LOCAL, DONE)
+    assert (named.exit_code, again.lane, again.exit_code) == (74, KUBE, 74)
+    assert not [row for row in queue.list() if row.follows == again.id]
+
+
+@pytest.mark.parametrize("ran", ["an older runner", "another project's runner", "a script here"])
+async def test_a_command_that_exits_74_by_itself_keeps_its_failures(tmp_path, ran):
+    """#5676: only this project's pod runner, with its own line, says a temp space filled up.
+    Another project's runner, or a command here, failed as any other does even when its output
+    holds that same line."""
+    worktree = _fake_worktree(tmp_path)
+    body = (
+        "echo '=== short test summary info ==='\necho 'FAILED tests/test_a.py::test_b - boom'\n"
+        "echo '=== 1 failed, 2 passed in 1.00s ==='\n"
+    )
+    _profile_runner(worktree, body + "exit 74\n")
+    cwd, command, lane = worktree, ["pytest", "-q"], KUBE
+    if ran != "an older runner":
+        script = worktree / "own.sh"
+        command, lane = [str(script)], LOCAL
+        if ran == "another project's runner":
+            trailhead = _fake_trailhead(tmp_path)
+            script = trailhead / "helm" / "app" / "jobs" / "test" / "run.sh"
+            cwd, command, lane = trailhead / "web", ["pytest", "-q"], KUBE
+        script.write_text(f'#!/bin/bash\n{body}echo "{TMP_FULL_LINE}"\nexit 74\n', encoding="utf-8")
+        script.chmod(0o755)
+    queue = _queue(tmp_path)
+    await queue.start()
+    job = queue.submit(
+        command=command, cwd=str(cwd), lane=lane, purpose=VERIFICATION,
+        run_id="gen-1", work_id="github_issue:eerovil/agentdeck#1",
+    )
+    ended = await _settle(queue, job.id)
+    await queue.stop()
+
+    assert (ended.exit_code, ended.result_class) == (74, "failure")
+    assert ended.failures == ("tests/test_a.py::test_b",)
+    said = job_message(ended)
+    assert "temp space" not in said.split("Last output:")[0] and "Failing tests:" in said
+    assert not [row for row in queue.list() if row.follow_kind == "resubmit"]
 
 
 async def test_a_kubelet_drop_retries_on_its_lane_and_a_refused_retry_is_said(
@@ -2531,7 +2626,12 @@ async def test_a_crash_after_fenced_delivery_replays_without_a_second_write(tmp_
         # A verification queued at the new head has no tested head yet; the head its checkout
         # was at when it was submitted says where it is (#5187 helper checks).
         ("queued", flaky.BASE),
+        ("queued topic\u2028suffix", flaky.RERUN),
+        ("queued topic\u2029", flaky.BASE),
+        ("queued topic\u0085suffix", flaky.RESUBMIT),
         ("running", flaky.RESUBMIT),
+        *(("sibling", kind) for kind in (flaky.RERUN, flaky.BASE, flaky.RESUBMIT)),
+        ("mixed", flaky.RERUN),
         ("", flaky.RERUN),
         ("queued at the old head", flaky.RERUN),
         # A poller Run's card waits on the message even from a rerun with no run_id of its
@@ -2549,24 +2649,58 @@ async def test_a_follow_up_of_a_head_the_work_moved_past_does_not_wake_its_chat(
     run = "gen-1" if moved_on.endswith("Run's") else ""
 
     def tested(head: str) -> dict:
-        return {"head": head, "repository": "eerovil/agentdeck"}
+        return {"head": head, "repository": "eerovil/agentdeck", "branch": "topic"}
 
     follow = {"follows": "v", "follow_kind": kind, "state": "failed", "exit_code": 1}
     if kind == flaky.RESUBMIT:
-        follow |= {"purpose": VERIFICATION, "work_id": work, "tested_workspace": tested("old")}
+        follow |= {
+            "purpose": VERIFICATION,
+            "work_id": work,
+            "tested_workspace": tested("old"),
+            "tested_branch": "topic",
+        }
     rows = [
-        _row(id="v", purpose=VERIFICATION, work_id=work, run_id=run, state="failed",
-             exit_code=1, finished_at=now, notified=True, submitted_at=now - 60,
-             tested_workspace=tested("old")),
+        _row(
+            id="v",
+            purpose=VERIFICATION,
+            work_id=work,
+            run_id=run,
+            state="failed",
+            exit_code=1,
+            finished_at=now,
+            notified=True,
+            submitted_at=now - 60,
+            tested_workspace=tested("old"),
+            tested_branch="topic",
+        ),
         _row(id="r", finished_at=now, submitted_at=now - 50, **follow),
     ]
     if moved_on:
         queued = moved_on.startswith("queued")
         at = "old" if moved_on.endswith("old head") else "new"
-        rows.append(_row(id="n", purpose=VERIFICATION, work_id=work, run_id=run,
-                         submitted_at=now - 40, state=QUEUED if queued else RUNNING,
-                         tested_workspace=None if queued else tested(at),
-                         submitted_workspace=tested(at)))
+        submitted = tested(at)
+        if moved_on.startswith("queued topic"):
+            from test_flaky_verification import _git_repo
+
+            repo = _git_repo(tmp_path / "git")
+            branch = moved_on.removeprefix("queued ")
+            subprocess.run(["git", "-C", str(repo), "switch", "-qc", branch], check=True)
+            submitted = jobs_module.checkout_at(str(repo))
+        rows.append(
+            _row(
+                id="n",
+                purpose=VERIFICATION,
+                work_id=work,
+                run_id=run,
+                submitted_at=now - 40,
+                state=QUEUED if queued else RUNNING,
+                tested_branch={"sibling": "other", "mixed": ""}.get(moved_on, "topic"),
+                tested_workspace=None
+                if queued
+                else dict(tested(at), branch="other" if moved_on == "sibling" else "topic"),
+                submitted_workspace=submitted,
+            )
+        )
     _write_jobs(tmp_path, rows)
     sent: list[str] = []
 
@@ -2581,49 +2715,125 @@ async def test_a_follow_up_of_a_head_the_work_moved_past_does_not_wake_its_chat(
     silenced = moved_on in {"running", "queued"}
     assert queue.get("r").notified is True
     assert sent == ([] if silenced else ["r"])
+    if moved_on.startswith("queued topic"):
+        from test_flaky_verification import FLAKE, _verif
+
+        later = queue.get("n").to_dict()
+        failed = _verif(work_id=work, run_id="", submitted_at=now - 60)
+        assert flaky.follow_up(failed, [failed, later]) == flaky.FollowUp(
+            flaky.RERUN, "v", (FLAKE,)
+        )
+        assert later["submitted_workspace"]["branch"] == branch
     # The queued one is named by the head it was submitted at (#5187 review).
     said = "Not announced: verification v was superseded by job n at new."
     assert (said in queue.get("r").note) is silenced
 
 
-async def test_no_rerun_is_submitted_once_a_newer_head_is_queued_while_its_checkout_is_made(
-    tmp_path, monkeypatch
-):
+@pytest.mark.parametrize("kind", [flaky.RERUN, flaky.BASE])
+@pytest.mark.parametrize("branch", ["topic", "sibling"])
+async def test_recheck_the_branch_after_preparing_a_checkout(tmp_path, monkeypatch, kind, branch):
     """#5187 review: making the pinned checkout yields, and a verification of the new head
     queued meanwhile must stop the rerun, and its unused checkout is removed."""
     now = time.time()
     work = "github_issue:eerovil/agentdeck#5184"
     pinned = tmp_path / "pinned"
+    pinned.mkdir()
     removed: list[str] = []
-    _write_jobs(tmp_path, [
-        _row(id="v", purpose=VERIFICATION, work_id=work, state="failed", exit_code=1,
-             finished_at=now, notified=True, submitted_at=now - 60,
-             tested_workspace={"head": "old", "repository": "eerovil/agentdeck"}),
-    ])
+    _write_jobs(
+        tmp_path,
+        [
+            _row(
+                id="v",
+                purpose=VERIFICATION,
+                work_id=work,
+                state="failed",
+                exit_code=1,
+                finished_at=now,
+                notified=True,
+                submitted_at=now - 60,
+                tested_branch="topic",
+                tested_workspace={"head": "old", "repository": "eerovil/agentdeck"},
+            ),
+        ],
+    )
     queue = _queue(tmp_path)
     queue.load()
 
     def pin(cwd, head, prefix):
-        queue._jobs["n"] = Job.from_dict(_row(
-            id="n", purpose=VERIFICATION, work_id=work, state=QUEUED, submitted_at=now,
-            submitted_workspace={"head": "new", "repository": "eerovil/agentdeck"},
-        ))
+        queue._jobs["n"] = Job.from_dict(
+            _row(
+                id="n",
+                purpose=VERIFICATION,
+                work_id=work,
+                state=QUEUED,
+                submitted_at=now,
+                submitted_workspace={
+                    "head": "new",
+                    "repository": "eerovil/agentdeck",
+                    "branch": branch,
+                },
+            )
+        )
         return str(pinned)
 
     monkeypatch.setattr(jobs_module, "_pinned_checkout", pin)
     monkeypatch.setattr(jobs_module, "_remove_pinned_checkout", removed.append)
     before = set(queue._jobs)
-    await queue._submit_follow_up(queue.get("v"), flaky.FollowUp(flaky.RERUN, "v", ("t",)))
+    await queue._submit_follow_up(queue.get("v"), flaky.FollowUp(kind, "v", ("t",)))
+    if branch == "topic":
+        assert set(queue._jobs) - before == {"n"}
+        assert removed == [str(pinned)]
+    else:
+        assert [j.follow_kind for j in queue.list() if j.follows] == [kind]
+        assert removed == []
 
-    assert set(queue._jobs) - before == {"n"}
-    assert removed == [str(pinned)]
+
+def test_only_confirmed_detachment_inherits_the_release_branch(tmp_path, monkeypatch):
+    from test_flaky_verification import _git_repo
+
+    from agentdeck.poller_engine import workspace
+
+    repo = str(_git_repo(tmp_path / "git"))
+    claim = jobs_module.checkout_at(repo)
+    job = Job.from_dict(
+        _row(cwd=repo, submitted_workspace=dict(claim, branch="topic", pinned=True))
+    )
+    attached = workspace.collect_workspace_snapshot(repo, command=job.command)
+    assert jobs_module._tested_branch(job, attached) == "master"
+    assert jobs_module._tested_branch(job, replace(attached, branch="other")) == ""
+    subprocess.run(["git", "-C", repo, "switch", "-q", "--detach"], check=True)
+    detached = workspace.collect_workspace_snapshot(repo, command=job.command)
+    assert jobs_module._tested_branch(job, detached) == "topic"
+    for change in ({"head": "other"}, {"repository": "o/r"}, {"pinned": False}, {"branch": ""}):
+        other = replace(job, submitted_workspace={**job.submitted_workspace, **change})
+        assert jobs_module._tested_branch(other, detached) == ""
+    run = workspace._run
+
+    def fail_branch(cwd, args, *rest):
+        return (1, (b"", False)) if args[0] == "branch" else run(cwd, args, *rest)
+
+    monkeypatch.setattr(workspace, "_run", fail_branch)
+    failed = workspace.collect_workspace_snapshot(repo, command=job.command)
+    assert failed.as_record() == detached.as_record()
+    for snapshot, expected in ((failed, ""), (detached, "topic")):
+        tested = replace(
+            job,
+            tested_branch=jobs_module._tested_branch(job, snapshot),
+            tested_workspace=snapshot.as_record(),
+        )
+        retry = jobs_module._claimed_workspace(Job.from_dict(tested.to_dict()))
+        assert retry["branch"] == expected
+        assert (
+            jobs_module._tested_branch(replace(job, submitted_workspace=retry), detached)
+            == expected
+        )
 
 
 def test_a_verification_reads_its_checkouts_head_when_submitted(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
     for args in (
-        ["init", "-q"],
+        ["init", "-q", "-b", "topic"],
         ["remote", "add", "origin", "git@github.com:Eerovil/AgentDeck.git"],
         ["-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "--allow-empty", "-m", "x"],
     ):
@@ -2632,7 +2842,10 @@ def test_a_verification_reads_its_checkouts_head_when_submitted(tmp_path):
         ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
     ).stdout.strip()
 
-    assert jobs_module.checkout_at(str(repo)) == {
+    submitted = jobs_module.checkout_at(str(repo))
+    assert Job.from_dict(_row(submitted_workspace=submitted)).submitted_workspace == submitted
+    assert submitted == {
+        "branch": "topic",
         "head": head,
         "repository": "eerovil/agentdeck",
         "root": str(repo),
@@ -2951,6 +3164,25 @@ def _runtime_app(tmp_path):
     )
 
 
+async def test_runtime_forwards_the_release_branch_to_the_queue(tmp_path, monkeypatch):
+    app = _runtime_app(tmp_path)
+    called = []
+
+    async def record(work, repo, head, **kwargs):
+        called.append((kwargs["branch"], kwargs["command"]))
+
+    monkeypatch.setattr(app.state.jobs, "rerun_verification", record)
+    body = {"work_id": "github_issue:o/r#1", "repository": "o/r", "head": "a" * 40}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://runtime") as client:
+        for command in (None, ["bin/test.sh"], ["bin/test.sh", "--fast"]):
+            result = await client.post(
+                "/jobs/rerun-verification", json=dict(body, command=command, branch="target")
+            )
+            assert result.status_code == 200 and called[-1] == ("target", command)
+        await client.post("/jobs/rerun-verification", json=body)
+        assert called[-1] == ("", None)
+
+
 async def test_the_runtime_accepts_lists_and_refuses_unknown_jobs(tmp_path):
     app = _runtime_app(tmp_path)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://runtime") as client:
@@ -3193,6 +3425,28 @@ async def test_conditional_verification_at_submission(tmp_path, monkeypatch):
         assert {first.get("reused"), second.get("reused")} == {None, "queued"}
         assert not verification_gap([first], work, workspace["head"], "o/r")
         assert (await submit(work_id="github_issue:o/r#2"))["id"] != first["id"]
+        # A report on an unchanged commit needs a new job, even with --if-needed.
+        after = time.time()
+        app.state.budget_db.append_review_event(
+            "o/r#8",
+            workspace["head"],
+            "final_review",
+            "report",
+            after,
+            dict(work=work, after=after),
+        )
+        fresh, duplicate = await asyncio.gather(submit(), submit())
+        assert fresh["id"] == duplicate["id"] != first["id"]
+        # A report made after that run, on the same findings, asks for no further one (#5724).
+        app.state.budget_db.append_review_event(
+            "o/r#8",
+            workspace["head"],
+            "final_review",
+            "later report",
+            time.time() + 5,
+            dict(work=work, report="later"),
+        )
+        assert (await submit())["id"] == fresh["id"]
         assert (await submit(command=["true", "other"]))["id"] != first["id"]
         (tmp_path / "sub").mkdir()
         assert (await submit(cwd=str(tmp_path / "sub")))["id"] != first["id"]

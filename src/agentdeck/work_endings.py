@@ -103,29 +103,20 @@ REVIEW_PASSED_NUDGE_TEXT = (
 DESIGN_WAIT_NUDGE_TEXT = (
     "AgentDeck: your last turn on {ref} ended, and the review of {pulls} waits on the Work's"
     " design review, which was asked for and has not answered. Its verdict comes to this chat"
-    " as a message: once it passes, call `POST $AGENTDECK_URL/api/sessions/<key>/pre-review-done`"
-    " with {bodies}. Until then, end your turn on that wait, or on anything else still to do."
-)
-#: Instead, when the design-review series limit stopped the design's review until the owner
-#: answers (#4800): ``pre-review-done`` is refused until then, so the deck does not ask for it.
-DESIGN_LIMIT_NUDGE_TEXT = (
-    "AgentDeck: your last turn on {ref} ended, and the review of {pulls} waits on the Work's"
-    " design review, which the design-review series limit holds until the owner answers"
-    " (#4765). Ask them in your question box if you have not: one more review series, code"
-    " without a design review, or pause the Work. Send their answer as"
-    ' `POST $AGENTDECK_URL/api/sessions/<key>/design-review` with `{{"owner": "more"}}` or'
-    ' `{{"owner": "skip"}}`; a pause is the `parked` label on the issue. Once the design no'
-    " longer holds the code, call `POST $AGENTDECK_URL/api/sessions/<key>/pre-review-done`"
-    " with {bodies}."
-    " Until then, end your turn on that question, or on anything else still to do."
+    " as a message. After a pass or correction and any required owner answers, call"
+    " `POST $AGENTDECK_URL/api/sessions/<key>/pre-review-done`"
+    ' with {bodies} plus "prepare": true. Check the head, then replace prepare'
+    " with the returned action and POST again. Until then,"
+    " end your turn on that wait, or on anything else still to do."
 )
 PRE_REVIEW_NUDGE_TEXT = (
     "AgentDeck: your last turn on {ref} ended, but the review of {pulls} has not started: it"
-    " waits on you. Read its pre-review checklist under `{folder}/` if its file is there"
-    " (your `gh pr ready` saved what it printed), else in this chat. No review runs, and"
+    " waits on you. Read its pre-review checklist in this chat. No review runs, and"
     " nothing merges, until you go through it and call `POST"
     " $AGENTDECK_URL/api/sessions/<key>/pre-review-done` with {bodies} (one call per pull"
-    " request). If an earlier review said minor-fixes or no-code, it does not cover this head:"
+    ' request). Add "prepare": true first, check the head, then replace prepare'
+    " with the returned action and POST again. Reuse that action on retry."
+    " If an earlier review said minor-fixes or no-code, it does not cover this head:"
     " the deck's record says it needs its own review. Do it now."
 )
 

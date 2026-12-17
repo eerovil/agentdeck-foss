@@ -100,6 +100,9 @@ def waits(data, now, alive):
         if key.startswith("design:"):
             issue = key.split(":", 1)[1].lower()
             try:
+                if isinstance(entry, dict) and entry.get("unknown"):
+                    data.unknown.add(issue)
+                    continue
                 add(issue, entry["since"], entry.get("astra_comment") or entry.get("comment"))
             except (KeyError, TypeError, ValueError, OverflowError, OSError):
                 data.unknown.add(issue)

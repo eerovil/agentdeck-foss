@@ -252,6 +252,24 @@ class CodexRuntimeClient(RuntimeSocketClient):
             "bypass-permissions", {"thread_id": thread_id, "enabled": enabled}
         )
 
+    async def set_model(
+        self,
+        thread_id: str,
+        *,
+        model: str | None,
+        effort: str | None,
+        expected_model: str | None = None,
+    ) -> InjectResult:
+        return await self._post(
+            "model",
+            {
+                "thread_id": thread_id,
+                "model": model,
+                "effort": effort,
+                "expected_model": expected_model,
+            },
+        )
+
     async def steer(
         self, thread_id: str, message: str, *, images: list[Path] | None = None
     ) -> InjectResult:

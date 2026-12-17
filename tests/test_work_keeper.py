@@ -794,11 +794,8 @@ def test_an_epics_own_chat_hears_each_sub_issue_that_needs_the_person(db, monkey
         state_of=lambda message_id: states.get(
             message_id, "sent" if message_id in stored else None
         ),
-        ids_since=lambda chat_id, prefix, since: [
-            key for key in stored if key.startswith(prefix) and stored[key].chat_id == chat_id
-        ],
         schedule=lambda message: stored.setdefault(message.id, message),
-        pending_ids=lambda: frozenset(),  # each relay counts as sent at once
+        unsent=lambda prefix: {},  # each relay counts as sent at once
     )
     state = SimpleNamespace(chat_identity_key=lambda key: key)
     app = SimpleNamespace(
@@ -841,13 +838,13 @@ def test_an_epics_own_chat_hears_each_sub_issue_that_needs_the_person(db, monkey
     service = SimpleNamespace(
         _app=app,
         _rearm=SimpleNamespace(set=lambda: rearmed.append(True)),
-        _relayed={},
         _relay_owed=False,
     )
     service._withdraw_relays = lambda *args: WorkOverviewService._withdraw_relays(service, *args)
 
     def stop(number, at=1.0, chats=(), category="needs_answer", asks="box"):
         return SimpleNamespace(
+            question_key=f"box-{number}-{at}",
             work_id=f"github_issue:owner/repo#{number}",
             key=f"github_issue:owner/repo#{number}@{at}:{category}",
             category=category,
@@ -869,13 +866,13 @@ def test_an_epics_own_chat_hears_each_sub_issue_that_needs_the_person(db, monkey
     # No keeper: the epic's chat hears, with the question; a closed parent's or an unknown
     # parent's child tells nobody, and nor does a stop whose own chat is the epic's.
     [told] = tell(stop(11), stop(21), stop(31), stop(12, chats=(CHAT,)))
-    assert told.chat_id == CHAT and told.id.startswith("epic-needs:")
+    assert told.chat_id == CHAT and told.id.startswith("epic-ask:")
     assert "owner/repo#11" in told.text and 'question box: "Which colour?"' in told.text
     # #5050: it may answer for the person only at their word, by the route that marks it.
     assert "unless they told you in this chat to" in told.text
     # #5280: an empty list from a pass whose read failed is no reason to stay silent.
     assert (
-        "/api/works/owner/repo/11/question: if its `complete` is true and it lists no question"
+        "/api/works/owner/repo/11/question: if its `complete` is true and no `asking` entry"
         in told.text
     )
     assert f'"for_owner_by": "{CHAT}"' in told.text
@@ -884,17 +881,20 @@ def test_an_epics_own_chat_hears_each_sub_issue_that_needs_the_person(db, monkey
     assert '"step": "owner/repo#11"' in told.text
     assert '"from": "<your session token>"' in told.text
     assert "this chat's instructions" in told.text and "never the session key" in told.text
-    assert "report the missing token and skip the PUT" in told.text
+    # #5703: where each provider's chat has the token, and that nobody prints one.
+    assert "an empty variable there is not a missing token" in told.text
+    assert "report the missing token, print no token and skip the PUT" in told.text
     assert "the person still picks" in told.text and "you are how they hear of it" in told.text
     assert tell(stop(11)) == []
     # The hourly wake on or off changes nothing: a new stop (and a sub-issue added later)
     # reaches the epic's chat again, never under the keeper chat mode's own ids.
     assert db.keeper_on(PARENT.work_id, CHAT)
-    assert [m.id[:11] for m in tell(stop(11, at=3.0), stop(13, at=3.0))] == ["epic-needs:"] * 2
-    # A needs-you wait's own message for the stop already told that chat.
+    assert [m.id[:9] for m in tell(stop(11, at=3.0), stop(13, at=3.0))] == ["epic-ask:"] * 2
+    # A needs-you wait's own message for the stop names no question: it hides none (the
+    # owner's pick, Simplify, #5535 review 7).
     digest = hashlib.sha256(stop(12, at=5.0).key.encode()).hexdigest()[:12]
     stored[f"wake-on:w1:{digest}"] = SimpleNamespace(chat_id=CHAT)
-    assert tell(stop(12, at=5.0)) == []
+    assert len(tell(stop(12, at=5.0))) == 1 and tell(stop(12, at=5.0)) == []
     # Only a move into Needs answer with a known time tells the epic.
     assert tell(stop(11, at=6.0, category="ready_for_merge"), stop(11, at=0.0)) == []
     assert service._relay_at is None and rearmed == []
@@ -921,15 +921,14 @@ def test_an_epics_own_chat_hears_each_sub_issue_that_needs_the_person(db, monkey
     # answering through a box.
     [chat] = tell(stop(13, at=now - 91, asks="chat"))
     assert "asks the person in its own chat" in chat.text and "Which colour?" in chat.text
-    # Its check reads the Work's attention, not /question, nor its section, which says folded
-    # for a sub-issue that still asks (#5280).
-    assert "for_owner_by" not in chat.text and "/question" not in chat.text
+    # Its check reads this one question by its ref, not the Work's attention or section, which
+    # another question or a fold can hold up (#5280, #5535 review 12).
+    assert "for_owner_by" not in chat.text and "answer_body" not in chat.text
     assert "keeper/advice" not in chat.text, "no box to pick in"
-    assert (
-        "/api/works/owner/repo/13: if its `complete` is true and its `attention` is not"
-        " needs_answer, it no longer asks" in chat.text
-    )
-    assert "needs_you" not in chat.text
+    ref = chat.id.rpartition(":")[2]
+    assert f'no `asking` entry has the `ref` "{ref}", this question no longer asks' in chat.text
+    assert f'"question": "{ref}"' in chat.text
+    assert "needs_you" not in chat.text and "`attention`" not in chat.text
     # #5110: the person answers it through the epic, whose chat passes the answer on.
     assert "POST $AGENTDECK_URL/api/works/owner/repo/13/message" in chat.text
     assert "pass their answer on" in chat.text
@@ -937,23 +936,245 @@ def test_an_epics_own_chat_hears_each_sub_issue_that_needs_the_person(db, monkey
     # Withdrawn while unsent once the sub-issue no longer asks (#5060), on a complete pass
     # only; a relay already sent, or one whose stop still asks, is left alone.
     cancelled: list[tuple[str, str]] = []
-    service._relayed.clear()  # those above count as sent
-    messages.pending_ids = lambda: frozenset(service._relayed)
-    messages.cancel = lambda message_id, chat_id: cancelled.append((message_id, chat_id))
+    sent = set(stored)  # those above count as sent
+    waiting = lambda prefix="epic-ask:": {  # noqa: E731
+        key: CHAT for key in stored if key.startswith(prefix) and key not in sent
+    }
+    messages.unsent = waiting
+
+    def withdraw(message_id, chat_id):
+        cancelled.append((message_id, chat_id))
+        sent.add(message_id)
+
+    messages.cancel = withdraw
     first, second = sorted(
         tell(stop(13, at=now - 200), stop(11, at=now - 200)), key=lambda m: "#11" in m.text
     )
     assert "#13" in first.text and "#11" in second.text
     overview.degraded = True
     tell()
-    assert cancelled == [] and set(service._relayed) == {first.id, second.id}
+    assert cancelled == [] and set(waiting()) == {first.id, second.id}
     overview.degraded = False
-    # Still the same Needs answer stop, only no longer asking for now: kept, as a cancelled
-    # id could never tell that stop asking again (#5063 review).
+    # Still the same Needs answer stop, only no longer asking: withdrawn (#5535 review 6; an
+    # answered question and an approval look the same). Asking again is told under a fresh
+    # id, so a cancelled id no longer keeps that stop from being told (#5063 review).
     tell(stop(13, at=now - 200, asks=""), stop(11, at=now - 200))
-    assert cancelled == []
-    tell(stop(11, at=now - 200))
-    assert cancelled == [(first.id, CHAT)] and set(service._relayed) == {second.id}
-    messages.pending_ids = lambda: frozenset()
+    assert cancelled == [(first.id, CHAT)] and set(waiting()) == {second.id}
+    sent.add(second.id)
     tell()
-    assert cancelled == [(first.id, CHAT)] and service._relayed == {}
+    assert cancelled == [(first.id, CHAT)] and waiting() == {}
+
+
+def test_an_epic_hears_each_question_once_whatever_its_stop_time(db, monkeypatch):
+    """#5535: a pass that could not read the boxes flips a sub-issue out of Needs answer for a
+    few seconds; it comes back re-dated, and the same box must not reach the epic again."""
+    from agentdeck import work_router
+    from agentdeck.web.work_view import WorkOverviewService
+
+    def stop_digest(stop_row):
+        return hashlib.sha256(stop_row.key.encode()).hexdigest()[:12]
+
+    stored: dict[str, object] = {}
+    states: dict[str, str] = {}
+    messages = SimpleNamespace(
+        state_of=lambda key: states.get(key) or ("sent" if key in stored else None),
+        schedule=lambda message: stored.setdefault(message.id, message),
+        unsent=lambda prefix: {},
+    )
+    state = SimpleNamespace(chat_identity_key=lambda key: key)
+    app = SimpleNamespace(state=SimpleNamespace(scheduled_messages=messages, app_state=state))
+    monkeypatch.setattr(
+        work_router, "owner_of_issue", lambda state, repo, number, projection=None: (CHAT, "")
+    )
+    overview = SimpleNamespace(
+        projection=None,
+        open_parents={"github_issue:owner/repo#11": PARENT.work_id},
+        degraded=False,
+    )
+    service = SimpleNamespace(
+        _app=app, _rearm=SimpleNamespace(set=lambda: None), _relay_owed=False
+    )
+    service._withdraw_relays = lambda *args: WorkOverviewService._withdraw_relays(service, *args)
+
+    def stop(at, question="box-1", asks="box", reason="Comfort temp?"):
+        return SimpleNamespace(
+            work_id="github_issue:owner/repo#11",
+            key=f"github_issue:owner/repo#11@{at}:needs_answer",
+            category="needs_answer",
+            stopped_at=at,
+            label="Needs answer",
+            issue="owner/repo#11",
+            title="Step 11",
+            page="/works/11",
+            reason=reason,
+            chats=(),
+            asks=asks,
+            question_key=question,
+        )
+
+    def tell(*stops):
+        before = set(stored)
+        WorkOverviewService._tell_keepers(service, list(stops), overview)
+        return [stored[key] for key in stored if key not in before]
+
+    # A1: told once; the same box under a re-dated stop tells nothing.
+    [told] = tell(stop(1.0))
+    assert tell(stop(2.0)) == []
+    # A2: a new box from the same sub-issue is told.
+    [again] = tell(stop(3.0, question="box-2"))
+    assert again.id != told.id
+    # A3: one with no name yet is not told, under this stop or another, and is told once when
+    # it gets its name (review 18: told before, it was told again by that name).
+    for at in (4.0, 5.0):
+        for asks in ("chat", "box"):
+            assert tell(stop(at, question="", asks=asks)) == []
+    [named] = tell(stop(5.0, question="box-3"))
+    assert tell(stop(5.5, question="box-3")) == [] and named.id != again.id
+    # A4: a needs-you wait's message, keyed on the stop, does not hide a question.
+    stored.clear()
+    stored[f"wake-on:w1:{stop_digest(stop(9.0))}"] = SimpleNamespace(chat_id=CHAT)
+    assert len(tell(stop(9.0, question="box-4"))) == 1
+    # A relay from before #5535, keyed on its stop, is not read: the owner accepted telling
+    # a question still asking at that deploy once more (mechanism check: Simplify).
+    stored[f"epic-needs:{stop_digest(stop(9.2))}"] = SimpleNamespace(chat_id=CHAT)
+    assert len(tell(stop(9.2, question="box-4z"))) == 1
+    # A1 again, to another chat: the sub-issue moved to an epic another chat owns, or the
+    # epic changed owner. The question it asks still reaches the chat that owns it now.
+    stored.clear()
+    [first_chat] = tell(stop(9.7, question="box-4y"))
+    monkeypatch.setattr(
+        work_router, "owner_of_issue", lambda state, repo, number, projection=None: ("c2", "")
+    )
+    [moved] = tell(stop(9.8, question="box-4y"))
+    assert moved.chat_id == "c2" and moved.id != first_chat.id
+    assert tell(stop(9.9, question="box-4y")) == []
+    monkeypatch.setattr(
+        work_router, "owner_of_issue", lambda state, repo, number, projection=None: (CHAT, "")
+    )
+    # A5: an unsent relay stays while the same box asks under a re-dated stop; it is withdrawn
+    # once the stop asks nothing (#5535 review 6: an approval or an answered question looks
+    # the same), and told again once, under a fresh id, if the box asks again.
+    stored.clear()
+    cancelled: list[str] = []
+    waiting = lambda prefix="epic-ask:": {  # noqa: E731
+        key: message.chat_id
+        for key, message in stored.items()
+        if key.startswith(prefix) and key not in states
+    }
+    messages.unsent = waiting
+
+    def cancel(message_id, chat_id):
+        assert stored[message_id].chat_id == chat_id
+        cancelled.append(message_id)
+        states[message_id] = "cancelled"
+
+    messages.cancel = cancel
+    [pending] = tell(stop(7.0))
+    tell(stop(8.0))
+    assert cancelled == [] and set(waiting()) == {pending.id}
+    tell(stop(8.0, question="", asks=""))  # under the stop it last asked in, asking nothing
+    assert cancelled == [pending.id] and waiting() == {}
+    [again] = tell(stop(8.0))
+    assert again.id == f"{pending.id}~1" and tell(stop(8.0)) == []
+    tell()
+    assert cancelled == [pending.id, again.id] and waiting() == {}
+    # The same stop asking another question now: the answered one's relay is withdrawn.
+    [answered] = tell(stop(10.0, question="box-5"))
+    [current] = tell(stop(10.0, question="box-6"))
+    assert answered.id in cancelled and set(waiting()) == {current.id}
+    # Re-dated, asking the same box: kept, never cancelled, not told twice.
+    cancelled.clear()
+    states[current.id] = "sent"
+    [kept] = tell(stop(11.0, question="box-7"))
+    assert tell(stop(12.0, question="box-7")) == []
+    assert cancelled == [] and set(waiting()) == {kept.id}
+    # Out of Needs answer (Ready for merge, asking nothing): withdrawn.
+    left = stop(13.0, question="", asks="")
+    left.category = "ready_for_merge"
+    tell(left)
+    assert cancelled == [kept.id] and waiting() == {}
+    # #5535 review: back in Needs answer with the same box after that withdrawal, it is told
+    # again under a fresh id (the withdrawn one can never be stored again), and only once.
+    [back] = tell(stop(14.0, question="box-7"))
+    assert back.id == f"{kept.id}~1" and set(waiting()) == {back.id}
+    assert tell(stop(15.0, question="box-7")) == []
+    assert cancelled == [kept.id], "the fresh id still names the asking question"
+    tell()
+    [third] = tell(stop(16.0, question="box-7"))
+    assert third.id == f"{kept.id}~2"
+    # #5535 review 6: the same stop it asked in, now asking nothing (a chat question answered
+    # and an approval waiting): withdrawn, not kept on the stop's time.
+    tell(stop(16.0, question="", asks=""))
+    assert cancelled[-1] == third.id and waiting() == {}
+    # The sub-issue moves to an epic another chat owns while its relay waits unsent: the new
+    # chat is told, and the old chat's relay is withdrawn rather than left queued.
+    [old_chat] = tell(stop(18.0, question="box-8"))
+    monkeypatch.setattr(
+        work_router, "owner_of_issue", lambda state, repo, number, projection=None: ("c2", "")
+    )
+    [new_chat] = tell(stop(18.0, question="box-8"))
+    assert new_chat.chat_id == "c2" and cancelled[-1] == old_chat.id
+    assert set(waiting()) == {new_chat.id}
+    assert tell(stop(19.0, question="box-8")) == [] and cancelled[-1] == old_chat.id
+    # A relay is withdrawn when its question is not the one asking, named or not yet.
+    assert tell(stop(20.0, question="", asks="chat")) == []
+    assert cancelled[-1] == new_chat.id and waiting() == {}
+    # #5535 review 9: however often it was withdrawn unsent, it is told when it asks again.
+    for _ in range(60):
+        assert len(tell(stop(21.0, question="box-9"))) == 1
+        tell()
+    # And a relay stored before a restart is withdrawn by the new process: the store says
+    # what is unsent. One still asking, one already sent and another message stay.
+    app.state.scheduled_messages = SimpleNamespace(
+        state_of=db.scheduled_message_state,
+        schedule=db.record_scheduled_message,
+        unsent=db.unsent_scheduled_message_chats,
+        cancel=db.cancel_scheduled_message,
+    )
+
+    def run(*stops):
+        fresh = SimpleNamespace(_app=app, _rearm=service._rearm, _relay_owed=False)
+        fresh._withdraw_relays = lambda *a: WorkOverviewService._withdraw_relays(fresh, *a)
+        WorkOverviewService._tell_keepers(fresh, list(stops), overview)
+
+    now = datetime.now(UTC)
+    db.record_scheduled_message(ScheduledMessage("other:1", CHAT, "x", now, now))
+    run(stop(22.0, question="box-10"))
+    [(queued, chat_id)] = db.unsent_scheduled_message_chats("epic-ask:").items()
+    assert chat_id == "c2"
+    run(stop(23.0, question="box-10"))
+    assert db.scheduled_message_state(queued) == "scheduled"
+    # #5535 review 11: each question of a Work is told by itself, also one that starts while
+    # another stays open, or stands beside a status that asks nothing. It stays queued
+    # whichever comes first, and is withdrawn once it alone stops asking.
+    def both(at, first, *others, asks="box"):
+        behind = tuple(stop(at, question=q, reason=f"{q}?") for q in others)
+        return SimpleNamespace(
+            **vars(stop(at, question=first, asks=asks)), also_asking=behind
+        )
+
+    def unsent():
+        return set(db.unsent_scheduled_message_chats("epic-ask:"))
+
+    run(both(24.0, "box-10", "box-11"))
+    [added] = unsent() - {queued}
+    [(told,)] = db._query("SELECT message FROM scheduled_messages WHERE id = ?", (added,))
+    assert queued in unsent() and "box-11?" in told
+    run(both(25.0, "box-11", "box-10"))
+    assert unsent() == {queued, added}
+    run(both(26.0, "", "box-11", asks=""))
+    assert unsent() == {added} and db.scheduled_message_state(queued) == "cancelled"
+    run(stop(27.0, question="box-11"))
+    assert unsent() == {added}
+    # Review 16: a relay queued before #5535 names no question, so it is withdrawn, whether
+    # its sub-issue still asks (told anew, once) or not; not on a pass that missed a read.
+    db.record_scheduled_message(ScheduledMessage("epic-needs:old", CHAT, "x", now, now))
+    for degraded in (True, False):
+        overview.degraded = degraded
+        run(stop(28.0, question="box-11"))
+        left = db.unsent_scheduled_message_chats("epic-needs:")
+        assert set(left) == ({"epic-needs:old"} if degraded else set())
+        assert unsent() == {added}
+    run()
+    assert unsent() == set() and db.scheduled_message_state(added) == "cancelled"
+    assert db.scheduled_message_state("other:1") == "scheduled"

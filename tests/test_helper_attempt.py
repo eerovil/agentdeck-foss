@@ -13,6 +13,7 @@ from agentdeck.db import Db
 from agentdeck.helper_binding import Binding
 from agentdeck.jobs import Job
 from agentdeck.models import PullRequestRef
+from agentdeck.work import WorkRef
 
 HEAD = "a" * 40
 KEY = "codex:cx:leg:one"
@@ -284,6 +285,95 @@ async def test_a_moved_leg_continues_the_run_and_posts_the_receipt_once(bound, m
     assert await helper_binding.receipt(db, config, BINDING, HEAD, "fixed", "moved") == "landed"
     assert await helper_binding.receipt(db, config, BINDING, HEAD, "again", "original") == "landed"
     assert len(posted) == 1
+
+
+@pytest.mark.parametrize("same_chat", [False, True])
+async def test_a_moved_pull_request_keeps_its_finished_report(
+    bound, monkeypatch, capsys, tmp_path, same_chat
+):
+    """The pull request moved from o/issues#2 to o/issues#3 on an unchanged commit (#5674)."""
+    db, config = bound
+    posted = []
+
+    async def post(db, *, action_id, target, comment):
+        posted.append((str(target.number), comment))
+        url = f"landed-{target.number}"
+        db.settle_work_action(action_id, issue_post.DONE, url)
+        return issue_post.Outcome(issue_post.DONE, target, url=url)
+
+    monkeypatch.setattr(issue_post, "post", post)
+    attempt = helper_attempt.Attempt(BINDING, HEAD)
+    kept = (attempt.directory / "binding").read_bytes()
+    helper_attempt.save(attempt.directory / "report", "the findings")
+    assert await helper_binding.receipt(db, config, BINDING, HEAD, "fixed", "original")
+
+    chat, token = (KEY, "original") if same_chat else ("codex:cx:leg:new", "new")
+    pull = h.Pull("o/repo", 1, "", "Refs o/issues#3", "main", "", HEAD)
+    monkeypatch.setattr(h, "read_pull", lambda *a: pull)
+    work = WorkRef("o/issues", 3).work_id
+    db.record_session_token(token, chat)
+    db.bind_session_work(chat, work, "side_chat")
+    if same_chat:
+        db.delete_session_pull_requests(KEY)
+    db.record_session_pull_request(chat, PullRequestRef("o/repo", 1, work_id=work))
+    job = helper_job(chat, token)
+    job.command[-1] = "o/issues#3"
+    if not same_chat:
+        # Registered to both Works: nobody can say whose it is.
+        with pytest.raises(ValueError, match="ambiguous"):
+            helper_binding.admission(db, config, job)
+        db.delete_session_pull_requests(KEY)
+    moved = helper_binding.admission(db, config, job)
+    assert moved == Binding(chat, "o/issues#3", BINDING.pull)
+
+    capsys.readouterr()
+    assert helper_attempt.Attempt(moved, HEAD).recover(pull)
+    shown = capsys.readouterr().out
+    assert shown.startswith("These checks ran under o/issues#2")
+    assert "the findings" in shown and f"--receipt {'ab' * 6}" in shown
+    assert not (tmp_path / "usage").exists()
+    assert (attempt.directory / "binding").read_bytes() == kept
+
+    for _ in range(2):
+        url = await helper_binding.receipt(db, config, moved, HEAD, "dropped", token)
+        assert url == "landed-3"
+    assert [number for number, _ in posted] == ["2", "3"]
+    assert f"helper-receipt o/issues#3 o/repo#1 {HEAD}" in posted[1][1]
+
+    # A job admitted only to continue its chat's run on one commit neither takes over nor
+    # reads another Work's run on the head it finds: here finished, then with nothing spent.
+    unspent = helper_attempt.Attempt(BINDING, "d" * 40).directory / "binding"
+    before = unspent.read_bytes()
+    for head in (HEAD, "d" * 40):
+        with pytest.raises(h.NotRun, match="only continue"):
+            helper_attempt.Attempt(moved, head, continues=True)
+    assert unspent.read_bytes() == before
+    assert (attempt.directory / "binding").read_bytes() == kept
+
+    # A stored binding that names nobody is refused and kept, never taken for an absent one.
+    for text in ("null", "[]", "{}", "{broken"):
+        unspent.write_text(text)
+        for continues in (False, True):
+            with pytest.raises((h.NotRun, ValueError)):
+                helper_attempt.Attempt(moved, "d" * 40, continues=continues)
+        assert unspent.read_text() == text
+
+    # A run that stopped after its plan may have spent: the new Work neither continues nor
+    # judges it.
+    (attempt.directory / "report").unlink()
+    helper_attempt.save(attempt.directory / "plan", [[1], "base", []])
+    with pytest.raises(h.NotRun, match="started under o/issues#2.*never finished") as refused:
+        helper_attempt.Attempt(moved, HEAD)
+    assert not isinstance(refused.value, h.NoRoom)
+    with pytest.raises(ValueError, match="no finished report"):
+        await helper_binding.receipt(db, config, moved, HEAD, "fixed", token)
+    # A commit nobody checked, or whose old run stopped before its plan and so spent nothing,
+    # is an ordinary new run the new Work owns.
+    helper_attempt.Attempt(BINDING, "c" * 40)
+    for head in ("b" * 40, "c" * 40):
+        fresh = helper_attempt.Attempt(moved, head)
+        assert not fresh.moved_from and not fresh.recover(pull)
+        assert json.loads((fresh.directory / "binding").read_text()) == asdict(moved)
 
 
 async def test_runtime_checks_the_queued_binding_again_before_launch(bound, tmp_path):

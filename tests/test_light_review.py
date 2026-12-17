@@ -352,7 +352,13 @@ class Harness:
             await asyncio.gather(*list(self.service._tasks), return_exceptions=True)
 
     async def checked(self, head=HEAD):
-        decision = await self.service.checklist(PULL, head, WORK)
+        # #5626: the read before the evidence check answers as the checklist does, and writes
+        # nothing.
+        row = self.db.light_review_row(PULL)
+        plan = await self.service.prepare_checklist(PULL, head, WORK)
+        assert self.db.light_review_row(PULL) == row
+        decision = await self.service.checklist(PULL, head, WORK, plan)
+        assert plan.decision.light == decision.light
         await self.settle_runs()
         return decision
 
@@ -582,10 +588,12 @@ def test_a_failed_bench_fetch_is_tried_once_more_at_once(tmp_path):
 def test_an_unread_diff_at_pre_review_done_writes_nothing(tmp_path):
     """Rule 1: an unreadable read decides nothing, and no review starts."""
     h = Harness(tmp_path)
-    h.fetch_fails = 1
+    h.fetch_fails = 2
     with pytest.raises(lr.LightError, match="could not be read"):
-        asyncio.run(h.checked())
+        asyncio.run(h.service.checklist(PULL, HEAD, WORK))
+    assert h.fetch_fails == 1, "the checklist answers from the read before it"
     assert h.db.light_review_row(PULL) is None and h.benches == []
+    h.fetch_fails = 0
     assert asyncio.run(h.checked()).light
 
 
@@ -718,6 +726,7 @@ def test_a_light_pass_waiting_when_another_reaches_the_limit_goes_to_full_review
         f"light-review:{PULL}@{HEAD}:limit"
     ]
     assert not decision.light and "review point" in decision.rule
+    assert not asyncio.run(h.service.prepare_checklist(PULL, HEAD, WORK)).decision.light
     assert h.entry()["decision"] == lr.LIGHT  # written once, left as it was
     line = lr.line_for(h.db.light_review_row(PULL), HEAD, False)
     assert line["light"] is False and "review point" in line["text"]
@@ -845,6 +854,23 @@ def test_git_reads_reach_github_through_the_decks_helper(tmp_path, monkeypatch):
         for n in range(int(env["GIT_CONFIG_COUNT"]))
     }
     assert "agentdeck.git_credential" in config["credential.https://github.com.helper"]
+
+
+@pytest.mark.parametrize("repeat", [False, True])
+def test_light_round_and_history_share_one_pull_key(tmp_path, repeat):
+    db = Db(tmp_path / "control.db")
+    key = f"checklist-done:{PULL}@{HEAD}"
+    done = review_history.CHECKLIST_DONE
+    running = {"heads": {HEAD: {"decision": lr.LIGHT, "running": {"round": 1}}}}
+    if repeat:
+        assert db.append_review_event(PULL, HEAD, done, key, 1, light_record=running)
+    record = {"owed": [{"id": "pass", "head": HEAD, "text": "passed"}]} if repeat else running
+    assert db.append_review_event("Acme/Robot#5", HEAD, done, key, 2, light_record=record)
+    assert [event.pull for event in db.review_events(PULL)] == [PULL]
+    assert db.light_review_row(PULL) == record
+    assert (
+        db.light_review_rows(None) == db.light_review_rows("acme/robot") == [(PULL, record, False)]
+    )
 
 
 def test_the_rows_round_trip_and_unread_raises(tmp_path):

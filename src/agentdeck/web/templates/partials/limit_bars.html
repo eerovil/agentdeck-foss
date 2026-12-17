@@ -6,9 +6,13 @@
    The toggle is an empty button laid over the whole line rather than the line
    itself, so the host CPU/MEM figures can be a real link to /processes (#2663)
    without nesting a link inside a button. #}
+{% set g = usage_gap() %}
+{% set gap_text = "" if not g else ("+" ~ g.hours ~ "h") if g.hours > 0 else ("−" ~ (g.hours | abs) ~ "h") if g.hours else "0h" %}
 <div class="usage-mini">
   <button class="usage-mini-toggle" type="button" aria-label="toggle usage details"
-          data-body-toggle="usage-open" data-toggle-key="agentdeck.usageOpen"></button>
+          data-body-toggle="usage-open" data-toggle-key="agentdeck.usageOpen"
+          {#- The whole line's hover lands on this button, so the small chart's words are here. #}
+          {% if g %}title="All accounts together, the last 5 hours: {{ g.used }}% used, even use is {{ g.even }}% (dashed). {% if g.hours > 0 %}{{ gap_text }}: ahead of even use. With no use at all, the accounts together would be back on it in about {{ g.hours }} h, if no week resets first.{% elif g.hours %}{{ gap_text }}: behind even use. Together the accounts have about {{ g.hours | abs }} h of even use saved up.{% else %}0h: right on even use.{% endif %}{% if g.counted < g.accounts %} {{ g.counted }} of {{ g.accounts }} accounts: the rest have no fresh reading or reset time.{% endif %}"{% endif %}></button>
   {% for row in rows %}{% set u = row.usage %}
   {# ``data-account-key`` last, after every attribute this row already had: this
      fragment is the live one, and the New chat account tiles copy their own
@@ -17,9 +21,12 @@
      they are asserting the row's real contract rather than incidental markup. #}
   <span class="mini-acct{% if row.stale %} stale{% endif %}{% if row.account.key == active_account_key %} active{% endif %}"{% if row.account.key == active_account_key %} aria-current="true" title="Current chat account"{% endif %}{% if u %} data-since="{{ row.fetched_epoch }}" data-stale-after="{{ row.stale_after }}"{% endif %} data-account-key="{{ row.account.key }}">
     <span class="mini-label">{{ row.account.label }}</span>
+    {# What a phone shows instead of the name (#5710, the owner's ask). #}
+    <span class="mini-short" aria-hidden="true">{{ row.account.label[:1] }}</span>
     {# Every provider window stays visible in its own order (#1157). Stacking the
        smaller figures keeps both 5h and 7d readable at phone width without making
-       either one impersonate an overall account percentage as usage changes. #}
+       either one impersonate an overall account percentage as usage changes. A phone
+       hides the 5h/7d names (#5710, the owner's ask); the order still tells them apart. #}
     <span class="mini-windows">
       {% for w in row.windows %}
       <span class="mini-window">
@@ -42,17 +49,31 @@
     {%- elif row.meter_credential_error %}<b class="mini-auth crit" title="{{ row.account.label }} usage meter rejected the credential — sign in again ({{ row.meter_credential_error }})">!</b>{% endif %}
   </span>
   {% endfor %}
+  {# All accounts together (#5710, the owner's pick): the last five hours, solid for use and
+     dashed for even use, red between them when over and green when under, and how many
+     hours ahead of it (the owner's later pick over % of one account's week). #}
+  {% if g %}
+  <span class="mini-gap">
+    <span class="mini-label">all</span>
+    <svg viewBox="0 -4 100 108" preserveAspectRatio="none" aria-hidden="true"><path class="week-chart-over" d="{{ g.over }}"></path><path class="week-chart-under" d="{{ g.under }}"></path><polyline class="week-chart-pace" points="{{ g.pace }}"></polyline><polyline class="week-chart-line" points="{{ g.line }}"></polyline></svg>
+    <b class="mini-pct{% if g.hours > 0 %} crit{% endif %}">{{ gap_text }}</b>
+  </span>
+  {% endif %}
   {% if host %}
   <a class="mini-host" href="/processes" aria-label="Host CPU {{ host.cpu_pct | round | int if host.cpu_pct is not none else 'unknown' }} percent, memory {{ host.memory_pct | round | int }} percent. Show processes">
     <span class="mini-label">CPU</span>
+    <span class="mini-short" aria-hidden="true">C</span>
     <b class="mini-pct {% if host.cpu_pct is not none and host.cpu_pct >= 90 %}crit{% elif host.cpu_pct is not none and host.cpu_pct >= 70 %}warn{% endif %}">{% if host.cpu_pct is not none %}{{ host.cpu_pct | round | int }}%{% else %}—{% endif %}</b>
     <span class="mini-label">MEM</span>
+    <span class="mini-short" aria-hidden="true">M</span>
     <b class="mini-pct {% if host.memory_pct >= 90 %}crit{% elif host.memory_pct >= 70 %}warn{% endif %}">{{ host.memory_pct | round | int }}%</b>
   </a>
   {% endif %}
   <span class="mini-caret">▾</span>
 </div>
 <div class="limit-bars">
+  {% include "partials/usage_chart.html" %}
+  {% if g and g.counted < g.accounts %}<p class="muted usage-left-out">{{ gap_text }} counts {{ g.counted }} of {{ g.accounts }} accounts: the rest have no fresh reading or reset time.</p>{% endif %}
   {% for row in rows %}
   {% set u = row.usage %}
   <div class="acct{% if row.stale %} stale{% endif %}{% if row.account.key == active_account_key %} active{% endif %}">

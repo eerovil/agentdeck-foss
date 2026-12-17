@@ -1,7 +1,7 @@
 import pytest
 from public_copy import private_feature
 
-from agentdeck import mac_runner, meta_chat
+from agentdeck import mac_runner, meta_chat, rare_fault
 from agentdeck.command_artifacts import SESSION_TOKEN_ENV
 from agentdeck.providers.instructions import (
     GUIDED_ROLES,
@@ -180,7 +180,9 @@ def test_session_guide_requires_concise_updates_and_handoffs_for_every_role():
         # #5571: owners overrode measure-first picks on small, visible fixes in 12 chats.
         assert "recommend it done fully now (old data too, every variant)" in flat
         assert "unless the fix is small, user-visible and cannot break anything" in flat
-        assert "never one about data, security or money; review, tests and merging stay" in flat
+        # #5732: a fault under once a year is never fixed directly; only a costly one is asked.
+        assert " ".join(rare_fault.GUIDE_RULE.split()) in flat
+        assert "security or money" not in flat and "whose fix needs a redesign" not in flat
         # #5099: a "guide text only" pick was recommended though tests showed it could not work.
         # The fallback stays general; only the small, visible, safe fix is excepted (#5571).
         assert "recommend one that the data you have shows reaches the goal" in flat
@@ -191,7 +193,7 @@ def test_session_guide_requires_concise_updates_and_handoffs_for_every_role():
             "Write the question for someone who has not followed the work",
             "recommend measuring first",
             "never the smallest one when it cannot (say so in its cons)",
-            "never one about data, security or money; review, tests and merging stay",
+            rare_fault.GUIDE_RULE,
         ):
             assert lesson in codex, (role, lesson)
         assert "clock times in the user's time zone" in flat
@@ -235,7 +237,9 @@ def test_session_guide_requires_concise_updates_and_handoffs_for_every_role():
 #: plan writes in (about 1 in 6 real findings, #5365); the pointer is needed when one is posted.
 #: 27_000 since #5571: owners overrode measure-first picks on small, visible fixes in 12
 #: chats; the counter-rule sits beside "recommend measuring first" so both are read at once.
-SESSION_GUIDE_BUDGET_CHARS = 27_000
+#: 27_800 since #5732: the owner's rule for faults under once a year, with when to leave one
+#: and when to ask; any chat may find such a fault, so it is needed before every fix.
+SESSION_GUIDE_BUDGET_CHARS = 27_800
 
 
 def test_session_guide_stays_within_its_budget_and_points_at_every_topic(
@@ -604,6 +608,13 @@ def test_session_token_is_the_identity_a_codex_or_fresh_worker_chat_has():
         in tokened
     )
     assert "by-token" not in tokened
+    # #5703: an epic's Codex chat read the empty variable and called its token missing.
+    no_variable = "has no `$AGENTDECK_SESSION_TOKEN`: write this token instead"
+    assert no_variable in tokened
+    claude = agentdeck_session_instructions(
+        provider="claude_code", role="primary", session_token="tok-123"
+    )
+    assert no_variable not in claude
     assert "every `<session-key>` below means that value" in " ".join(tokened.split())
     # The identity bullet leads the conventions, before anything that uses a key.
     assert tokened.index("session-key tok-123") < tokened.index("pull-requests")
@@ -718,7 +729,7 @@ def test_work_session_guide_says_what_the_deck_reads_and_names_no_poller():
         assert "`gh pr ready --undo`" in flat
         # How to prove a head, draw, screenshot and walk through is in the checklist the
         # deck sends on ready, not in the guide every call carries (#4252).
-        assert "pre-review checklist the deck prints on ready says how" in flat
+        assert "pre-review checklist the deck queues on ready says how" in flat
         assert "--verification --session-token" not in flat
         # The Work page's summary (#3093): nothing but the Work agent writes it.
         assert "/work-resolution`, which `bookkeep --summary` makes for you" in flat

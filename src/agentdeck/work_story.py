@@ -229,7 +229,7 @@ def work_status(card: WorkCard) -> WorkStatus:
     While a chat on the Work is mid-turn, it is Working, whatever else is true (#2590): a
     question or a stopped chat elsewhere on it included. What it
     would otherwise say is in the detail and shows again when the turn ends. Only a finished
-    Work and a paused one are not Working.
+    Work is not Working.
 
     A Work the deck runs itself reads its derived status instead (``derived_story``, #2944):
     the page's status box, its category, its buttons and the front page all read this one.
@@ -237,13 +237,8 @@ def work_status(card: WorkCard) -> WorkStatus:
     if card.start_label:
         return _not_started(card)
     if card.derived is not None:
-        story = derived_story(card)
-        if card.paused and story.tone != DONE:
-            return _paused(card, story)
-        return story
+        return derived_story(card)
     story = _read_status(card)
-    if card.paused and story.tone != DONE:
-        return _paused(card, story)
     if story.tone == DONE or not _busy(card):
         return story
     return _working(card, story)
@@ -298,6 +293,7 @@ _DERIVED_TONES = {
     "live_failed": ATTENTION,  # its merged change failed the agent's live check (#3141)
     "not_live": ATTENTION,  # part of its merge is not running yet (#3220)
     "live_done": ACTIVE,  # checked live, its issue's close not seen yet (#5033)
+    "reviews_not_passed": ATTENTION,
     "review_escalated": ATTENTION,  # the reviewer asks the owner (#3216)
     "spec_wait": ATTENTION,  # a person approves the posted spec (#3247)
     "asked_in_chat": ATTENTION,  # the agent's reply asks the person something (#3887)
@@ -337,6 +333,7 @@ _DERIVED_HEADLINES = {
     "live_failed": "Needs you",
     "not_live": "Needs you",
     "live_done": "Waiting",
+    "reviews_not_passed": "Reviews not passed",
     "review_escalated": "Needs you",
     "spec_wait": "Needs you",
     "asked_in_chat": "Needs you",
@@ -347,7 +344,9 @@ _DERIVED_HEADLINES = {
 # Derived statuses in Needs you that hold Close issue (#4631): an open question or approval (a
 # reviewer's question and a spec's included), a turn still running, and an issue that closed
 # already.
-_CLOSE_HELD = frozenset({"question", "review_escalated", "spec_wait", "stalled", "closed"})
+_CLOSE_HELD = frozenset(
+    {"question", "reviews_not_passed", "review_escalated", "spec_wait", "stalled", "closed"}
+)
 
 
 def _nothing_to_merge(card: WorkCard) -> bool:
@@ -373,7 +372,7 @@ def close_offered(card: WorkCard) -> bool:
     """
     if card.work_state == "done" or card.finished_at is not None or card.awaiting_finish:
         return False
-    if card.paused or card.scheduled or not (all_landed(card) or _nothing_to_merge(card)):
+    if card.scheduled or not (all_landed(card) or _nothing_to_merge(card)):
         return False
     if card.unsettled_registered or card.has_sub_issues or wayfinder_map.is_map(card.labels):
         return False
@@ -442,6 +441,7 @@ def derived_story(card: WorkCard) -> WorkStatus:
             "Deploy what is not running yet and tell the agent to check it again,"
             f" or {end}"
         ),
+        "reviews_not_passed": "Read the findings left, then decide whether to merge with them",
         "review_escalated": "Read the reviewer's question and answer it in the chat",
         "spec_wait": (
             "Read the spec, then approve it or say what to change"
@@ -521,32 +521,6 @@ def _working(card: WorkCard, story: WorkStatus) -> WorkStatus:
         milestones=steps,
         where=where,
         where_href=where_href,
-    )
-
-
-def _paused(card: WorkCard, story: WorkStatus) -> WorkStatus:
-    """A paused Work (#2548): nothing new starts on it and it asks nobody anything, so it is
-    not Needs you whatever it was waiting on. A turn already running still finishes."""
-    summary = (
-        "The current turn will finish first; nothing new starts after it."
-        if _busy(card)
-        else "Nothing new starts until you resume it."
-    )
-    if card.deck_paused and not card.label_paused:
-        # Paused on this deck (#2559): the deck's refusal is all.
-        summary = (
-            "The current turn will finish first; after it the deck sends nothing to its chats."
-            if _busy(card)
-            else "The deck sends nothing to its chats until you resume it."
-        )
-    return WorkStatus(
-        tone=IDLE,
-        headline="Paused",
-        summary=summary,
-        detail=f"Before the pause: {story.headline}." if story.headline else "",
-        next="",
-        you="Resume it when the work should go on",
-        milestones=story.milestones,
     )
 
 
@@ -745,7 +719,6 @@ NEEDS_YOU = "needs_you"
 IN_PROGRESS = "active"
 FINISHED = "finished"
 QUIET = "idle"  # recent, nothing current and not finished: counted, not listed
-PAUSED = "paused"  # a person paused it (#2548): listed apart until they resume it
 
 # How many finished Works the front page lists; the rest are on /works.
 MAX_FINISHED = 5
@@ -801,6 +774,9 @@ class FrontRow:
     def revision(self) -> str:
         stopped = self.stopped_at.isoformat() if self.stopped_at is not None else ""
         base = f"{self.card.revision}:{stopped}:{int(self.unseen)}"
+        # Replace pre-#5699 rows on stream reconnect even when the report hasn't changed.
+        if self.card.derived and self.card.derived.final_reviews:
+            base += ":summary"
         if self.idle_days:
             base = f"{base}:idle{self.idle_days}"
         if self.back_at is not None:
@@ -894,13 +870,6 @@ class FrontRow:
         from .work_actions import BRING_BACK
 
         return BRING_BACK
-
-    @property
-    def resume(self) -> Any:
-        """The Paused list's one control (#2548)."""
-        from .work_actions import RESUME_BUTTON
-
-        return RESUME_BUTTON
 
     @property
     def source(self) -> str:
@@ -1039,9 +1008,18 @@ _DERIVED_RANKS = {
     "question": 0, "died": 0, "cut_off": 0, "login_expired": 0, "retry_cancelled": 0,
     "model_refused": 0,
     "memory_stopped": 0,
-    "stalled": 0, "unfinished": 1, "review_stuck": 1,
-    "ready": 1, "closed": 3, "pr_stuck": 1, "pr_held": 2, "live_failed": 2,
-    "not_live": 2, "review_escalated": 0, "spec_wait": 0,
+    "stalled": 0,
+    "unfinished": 1,
+    "review_stuck": 1,
+    "ready": 1,
+    "closed": 3,
+    "pr_stuck": 1,
+    "pr_held": 2,
+    "live_failed": 2,
+    "not_live": 2,
+    "reviews_not_passed": 0,
+    "review_escalated": 0,
+    "spec_wait": 0,
     "asked_in_chat": 0,
 }
 
@@ -1051,7 +1029,7 @@ def _derived_needs(card: WorkCard, story: WorkStatus) -> tuple[str, str, int]:
     kind = card.derived.kind
     rank = _DERIVED_RANKS.get(kind, -1)
     if rank < 0 or story.tone not in {ATTENTION, PROBLEM}:
-        return "", "", -1  # paused, finished, working or waiting
+        return "", "", -1  # finished, working or waiting
     if kind == "closed":
         return "The issue closed; finish the Work when you are done with it", "Open", rank
     # The headline already says it waits for an answer; the question itself is the reason.
@@ -1069,7 +1047,7 @@ def waiting_story(card: WorkCard, story: WorkStatus | None = None) -> WorkStatus
     story = story if story is not None else work_status(card)
     if card.derived is not None:
         return story  # one status: a woken chat's wait is in it already (#2944)
-    if not card.woke_itself or card.paused or story.tone == DONE:
+    if not card.woke_itself or story.tone == DONE:
         return story
     if _needs_you(card, story)[2] >= 0:
         return story
@@ -1089,8 +1067,6 @@ def front_row(card: WorkCard, *, current: bool) -> FrontRow:
         merged = any(output.state == "merged" for output in card.outputs)
         reason = "Merged" if merged else ""
         return FrontRow(card, story, FINISHED, reason)
-    if card.paused and story.tone != DONE:
-        return FrontRow(card, story, PAUSED, story.summary.rstrip("."))
     waiting = waiting_story(card, story)
     reason, action, rank = _needs_you(card, waiting)
     if rank >= 0:
@@ -1178,8 +1154,6 @@ class FrontSections:
     # The Needs you rows that most recently stopped, newest first (#2283): each is also in
     # its category, so this is a shortcut to where it landed, never a move.
     stopped: tuple[FrontRow, ...] = ()
-    # Works a person paused (#2548), most recent activity first: the Paused list.
-    paused: tuple[FrontRow, ...] = ()
     # Current Works merged and checked live now (#3578), kept out of ``active`` and ``waiting``.
     live: tuple[FrontRow, ...] = ()
     # Starred Works with nothing current and nothing finished (#4121): quiet, but still listed.
@@ -1199,7 +1173,7 @@ class FrontSections:
         """Every row the sections hold, each once; Recently stopped only repeats Needs you."""
         return (
             *self.needs_you, *self.hidden, *self.active, *self.waiting, *self.live, *self.trying,
-            *self.testing, *self.idle, *self.finished, *self.paused, *self.parked,
+            *self.testing, *self.idle, *self.finished, *self.parked,
         )
 
     @property
@@ -1213,7 +1187,7 @@ class FrontSections:
             row
             for section in (
                 self.needs_you, self.active, self.waiting, self.live, self.trying, self.testing,
-                self.idle, self.finished, self.paused, self.parked,
+                self.idle, self.finished, self.parked,
             )
             for row in section
             if row.starred
@@ -1229,7 +1203,7 @@ class FrontSections:
         by: dict[str, FrontRow] = {}
         for row in (
             *self.needs_you, *self.active, *self.waiting, *self.live, *self.trying, *self.testing,
-            *self.idle, *self.recent, *self.paused, *self.parked,
+            *self.idle, *self.recent, *self.parked,
         ):
             for item in (row, *row.children):
                 by.setdefault(item.card.work_id.casefold(), item)
@@ -1391,7 +1365,7 @@ def front_sections(
     quiet (#2226).
     The Work id breaks every tie, so a refresh with nothing new renders the same order.
     A Work in ``hidden`` leaves Needs you for the Hidden list; every other section is
-    unaffected by it (#2238). A paused Work is on the Paused list only (#2548).
+    unaffected by it (#2238).
     A starred Work is never cut (#4121): the page lists it in Starred
     (``FrontSections.starred``) as well as in its own group (#4745), and it takes no place
     from the bounds on Active and Finished. A finished one stays however long ago it
@@ -1409,7 +1383,7 @@ def front_sections(
         return when.timestamp() if when is not None else 0.0
 
     by: dict[str, list[FrontRow]] = {
-        NEEDS_YOU: [], IN_PROGRESS: [], FINISHED: [], QUIET: [], PAUSED: []
+        NEEDS_YOU: [], IN_PROGRESS: [], FINISHED: [], QUIET: []
     }
     if now is not None:
         rows = [replace(row, idle_days=idle_days(row, now)) for row in rows]
@@ -1475,10 +1449,9 @@ def front_sections(
         ),
         key=lambda row: (-row.stopped_at.timestamp(), row.card.work_id),
     )[:MAX_STOPPED]
-    paused = sorted(by[PAUSED], key=lambda row: (-stamp(row), row.card.work_id))
     shown = (
         *needs, *put_away, *active[:active_limit], *waiting, *live, *trying, *testing,
-        *idle, *finished[:finished_limit], *paused, *parked,
+        *idle, *finished[:finished_limit], *parked,
     )
     repositories = {row.card.source_label.rpartition("#")[0].casefold() for row in shown}
     return FrontSections(
@@ -1496,7 +1469,6 @@ def front_sections(
         testing=tuple(testing),
         idle=tuple(idle),
         stopped=tuple(stopped),
-        paused=tuple(paused),
         parked=tuple(parked),
         kept=frozenset(kept),
     )

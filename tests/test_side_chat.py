@@ -227,6 +227,8 @@ def test_claude_fork_command_copies_the_source_up_to_the_cut(tmp_path):
     tokened = host._command(None, fork_from=fork, session_token="side-token")
     guide = tokened[tokened.index("--append-system-prompt") + 1]
     assert "agentdeck session-key $AGENTDECK_SESSION_TOKEN" in guide
+    # Nor the source's role: the guide is given at each start and never in the history.
+    assert "Session role: Work agent." not in guide
     # A revive of the side chat later resumes the side chat itself, never the source.
     revived = host._command("side-sid", fork_from=fork)
     assert revived[-2:] == ["--resume", "side-sid"]
@@ -354,7 +356,7 @@ async def test_codex_fork_copies_the_thread_through_the_chosen_turn(tmp_path):
     assert params["sandbox"] == "read-only"
     assert params["threadSource"] == "agentdeck"
     assert server.owns("side-thread")
-    assert calls[1][0] == "turn/start"
+    assert [method for method, _params in calls[1:]] == ["thread/inject_items", "turn/start"]
 
 
 async def test_a_refused_codex_fork_says_why_and_starts_nothing(tmp_path):

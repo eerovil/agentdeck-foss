@@ -7,6 +7,8 @@ records the death left behind, with nothing registered in advance.
 
 from __future__ import annotations
 
+import asyncio
+import json
 import threading
 import time
 from datetime import UTC, datetime
@@ -14,10 +16,12 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import uvicorn
 
 from agentdeck.config import AccountConfig, AppConfig
 from agentdeck.providers import PROVIDERS
 from agentdeck.providers.claude_code.delivery import DeliverResult
+from agentdeck.providers.codex.appserver import CodexAppServer
 from agentdeck.restart_nudge import NUDGE_MESSAGE
 from agentdeck.revival import (
     BACKGROUND,
@@ -503,7 +507,7 @@ def test_a_dashboard_chat_is_revived_once_and_then_left_alone():
 # --- the boot pass end to end ----------------------------------------------
 
 
-def _runtime(tmp_path):
+def _runtime(tmp_path, provider="claude_code"):
     config = AppConfig.model_validate(
         {
             "claude_workers": {"enabled": True, "state_dir": str(tmp_path)},
@@ -515,7 +519,7 @@ def _runtime(tmp_path):
             "history": {"db_path": str(tmp_path / "budgets.db")},
             "accounts": [
                 AccountConfig(
-                    provider="claude_code", label="main", config_dir=str(tmp_path)
+                    provider=provider, label="main", config_dir=str(tmp_path)
                 ).model_dump()
             ],
         }
@@ -1115,8 +1119,9 @@ async def test_an_idle_dashboard_chat_is_not_touched_on_boot(tmp_path, monkeypat
     runtime.nudge_session.assert_not_awaited()
 
 
+@pytest.mark.parametrize("forced", [False, True])
 async def test_a_dashboard_chat_killed_on_its_revival_is_flagged_not_revived(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, forced
 ):
     state = _runtime(tmp_path)
     nudges = state.restart_nudges
@@ -1124,6 +1129,8 @@ async def test_a_dashboard_chat_killed_on_its_revival_is_flagged_not_revived(
     runtime, provider = _session_runtime([_session("thread-1")])
     _install(nudges, runtime, provider, monkeypatch)
     _own(state, "codex:main:thread-1")
+    if forced:
+        nudges.exit_marker.mark_stopping({"codex:main:other": "cut"})
     nudges.begin_boot()
     nudges.ledger.record(
         RevivalRecord(
@@ -1274,3 +1281,339 @@ async def test_the_deck_is_told_which_revivals_are_still_owed(tmp_path):
         {"scanned": True, "due": ["claude_code:main:sid-1"]},  # its retry
     ]
     assert nudges.revivals_due() == {"scanned": True, "due": []}
+
+
+@pytest.mark.parametrize("clean", [True, False])
+def test_shutdown_turns_require_successful_marker_replacement(tmp_path, monkeypatch, clean):
+    marker = RuntimeExitMarker(tmp_path / "exit.json")
+    turns = {"codex:main:thread-1": "cut"}
+    save = marker.mark_clean if clean else marker.mark_stopping
+    save(turns)
+    with monkeypatch.context() as patch:
+        patch.setattr(type(marker.path), "replace", MagicMock(side_effect=OSError))
+        assert marker.claim_turns(TTL_S) == (clean, {})
+    assert marker.claim_turns(TTL_S) == (clean, turns)
+    assert marker.claim_turns(TTL_S) == (False, {})
+    save(turns)
+    assert marker.claim_turns(0) == (clean, {})
+
+
+def test_only_explicit_stopping_evidence_survives_a_forced_exit(tmp_path, monkeypatch):
+    marker = RuntimeExitMarker(tmp_path / "exit.json")
+    marker.claim()
+    turns = {"codex:main:thread-1": "cut"}
+    with monkeypatch.context() as patch:
+        patch.setattr(type(marker.path), "replace", MagicMock(side_effect=OSError))
+        marker.mark_stopping(turns)
+    assert marker.claim_turns(TTL_S) == (False, {})
+    for flag in [None, "true", 1]:
+        raw = json.loads(marker.path.read_text())
+        raw.update(codex_turns=turns, stopping=flag)
+        marker.path.write_text(json.dumps(raw))
+        assert marker.claim_turns(TTL_S) == (False, {})
+
+
+def _abort(path, turn="cut", **changes):
+    rows = [
+        {"type": "session_meta", "payload": {"originator": "agentdeck", "id": "thread-1"}},
+        {
+            "type": "event_msg",
+            "timestamp": datetime.now(UTC).isoformat(),
+            "payload": {
+                "type": "turn_aborted",
+                "turn_id": turn,
+                "reason": "interrupted",
+                **changes,
+            },
+        },
+    ]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+
+def _codex_boot(tmp_path, monkeypatch):
+    state = _runtime(tmp_path, "codex")
+    runtime = state.runtime
+    server = CodexAppServer(runtime.accounts["main"], persistent_backend=False)
+    runtime.clients["main"] = server
+    server.start = AsyncMock()
+    server._request = AsyncMock(return_value={"turn": {"id": "next"}})
+    server._owned.add("thread-1")
+    path = server.account.root / "sessions" / "rollout.jsonl"
+    path.parent.mkdir(exist_ok=True, parents=True)
+    server._threads["thread-1"] = {"id": "thread-1", "path": str(path)}
+    _own(state, "codex:main:thread-1")
+    _, provider = _session_runtime([_session("thread-1", thinking=False)])
+    monkeypatch.setitem(PROVIDERS, "codex", provider)
+    host = state.codex_workers.host("main")
+    nudges = state.restart_nudges
+    nudges.begin_boot()
+    nudges.retry_interval_s = 0
+    return state, server, path, host
+
+
+def _finish(server, status, turn="cut"):
+    server._notification(
+        "turn/completed",
+        {
+            "threadId": "thread-1",
+            "turn": {"id": turn, "status": status},
+        },
+    )
+
+
+async def _drain_child(server, turn=None):
+    stdout = asyncio.StreamReader()
+    server._process = SimpleNamespace(stdout=stdout)
+    if turn:
+        event = {
+            "method": "turn/completed",
+            "params": {"threadId": "thread-1", "turn": {"id": turn, "status": "interrupted"}},
+        }
+        stdout.feed_data((json.dumps(event) + "\n").encode())
+    stdout.feed_eof()
+    await server._read_loop()
+
+
+async def test_accounts_publish_independently_during_shutdown(tmp_path, monkeypatch):
+    (tmp_path / "codex").mkdir()
+    (tmp_path / "codex/main.json").write_text('{"workers":[]}')
+    state, server, _, host = _codex_boot(tmp_path, monkeypatch)
+    state.codex_workers.host = MagicMock(return_value=host)
+    nudges = state.restart_nudges
+    for label in ("second", "stalled"):
+        state.runtime.clients[label] = CodexAppServer(server.account, persistent_backend=False)
+        _own(state, f"codex:{label}:thread-1")
+    for label, client in state.runtime.clients.items():
+        client._owned.add("thread-1")
+        client._note_turn("thread-1", label)
+    state.runtime.capture_shutdown(nudges)
+    expected = {}
+    for label in ("second", "main"):
+        await _drain_child(state.runtime.clients[label])
+        expected[f"codex:{label}:thread-1"] = label
+        assert json.loads(nudges.exit_marker.path.read_text())["codex_turns"] == expected
+    assert nudges.exit_marker.claim_turns(TTL_S) == (False, expected)
+    assert nudges.exit_marker.claim_turns(TTL_S) == (False, {})
+
+
+@pytest.mark.parametrize("forced", [False, True])
+@pytest.mark.parametrize("drained", [False, True])
+async def test_two_planned_stops_revive_the_exact_aborted_turn_each_time(
+    tmp_path, monkeypatch, drained, forced
+):
+    (tmp_path / "codex").mkdir()
+    (tmp_path / "codex/main.json").write_text('{"workers":[]}')
+    state, server, path, _ = _codex_boot(tmp_path, monkeypatch)
+    server._note_turn("thread-1", "cut")
+    for turn in ("cut", "next"):
+        nudges = state.restart_nudges
+        state.runtime.capture_shutdown(nudges)
+        state.runtime.capture_shutdown(nudges)
+        http = uvicorn.Server(uvicorn.Config(AsyncMock()))
+        http.servers = []
+        waiting = asyncio.Event()
+        connection = MagicMock()
+        connection.shutdown.side_effect = waiting.set
+        http.server_state.connections.add(connection)
+        shutdown = asyncio.create_task(http.shutdown())
+        try:
+            await asyncio.wait_for(waiting.wait(), 1)
+            _abort(path, turn)
+            await _drain_child(server, turn if drained else None)
+            assert not shutdown.done()
+            marker = json.loads(nudges.exit_marker.path.read_text())
+            assert marker["clean"] is False and marker["stopping"] is True
+            assert marker["codex_turns"] == {"codex:main:thread-1": turn}
+        finally:
+            shutdown.cancel()
+            await asyncio.gather(shutdown, return_exceptions=True)
+        if not forced:
+            clients = state.runtime.clients.copy()
+            await state.runtime.stop()
+            nudges.end_boot(nudges.shutdown_turns(clients))
+            server._save_drained()
+            nudges.save_drained("main", server)
+        state.budget_db.close()
+        state, server, path, _ = _codex_boot(tmp_path, monkeypatch)
+        assert state.restart_nudges._previous_exit_clean is (not forced)
+        await state.restart_nudges.deliver_all()
+        assert "was restarted" in str(server._request.await_args)
+        assert [c.args[0] for c in server._request.await_args_list] == [
+            "thread/resume",
+            "turn/start",
+        ]
+
+
+@pytest.mark.parametrize("inventory", [None, "bad", '{"workers":[{}]}', '{"workers":null}'])
+@pytest.mark.parametrize("saved", [False, True])
+async def test_no_shutdown_claim_from_partial_worker_inventory(
+    tmp_path, monkeypatch, inventory, saved
+):
+    if inventory:
+        (tmp_path / "codex").mkdir()
+        (tmp_path / "codex/main.json").write_text(inventory)
+    state, server, path, host = _codex_boot(tmp_path, monkeypatch)
+    assert not host.inventory_complete
+    server._note_turn("thread-1", "cut")
+    state.runtime.capture_shutdown(state.restart_nudges)
+    await _drain_child(server)
+    assert json.loads(state.restart_nudges.exit_marker.path.read_text())["codex_turns"] == {}
+    assert state.restart_nudges.shutdown_turns(state.runtime.clients) == {}
+    from agentdeck.providers.codex.worker import CodexWorkerRecord
+
+    host._records["other"] = CodexWorkerRecord("other", str(tmp_path), session_id="unrelated")
+    with monkeypatch.context() as patch:
+        patch.setattr(type(path), "replace", MagicMock(side_effect=OSError))
+        with pytest.raises(OSError):
+            host._save_state()
+    assert state.restart_nudges.shutdown_turns(state.runtime.clients) == {}
+    if saved:
+        host._save_state()
+    turns = state.restart_nudges.shutdown_turns(state.runtime.clients)
+    eligible = saved and inventory is None
+    assert turns == ({"codex:main:thread-1": "cut"} if eligible else {})
+    server._active_turn.clear()
+    server._started_here.clear()
+    _abort(path)
+    state.restart_nudges._shutdown_turns = {"codex:main:thread-1": "cut"}
+    await state.restart_nudges.deliver_all()
+    starts = [c for c in server._request.await_args_list if c.args[0] == "turn/start"]
+    assert len(starts) == int(eligible)
+
+
+@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize(
+    "winner",
+    [
+        "finished",
+        "lock",
+        "blocked",
+        "changed",
+        "keyed",
+        "snapshot",
+        "lost_snapshot",
+        "registered",
+        "uncertain",
+        "none",
+    ],
+)
+async def test_shutdown_send_checks_again_under_the_start_lock(
+    tmp_path, monkeypatch, winner, retry
+):
+    (tmp_path / "codex").mkdir()
+    (tmp_path / "codex/main.json").write_text('{"workers":[]}')
+    state, server, path, host = _codex_boot(tmp_path, monkeypatch)
+    nudges = state.restart_nudges
+    key = "codex:main:thread-1"
+    nudges.exit_marker.mark_stopping({key: "cut"})
+    nudges.begin_boot()
+    _abort(path)
+    if winner == "snapshot":
+        host.snapshot = MagicMock(side_effect=OSError)
+    if winner == "registered":
+        nudges.registry.register(key)
+    original = state.runtime.nudge_session
+    ids = []
+
+    async def dispatch(label, thread, delivery_id, message, **kwargs):
+        ids.append(delivery_id)
+        if retry and len(ids) == 1 and winner != "registered":
+            return _full()
+        return await original(label, thread, delivery_id, message, **kwargs)
+
+    state.runtime.nudge_session = dispatch
+
+    async def request(method, params):
+        if method == "thread/resume":
+            assert server._thread_operation_lock("thread-1").locked()
+            if winner == "finished":
+                _finish(server, "completed", "newer")
+            if winner == "blocked":
+                server.blocking_interaction = MagicMock(return_value=object())
+            if winner == "changed":
+                _abort(path, "other")
+            if winner == "lost_snapshot":
+                host.snapshot = MagicMock(return_value={"workers": None})
+            if winner == "keyed":
+                host.find_key_by_session = MagicMock(return_value="new-key")
+            return {}
+        if winner == "uncertain":
+            raise TimeoutError
+        return {"turn": {"id": "revived"}}
+
+    server._request.side_effect = request
+    if winner == "lock":
+        PROVIDERS["codex"].scan_sessions.return_value = [_session("thread-1", thinking=True)]
+        queued = asyncio.Event()
+        server.start.side_effect = queued.set
+        async with server._thread_operation_lock("thread-1"):
+            delivery = asyncio.create_task(nudges.deliver_all())
+            await asyncio.wait_for(queued.wait(), timeout=1)
+            server._note_turn("thread-1", "newer")
+            _finish(server, "completed", "newer")
+        await delivery
+    else:
+        await nudges.deliver_all()
+    starts = [c for c in server._request.await_args_list if c.args[0] == "turn/start"]
+    assert len(starts) == int(winner in {"none", "registered", "uncertain"})
+    if winner != "snapshot":
+        assert len(ids) == (2 if retry and winner != "registered" else 1)
+        assert len(set(ids)) == 1
+
+
+async def test_shutdown_abort_needs_recent_intact_evidence(tmp_path, monkeypatch):
+    state, server, path, host = _codex_boot(tmp_path, monkeypatch)
+
+    def matches():
+        return server.shutdown_abort("thread-1", "cut", TTL_S)
+
+    assert not matches()
+    _abort(path, reason="other")
+    assert not matches()
+    _abort(path)
+    assert matches()
+    assert not server.shutdown_abort("thread-1", "cut", 0)
+    with path.open("ab") as stream:
+        stream.write(b'{"type":')
+    assert not matches()
+    _abort(path)
+    server._persistent_backend = True
+    assert not matches()
+    server._persistent_backend = False
+    server._note_turn("thread-1", "cut")
+    server.start = AsyncMock()
+    server._request.side_effect = TimeoutError
+    from agentdeck.providers.codex.worker import CodexWorkerRecord
+
+    host._records["key"] = CodexWorkerRecord("key", str(tmp_path), session_id="thread-1")
+    with pytest.raises(TimeoutError):
+        await host.park_worker("key")
+    state.runtime.capture_shutdown(state.restart_nudges)
+    assert not server.shutdown_turns()
+
+
+@pytest.mark.parametrize("loss", ["key", "error", "missing"])
+async def test_new_binding_before_shutdown_retry_never_redirects(tmp_path, monkeypatch, loss):
+    (tmp_path / "codex").mkdir()
+    (tmp_path / "codex/main.json").write_text('{"workers":[]}')
+    state, server, path, host = _codex_boot(tmp_path, monkeypatch)
+    _abort(path)
+    nudges = state.restart_nudges
+    key = "codex:main:thread-1"
+    nudges._shutdown_turns = {key: "cut"}
+    send = state.runtime.nudge_session
+    state.runtime.nudge_session = AsyncMock(return_value=_full())
+    await nudges.revive_survivors()
+    assert key in nudges._refused
+    if loss == "key":
+        host.find_key_by_session = MagicMock(return_value="new-key")
+    elif loss == "error":
+        host.snapshot = MagicMock(side_effect=OSError)
+    else:
+        host.snapshot = MagicMock(return_value={})
+    state.runtime.nudge_session = send
+    host.deliver = AsyncMock()
+    await nudges.retry_refused()
+    assert not nudges._refused
+    host.deliver.assert_not_awaited()
+    server._request.assert_not_awaited()

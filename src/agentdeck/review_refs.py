@@ -106,6 +106,15 @@ class ReviewOff(ReviewError):
     """
 
 
+#: Why a deck with no review pool starts no code review (#5601): it could only be a chat, and
+#: on 2026-12-14 those used a day's tokens twice over. A missing or misspelt setting ends
+#: here, held with this reason, and only ``[review] chat_reviews = true`` lets a chat through.
+NO_REVIEW_CHATS = (
+    "no code review was started: this deck has no review pool, so it would have been a chat."
+    ' Set [review] reviewer = "codex" and pool_account in config.toml to run code reviews as'
+    " one prepared call, or chat_reviews = true to allow review chats"
+)
+
 REVIEWER_OFF_TEXT = (
     "this deck has no Work reviewer ([review] reviewer is off): a person reviews the pull"
     " request and presses Merge on the Work page"
@@ -122,6 +131,15 @@ class ReviewBusy(ReviewError):
     again. So the route answers this 503 rather than 400, which is what keeps the poller coming
     back (`chat-review` marks 4xx refused and 5xx retryable).
     """
+
+
+class ReviewTooBig(ReviewBusy):
+    """The review's text does not fit, and only a shorter change or issue helps (#5727).
+    ``key`` names the cause, so it is told once."""
+
+    def __init__(self, why: str, *, key: str) -> None:
+        super().__init__(why)
+        self.key = key
 
 
 def normalise(target: str) -> tuple[str, int]:
@@ -203,7 +221,9 @@ async def target_head(repository: str, number: int) -> str:
     return head if isinstance(head, str) else ""
 
 
-async def target_digest(repository: str, number: int, head: str) -> tuple[str, str]:
+async def target_digest(
+    repository: str, number: int, head: str, *, capture=None
+) -> tuple[str, str]:
     """The review digest of the pull request's diff at ``head`` and, without one, why (#2272).
 
     The diff endpoint names no commit, so the head is read again afterwards and the digest kept
@@ -267,6 +287,8 @@ async def target_digest(repository: str, number: int, head: str) -> tuple[str, s
     if again.lower() != head.lower():
         log.info("chat review: %s#%s moved while its diff was read; no digest", repository, number)
         return "", DIGEST_UNREADABLE
+    if capture is not None:
+        capture.append(text)
     return digest, ""
 
 

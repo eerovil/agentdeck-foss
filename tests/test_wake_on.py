@@ -216,6 +216,18 @@ def test_a_review_wait_ends_quietly_on_the_verdict_and_wakes_only_on_its_timeout
     assert service.registry.answer_reviews("claude_code:alt:one", None) == 1
     assert second.id not in {item.id for item in service.registry.all()}
     assert scheduled[1:] == []
+    original = register(service, review="eerovil/agentdeck#15")
+    answer_at = clock.now
+    clock.now += 1
+    replacement = register(service, review="eerovil/agentdeck#15")
+    assert replacement.id == original.id
+    assert not service.registry.answer_reviews(
+        "claude_code:alt:one", ["eerovil/agentdeck#15"], answer_at=answer_at
+    )
+    assert replacement in service.registry.all()
+    assert service.registry.answer_reviews(
+        "claude_code:alt:one", ["eerovil/agentdeck#15"], answer_at=clock.now
+    ) == 1
     # #3389: a review wait defaults to 20 minutes, the others keep 120.
     default = register(service, "claude_code:alt:three", review="eerovil/agentdeck#12")
     assert default.deadline - default.registered_at == 20 * 60
@@ -1046,7 +1058,9 @@ def test_a_deploy_wait_the_deck_registered_on_merge_carries_its_live_check(
 
     then = "Check it live, then record the live check."
     request = service.register(
-        "claude_code:alt:one", "claude_code:alt:one", then=then,
+        "claude_code:alt:one",
+        "claude_code:alt:one",
+        then=then,
         **parse_request(deployment="eerovil/store@abc1234", timeout_minutes=5),
     )
     renewed = register(service, deployment="eerovil/store@abc1234", timeout_minutes=5)
@@ -3576,7 +3590,11 @@ async def test_the_api_registers_lists_and_cancels_a_wait(tmp_path, monkeypatch)
                 raise AgainRefused("never sent for review")
             return {"pull_request": f"{repository}#{number}", "outcome": "review pass recorded"}
 
-        async def pre_review_done(repository, number):
+        async def pre_review_done(repository, number, *, caller, prepare, action):
+            assert caller == app.state.app_state.chat_identity_key(key)
+            if prepare:
+                return dict(head="a" * 40, action="bound")
+            assert action == "bound"
             if number != 9:
                 raise AgainRefused("no pre-review checklist waits for it")
             return {"pull_request": f"{repository}#{number}", "outcome": "asked"}
@@ -3610,9 +3628,11 @@ async def test_the_api_registers_lists_and_cancels_a_wait(tmp_path, monkeypatch)
             json={"pull_request": "eerovil/agentdeck#9", "note": " accept as is "},
         )
         # #3880: the agent went through its pre-review checklist; an unregistered one is refused.
-        checked = await client.post(
-            f"/api/sessions/{key}/pre-review-done", json={"pull_request": "eerovil/agentdeck#9"}
-        )
+        url = f"/api/sessions/{key}/pre-review-done"
+        body = {"pull_request": "eerovil/agentdeck#9"}
+        assert (await client.post(url, json=body)).status_code == 409
+        prepared = await client.post(url, json=dict(body, prepare=True))
+        checked = await client.post(url, json=dict(body, action=prepared.json()["action"]))
         checked_other = await client.post(
             f"/api/sessions/{key}/pre-review-done", json={"pull_request": "eerovil/agentdeck#8"}
         )
@@ -4451,7 +4471,7 @@ def test_a_wait_read_off_the_loop_is_taken_only_while_nothing_changed_here(tmp_p
 
 @pytest.mark.parametrize("recover", [False, True])
 async def test_local_review_timeout_snapshot(root, scheduled, clock, recover, monkeypatch):
-    from agentdeck import review_pool, work_services
+    from agentdeck import review_pool, work_router, work_services
     from agentdeck.db import open_db
 
     async def missing(*_):
@@ -4460,12 +4480,23 @@ async def test_local_review_timeout_snapshot(root, scheduled, clock, recover, mo
     db = open_db(str(root.parent / "review.db"), 30)
     pool = review_pool.Pool(db.path, "codex:alt")
     pull = "eerovil/agentdeck#12"
-    config = SimpleNamespace(review=SimpleNamespace(pool_account="codex:alt", reviewer="codex"))
+    config = SimpleNamespace(
+        review=SimpleNamespace(pool_account="codex:alt", reviewer="codex"),
+        github_webhook=SimpleNamespace(path=root),
+    )
     row = {"state": "OPEN", "headRefOid": SHA, "isDraft": False}
     issue = "owner/other#45"
     registered = {"github_issue:" + issue: (pull,)}
     monkeypatch.setattr(work_services, "work_pulls", lambda state, key: registered.get(key, ()))
-    issues = SimpleNamespace(cached_pulls=lambda refs: {("eerovil/agentdeck", 12): row})
+    stale = dict(row, headRefOid="b" * 40, isDraft=True)
+    issues = SimpleNamespace(cached_pulls=lambda refs: {("eerovil/agentdeck", 12): stale})
+
+    async def live(repo, number):
+        if (repo, number) == ("eerovil/agentdeck", 12):
+            return dict(row, number=12)
+        return None
+
+    monkeypatch.setattr(work_services.review_refs, "pull_facts", live)
     service = settling_service(
         root,
         scheduled,
@@ -4484,6 +4515,8 @@ async def test_local_review_timeout_snapshot(root, scheduled, clock, recover, mo
         await settle(service)
         text = scheduled.pop().text
         for forbidden in (
+            "no verdict reached",
+            "Cached pull request",
             "owner/board",
             "board down",
             "review-request",
@@ -4510,6 +4543,10 @@ async def test_local_review_timeout_snapshot(root, scheduled, clock, recover, mo
     for target in (pull, issue):
         text = await message(target)
         assert "retry is queued" in text and "Renew" in text and "transcript.json" not in text
+    db.append_review_event(pull, SHA, "pass", "legacy-pass", clock.now, {})
+    text = await message()
+    assert "progress unknown" in text and "Renew" not in text and "retry is queued" not in text
+    execute("DELETE FROM review_events WHERE kind='pass'")
     row["headRefOid"] = "c" * 40
     text = await message(issue)
     assert "progress unknown" in text and "Renew" not in text
@@ -4541,6 +4578,29 @@ async def test_local_review_timeout_snapshot(root, scheduled, clock, recover, mo
             status in {"waiting", "prepared", "dispatching", "running", "stopped"}
         )
         assert "findings" not in text
+        if status == "waiting":
+            # #5727 W1, W3: a held start says why, on the pull request and on a Work with more
+            # than one; a file that cannot be read, or a start that is due, says nothing new.
+            starts = work_router.PendingActions(work_router.pending_path(root))
+            held = dict(intent=latest, held="the review text is too long.", held_at=1)
+            starts.put(f"review:{pull}@{SHA}+third", held, time.time())
+            registered["github_issue:" + issue] = (pull, "owner/other#46")
+            for target in (pull, issue):
+                text = await message(target)
+                assert "queued" in text and "the review text is too long." in text
+                assert f'{{"review":"{pull}"}}' in text and "Multiple" not in text
+            # An older start's newer reason neither hides this one's nor is said itself.
+            stale = dict(intent=old, held="the reviewer is busy", held_at=2)
+            starts.put(f"review:{pull}@{SHA}+second", stale, time.time())
+            text = await message(issue)
+            assert "the review text is too long." in text and "busy" not in text
+            starts.put(f"review:{pull}@{SHA}+third", {"intent": old}, time.time())
+            assert "Multiple pull requests" in await message(issue)
+            starts.path.write_text("{")
+            assert "Multiple pull requests" in await message(issue)
+            assert "too long" not in await message() and "queued" in await message()
+            registered["github_issue:" + issue] = (pull,)
+            starts.path.unlink()
         if status == "running":
             text = await message(issue)
             assert "last recorded running" in text and "codex:alt:latest/transcript.json" in text
@@ -4570,23 +4630,132 @@ async def test_local_review_timeout_snapshot(root, scheduled, clock, recover, mo
                 and "Renew" not in text
             )
             registered["github_issue:" + issue] = (pull,)
+    # A recorded result and a pending delivery are separate from process exit.
+    execute("UPDATE review_attempt SET status='stopped' WHERE token=?", latest)
+    db.append_review_event(
+        pull, SHA, "asked", "third", clock.now, {"again": "third", "request": latest}
+    )
+    execute(
+        "INSERT INTO review_answer VALUES('saved', ?, ?, 1, 0)",
+        latest,
+        f"/reviewed pass {SHA} {'d' * 64}",
+    )
+    text = await message()
+    assert "verdict processing" in text and "stopped" not in text
+    execute("UPDATE review_answer SET processed=1 WHERE action='saved'")
+    for status in ("running", "done", "stopped"):
+        execute("UPDATE review_attempt SET status=? WHERE token=?", status, latest)
+        assert "verdict saved" in await message()
+
+    db.append_review_event(
+        pull, SHA, "pass", "request:saved:" + pull, clock.now, {"request": latest}
+    )
     execute("INSERT INTO review_retry VALUES(?, ?, 'again', '', 1)", pull, SHA)
-    assert "retry is queued" in await message()
+    for target in (pull, issue):
+        text = await message(target)
+        assert (
+            "pass verdict recorded" in text
+            and "retry is queued" not in text
+            and "Renew" not in text
+        )
+    execute("DELETE FROM review_retry")
+    row["headRefOid"] = "d" * 40
+    db.append_review_event(pull, "d" * 40, "waits", "linked", clock.now, {"on": SHA})
+    text = await message()
+    assert "waiting on " + SHA[:12] in text and "pass verdict recorded" in text
+    row["headRefOid"] = SHA
+    execute("DELETE FROM review_events WHERE kind='pass'")
+    execute("DELETE FROM review_answer WHERE action='saved'")
+    execute("UPDATE review_attempt SET status='exhausted' WHERE token=?", latest)
+    assert "without a verdict" not in await message()
+
+    def note(*args, data):
+        db.append_review_event(*args, clock.now, data)
+
+    for identity in (
+        {},
+        {"request": latest},
+        {"request": prior, "again": "third"},
+        {"request": latest, "again": "second"},
+    ):
+        note(
+            pull,
+            SHA,
+            "escalated",
+            f"closed-no-verdict:{pull}@{SHA}",
+            data={"closed": True, **identity},
+        )
+        text = await message(issue)
+        assert "progress unknown" in text and "without a verdict" not in text
+        execute("DELETE FROM review_events WHERE kind='escalated'")
+
+    def close(**identity):
+        key, data = work_router.missing_event(pull, SHA, "", **identity)
+        note(pull, SHA, "escalated", key, data=data)
+
+    close()
+    db.append_review_event(
+        pull, SHA, "asked", "prior-ask", clock.now, {"request": prior, "again": "third"}
+    )
+    close(request=prior, generation="third")
+    db.append_review_event(
+        pull, SHA, "asked", "current-ask", clock.now, {"request": latest, "again": "third"}
+    )
+    close(request=latest, generation="second")
+    assert "progress unknown" in await message()
+    for _ in range(2):
+        close(request=latest, generation="third")
+    closes = [e.key for e in db.review_events(pull) if e.kind == "escalated"]
+    assert len(closes) == 4 and f"closed-no-verdict:{pull}@{SHA}" in closes
+    assert "recovery exhausted without a verdict" in await message()
+    assert "recovery exhausted without a verdict" in await message(issue)
+    assert pool.save_answer(pull, latest, "late-pass", f"/reviewed pass {SHA} {'d' * 64}")
+    text = await message()
+    assert "verdict processing" in text and "Renew" not in text
+    execute("UPDATE review_answer SET processed=1 WHERE action='late-pass'")
+    assert "verdict saved" in await message()
+    stale.clear()
+    assert "verdict saved" in await message()
+    with monkeypatch.context() as patch:
+
+        async def renew(repo, number):
+            service.registry.add(wait)
+            return await live(repo, number)
+
+        patch.setattr(work_services.review_refs, "pull_facts", renew)
+        wait = register(service, review=pull)
+        clock.now = wait.deadline
+        await settle(service)
+        assert not scheduled and service.registry.all()[0].check_gen == wait.check_gen + 1
+        service.registry.remove([wait.id])
+    execute("INSERT INTO review_retry VALUES(?, ?, 'again', '', 1)", pull, SHA)
+    text = await message()
+    assert "verdict saved" in text and "retry is queued" not in text and "Renew" not in text
     execute("INSERT INTO review_answer VALUES('find', ?, 'findings', 1, 3)", prior)
     text = await message()
     assert "findings awaiting Work delivery" in text and "verdict processing" not in text
+    assert "Renew" not in text and "retry is queued" not in text
     for status in ("waiting", "prepared", "refused", "cancelled"):
         execute("UPDATE review_attempt SET status=? WHERE token=?", status, latest)
-        assert pool.save_answer(pull, prior, "pass", f"/reviewed pass {SHA}", plain=False)
+        assert pool.save_answer(
+            pull, prior, "pass", f"/reviewed pass {SHA} {'d' * 64}", plain=False
+        )
         text = await message()
         assert "Across attempts" in text and "findings awaiting Work delivery" in text
-        assert "verdict processing" in text and "retry is queued" not in text and "Renew" in text
-        assert "verdict processing" in await message(issue)
+        assert (
+            "verdict processing" in text and "retry is queued" not in text and "Renew" not in text
+        )
+        text = await message(issue)
+        assert "verdict processing" in text and "Renew" not in text
     execute("INSERT INTO review_answer VALUES('late', ?, 'notes', 1, 0)", old)
     assert "findings processing" in await message()
     execute("UPDATE review_answer SET processed=1")
     execute("UPDATE review_answer SET processed=2 WHERE action='pass'")
-    assert "retry is queued" in await message()
+    text = await message(issue)
+    assert "verdict saved" in text and "retry is queued" not in text and "Renew" not in text
+    execute("UPDATE review_answer SET processed=2 WHERE action='late-pass'")
+    text = await message()
+    assert "retry is queued" in text and "Renew" in text
     execute("UPDATE review_attempt SET status='unexpected' WHERE token=?", latest)
     assert "progress unknown" in await message()
     execute("DROP INDEX review_owned")
@@ -4608,7 +4777,7 @@ async def test_local_review_timeout_snapshot(root, scheduled, clock, recover, mo
     execute("DELETE FROM review_attempt WHERE token=?", prior)
     assert "database unreadable" in await message()
     issues.cached_pulls = lambda _: 1 / 0
-    assert "cache unreadable" in await message()
+    assert "database unreadable" in await message()
     config.review.reviewer = "claude"
     assert "progress unknown" in await message()
     config.review.pool_account = ""
@@ -4639,12 +4808,16 @@ async def test_failed_async_review_write_backs_off(root, scheduled, clock, monke
             raise ServicesUncertain()
         return ""
 
+    async def local_progress(wait):
+        progress.append(wait.id)
+        return "local progress"
+
     service = settling_service(
         root,
         scheduled,
         clock,
         recover_review=recover,
-        review_progress=lambda wait: progress.append(wait.id) or "local progress",
+        review_progress=local_progress,
     )
     wait = register(service, review="eerovil/agentdeck#12")
     clock.now = wait.deadline
@@ -4721,7 +4894,7 @@ async def test_review_expiry_loses_to_registry_write(root, scheduled, clock, rou
             replace(
                 wait,
                 **{
-                    "renew": {"check_gen": 1},
+                    "renew": {"check_gen": 1, "renewed_at": wait.registered_at},
                     "stop": {"stopped": "stopped"},
                     "claim": {"pending_text": "already owed"},
                 }[winner],

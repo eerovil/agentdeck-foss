@@ -19,11 +19,8 @@ Work does not offer at that moment, and a Work that needs nobody offers nothing.
   done (#4631); ``chatgpt_review`` and ``agent_review`` are
   ``chat_review.open_review``, the review chat the chat board already opens.
 - ``approve_merge`` is Merge pressed before the Work is ready (#3320): the deck merges once the
-  review passes the same diffs and the tests are green; ``withdraw_merge`` takes it back. Like
-  Pause, both are offered from the release's own state (``approval_refusal``).
-- ``pause`` and ``resume`` pause the Work on this deck (#2559), or take off the paused label a
-  person put on its issue (#2548). Unlike the rest, they are offered from the Work's own state
-  (``pause_refusal``), on any unfinished Work, not from its category.
+  review passes the same diffs and the tests are green; ``withdraw_merge`` takes it back.
+  Unlike the rest, both are offered from the release's own state (``approval_refusal``).
 
 ``close`` and the reviews, which carry no one's authority, go to GitHub as the repository
 owner's non-human authority. The Poller's board commands (``/merge``, ``/claude``) were retired
@@ -53,9 +50,7 @@ from .work_attention import (
     LINKS,
     MERGE,
     OPEN,
-    PAUSE,
     RELEASE,
-    RESUME,
     REVIEW,
     START,
     UNSTARTED,
@@ -76,7 +71,12 @@ SHIP_NOW = "ship_now"
 # from the deck's record, so it never ships twice (#4558). Each press still has its own id.
 # Approve spec too: its message row, one per spec, refuses a repeat (#5383), and a new spec
 # posted within the window is not an old double tap.
-REPEAT_SAFE_ACTIONS = APPROVAL_ACTIONS | {SHIP_NOW, "release", APPROVE_SPEC}
+FINAL_ACTIONS = {
+    "final_approve": "Accept and merge",
+    "final_ship": "Ship now, fix later",
+    "final_decline": "Keep held",
+}
+REPEAT_SAFE_ACTIONS = APPROVAL_ACTIONS | FINAL_ACTIONS.keys() | {SHIP_NOW, "release", APPROVE_SPEC}
 # Works, close on a Work waiting for a person to try it live (#4210): closes its issue, records
 # the live check as verified and finishes the Work, in one press with no confirm. Offered from
 # the Work's own state (``derived.kind == "try_wait"``), not from Needs you.
@@ -91,8 +91,18 @@ TRIED_BAD = "tried_bad"
 TRIED_COMMENT = "Tried live by a person and it works; closed from AgentDeck's Works, close."
 WRITES = frozenset(
     {
-        AGENT_REVIEW, APPROVE_MERGE, APPROVE_SPEC, CHATGPT_REVIEW, CLOSE, MERGE, PAUSE,
-        RELEASE, RESUME, SHIP_NOW, START, TRIED_OK, WITHDRAW_MERGE,
+        *FINAL_ACTIONS,
+        AGENT_REVIEW,
+        APPROVE_MERGE,
+        APPROVE_SPEC,
+        CHATGPT_REVIEW,
+        CLOSE,
+        MERGE,
+        RELEASE,
+        SHIP_NOW,
+        START,
+        TRIED_OK,
+        WITHDRAW_MERGE,
     }
 )
 # A side chat started from the Work's page (#2388). Its press is reserved in the same store,
@@ -117,6 +127,10 @@ LABELS = {
     WITHDRAW_MERGE: "Withdraw",
     SHIP_NOW: "Ship now",
     RELEASE: "Release",
+    **FINAL_ACTIONS,
+    # No longer offered (#5670): only old presses name them.
+    "allow_review": "Allow one more review",
+    "final_grant": "Allow one more review",
     APPROVE_SPEC: "Approve spec",
     # The Poller's board commands, retired with its cards (#3025): only old presses name them.
     "resolve": "Resolve",
@@ -128,8 +142,9 @@ LABELS = {
     AGENT_REVIEW: "Agent review",
     CHATGPT_REVIEW: "ChatGPT review",
     CLOSE: "Close issue",
-    PAUSE: "Pause",
-    RESUME: "Resume",
+    # No longer offered (#5707): only old presses name them.
+    "pause": "Pause",
+    "resume": "Resume",
     START: "Start agent",
     TRIED_OK: "Works, close",
     TRIED_BAD: "Doesn't work",
@@ -167,6 +182,12 @@ CONFIRMS = {
     ),
 }
 
+#: Merge on a Work whose last review's findings were all fixed (#5738).
+FINAL_CONFIRM = (
+    "Merge this Work? The last review's findings were fixed, and no one has reviewed the fixes."
+    " The deck checks its tests, then merges it."
+)
+
 # A second press of the same action on the same Work inside this window is refused unless the
 # first is known to have failed: a second one is a double tap or a "did that work?".
 RECENT_ACTION_S = 300.0
@@ -186,9 +207,7 @@ class Step:
     """The one external write an action makes.
 
     ``kind`` is ``close`` (the source issue, with ``body`` as the close reason),
-    ``remove_label`` (``body`` is the paused label a person put on the issue, #2548),
     ``add_label`` (``body`` is the ownership label that starts an agent, #3558),
-    ``deck_pause`` or ``deck_resume`` (this deck's own record, #2559),
     ``chatgpt_review``, ``agent_review``, ``deck_merge`` (the deck's own release, #2895) or
     ``deck_withdraw`` (a Merge press taken back, #3320).
     """
@@ -228,8 +247,6 @@ def plan(
     if action not in WRITES:
         raise Refused("That is not a Work action.", 422)
     label = LABELS[action]
-    if action in {PAUSE, RESUME}:
-        return _plan_pause(action, card)
     if action == RELEASE:
         why = release_refusal(card, deck_release)
         if why:
@@ -267,6 +284,22 @@ def plan(
             # ``fresh``: refused by the release while a press already stands (#3320 review).
             return Step("deck_merge", ref.repository, ref.number, "fresh")
         return Step("deck_withdraw", ref.repository, ref.number)
+    if action in FINAL_ACTIONS:
+        ref = WorkRef.from_work_id(card.work_id)
+        rows = getattr(card.derived, "final_reviews", ())
+        for row in rows:
+            offer = row.get("offer", "")
+            if not ref or confirmed != f"{row['ref']}|{row['generation']}|{offer}":
+                continue
+            if action == "final_ship" and not any(r.get("open") for r in rows):
+                continue
+            # A hold may still become a merge; a merge is final, and a hold is not held twice.
+            final = {"approve", "decline"} if action == "final_decline" else {"approve"}
+            if offer and all(
+                r.get("offer") == offer and r.get("decision") not in final for r in rows
+            ):
+                return Step(action, ref.repository, ref.number, confirmed)
+        raise Refused("The review changed. Read the latest findings on this Work.")
     if action == APPROVE_SPEC:
         derived = getattr(card, "derived", None)
         rev = getattr(derived, "spec_rev", "") if derived is not None else ""
@@ -298,6 +331,13 @@ def plan(
     ref = WorkRef.from_work_id(card.work_id)
     if ref is None:
         raise Refused("This Work has no GitHub issue to act on.", 422)
+    token = final_token(card) if action == MERGE else ""
+    if action == MERGE and confirmed != token:
+        # The press and the card must name the same final offer, or both none (#5738): a press
+        # for an offer is never the ordinary Merge, and no kept offer is approved from here.
+        raise Refused("The review changed. Read the latest findings on this Work.")
+    if token:
+        return plan("final_approve", card, attention, confirmed=token)
     if action == MERGE:
         if deck_release:
             return Step("deck_merge", ref.repository, ref.number)
@@ -371,8 +411,11 @@ def ship_now_refusal(card: Any, deck_release: bool, shippable: Sequence[str]) ->
     """
     if not deck_release:
         return "the deck does not release this Work."
-    if getattr(card, "paused", False):
-        return "it is paused."
+    finals = getattr(getattr(card, "derived", None), "final_reviews", ())
+    if finals:
+        return "its final review decides the merge."  # offered there, with its risks (#5670)
+    if getattr(getattr(card, "derived", None), "shared_review", False):
+        return "its pull requests are reviewed together."  # no single pass merges it (#5658)
     if not shippable:
         return "no open pull request stands at review findings."
     return ""
@@ -447,46 +490,6 @@ def release_control(card: Any, deck_release: bool) -> ActionButton | None:
     if release_refusal(card, deck_release):
         return None
     return ActionButton(RELEASE, LABELS[RELEASE], confirm=CONFIRMS[RELEASE])
-
-
-def pause_refusal(card: Any) -> str:
-    """Why this Work cannot be paused now, or "" when it can (#2548, #2559).
-
-    Any unfinished Work can, whatever it waits on. It is paused on this deck, which then sends
-    nothing to its chats.
-    """
-    if getattr(card, "paused", False):
-        return "It is already paused."
-    if getattr(card, "start_label", ""):
-        return "No agent works on it yet."
-    if getattr(card, "finished_at", None) is not None or getattr(card, "awaiting_finish", False):
-        return "It has finished, so nothing new starts on it."
-    return ""
-
-
-def pausable(card: Any) -> bool:
-    """May a person pause this Work now (``pause_refusal``)?"""
-    return not pause_refusal(card)
-
-
-def _plan_pause(action: str, card: Any) -> Step:
-    """Pause pauses the Work on this deck (#2559); Resume undoes whichever pause holds it: this
-    deck's, or the paused label a person put on its issue (#2548)."""
-    ref = WorkRef.from_work_id(card.work_id)
-    if ref is None:
-        raise Refused("This Work has no GitHub issue to act on.", 422)
-    if action == PAUSE:
-        why = pause_refusal(card)
-        if why:
-            raise Refused(f"Pause is not offered for this Work now: {why} Nothing was sent.")
-        return Step("deck_pause", ref.repository, ref.number)
-    if getattr(card, "label_paused", False):
-        # Resume takes the label off; the route ends the deck pause too, so one Resume clears
-        # both.
-        return Step("remove_label", ref.repository, ref.number, card.pause_label)
-    if getattr(card, "deck_paused", False):
-        return Step("deck_resume", ref.repository, ref.number)
-    raise Refused("Resume is not offered for this Work now; nothing was sent.")
 
 
 @dataclass(frozen=True)
@@ -602,10 +605,7 @@ def finish_question(opened: Sequence[Any]) -> str:
     return f"{names} {verb} still open. Finish anyway?"
 
 
-# Pause and Resume (#2548): a label on the issue, so they post to the action route.
-PAUSE_BUTTON = ActionButton(PAUSE, LABELS[PAUSE])
 START_BUTTON = ActionButton(START, LABELS[START])
-RESUME_BUTTON = ActionButton(RESUME, LABELS[RESUME])
 # Star and Unstar (#3116): this deck's record only, so they post to their own route.
 STAR = "star"
 UNSTAR = "unstar"
@@ -632,20 +632,23 @@ def finish_control(card: Any, attention: OperatorAttention | None) -> ActionButt
 
 
 def tried_offered(card: Any) -> bool:
-    """Whether the Work waits for a person to try it live now (#4210).
-
-    A paused Work shows Paused and offers only Resume, so it is not offered then.
-    """
-    if getattr(card, "paused", False):
-        return False
+    """Whether the Work waits for a person to try it live now (#4210)."""
     return getattr(getattr(card, "derived", None), "kind", "") == "try_wait"
+
+
+def final_token(card: Any) -> str:
+    """The final offer a Merge on this card approves, or "" when its Merge is the ordinary one
+    (#5738). The button carries it, so a press from an old page is refused."""
+    derived = getattr(card, "derived", None)
+    if not getattr(derived, "final_clear", False):
+        return ""
+    row = derived.final_reviews[0]
+    return f"{row['ref']}|{row['generation']}|{row['offer']}"
 
 
 def testing_offered(card: Any) -> bool:
     """Whether the Work is In testing now (#5225): ready for merge and handed to a person to
-    test, so it has its own front-page group whose row offers Merge. Not on a paused Work."""
-    if getattr(card, "paused", False):
-        return False
+    test, so it has its own front-page group whose row offers Merge."""
     derived = getattr(card, "derived", None)
     return getattr(derived, "kind", "") == "testing" and getattr(derived, "pr", None) is not None
 
@@ -659,7 +662,9 @@ def tried_buttons(card: Any, *, page: bool = False) -> tuple[ActionButton, ...]:
     """
     if testing_offered(card):
         merge = RELEASE if getattr(card, "epic_release", False) else MERGE
-        return (ActionButton(merge, LABELS[merge], confirm=CONFIRMS[merge]),)
+        token = final_token(card) if merge == MERGE else ""
+        confirm = FINAL_CONFIRM if token else CONFIRMS[merge]
+        return (ActionButton(merge, LABELS[merge], confirm=confirm, confirmed=token),)
     if not tried_offered(card):
         return ()
     href = "#work-message" if page else f"{card.href}#work-message"
@@ -667,13 +672,6 @@ def tried_buttons(card: Any, *, page: bool = False) -> tuple[ActionButton, ...]:
         ActionButton(TRIED_OK, LABELS[TRIED_OK]),
         ActionButton(TRIED_BAD, LABELS[TRIED_BAD], href),
     )
-
-
-def pause_control(card: Any) -> ActionButton | None:
-    """The Work page's Pause or Resume, whichever the Work offers now (#2548)."""
-    if getattr(card, "paused", False):
-        return RESUME_BUTTON
-    return PAUSE_BUTTON if pausable(card) else None
 
 
 def buttons(
@@ -705,6 +703,8 @@ def buttons(
             if action == APPROVE_SPEC:
                 # The spec this card shows: a press from it refuses once a newer one is up.
                 confirmed = getattr(getattr(card, "derived", None), "spec_rev", "")
+            elif action == MERGE and (confirmed := final_token(card)):
+                confirm = FINAL_CONFIRM
             found.append(
                 ActionButton(action, LABELS[action], confirm=confirm, confirmed=confirmed)
             )

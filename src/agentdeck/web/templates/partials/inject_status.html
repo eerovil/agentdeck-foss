@@ -19,9 +19,13 @@
 {#- Rows already in the transcript, redrawn where they stand: a failure turns its
     rows into "Not sent" ones that can be sent again, and a resend turns its row
     back into a queued one (#2662). #}
-{% for item in replace_items | default([]) %}
+{% for item in replace_items | default([]) if not item.failed_repeat %}
 {% set replace_oob = true %}
 {% include "partials/pending_message.html" %}
+{% endfor %}
+{#- A repeat that failed leaves the page: the held row says it may have been sent (#5625). #}
+{% for item in (inject_status.items if inject_status else []) if item.failed_repeat %}
+<div hx-swap-oob="delete:.pending-message[data-client-action-id='{{ item.client_action_id }}']"></div>
 {% endfor %}
 {% if queued_item %}
 {% set item = queued_item %}

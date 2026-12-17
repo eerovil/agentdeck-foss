@@ -1,6 +1,7 @@
 import logging
 import sqlite3
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -431,6 +432,15 @@ def test_usage_history_roundtrip(tmp_path):
         assert db.oldest_week_usage("claude_code:nobody") is None
         assert db.week_usage_before("claude_code:main", datetime.now(UTC)) == 1.0
         assert db.week_usage_before("claude_code:main", hour_ago) is None
+        # #5710: the moments the meter went back to zero; a dip, 1% to 0% and the first
+        # reading are not.
+        points = (0.0, 40.0, 38.0, 1.0, 0.0, 90.0, 0.0)
+        at = [hour_ago - timedelta(hours=9 - i) for i in range(len(points))]
+        for when, pct in zip(at, points, strict=True):
+            snap = replace(_snap(1.0), account_key="codex:z", seven_day_pct=pct, fetched_at=when)
+            db.record_usage(snap)
+        assert db.week_usage_zeroed("codex:z", at[0]) == [at[3], at[6]]
+        assert db.week_usage_zeroed("codex:z", at[4]) == [at[6]]
     finally:
         db.close()
 
@@ -1152,6 +1162,28 @@ def test_a_failed_read_drops_its_connection_and_close_ends_them_all(tmp_path):
     assert db.work_titles() == {}  # a closed store reads as empty, as it did before
 
 
+def test_close_waits_for_a_read_under_way_in_another_thread(tmp_path):
+    """#5590: shutdown cancels a task but not its worker thread, and closing the connection
+    under that thread's running read crashed the process."""
+    db = Db(tmp_path / "readers.db")
+    assert db.set_work_title("github_issue:o/r#1", "First")
+    with db._reading() as conn:
+        closer = threading.Thread(target=db.close)
+        closer.start()
+        deadline = time.monotonic() + 5
+        while not db._closed and time.monotonic() < deadline:
+            closer.join(0.001)
+        assert db._closed  # ``close`` has begun, so what follows tells waiting from not
+        closer.join(0.05)
+        rows = conn.execute("SELECT title FROM work_metadata").fetchall()
+        assert closer.is_alive()
+    closer.join(5)
+    assert not closer.is_alive()
+    assert rows == [("First",)]
+    with pytest.raises(sqlite3.ProgrammingError):
+        db._query_or_raise("SELECT title FROM work_metadata")
+
+
 def test_a_threads_read_connection_closes_when_the_thread_ends(tmp_path):
     """Not at the next cycle collection: threads come and go, and their files piled up."""
     db = Db(tmp_path / "readers.db")
@@ -1307,6 +1339,26 @@ def test_a_column_added_to_the_schema_reaches_every_existing_table(tmp_path):
             assert {name for name, *_ in columns} <= present, table
     finally:
         db.close()
+
+
+def test_an_upgrade_drops_the_paused_works_and_keeps_the_rest(tmp_path):
+    """#5707: pausing a Work was removed, so the table goes with the rows still in it."""
+    path = tmp_path / "legacy.db"
+    Db(path).close()
+    connection = sqlite3.connect(path)
+    connection.execute("CREATE TABLE work_paused (work_id TEXT PRIMARY KEY, paused_at TEXT)")
+    connection.execute("INSERT INTO work_paused VALUES ('acme/app#1', '2026-12-01')")
+    connection.execute("DELETE FROM schema_migrations WHERE version >= 28")
+    connection.commit()
+    connection.close()
+
+    for _ in range(2):  # the upgrade, then an ordinary start after it
+        db = Db(path)
+        try:
+            tables = {r[0] for r in db._conn.execute("SELECT name FROM sqlite_master")}
+        finally:
+            db.close()
+        assert "work_paused" not in tables and "work_starred" in tables
 
 
 def test_a_schema_error_is_logged_loudly_not_swallowed(tmp_path, caplog):

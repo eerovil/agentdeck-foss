@@ -82,6 +82,7 @@ from .deps import (
     resolve_current_leg,
     resolve_session,
 )
+from .model_switch import move_open_work_chats, switch_model
 from .render import (
     SESSION_FRAGMENTS_BY_NAME,
     SessionView,
@@ -826,6 +827,38 @@ async def set_session_bypass_permissions(
         session,
         provider,
         error=None if result.accepted else (result.reason or "could not update setting"),
+    )
+
+
+class ModelSwitch(BaseModel):
+    model: str | None = None
+    effort: str | None = None
+
+
+@router.post("/api/sessions/{session_key}/model")
+async def switch_session_model(
+    request: Request, session_key: str, body: ModelSwitch
+) -> JSONResponse:
+    """Switch the model and effort of this chat's next turns, in the same chat (#5721)."""
+    _require_same_origin(request)
+    account, session, provider = resolve_current_leg(request, session_key)
+    if not body.model and not body.effort:
+        raise HTTPException(status_code=422, detail="name a model or an effort")
+    if body.model and not provider.is_valid_model(body.model):
+        raise HTTPException(status_code=422, detail="invalid model")
+    if body.effort and not provider.is_valid_effort(body.effort):
+        raise HTTPException(status_code=422, detail="invalid effort")
+    result = await switch_model(
+        get_injector(request),
+        provider,
+        account,
+        session,
+        model=body.model or None,
+        effort=body.effort or None,
+    )
+    return JSONResponse(
+        {"accepted": result.accepted, "reason": result.reason, "session_key": session.key},
+        status_code=200 if result.accepted else 409,
     )
 
 
@@ -2579,12 +2612,10 @@ async def _continue_chat(
     if refusal:
         return reject(refusal, status_code=409)
     saved_defaults = saved_new_session_defaults(request, account, provider)
-    # A Work's chat keeps the model and effort its New work press picked (#4181).
-    from ..work_start import chosen_options, session_start_choice
-
-    picked = chosen_options(session_start_choice(request.app, source_session.key), provider)
-    model = model or picked["model"] or saved_defaults.model or ""
-    effort = effort or picked["effort"] or saved_defaults.effort
+    # What New work picked was for the Work's first chat alone: a costly model runs on only
+    # when it is picked again here (#5718).
+    model = model or saved_defaults.model or ""
+    effort = effort or saved_defaults.effort
     relocation = (
         ""
         # The deck chat moves to ``[meta_chat] cwd`` from a folder that is still there.
@@ -2733,6 +2764,8 @@ async def _continue_chat(
             session_token=session_token,
             allow_over_budget=True,
             origin="continue",
+            # Whoever pressed it, a full account does not refuse a Continue (#5598).
+            past_cap=True,
             source_session_key=source_session.key,
             # A Work's agent keeps its Work instructions on the new leg (#3362), and the
             # deck chat its own shorter guide (#4831); a keeper leg of the old keeper chat mode
@@ -2827,14 +2860,28 @@ async def set_account_new_chat_defaults(
         raise HTTPException(status_code=422, detail="invalid model")
     if effort and not provider.is_valid_effort(effort):
         raise HTTPException(status_code=422, detail="invalid effort")
+    raw_move = form.get("move_from")
+    move_from = raw_move.strip() if isinstance(raw_move, str) else ""
+    if move_from and not model:
+        raise HTTPException(status_code=422, detail="pick the model to move open chats to")
     get_db(request).record_account_new_chat_defaults(
         account.key, model or None, effort or None
     )
     # The next spare CLI boots with the new defaults (#3420).
     _nudge_start_spares(request)
-    return _render_account_defaults(
-        request, account, provider, saved_message="Saved for New chat"
-    )
+    message = "Saved for New chat"
+    if move_from:
+        moved = await move_open_work_chats(
+            request.app,
+            get_injector(request),
+            provider,
+            account,
+            from_model=move_from,
+            model=model,
+            effort=effort or None,
+        )
+        message = f"{message}. {moved}"
+    return _render_account_defaults(request, account, provider, saved_message=message)
 
 
 def _render_planned_reset(

@@ -7,6 +7,7 @@ import os
 import subprocess
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, call
 
 import pytest
@@ -2490,7 +2491,11 @@ def _record_starts(server: CodexAppServer, *outcomes) -> list[str]:
     sent: list[str] = []
     left = list(outcomes)
 
-    async def start(thread_id, message, *, images=None, effort=None, wait=True, on_started=None):
+    async def start(
+        thread_id, message, *, images=None, effort=None, wait=True, on_started=None,
+        still_current=None, effort_switches=None,
+    ):
+        assert still_current is None
         outcome = left.pop(0) if left else InjectResult(True)
         if isinstance(outcome, BaseException):
             raise outcome
@@ -2762,3 +2767,113 @@ async def test_a_request_codex_waits_on_comes_before_the_open_questions(tmp_path
     )
     assert server.interaction("thread-1").kind == "command_approval"
     assert server.blocking_interaction("thread-1").kind == "command_approval"
+
+
+async def _reader_eof(server):
+    server._process = SimpleNamespace(stdout=AsyncMock(readline=AsyncMock(return_value=b"")))
+    await server._read_loop()
+
+
+@pytest.mark.parametrize("case", ["crash", "cancel", "failed", "replaced", "persistent", "stop"])
+async def test_only_a_drained_local_child_can_publish_on_shutdown(tmp_path, case):
+    server = _server(tmp_path)
+    server._persistent_backend = case == "persistent"
+    server._owned.add("thread")
+    server._note_turn("thread", "cut")
+    writes = []
+
+    async def read():
+        if case == "replaced":
+            server._process = None
+        if case == "cancel":
+            raise asyncio.CancelledError
+        if case == "failed":
+            raise OSError
+        return b""
+
+    server._process = SimpleNamespace(stdout=SimpleNamespace(readline=read))
+    if case != "crash":
+        server.capture_shutdown(lambda: writes.append(server.shutdown_turns()))
+    if case == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await server._read_loop()
+    else:
+        await server._read_loop()
+    if case == "stop":
+        with pytest.raises(AppServerError, match="shutting down"):
+            await server.interrupt("thread")
+        assert writes == [{"thread": "cut"}]
+    else:
+        assert not writes
+
+
+@pytest.mark.parametrize("status", ["completed", "failed", "unknown", None])
+async def test_shutdown_does_not_revive_a_finish_or_requested_stop(tmp_path, status):
+    server = _server(tmp_path)
+    server.start = AsyncMock()
+    server._request = AsyncMock(side_effect=TimeoutError)
+    server._owned.update({"early", "late", "done", "web", "waiting"})
+    for thread in server.owned_threads():
+        server._note_turn(thread, "cut")
+    with pytest.raises(TimeoutError):
+        await server.interrupt("early")
+    writes = []
+    server.capture_shutdown(lambda: writes.append(server.shutdown_turns()))
+    with pytest.raises(TimeoutError):
+        await server.interrupt("late")
+    with pytest.raises(TimeoutError):
+        await server._cut_off_web_only_thread(
+            "web", {"turns": [{"id": "cut", "status": "inProgress"}]}
+        )
+    server._notification(
+        "turn/completed",
+        {
+            "threadId": "done",
+            "turn": {"id": "cut", "status": status},
+        },
+    )
+    server.blocking_interaction = lambda thread: thread == "waiting"
+    server.capture_shutdown()
+    await _reader_eof(server)
+    assert writes == [{}]
+
+
+@pytest.mark.parametrize("status", ["completed", "failed", "unknown", None, "interrupted"])
+@pytest.mark.parametrize("wait", [False, True])
+async def test_completion_before_start_reply_wins_at_shutdown(tmp_path, status, wait):
+    server = _server(tmp_path)
+    server.start = AsyncMock()
+    server._owned.add("thread-1")
+    server._loaded.add("thread-1")
+    writes = []
+    started = {"threadId": "thread-1", "turn": {"id": "cut"}}
+
+    async def request(method, params):
+        assert method == "turn/start"
+        server._notification("turn/started", started)
+        server._notification(
+            "turn/completed",
+            {"threadId": "thread-1", "turn": {"id": "older", "status": "completed"}},
+        )
+        assert server.active_turn("thread-1") == "cut"
+        server.capture_shutdown(lambda: writes.append(server.shutdown_turns()))
+        if wait:
+            # A second observer can already be waiting and consume the completion.
+            observer = asyncio.get_running_loop().create_future()
+            server._turn_waiters["cut"] = observer
+        turn = {"id": "cut"}
+        if status is not None:
+            turn["status"] = status
+        server._notification("turn/completed", {"threadId": "thread-1", "turn": turn})
+        if wait:
+            assert observer.result() == turn
+        await _reader_eof(server)
+        assert writes == [{}]
+        return started
+
+    server._request = AsyncMock(side_effect=request)
+    result = await asyncio.wait_for(server.start_turn("thread-1", "go", wait=wait), 1)
+    assert result.accepted == (not wait or status == "completed")
+    assert server.active_turn("thread-1") is None
+    assert server.shutdown_turns() == ({"thread-1": "cut"} if status == "interrupted" else {})
+    assert writes == [{}, server.shutdown_turns()]

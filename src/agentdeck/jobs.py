@@ -54,6 +54,7 @@ import logging
 import os
 import re
 import shlex
+import shutil
 import signal
 import sys
 import time
@@ -85,6 +86,7 @@ from .poller_engine.baseline import extract_failures, extract_listed, extract_pa
 from .poller_engine.verification import proven_commit, proves_commit, verification_at
 from .poller_engine.workspace import (
     WorkspaceSnapshot,
+    checkout_pair,
     collect_workspace_snapshot,
     github_repository,
     repository_snapshots,
@@ -513,6 +515,10 @@ NOTIFY_HOST_BUSY_GIVE_UP_S = 24 * 3600.0
 _STRIPPED_ENV = ("AGENTDECK_SESSION_KEY", "AGENTDECK_URL", JOB_SCRATCH_ENV)
 
 
+class _PlanWriteError(Exception):
+    """Leave the decision pending for recovery, without announcing a refusal."""
+
+
 class JobError(ValueError):
     """A submission that cannot be accepted."""
 
@@ -578,6 +584,8 @@ class Job:
     # ``tested_workspace`` is read only once it starts, but a queued verification of a new
     # head already says its Work moved on (``flaky.superseded_by``).
     submitted_workspace: dict[str, Any] | None = None
+    tested_branch: str = ""
+    planning_pending: bool = False
     result_id: str = ""
     result_class: str = ""
     output_bytes: int = 0
@@ -683,6 +691,8 @@ class Job:
                     if isinstance(raw.get("tested_workspace"), dict)
                     else None
                 ),
+                tested_branch=raw.get("tested_branch") or "",
+                planning_pending=raw.get("planning_pending") is True,
                 submitted_workspace=(
                     dict(raw["submitted_workspace"])
                     if isinstance(raw.get("submitted_workspace"), dict)
@@ -880,7 +890,6 @@ class JobQueue:
         self._notify_host_busy_give_up_s = notify_host_busy_give_up_s
         self._clock = clock
         self._jobs: dict[str, Job] = {}
-        self._boot_interrupted: list[str] = []
         self._running: dict[str, _Running] = {}
         self._finalizing: dict[str, asyncio.Task] = {}
         self._preparing: set[str] = set()
@@ -956,7 +965,6 @@ class JobQueue:
         """
         self._jobs = {}
         self._pending_messages.clear()
-        self._boot_interrupted = []
         self._resumable = []
         self.unread = False
         raw = self._read()
@@ -981,10 +989,10 @@ class JobQueue:
                 self._resumable.append(job_id)
             elif job.state == RUNNING:
                 # Nothing is running it: this process just started.
-                self._boot_interrupted.append(job_id)
                 self._jobs[job_id] = replace(
                     job,
                     state=INTERRUPTED,
+                    planning_pending=_is_verification(job) or bool(job.follows),
                     finished_at=now,
                     note="the runtime restarted while this job was running",
                 )
@@ -1030,7 +1038,6 @@ class JobQueue:
     def _save(self) -> bool:
         if self.unread:
             return False
-        self._dir.mkdir(parents=True, exist_ok=True)
         payload = [job.to_dict() for job in self._ordered()]
         for row in payload:
             if row["notified"]:
@@ -1039,6 +1046,7 @@ class JobQueue:
                 row["pending_message"] = self._pending_messages[row["id"]]
         temporary = self._path.with_suffix(".json.tmp")
         try:
+            self._dir.mkdir(parents=True, exist_ok=True)
             temporary.write_text(json.dumps(payload, indent=1), encoding="utf-8")
             os.replace(temporary, self._path)
             self.on_change()
@@ -1051,10 +1059,20 @@ class JobQueue:
         def age(job: Job) -> float:
             return now - (job.finished_at or job.submitted_at)
 
+        # A pending decision needs its original failure and all earlier attempts.
+        protected = {
+            j.follows or j.id
+            for j in self._jobs.values()
+            if j.planning_pending or (j.follows and not j.is_final)
+        }
+
+        def removable(job: Job) -> bool:
+            return _prunable(job) and job.id not in protected and job.follows not in protected
+
         stale = [
             job.id
             for job in self._jobs.values()
-            if _prunable(job) and age(job) > FINISHED_RETENTION_S
+            if removable(job) and age(job) > FINISHED_RETENTION_S
         ]
         for job_id in stale:
             self._forget(job_id)
@@ -1068,7 +1086,7 @@ class JobQueue:
             oldest_final = [
                 job
                 for job in self._ordered()
-                if _prunable(job) and not (_is_verification(job) and job.run_id)
+                if removable(job) and not (_is_verification(job) and job.run_id)
             ][:surplus]
             for job in oldest_final:
                 self._forget(job.id)
@@ -1118,9 +1136,9 @@ class JobQueue:
         interrupted = await asyncio.to_thread(self.load)
         if self.unread:
             return
-        for job_id in list(self._boot_interrupted):
-            # A verification the restart cut off is resubmitted once (#2382).
-            await self._follow_up(job_id)
+        for job in list(self._jobs.values()):
+            if job.planning_pending:
+                await self._follow_up(job.id)
         for job in interrupted:
             await self._announce(self._jobs.get(job.id, job))
         for job_id in self._resumable:
@@ -1172,6 +1190,7 @@ class JobQueue:
         progress: bool = False,
         helper_binding: dict[str, str] | None = None,
         submitted_workspace: Mapping[str, Any] | None = None,
+        planning: tuple[str, Callable[[Job], str]] | None = None,
     ) -> Job:
         if self.unread:
             raise JobError("job queue unreadable, restore jobs.json and reload before submitting")
@@ -1268,9 +1287,18 @@ class JobQueue:
             note=note,
             submitted_workspace=dict(submitted_workspace) if submitted_workspace else None,
         )
+        # Commit the triggering completion and its child together. The trigger may
+        # itself be a rerun, so it need not be the verification named by follows.
+        if planning:
+            trigger = self._jobs[planning[0]]
+            self._add_note(trigger.id, planning[1](job))
+            self._jobs[trigger.id] = replace(self._jobs[trigger.id], planning_pending=False)
         self._jobs[job_id] = job
         if not self._save():
             self._jobs.pop(job_id, None)
+            if planning:
+                self._jobs[trigger.id] = trigger
+                raise _PlanWriteError
             raise JobError("the job could not be persisted")
         self._wake.set()
         return job
@@ -1354,6 +1382,7 @@ class JobQueue:
         *,
         command: list[str] | None = None,
         allowed: Iterable[Iterable[str]] = (),
+        branch: str = "",
     ) -> Job | dict | None:
         """Run this Work's last verification of ``repository`` again at ``head`` (#4253).
 
@@ -1441,7 +1470,13 @@ class JobQueue:
             cwd = str(Path(root) / relative)
             if not Path(cwd).is_dir() or Path(cwd).resolve() != Path(cwd):
                 return None
-            workspace = {"head": head, "repository": wanted_repo, "root": root}
+            workspace = {
+                "head": head,
+                "repository": wanted_repo,
+                "root": root,
+                "branch": branch,
+                "pinned": True,
+            }
             if not last.run_id:
                 existing = self.existing_verification(
                     last.work_id, workspace, cwd, command, script=configured
@@ -1757,11 +1792,15 @@ class JobQueue:
         entry = self._running[job.id]
         started = self._clock()
         tested, tested_all = await asyncio.to_thread(_snapshots, job)
+        branch = (
+            await asyncio.to_thread(_tested_branch, job, tested) if _is_verification(job) else ""
+        )
         job = replace(
             job,
             state=RUNNING,
             started_at=started,
             tested_workspace=tested.as_record(),
+            tested_branch=branch,
             tested_workspaces=tested_all,
             environment=environment_identity(job.lane, tested.root or job.cwd),
         )
@@ -2087,6 +2126,10 @@ class JobQueue:
         classification = _result_class(job, state=state, exit_code=exit_code)
         output_bytes, output_sha256, excerpt = _log_identity(job.log_path)
         failures, failures_complete = _read_failures(job, succeeded=state == DONE)
+        if state == FAILED and _says_tmp_filled(job, exit_code):
+            # The full disk failed them, so this is no result of the tests (#5676). The class
+            # is what the notice and the retry read (``flaky.tmp_filled``).
+            classification, failures, failures_complete = "infrastructure", (), False
         passed = (
             extract_passed(read_tail(job.log_path, limit=FAILURE_SUMMARY_CHARS))
             if job.follow_kind in {flaky.RERUN, flaky.BASE}
@@ -2109,6 +2152,8 @@ class JobQueue:
         finished = replace(
             job,
             state=state,
+            planning_pending=(_is_verification(job) or bool(job.follows))
+            and (exit_code is not None or state == INTERRUPTED),
             exit_code=exit_code,
             finished_at=self._clock(),
             note=note,
@@ -2305,8 +2350,16 @@ class JobQueue:
                     self.on_change()  # checkout preparation can end without a new job
             else:
                 self._say_not_followed(finished)
+        except _PlanWriteError:
+            return
         except Exception:
             log.exception("jobs: could not follow up job %s", job_id)
+        current = self._jobs[job_id]
+        if current.planning_pending:
+            self._jobs[job_id] = replace(current, planning_pending=False)
+            if not self._save():
+                self._jobs[job_id] = replace(current, note=finished.note, planning_pending=True)
+                return
         if pinned and not any(
             (job.cwd == pinned or _head_checkout(job.cwd) == pinned) and not job.is_final
             for job in self._jobs.values()
@@ -2360,7 +2413,6 @@ class JobQueue:
         self._jobs[job_id] = replace(
             current, note="\n\n".join(part for part in (current.note, said) if part)
         )
-        self._save()
 
     async def _submit_follow_up(self, finished: Job, plan: flaky.FollowUp) -> None:
         verification = self._jobs[plan.verification_id]
@@ -2376,7 +2428,41 @@ class JobQueue:
                 # The cluster answered and only the stream dropped (#5503): the lane it was
                 # placed on had room a moment ago, so the one retry goes back there.
                 placed = {"lane": finished.lane, "lane_defaulted": True}
-            follow = self.submit(
+            elif (
+                placed["lane_defaulted"]
+                and flaky.tmp_filled(finished.to_dict())
+                and LOCAL not in skipped
+                and _can_start_here(verification.cwd, verification.command)
+            ):
+                # Every pod has the same small temp space (#5676), so the retry stays here. A
+                # checkout with no virtualenv can only run in a pod, so it retries there.
+                placed = {"lane": LOCAL, "lane_defaulted": False}
+
+            def resubmission_note(follow: Job) -> str:
+                said = (
+                    f"It ended with no test result, so the queue resubmitted it once as job "
+                    f"{follow.id}."
+                )
+                lost = finished.lane
+                if finished.exit_code == SETUP_LOST_EXIT and lost in self._unreachable_lanes():
+                    # The one retry must not walk back into the outage, and the chat must not
+                    # spend another by hand (#3584).
+                    said = (
+                        f"The queue moved the retry to {follow.lane} as job {follow.id}. "
+                        "Do not resubmit."
+                        if follow.lane != lost
+                        else f"The retry, job {follow.id}, stays on {lost} because the "
+                        + (
+                            "submission named that lane"
+                            if not follow.lane_defaulted
+                            else "no other lane can run it"
+                        )
+                        + f", though {lost} was just unreachable. Do not resubmit."
+                    )
+                return said
+
+            self.submit(
+                planning=(finished.id, resubmission_note),
                 command=verification.command,
                 cwd=verification.cwd,
                 **placed,
@@ -2394,42 +2480,19 @@ class JobQueue:
                 progress=verification.progress,
                 submitted_workspace=_claimed_workspace(verification),
             )
-            said = (
-                f"It ended with no test result, so the queue resubmitted it once as job "
-                f"{follow.id}."
-            )
-            lost = finished.lane
-            if finished.exit_code == SETUP_LOST_EXIT and lost in self._unreachable_lanes():
-                # The one retry must not walk back into the outage, and the chat must not
-                # spend another by hand (#3584).
-                said = (
-                    f"The queue moved the retry to {follow.lane} as job {follow.id}. "
-                    "Do not resubmit."
-                    if follow.lane != lost
-                    else f"The retry, job {follow.id}, stays on {lost} because the "
-                    + (
-                        "submission named that lane"
-                        if not follow.lane_defaulted
-                        else "no other lane can run it"
-                    )
-                    + f", though {lost} was just unreachable. Do not resubmit."
-                )
         else:
             tested = verification.tested_workspace or {}
+            source = _lasting_cwd(_head_checkout(verification.cwd) or verification.cwd)
             if plan.kind == flaky.BASE:
                 base = str(tested.get("base_head") or "")
-                cwd = await asyncio.to_thread(
-                    _pinned_checkout, verification.cwd, base, BASE_CHECKOUT_PREFIX
-                )
+                cwd = await asyncio.to_thread(_pinned_checkout, source, base, BASE_CHECKOUT_PREFIX)
                 prefix = _checkout_pytest()
                 where = f"its merge base {base[:12]}"
             else:
                 head = str(tested.get("head") or "")
                 # The card's worktree may hold later commits or edits by now (#2625), so the
                 # rerun gets a checkout of the commit that was verified, run like the base's.
-                cwd = await asyncio.to_thread(
-                    _pinned_checkout, verification.cwd, head, RERUN_CHECKOUT_PREFIX
-                )
+                cwd = await asyncio.to_thread(_pinned_checkout, source, head, RERUN_CHECKOUT_PREFIX)
                 prefix = _checkout_pytest()
                 attempt = 1 + sum(
                     1
@@ -2476,7 +2539,17 @@ class JobQueue:
                     f" on {lane_label(verification.lane)}, as an earlier run elsewhere "
                     "skipped them"
                 )
-            follow = self.submit(
+
+            def rerun_note(follow: Job) -> str:
+                count = len(plan.tests)
+                return (
+                    f"The queue is running its {count} failing test{'' if count == 1 else 's'} "
+                    f"on {where} as job {follow.id}. If a same-commit run passes them, or they "
+                    "also fail on the merge base, this verification counts as green."
+                )
+
+            self.submit(
+                planning=(finished.id, rerun_note),
                 command=command,
                 cwd=cwd,
                 **placed,
@@ -2487,17 +2560,6 @@ class JobQueue:
                 follow_kind=plan.kind,
                 follow_tests=plan.tests,
             )
-            count = len(plan.tests)
-            said = (
-                f"The queue is running its {count} failing test{'' if count == 1 else 's'} "
-                f"on {where} as job {follow.id}. If a same-commit run passes them, or they "
-                "also fail on the merge base, this verification counts as green."
-            )
-        current = self._jobs[finished.id]
-        self._jobs[finished.id] = replace(
-            current, note="\n\n".join(part for part in (current.note, said) if part)
-        )
-        self._save()
 
     async def _announce_by_id(self, job_id: str) -> None:
         # Retention can have pruned the row between finishing and announcing.
@@ -2526,6 +2588,7 @@ class JobQueue:
             or not job.session_key
             or current is None
             or current.notified
+            or current.planning_pending
             or job.id in self._announcing
             or job.id in self._following
         ):
@@ -2863,7 +2926,7 @@ def _relative_directory(cwd: str | None, snapshot: dict) -> str | None:
 def checkout_at(cwd: str) -> dict[str, str]:
     """The head and GitHub repository of the checkout at ``cwd``, or empty on any error.
 
-    Read when a verification is submitted (#5186), in a worker thread by the caller: two quick
+    Read when a verification is submitted (#5186), in a worker thread by the caller: bounded
     ``git`` reads rather than a full snapshot, each bounded to five seconds so a hung
     filesystem cannot hold a submission longer than that.
     """
@@ -2885,18 +2948,43 @@ def checkout_at(cwd: str) -> dict[str, str]:
     if not head:
         return {}
     remote = git("remote", "get-url", "origin")
-    return {"head": head, "repository": (github_repository(remote) or "").lower(), "root": root}
+    pair = checkout_pair(cwd)
+    branch = pair[1] if pair and pair[0] == head else ""
+    return {
+        "branch": branch,
+        "head": head,
+        "repository": (github_repository(remote) or "").lower(),
+        "root": root,
+    }
 
 
-def _claimed_workspace(verification: Job) -> dict[str, str] | None:
-    """The head and repository a resubmission of ``verification`` will test."""
-    tested = verification.tested_workspace or verification.submitted_workspace or {}
-    head = str(tested.get("head") or "")
-    return (
-        {key: str(tested.get(key) or "") for key in ("head", "repository", "root") if key in tested}
-        if head
-        else None
-    )
+def _tested_branch(job: Job, tested: WorkspaceSnapshot) -> str:
+    """Only a confirmed detached release checkout may inherit the target PR branch."""
+    if not tested.branch_read or checkout_pair(job.cwd) != (tested.head, tested.branch):
+        return ""
+    if tested.branch:
+        return tested.branch
+    claim = job.submitted_workspace or {}
+    if (
+        claim.get("pinned") is True
+        and claim.get("head") == tested.head
+        and claim.get("repository") == tested.repository
+    ):
+        return claim.get("branch") or ""
+    return ""
+
+
+def _claimed_workspace(verification: Job) -> dict[str, Any] | None:
+    if verification.tested_workspace is None:
+        return verification.submitted_workspace
+    tested = verification.tested_workspace
+    if not tested.get("head"):
+        return None
+    return {
+        **{k: tested[k] for k in ("head", "repository", "root") if k in tested},
+        "branch": verification.tested_branch,
+        "pinned": (verification.submitted_workspace or {}).get("pinned") is True,
+    }
 
 
 def _result_speaks_for_itself(job: Job) -> bool:
@@ -2955,6 +3043,38 @@ def awaits_ready(
                 return True
             ready = ready or named
     return not ready
+
+
+#: The line ``scripts/kube_pytest.sh`` ends with when it exits ``flaky.TMP_FULL_EXIT``.
+_TMP_FULL_LOG = re.compile(r"^kube_pytest: .* filled up, so this is not a test failure$", re.M)
+
+
+def _says_tmp_filled(job: Job, exit_code: int | None) -> bool:
+    """Whether the pod runner itself says the temp space filled up (#5676).
+
+    Only this project's runner counts, and it keeps 74 for this: a suite that exits 74 itself
+    comes out as 1, so no test can print the line and be believed. Another project's runner can
+    exit 74 for its own failure and relay any line. The line rules out an older copy.
+    """
+    if job.lane not in REMOTE_LANES or exit_code != flaky.TMP_FULL_EXIT:
+        return False
+    ran = kube_project(job.cwd)
+    return (
+        ran is not None
+        and ran[2] == AGENTDECK
+        and _TMP_FULL_LOG.search(_log_tail(job.log_path, 4096)) is not None
+    )
+
+
+def _can_start_here(cwd: str, command: list[str]) -> bool:
+    """Whether this host has the program ``command`` starts with in this checkout (#5676)."""
+    try:
+        program = _local_argv(cwd, command)[0]
+    except JobError:
+        return False
+    if "/" in program:
+        program = str(Path(cwd) / program)
+    return shutil.which(program, path=gh_shim.worker_path(dict(os.environ))) is not None
 
 
 def _result_class(job: Job, *, state: str, exit_code: int | None) -> str:
@@ -4046,6 +4166,13 @@ def _failing_tests_lines(job: Job, tail: str) -> list[str]:
     """
     if job.state != FAILED or job.exit_code is None:
         return []
+    if flaky.tmp_filled(job.to_dict()):
+        return [
+            "The failures above come from the full temp space, so do not fix or recheck them. "
+            "Rerun the same command on this host with `--where local` (run `uv sync` first if "
+            "the checkout has no virtualenv). If your change makes tests write much more, make "
+            "them write less."
+        ]
     # Only the job's own command, options and all, runs a test as the run did: a focused rerun
     # keeps it and swaps only its test paths, since ``-c``, ``-p`` or a script's own setup
     # can decide what collects.
@@ -4128,6 +4255,8 @@ def job_message(job: Job, *, followed_up: bool = False) -> str:
     }.get(job.state, job.state)
     if job.state == FAILED and HIDDEN_FAILURES_NOTE in (job.note or ""):
         outcome = "failed: its exit code 0 hid the test failures its output reports"
+    if flaky.tmp_filled(job.to_dict()):
+        outcome = "gave no test result: the test pod's temp space filled up"
     nothing_left = _nothing_left_to_run(job)
     if nothing_left:
         outcome = "ran no tests: every test it selected is quarantined"

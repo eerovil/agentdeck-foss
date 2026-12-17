@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from dataclasses import asdict
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, call
@@ -471,7 +472,8 @@ async def test_runtime_queue_forwards_effort_to_app_server(tmp_path):
     )
 
 
-async def test_runtime_queue_replays_action_receipt_and_refuses_conflict(tmp_path):
+async def test_runtime_queue_replays_action_receipt_and_refuses_conflict(tmp_path, caplog):
+    caplog.set_level("INFO", logger="agentdeck.runtime")
     app = create_runtime_app(
         AppConfig(keyed_workers={"state_dir": str(tmp_path / "workers")})
     )
@@ -505,6 +507,16 @@ async def test_runtime_queue_replays_action_receipt_and_refuses_conflict(tmp_pat
             "/accounts/local/queue",
             json={**payload, "message": "Different"},
         )
+    # The deck's own client reads that receipt as proof, and names its process (#5625).
+    deck = CodexRuntimeClient(_account(tmp_path), transport=httpx.ASGITransport(app=app))
+    assert await deck.delivered("thread-1", "browser-action-123")
+    assert not await deck.delivered("thread-1", "never-sent")
+    await deck._http.post("/accounts/local/queue", json=payload)
+    await deck.stop()
+    sent = "queue of browser-action-123 to codex:local thread-1 from "
+    lines = [line for line in caplog.messages if line.startswith(sent)]
+    assert lines[0] == sent + "unknown sender"
+    assert f"pid={os.getpid()} cwd=/" in lines[-1]
 
     assert first.json() == replay.json() == {
         "accepted": True,
@@ -544,6 +556,9 @@ async def test_runtime_session_delivery_replays_uncertain_without_resending(tmp_
         }
         first = await client.post("/accounts/local/queue", json=payload)
         replay = await client.post("/accounts/local/queue", json=payload)
+    deck = CodexRuntimeClient(_account(tmp_path), transport=httpx.ASGITransport(app=app))
+    assert not await deck.delivered("thread-1", "browser-action-123")  # (#5625)
+    await deck.stop()
 
     assert first.json() == replay.json() == {
         "accepted": True,

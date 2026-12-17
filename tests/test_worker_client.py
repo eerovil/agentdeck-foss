@@ -18,6 +18,7 @@ from agentdeck.models import (
     SNAPSHOT_VOICE_DENY_V1,
     Account,
 )
+from agentdeck.providers import runtime_socket_client
 from agentdeck.providers.claude_code.worker_client import ClaudeWorkerClient
 
 
@@ -544,3 +545,59 @@ async def test_mac_replay_requires_an_explicit_miss_for_the_expected_session(tmp
         await client.delivery_absent(*args)
     assert await client.delivery_absent(*args)
     assert (await client.send("sid", "hello", delivery_id=args[2])).accepted
+
+
+@pytest.mark.parametrize(
+    ("receipt", "proof"),
+    [
+        ({"accepted": True, "action": "spawned", "provider_write_state": "started"}, True),
+        ({"accepted": True, "action": "queued"}, True),
+        (None, False),
+        ({"accepted": False, "action": "rejected"}, False),
+        ({"accepted": True, "action": "uncertain"}, False),
+        ({"accepted": True, "action": "queued", "provider_write_state": "unknown"}, False),
+        ({"fingerprint": "begun, never finished"}, False),
+        ("not a receipt", False),
+    ],
+)
+async def test_only_a_finished_receipt_proves_that_a_message_arrived(tmp_path, receipt, proof):
+    """#5625: the deck says "delivered" for an agent the chat has left on this alone."""
+
+    async def handler(request):
+        if request.url.path.endswith("/workers"):
+            return httpx.Response(200, json={"workers": {"owner": {"session_id": "sid"}}})
+        assert dict(request.url.params) == {"key": "owner", "delivery_id": "m1"}
+        return httpx.Response(200, json={"receipt": receipt, "worker": {"session_id": "sid"}})
+
+    client = ClaudeWorkerClient(_account(tmp_path), transport=httpx.MockTransport(handler))
+    assert not await client.delivered("sid", "m1")  # no worker known for it yet
+    await client.refresh()
+    assert await client.delivered("sid", "m1") is proof
+
+
+@pytest.mark.parametrize("answer", ["other session", "silent", "error", "nonsense"])
+async def test_no_usable_receipt_answer_is_no_proof(tmp_path, monkeypatch, answer):
+    """#5625: the read ends by itself, and it never raises into the deck's send loop."""
+
+    async def handler(request):
+        if request.url.path.endswith("/workers"):
+            return httpx.Response(200, json={"workers": {"owner": {"session_id": "sid"}}})
+        if answer == "silent":
+            await asyncio.Future()
+        if answer == "error":
+            return httpx.Response(503)
+        if answer == "nonsense":
+            return httpx.Response(200, json=[])
+        return httpx.Response(
+            200,
+            json={
+                "receipt": {"accepted": True, "action": "queued"},
+                "worker": {"session_id": "other"},
+            },
+        )
+
+    client = ClaudeWorkerClient(_account(tmp_path), transport=httpx.MockTransport(handler))
+    await client.refresh()
+    if answer == "silent":
+        monkeypatch.setattr(runtime_socket_client, "RECEIPT_READ_S", 0.01)
+    assert not await client.delivered("sid", "m1")

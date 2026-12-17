@@ -1,14 +1,18 @@
 import asyncio
 import contextlib
+import json
+import sqlite3
 import threading
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from agentdeck import collector as collector_mod
 from agentdeck.collector import Collector
 from agentdeck.config import AppConfig
+from agentdeck.db import HOST_MEMORY_KEEP_DAYS, Db
 from agentdeck.host_stats import DiskUsage, HostStats, HostStatsSampler, _names
 from agentdeck.state import AppState
 
@@ -35,9 +39,11 @@ def test_host_stats_uses_cpu_delta_and_available_memory(tmp_path):
     _write_proc(
         tmp_path,
         stat="cpu  200 0 150 750 100 0 0 0\n",
-        meminfo="MemTotal: 1000 kB\nMemAvailable: 250 kB\n",
+        meminfo=("MemTotal: 1000 kB\nMemAvailable: 250 kB\nSwapTotal: 500 kB\nSwapFree: 200 kB\n"),
     )
     second = sampler.sample()
+
+    assert (first.swap_used_bytes, second.swap_used_bytes) == (None, 300 * 1024)
 
     assert second.cpu_pct == pytest.approx(75.0)
     assert second.memory_pct == pytest.approx(75.0)
@@ -244,3 +250,92 @@ async def test_a_disk_or_mount_table_that_cannot_be_read_marks_the_last_figures_
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
+
+
+def _memory_rows(db):
+    rows = db._query_or_raise(
+        "SELECT minute, memory_used_bytes, swap_used_bytes, running_chats"
+        " FROM host_memory_samples ORDER BY minute"
+    )
+    return [(minute, used, swap, json.loads(chats)) for minute, used, swap, chats in rows]
+
+
+_NOON = datetime(2026, 12, 15, 12, 0, 5, tzinfo=UTC)
+
+
+def _sample(used, at=_NOON):
+    return HostStats(None, 1.0, used, 100, at, swap_used_bytes=7)
+
+
+@pytest.mark.parametrize("answered_first", [True, False])
+def test_two_processes_keep_one_memory_row_a_minute_and_the_one_with_chat_counts(
+    tmp_path, answered_first
+):
+    # #5598: two web processes sample the same minute during a deploy. The one whose runtime
+    # answered is kept in either order, and among equals the first write is.
+    old, new = Db(tmp_path / "deck.db"), Db(tmp_path / "deck.db")
+    counted = lambda: old.record_host_memory(_sample(1), {"a": 3, "b": 0})  # noqa: E731
+    blank = lambda: new.record_host_memory(  # noqa: E731
+        _sample(2, _NOON + timedelta(seconds=30)), {"a": None, "b": None}
+    )
+    for write in (counted, blank) if answered_first else (blank, counted):
+        write()
+    new.record_host_memory(_sample(3, _NOON + timedelta(seconds=40)), {"a": 4, "b": 4})
+
+    minute = "2026-12-15T12:00:00+00:00"
+    assert _memory_rows(old) == [(minute, 1, 7, {"a": 3, "b": 0})]
+
+    # The next minute is a row of its own; one past its keep is dropped by the next write.
+    for db, used in ((new, 4), (old, 6)):  # neither got an answer: one row, and no count
+        db.record_host_memory(_sample(used, _NOON + timedelta(minutes=1)), {"a": None})
+    assert [row[3] for row in _memory_rows(old)] == [{"a": 3, "b": 0}, {"a": None}]
+    new.record_host_memory(_sample(5, _NOON + timedelta(days=HOST_MEMORY_KEEP_DAYS, minutes=1)), {})
+    assert [row[1] for row in _memory_rows(old)] == [4, 5]
+
+
+async def test_the_host_loop_records_memory_and_outlives_a_failed_write(tmp_path, monkeypatch):
+    # #5598: each Claude account's running chats go beside the memory figures, an account whose
+    # runtime does not answer reads null, and a write that fails stops neither bars nor loop.
+    db = Db(tmp_path / "deck.db")
+    config = AppConfig()
+    config.polling.host_interval_s = 0.005
+    collector = Collector(config, AppState(db=db))
+    samples = []
+
+    class _Sampler:
+        def disks(self):
+            return ()
+
+        def sample(self):
+            samples.append(_sample(len(samples) + 1, _NOON + timedelta(minutes=len(samples))))
+            return samples[-1]
+
+    class _Claude:
+        def running_chats(self, account):
+            return {"one": 2, "two": None}[account.key]
+
+    collector._host_sampler = _Sampler()
+    collector.accounts = [SimpleNamespace(key=key) for key in ("one", "two", "codex")]
+    monkeypatch.setattr(
+        collector, "_provider", lambda acc: object() if acc.key == "codex" else _Claude()
+    )
+    record, calls = db.record_host_memory, []
+
+    def failing_once(sample, chats):
+        calls.append(sample)
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("disk I/O error")
+        record(sample, chats)
+
+    monkeypatch.setattr(db, "record_host_memory", failing_once)
+    task = asyncio.create_task(collector._host_loop())
+    try:
+        async with asyncio.timeout(2):
+            while len(calls) < 3:
+                await asyncio.sleep(0.002)
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    assert collector.state.host_stats.memory_used_bytes >= 3
+    assert _memory_rows(db)[0] == ("2026-12-15T12:01:00+00:00", 2, 7, {"one": 2, "two": None})

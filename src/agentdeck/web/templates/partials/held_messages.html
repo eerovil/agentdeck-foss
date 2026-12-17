@@ -44,7 +44,7 @@
     <div class="held-message-note">{{ item.attachments | length }} attachment{% if item.attachments | length != 1 %}s{% endif %} kept with it</div>
     {% endif %}
     {% if item.state == 'failed' %}
-    <div class="message-error">{% if item.reason %}{{ item.reason[:1] | upper }}{{ item.reason[1:] }}. {% endif %}{% if item.may_have_reached_the_agent %}Check the chat before you answer again.{% else %}Copy the text and send it again.{% endif %}</div>
+    <div class="message-error">{% if item.reason %}{{ item.reason[:1] | upper }}{{ item.reason[1:] }}. {% endif %}{% if item.may_have_reached_the_agent %}Check the chat before you {{ 'answer' if item.interaction_answer else 'send it' }} again.{% else %}Copy the text and send it again.{% endif %}</div>
     {% endif %}
   </div>
   {% endfor %}
