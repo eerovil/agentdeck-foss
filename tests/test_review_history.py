@@ -30,6 +30,7 @@ from agentdeck.review_history import (
     head_review,
     kept_pass,
     last_digest,
+    merged,
     newest_verdict,
     passed,
     replaced_round,
@@ -38,7 +39,6 @@ from agentdeck.review_history import (
     settled_round,
     strip_round_stamps,
 )
-from agentdeck.work_release import note_escalation
 
 PR = "eerovil/agentdeck#9"
 HEAD = "a" * 40
@@ -356,21 +356,6 @@ def test_the_table_keeps_each_event_once_and_forgets_a_closed_pull_request(tmp_p
     assert db.shipped_by_work("eerovil/agentdeck#7") == [shipped] and db.shipped_by_work("") == []
 
 
-def test_an_escalation_is_written_at_the_head_its_chat_reviewed_for_each_named_pull():
-    heads = {3: {("eerovil/agentdeck", 9): HEAD, ("eerovil/site", 4): "b" * 40}}
-    noted: list[tuple] = []
-
-    def note(pull, head, kind, key, at=None, data=None):
-        noted.append((pull, head, kind, data["chat"]))
-
-    note_escalation(CHATS, heads, note, 3, ["agentdeck#9"], "https://x/2", "77", 5.0)
-    assert noted == [(PR, HEAD, ESCALATED, f"{CHATS}#3")]
-    note_escalation(CHATS, heads, note, 3, [], "", "78", 6.0)  # names none: all it covered
-    assert [row[0] for row in noted[1:]] == [PR, "eerovil/site#4"]
-    note_escalation(CHATS, heads, note, 99, [], "", "79", 7.0)  # a chat the deck never opened
-    assert len(noted) == 3
-
-
 def test_split_head_is_the_newest_answered_head_while_the_live_one_waits():
     """#4212 review: Ship now may ship the commit a fix was pushed on, only while the fix has
     no verdict and only when the newest answered head before it has findings."""
@@ -391,3 +376,24 @@ def test_split_head_is_the_newest_answered_head_while_the_live_one_waits():
     assert split_head(events, c) == ""  # the newest answered head passed
     events.append(ReviewEvent("a/b#9", c, 3.0, FINDINGS, "g", {}, 3))
     assert split_head(events, c) == ""  # the live head has its own findings: ship it
+
+
+def test_rows_kept_at_merge_join_live_rows_once(tmp_path):
+    db = Db(tmp_path / "deck.db")
+    pull, first, second = "eerovil/agentdeck#9", "a" * 40, "b" * 40
+    db.append_review_event(pull, first, CHAT, "chat", 1.0, {"chat": "c#1"})
+    db.append_review_event(pull, first, ASKED, "ask-plain", 1.5, {})
+    db.append_review_event(pull, first, FINDINGS, "f1", 2.0, {"text": "1. Bug"})
+    db.append_review_event(pull, first, ASKED, "ask-note", 3.0, {"note": "x.py:3 is right"})
+    db.drop_review_events(pull.upper())
+    # Only the answers and the ask with a note are kept; the live table is empty.
+    assert db.review_events(pull) == []
+    assert [e.key for e in db.kept_review_events(pull)] == ["f1", "ask-note"]
+    # A replay after the merge lands in the live table again: read together, it shows once.
+    db.append_review_event(pull, first, FINDINGS, "f1", 2.0, {"text": "1. Bug"})
+    db.append_review_event(pull, second, PASS, "p2", 4.0, {})
+    events = merged(db.kept_review_events(pull), db.review_events(pull))
+    assert [e.key for e in events] == ["f1", "ask-note", "p2"]
+    # A second close copies only what is new.
+    db.drop_review_events(pull)
+    assert [e.key for e in db.kept_review_events(pull)] == ["f1", "ask-note", "p2"]

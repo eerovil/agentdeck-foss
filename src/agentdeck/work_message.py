@@ -362,7 +362,7 @@ def send(
     ``caller_id`` it names the message, so one owner message reaches one Work once. It goes
     to the owning chat only, and is refused while another chat of the Work is in ``asking``:
     nothing proves which of two chats the owner meant (the owner's pick, #5535 review 18)."""
-    from .work_router import owner_of_issue
+    from .chat_owners import owner_of_issue
 
     text = text.strip()
     if not text:
@@ -394,7 +394,8 @@ def send(
     if existing := messages.load_scheduled_message(key):
         return Sent(key, existing.chat_id, False)
     projection = state.work_projection()
-    owner = owner_of_issue(state, ref.repository, ref.number, projection)
+    # A Work the Work Controller started is reached in its own chat (#5823 B13).
+    owner = owner_of_issue(state, ref.repository, ref.number, projection, controller=True)
     if asked is not None and owner_words is None:
         text = f"{_answered(state, asked)}\n\n{text}"
         owner = (asked["chat_id"], f"{ref.repository}#{ref.number}")

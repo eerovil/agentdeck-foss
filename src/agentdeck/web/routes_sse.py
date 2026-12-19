@@ -68,7 +68,6 @@ from .render import (
     session_pull_request_chips,
 )
 from .routes_works import (
-    WORK_PAGE_MIN_INTERVAL_S,
     WORKS_INDEX_TOPICS,
     render_works_index,
     works_index_context,
@@ -77,15 +76,15 @@ from .work_view import (
     FRONT_PARTS,
     FRONT_ROW_PARTS,
     NEEDS_YOU_TOPIC,
-    WORK_INPUTS_TOPIC,
-    WORKS_HIDDEN_VIEW,
+    WORKS_CHATS_VIEW,
     WORKS_INBOX_VIEW,
     WORKS_INDEX_VIEW,
-    WORKS_TOPIC,
     WORKS_VIEWS,
     SentRows,
-    chat_final_review,
+    chats_front,
     opened_rows,
+    render_chat_rows,
+    render_chats_more,
     render_work_front,
     render_work_other,
     render_work_other_decks,
@@ -378,11 +377,6 @@ async def _stream(request: Request) -> AsyncIterator[str]:
             overview = service.overview if service is not None else None
             if overview is None:
                 return ""
-            if view == WORKS_HIDDEN_VIEW:
-                return format_sse(
-                    "works-hidden",
-                    render_work_front(templates, overview, "hidden", renders=rows, sent=sent),
-                ) + format_sse("works-hidden-count", str(len(overview.front.hidden)))
             if view == WORKS_INBOX_VIEW:
                 # The Inbox page (#5349): its keyed cards, the heading's count and the rest of
                 # the deck's counts, all from the same overview as the front page.
@@ -428,7 +422,24 @@ async def _stream(request: Request) -> AsyncIterator[str]:
                     lambda: render_work_front(templates, overview, part),
                 )
 
-            parts = "".join(format_sse(f"works-{part}", part_html(part)) for part in FRONT_PARTS)
+            if view == WORKS_CHATS_VIEW:
+                # The front page as chats (#5763): its two lists, and the same footer.
+                chats = chats_front(request.app, overview)
+                parts = "".join(
+                    format_sse(
+                        event, render_chat_rows(templates, chats, part, renders=rows, sent=sent)
+                    )
+                    for event, part in (
+                        ("works-chats-starred", "starred"),
+                        ("works-chats", "list"),
+                    )
+                )
+                parts += format_sse("works-chats-more", render_chats_more(templates, overview))
+                parts += format_sse("works-board", part_html("board"))
+            else:
+                parts = "".join(
+                    format_sse(f"works-{part}", part_html(part)) for part in FRONT_PARTS
+                )
             return (
                 parts
                 + format_sse(
@@ -1112,14 +1123,8 @@ async def _tail_session(
     jumps = getattr(request.app.state, "chat_jumps", None)
     jump_chat = state.chat_identity_key(leg_key)
     jump_topics = (jump_topic(jump_chat),) if jumps is not None else ()
-    # The final review of the Work the page names (#5683). A page with none never wakes for it.
-    # ``works`` moves only with the front page, so a Work it dropped goes by what a card reads,
-    # no oftener than its own page does. ``review_at``: when to read it next; now, at first.
-    work_topics = (WORKS_TOPIC, WORK_INPUTS_TOPIC) if work else ()
-    final_review_html: str | None = None
-    review_at, review_read_at = 0.0, 0.0
     with state.bus.subscribe(
-        *sorted(chat_topics), *CHAT_PAGE_TOPICS, *jump_topics, *work_topics
+        *sorted(chat_topics), *CHAT_PAGE_TOPICS, *jump_topics
     ) as sidebar_sub:
         watching_needs_you(request)
         presentation = state.session_presentation()
@@ -1208,10 +1213,6 @@ async def _tail_session(
                     item = woken.pop()
                 sidebar_dirty.add(item[0])
             sidebar_dirty.update(sidebar_sub.changed_topics())
-            if WORKS_TOPIC in sidebar_dirty:
-                review_at = 0.0
-            elif sidebar_dirty & {WORK_INPUTS_TOPIC, REVIEWS_TOPIC, *chat_topics}:
-                review_at = min(review_at, review_read_at + WORK_PAGE_MIN_INTERVAL_S)
             if (
                 chat_topics & sidebar_dirty
                 or _CHAT_VIEW_TOPICS & sidebar_dirty
@@ -1449,16 +1450,6 @@ async def _tail_session(
                 before, notes_html = notes_html or "", next_notes
                 if next_notes != before:
                     yield format_sse("chat-notes", next_notes)
-            # Primed once per connection, empty too: it may have gone while the page was away.
-            # The page skips a push that matches what it shows.
-            if work and loop.time() >= review_at:
-                review_at, review_read_at = float("inf"), loop.time()
-                next_review = await chat_final_review(
-                    request.app, templates, state.chat_identity_key(leg_key), work
-                )
-                if next_review is not None and next_review != final_review_html:
-                    final_review_html = next_review
-                    yield format_sse("final-review", next_review)
             if "assistant" in sidebar_dirty:
                 yield format_sse(
                     "assistant-session",
@@ -1504,7 +1495,6 @@ async def _tail_session(
                 next_deadline,
                 last_usage_push + USAGE_REFRESH_S,
                 loop.time() + HEARTBEAT_S,
-                review_at if work else float("inf"),
             ) - loop.time()
             try:
                 woken.append(await asyncio.wait_for(sidebar_sub.get(), timeout=max(0.0, wait)))

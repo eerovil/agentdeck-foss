@@ -1,0 +1,54 @@
+{# The chats front page's rows (#5763, `work_chats.ChatRow`), built once per revision by
+   `render_chat_rows`: keyed like every Work row, so a push keeps the ones it does not change.
+   `row` is a chat in the list, `star` a face in the strip above it. The whole row is the link,
+   and has no buttons: every action is in the chat or on the Work page. #}
+{%- macro face(item) -%}
+{%- set badge = {"ask": "?", "stuck": "?", "try": "▶", "done": "✓", "tidy": "✓"}.get(item.state, "") -%}
+<span class="ch-face ch-{{ item.state }}" aria-hidden="true">{{ item.emoji or "▫️" }}{% if badge %}<span class="ch-badge">{{ badge }}</span>{% endif %}</span>
+{%- endmacro -%}
+{%- macro chat(item, older=false) -%}
+{#- The chat a phone opens (#2512); an older row opens its Work page there too (#4289). -#}
+{%- if item.chat_href and not older %} data-chat-href="{{ item.chat_href }}"{% endif %}
+{%- endmacro -%}
+{%- macro row(item, revision, older=false, open=false) -%}
+<article class="fr ch-row{% if item.unread %} ch-unread{% endif %}" data-work-id="{{ item.work_id }}" data-work-rev="{{ revision }}"
+         data-ch-state="{{ item.state }}"{% if item.group %} data-ch-group="{{ item.group }}"{% endif %}
+         {%- if item.unread %} data-ch-unread="{{ item.newest.isoformat() if item.newest else '' }}"{% endif %}
+         {%- if item.finish %} data-ch-finish="{{ item.finish }}"{% endif %}
+         {%- if older %} data-front-in="older"{% endif %}
+         {%- if item.project %} data-work-project="{{ item.project }}"{% endif %}
+         {%- if item.at and not older %} data-work-active="{{ item.at.isoformat() }}"{% endif %}
+         {%- if item.stopped_at %} data-work-stopped="{{ item.stopped_at.isoformat() }}"{% endif %}
+         {%- if item.unseen %} data-work-unseen="{{ item.stopped_at.isoformat() if item.stopped_at else '' }}"{% endif %}
+         {%- if item.category %} data-op-category="{{ item.category }}"{% endif %}>
+  <a class="fr-body ch-body" href="{{ item.href }}" title="{{ item.source }}"{{ chat(item, older) }}>
+    {{ face(item) }}
+    <span class="ch-main">
+      <span class="ch-top"><span class="fr-title ch-name">{{ item.title }}</span>
+        {%- if item.at %} <time class="ch-time" datetime="{{ item.at.isoformat() }}" data-list-time>{{ item.at | list_time }}</time>{% endif %}</span>
+      <span class="ch-under"><span class="ch-says">
+        {%- if item.state == "run" %}<b class="ch-typing">working<i></i><i></i><i></i></b>{% endif %}
+        {%- if item.label %}<b class="ch-label">{{ item.label }}</b>{% endif %}
+        {%- if item.line %} {{ item.line }}{% endif %}</span>
+        {%- if item.unread %}<span class="ch-dot" role="img" aria-label="unread"></span>{% endif %}</span>
+      {%- if item.foot or open %}
+      <span class="ch-foot">{{ item.foot }}{% if open %}{{ " · " if item.foot }}<span data-older-open>issue open</span>{% endif %}</span>
+      {%- endif %}
+    </span>
+  </a>
+</article>
+{%- endmacro -%}
+{%- macro more(front) -%}
+{#- What the list leaves out, as the old page says it: Works past its limit. -#}
+{%- if front.active_more %}
+<p class="work-more"><a href="/works" data-active-more>{{ front.active_more }} more active &rarr;</a></p>
+{%- endif %}
+{%- endmacro -%}
+{%- macro star(item, revision) -%}
+<article class="fr ch-star" data-work-id="{{ item.work_id }}" data-work-rev="{{ revision }}"
+         {%- if item.project %} data-work-project="{{ item.project }}"{% endif %}>
+  <a class="fr-body ch-star-body" href="{{ item.href }}" title="{{ item.title }}"{{ chat(item) }}>
+    {{ face(item) }}<small class="fr-title">{{ item.title }}</small>
+  </a>
+</article>
+{%- endmacro -%}

@@ -14,6 +14,7 @@ that waits, the ask-again caps and the base-merge carry.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
@@ -767,3 +768,33 @@ def head_review(events: Iterable[ReviewEvent]) -> HeadReview:
         unstarted=unstarted,
         passed=passed(standing_verdict(events)),
     )
+
+
+def head_digest(repository: str, number: int, head: str) -> str:
+    """The review digest of a pull request whose diff GitHub will not serve (#3804).
+
+    Over 20,000 lines GitHub refuses the diff for good, so no digest of its content can exist,
+    and a clean review used to dead-end: no verdict could be posted or checked, and a Merge
+    press was refused too. A head names the diff exactly (its base's later commits are not
+    ancestors of it, so the merge base stays put), so this pins the verdict to that one commit
+    instead. Unlike a content digest it carries over to no other head: a push, or a base
+    merged in, needs a new review. Retargeting the pull request to another base branch keeps
+    the head and changes the diff; that rare case is not caught.
+    """
+    ref = f"{repository}#{number}".lower()
+    return hashlib.sha256(f"head-v1\n{ref}\n{head.lower()}".encode()).hexdigest()
+
+
+def merged(kept: Iterable[ReviewEvent], live: Iterable[ReviewEvent]) -> list[ReviewEvent]:
+    """A pull request's kept and live rows as one history: a key taken once (the kept copy
+    first), ordered by the row's own time, then arrival. A replay after the merge shows once,
+    and a reopened pull request shows its old rounds and its new ones."""
+    seen: set[str] = set()
+    rows: list[tuple[float, int, int, ReviewEvent]] = []
+    for place, events in enumerate((kept, live)):
+        for event in events:
+            if event.key in seen:
+                continue
+            seen.add(event.key)
+            rows.append((event.at, place, event.seq, event))
+    return [row[-1] for row in sorted(rows, key=lambda row: row[:3])]

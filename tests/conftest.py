@@ -60,7 +60,6 @@ os.environ.setdefault("AGENTDECK_FSYNC", "0")
 os.environ["AGENTDECK_JOB_LANES"] = str(Path(__file__).with_name("fixtures") / "job-lanes.toml")
 
 
-
 # No test may open a password box on the host's desktop. Tests that add fake GitHub
 # remotes reach a real fetch, the credential helper refuses their owner, and git asks
 # whatever askpass program the desktop session exported (#3632).
@@ -98,6 +97,19 @@ os.environ["AGENTDECK_SERVICES_IN_PROCESS"] = "1"
 # Assigned, not defaulted: a queued suite inherits the runtime's environment.
 os.environ["AGENTDECK_GH_SHIM_DIR"] = str(Path(_scratch_share_dir) / "gh-shim")
 os.environ["AGENTDECK_HEAVY_SHIM_DIR"] = str(Path(_scratch_share_dir) / "heavy-shim")
+# Nor run this host's own `gh` (#5904). An app's issue title and body readers find `gh` on
+# PATH, and on a deck host that is the live shim: a Python start-up and a GitHub request
+# refused for the suite's fake token, about 0.9 s a call, and most of the Work page tests'
+# time. This `gh` refuses at once, as the shim did. A test that fakes `gh` puts its own
+# folder in front, or patches the reader.
+_no_github_bin = Path(_scratch_share_dir) / "no-github-bin"
+_no_github_bin.mkdir()
+(_no_github_bin / "gh").write_text(
+    "#!/bin/sh\necho 'gh: the test suite reaches no GitHub (#5904)' >&2\nexit 1\n",
+    encoding="utf-8",
+)
+(_no_github_bin / "gh").chmod(0o755)
+os.environ["PATH"] = os.pathsep.join([str(_no_github_bin), os.environ.get("PATH", "")])
 # This host's temp folder setting is not the suite's: a queue under test would judge its own
 # temp folders by it, and wait for ever when they sit on that disk (#4143).
 os.environ.pop("AGENTDECK_JOB_SCRATCH", None)
@@ -762,27 +774,28 @@ def _no_live_guesses(request, monkeypatch, tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
-def _no_live_issue_text(monkeypatch):
-    """Never let a Work start read its issue from the real GitHub (#4254).
-
-    ``start_work_agent`` pastes the issue into the first message; a test of that stubs
-    ``work_start._issue_text`` or passes ``issue_text`` its own ``run``. This patches the
-    small module, not ``work_start``, so the test selector does not see every test reach
-    ``work.py`` through this fixture.
-    """
-    from agentdeck import work_issue_text
-
-    async def unread(_argv, _repository):
-        return 1, b"", b"tests never read GitHub"
-
-    monkeypatch.setattr(work_issue_text, "_gh", unread)
-    # Nor ask whether its issue is a part of an epic with its own branch (#5237): no parent.
+def _no_live_epic_parent(monkeypatch):
+    """Never ask the real GitHub whether an issue is a part of an epic with its own branch
+    (#5237): no parent."""
     from agentdeck import epic_branch
 
     async def no_parent(_argv, _repository):
         return 1, b"", b"gh: Not Found (HTTP 404)"
 
     monkeypatch.setattr(epic_branch, "_gh", no_parent)
+
+
+@pytest.fixture(autouse=True)
+def _older_front_page(request, monkeypatch):
+    """`/` is the status page in every test written against it (#5763).
+
+    A browser that chose nothing gets the chats page; a test of that marks itself
+    ``chats_front``.
+    """
+    from agentdeck.web import front_choice
+
+    if request.node.get_closest_marker("chats_front") is None:
+        monkeypatch.setattr(front_choice, "DEFAULT", front_choice.CLASSIC)
 
 
 @pytest.fixture(autouse=True)
@@ -816,10 +829,10 @@ def _forget_durable_poller_reads():
     forget_durable_reads()
 
 
-#: Name prefixes of the provider read loops a test can leave running. The
-#: worker names each reader task after its account and key when it creates it,
-#: which is what makes them findable here without the tests co-operating.
-_READER_TASK_PREFIXES = ("claude-worker:",)
+#: Name prefixes of the tasks a test can leave running: the provider read loops, which the
+#: worker names after their account and key, and a Work release's timed looks (#5778). The
+#: names are what makes them findable here without the tests co-operating.
+_READER_TASK_PREFIXES = ("claude-worker:", "work-release-look:")
 
 
 def leftover_reader_tasks() -> list[asyncio.Task]:
@@ -852,6 +865,26 @@ async def collect_leftover_reader_tasks() -> list[asyncio.Task]:
     return leftover
 
 
+def cancel_leftover_release_looks() -> int:
+    """Cancel the timed looks a test's Work release service still holds on this loop (#5778).
+
+    A test that leaves one set had it fire seconds later inside another test, where it found
+    its own test's files gone and logged a warning into that test's records. asyncio has no
+    public list of a loop's timers, so this reads the loop's own.
+    """
+    leftover = [
+        timer
+        for timer in asyncio.get_running_loop()._scheduled
+        if not timer.cancelled()
+        and getattr(timer._callback, "__qualname__", "").startswith(
+            "WorkReleaseService._look_later."
+        )
+    ]
+    for timer in leftover:
+        timer.cancel()
+    return len(leftover)
+
+
 @pytest_asyncio.fixture(autouse=True, loop_scope="session")
 async def _collect_leftover_reader_tasks():
     """End read loops the finished test left running, now that loops are shared.
@@ -868,6 +901,8 @@ async def _collect_leftover_reader_tasks():
     shared loop's consequence and not any one test's bug.
     """
     yield
+    # Timers first: a look that is cancelled sets no new one.
+    cancel_leftover_release_looks()
     await collect_leftover_reader_tasks()
 
 

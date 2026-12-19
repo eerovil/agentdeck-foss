@@ -13,6 +13,7 @@ import re
 from pathlib import Path
 
 import pytest
+from test_work_ui import whole_front_page  # noqa: F401 -- autouse here too (#5773)
 
 from agentdeck.poller_ops import BoardScope, BoardView
 from agentdeck.work import WorkRef

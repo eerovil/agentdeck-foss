@@ -248,11 +248,6 @@ def check_isolation(
                 f"the staging {name} gh is {gh or 'missing'}, not the refusing stub:"
                 " run `scripts/staging.sh fence`"
             )
-    # The router, the release and the backstop may run in the staging services twin over a
-    # copied stream (``services.enabled``, #4018), never in the staging web, whose other
-    # readers stay off with the streams.
-    from .work_services import services_enabled
-
     settings = {
         "github_webhook.enabled": (staging_config.github_webhook.enabled, False),
         "chat_board.enabled": (staging_config.chat_board.enabled, False),
@@ -261,11 +256,8 @@ def check_isolation(
         # Production's podman containers are on this host too; staging holds none of its chats.
         "containers.enabled": (staging_config.containers.enabled, False),
         "poller.issue_refresh_interval_s": (staging_config.poller.issue_refresh_interval_s, 0),
-        # Its stub refuses the writes, but a review chat it opened would be production's.
-        "review_check.enabled with the Work services enabled": (
-            staging_config.review_check.enabled and services_enabled(staging_config),
-            False,
-        ),
+        # It starts agents, sends them messages and submits jobs on the real accounts.
+        "work_controller.enabled": (staging_config.work_controller.enabled, False),
     }
     for name, (value, wanted) in settings.items():
         if value != wanted:
@@ -586,13 +578,12 @@ def copy_beside_streams(prod_dir: Path, staging_dir: Path) -> list[Path]:
     its writer, so a copy is never half written. Nothing that acts is copied: not the
     endings ledger, nor the wake-on registry, nor the tailers' offsets.
     """
-    from . import work_release, work_router
-
     copied = []
+    # The retired release and router's files (#5829): the rows a Work page still reads.
     for name in (
-        work_release.STORE_FILENAME,
-        work_router.PENDING_FILENAME,
-        work_router.HANDED_OVER_FILENAME,
+        "work-release.json",
+        "work-router-pending.json",
+        "work-router-handed-over.json",
     ):
         source, target = prod_dir / name, staging_dir / name
         if source.is_file():

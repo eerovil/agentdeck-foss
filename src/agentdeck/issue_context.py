@@ -578,7 +578,7 @@ class IssueResolver:
         return found
 
     async def refresh_issue_records(
-        self, refs: Iterable[tuple[str, int]], *, limit: int
+        self, refs: Iterable[tuple[str, int]], *, limit: int, ignore_backoff: bool = False
     ) -> int:
         """Re-read at most ``limit`` issues' own records from GitHub (#2226).
 
@@ -594,7 +594,9 @@ class IssueResolver:
         if not wanted or limit <= 0:
             return 0
         titles = KanbanTitleCache(self._metadata.path)
-        return await titles.refresh(wanted, time.time(), limit=limit)
+        return await titles.refresh(
+            wanted, time.time(), limit=limit, ignore_backoff=ignore_backoff
+        )
 
     async def refresh_stale_issue_records(self, refs: Iterable[tuple[str, int]]) -> bool:
         """Re-read the issues whose cached record has gone stale; whether any read (#2947).

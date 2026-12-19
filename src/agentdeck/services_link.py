@@ -1,28 +1,16 @@
-"""How the web reaches the Work router and the merge release in the services process (#4016).
+"""How the web reaches the services process (#4016), now with no Work services (#5829).
 
-The web keeps ``app.state.work_router`` and ``app.state.work_release``, so every route reads
-them as before, but each is now a stand-in (:class:`RouterLink`, :class:`ReleaseLink`):
+The services process kept the Work router, the merge release and the backstop. The rewrite
+removed them, so the web holds no stand-ins for them any more; the transports, the change feed
+and its follower stay for the services the Work controller will bring back.
 
-- what the poller config alone answers (is a repository's Work run by the deck, which label
-  starts one, the merge policy) is worked out in the web, never a call;
-- what the release's store and the review history hold is read in the web too: the store is a
-  ``SharedFile`` that re-reads when the services process wrote it (#3070), and the history is
-  in ``agentdeck.db``;
-- every act (a Merge press, a verdict, a review request) is a call to the services process's
-  socket (:class:`SocketTransport`). A call that cannot connect waits up to
-  :data:`CONNECT_WAIT_S` and then raises :class:`ServicesUnavailable`: nothing was sent, so a
-  press may be made again. A call sent with no answer raises :class:`ServicesUncertain`, and is
-  never sent again by itself: an uncertain write must not become a second write (#4003).
+A call that cannot connect waits up to :data:`CONNECT_WAIT_S` and then raises
+:class:`ServicesUnavailable`: nothing was sent. A call sent with no answer raises
+:class:`ServicesUncertain`, and is never sent again by itself: an uncertain write must not
+become a second write (#4003).
 
 Changes come back the way the runtime's do (ADR 0007): the services process keeps one change
-number and the web holds a ``GET /changes`` open (:class:`ServicesFollower`). Its kinds are
-republished on the web's bus, so the cards, the review chips and the message delivery move as
-they did when the services ran in the web.
-
-Under the tests' stand-in (:data:`IN_PROCESS`) the services are built inside the web and
-:class:`InProcessTransport` calls them directly. The production switch back,
-``[services] in_web``, was deleted once the move's 7-day check passed (#4017); going back
-now means reverting #4021.
+number and the web holds a ``GET /changes`` open (:class:`ServicesFollower`).
 """
 
 from __future__ import annotations
@@ -32,31 +20,18 @@ import contextlib
 import logging
 import os
 import time
-import uuid
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from . import review_history, runtime_feed, work_release
-from .work_router import (
-    HANDED_OVER,
-    KeyFile,
-    Owner,
-    PendingActions,
-    SwitchedRepositories,
-    handed_over_path,
-    owner_of_issue,
-    owner_of_pull,
-    pending_path,
-    review_hold,
-    runs_pull,
-    work_id_of,
-)
-from .work_services import ERRORS, make_deck_claims, services_enabled, work_reviewer
+from . import runtime_feed
 
 log = logging.getLogger(__name__)
+
+#: The error types a services call may answer with, by name.
+ERRORS: dict[str, type[Exception]] = {"ValueError": ValueError}
 
 #: The kinds the services process's change feed names.
 WORK_INPUTS = "work_inputs"  # the release store, a re-read issue: the Work cards rebuild
@@ -167,9 +142,6 @@ class SocketTransport:
         if isinstance(error, dict):
             kind = ERRORS.get(str(error.get("type")), RuntimeError)
             message = str(error.get("message") or "")
-            hold = error.get("hold")
-            if kind is ERRORS["AgainBusy"] and isinstance(hold, dict):
-                raise kind(message, hold=hold)  # why a held review start waits (#5532)
             raise kind(message)
         if response.status_code != 200 or not isinstance(answer, dict):
             raise ServicesUncertain()
@@ -232,279 +204,6 @@ class Later:
         if task is not None:
             with contextlib.suppress(Exception):
                 await task
-
-
-# --- the stand-ins the routes read ---
-
-
-class RouterLink:
-    """``app.state.work_router`` in the web: config reads here, acts over the socket."""
-
-    def __init__(self, config, transport, state, later: Later | None = None) -> None:
-        self._config = config
-        self._transport = transport
-        self._state = state
-        self._later = later or Later(transport)
-        self._enabled = services_enabled(config)
-        self.switched = SwitchedRepositories(config.poller.root)
-        # The router's own file of Works handed to another deck, which the Works' status reads
-        # (#4450): the router in the services process writes it.
-        self.handed_over = KeyFile(handed_over_path(config.github_webhook.path))
-        # Whether an issue assigned to a login ("" for nobody) is this deck's (#3731), as the
-        # router's own ``mine``: settable, as a test sets it.
-        self.claims: Callable[[str, str], bool] = make_deck_claims(config)
-        # Settable, as a test sets the router's own: the review routes read it (#3849).
-        self.reviewer_off = work_reviewer(config) == "off"
-        self.pre_review_on = True
-        # The router's pending starts, read for why a review has not started (#5532).
-        self._pending = PendingActions(pending_path(config.github_webhook.path))
-
-    @property
-    def enabled(self) -> bool:
-        return self._enabled
-
-    def starts_on(self, repository: str, labels: Iterable[str]) -> str:
-        """``WorkRouterService.starts_on``, from the poller config alone."""
-        from .poller_ops import work_start_labels
-
-        repository = repository.lower()
-        names = [str(name).strip() for name in labels if str(name).strip()]
-        starts = {
-            item.lower() for item in work_start_labels(self._config.poller.root).get(repository, ())
-        }
-        label = next((name for name in names if name.lower() in starts), "")
-        if not self._enabled or not self.switched(repository):
-            return ""
-        return label
-
-    def runs_pull(self, repository: str, number: int) -> bool:
-        """``WorkRouterService.runs_pull``, from the web's own registrations (#5315)."""
-        repository = repository.lower()
-
-        def owner() -> Owner | None:
-            return self._working(owner_of_pull(self._state, repository, number))
-
-        return runs_pull(self.switched, owner, repository)
-
-    def owner_of_issue(self, repository: str, number: int) -> Owner | None:
-        """``WorkRouterService._owner_of_issue``, from the web's own chats (#5694)."""
-        return self._working(owner_of_issue(self._state, repository, number))
-
-    def _working(self, owner: Owner | None) -> Owner | None:
-        """``owner``, unless its Work's issue went to another deck, as the router's own."""
-        if owner is None or f"{HANDED_OVER}{work_id_of(owner)}" in self.handed_over:
-            return None
-        return owner
-
-    def review_hold(self, pull: str, head: str = "") -> dict | None:
-        """``WorkRouterService.review_hold``, read from the router's pending file (#5532)."""
-        return review_hold(self._pending.entries, pull.lower(), head.lower(), now=time.time())
-
-    def pre_review_held(self, pull: str) -> bool:
-        """Whether ``owner/repo#n``'s review waits on its agent's checklist (#3880)."""
-        events = self._state.review_events(pull.lower())
-        if self._state.db:
-            events = review_history.current_checklists(events, pull, self._state.db.checklist_scope)
-        return self.pre_review_on and review_history.checklist_waits(events)
-
-    @contextlib.contextmanager
-    def filing(self, repository: str) -> Iterator[None]:
-        """Hold the router's starts in ``repository`` while the deck files a New work (#3590).
-
-        A hold with an end time (``FILING_HOLD_S``), so a web that dies mid-filing cannot
-        hold starts for ever."""
-        key = uuid.uuid4().hex
-        self._later.send("services", "hold_filing", repository, key, FILING_HOLD_S)
-        try:
-            yield
-        finally:
-            self._later.send("services", "release_filing", key)
-
-    def note_filed(
-        self, repository: str, number: int, labels: Iterable[str], assignee: str = ""
-    ) -> bool:
-        """``WorkRouterService.note_filed``: ``True`` only when the router starts it, so an
-        issue assigned to nobody on a deck that leaves those to another is not (#4455)."""
-        labels = [str(name) for name in labels]
-        assignee = str(assignee or "").strip().lower()
-        if not self.starts_on(repository, labels) or not self.claims(repository, assignee):
-            return False
-        self._later.send("router", "note_filed", repository, number, labels, assignee=assignee)
-        return True
-
-    def note_registered(self, repository: str, number: int) -> None:
-        self._later.send("router", "note_registered", repository, number)
-
-    def note_published(self) -> None:
-        self._later.send("router", "note_published")
-
-    def wake_sweep(self) -> None:
-        self._later.send("services", "wake_sweep")
-
-    async def note_deployed(self, repository: str, number: int) -> dict:
-        """Start what ``repository#number`` blocks, now it is deployed (#4384): awaited, so the
-        web notes the record only once the router saw it in the saved set."""
-        return await self._transport.call("router", "note_deployed", (repository, number), {})
-
-    async def managed_request(self, repository, number):
-        return await self._transport.call("router", "managed_request", (repository, number), {})
-
-    async def ask_again(self, *args: Any, **kwargs: Any) -> dict:
-        return await self._transport.call("router", "ask_again", args, kwargs)
-
-    async def recover_review(self, *args: Any, **kwargs: Any) -> str:
-        """The router's ``recover_review`` (#4478): a missed verdict taken in, or ``""``."""
-        return await self._transport.call("router", "recover_review", args, kwargs)
-
-    async def accept(self, *args: Any, **kwargs: Any) -> dict:
-        return await self._transport.call("router", "accept", args, kwargs)
-
-    async def ship_now(self, *args: Any, **kwargs: Any) -> dict:
-        return await self._transport.call("router", "ship_now", args, kwargs)
-
-    async def pre_review_done(self, *args: Any, **kwargs: Any) -> dict:
-        return await self._transport.call("router", "pre_review_done", args, kwargs)
-
-    async def design_review(self, *args: Any, **kwargs: Any) -> dict:
-        return await self._transport.call("router", "design_review", args, kwargs)
-
-    async def design_accept(self, *args: Any, **kwargs: Any) -> dict:
-        return await self._transport.call("router", "design_accept", args, kwargs)
-
-    async def design_record(self, *args: Any, **kwargs: Any) -> dict:
-        return await self._transport.call("router", "design_record", args, kwargs)
-
-    async def check_request(self, *args: Any, **kwargs: Any) -> dict | None:
-        return await self._transport.call("router", "check_request", args, kwargs)
-
-    async def ready_press(self, *args: Any, **kwargs: Any) -> str:
-        return await self._transport.call("router", "ready_press", args, kwargs)
-
-    async def ready_received(self, *args: Any, **kwargs: Any) -> int:
-        return await self._transport.call("router", "ready_received", args, kwargs)
-
-
-def _not_in_the_web(*_args: Any, **_kwargs: Any) -> Any:
-    raise RuntimeError("the release acts only in the services process (#4016)")
-
-
-class ReleaseLink:
-    """``app.state.work_release`` in the web: store and history reads here, acts over the socket.
-
-    The reads go through a ``WorkReleaseService`` whose ports read and never act: its store
-    and the review history are the same ones the services process writes.
-    """
-
-    def __init__(self, config, transport, state, later: Later | None = None) -> None:
-        self._transport = transport
-        self._later = later or Later(transport)
-        ports = work_release.Ports(
-            press_is_review=work_reviewer(config) == "off",
-            switched=SwitchedRepositories(config.poller.root),
-            policy=work_release.Policies(config.poller.root),
-            pulls=_not_in_the_web,
-            chat=_not_in_the_web,
-            read_pull=_not_in_the_web,
-            digest=_not_in_the_web,
-            green_heads=_not_in_the_web,
-            merge=_not_in_the_web,
-            update_branch=_not_in_the_web,
-            tell=_not_in_the_web,
-            reviews=state.review_events,
-        )
-        self._reader = work_release.WorkReleaseService(
-            work_release.ReleaseStore(
-                config.github_webhook.store_path / work_release.STORE_FILENAME
-            ),
-            ports,
-            enabled=services_enabled(config),
-        )
-        self.store = self._reader.store
-        self.ports = ports
-
-    # --- reads ---
-
-    def handles(self, work_id: str) -> bool:
-        return self._reader.handles(work_id)
-
-    async def review_strictness(self, work_id: str) -> str:
-        # The reader's ports read no labels; the web reads them itself, one gh read (#5344).
-        return await work_release.review_strictness(
-            work_id, self.ports.policy, work_release.issue_labels
-        )
-
-    def queue(self, repository: str) -> list[dict]:
-        return self._reader.queue(repository)
-
-    def approval(self, work_id: str, pulls=None) -> str:
-        return self._reader.approval(work_id, pulls)
-
-    def approval_waits(self, work_id: str) -> str:
-        return self._reader.approval_waits(work_id)
-
-    def approval_reason(self, work_id: str, pulls=()) -> str:
-        return self._reader.approval_reason(work_id, pulls)
-
-    def approval_cleared(self, work_id: str) -> str:
-        return self._reader.approval_cleared(work_id)
-
-    def passed_since(self, work_id: str, pull: str, head: str, since: float) -> bool:
-        return self._reader.passed_since(work_id, pull, head, since)
-
-    def review_chat(self, pull: str, head: str) -> str | None:
-        return self._reader.review_chat(pull, head)
-
-    # --- acts ---
-
-    async def _call(self, method: str, args: tuple, kwargs: dict) -> Any:
-        return await self._transport.call("release", method, args, kwargs)
-
-    async def evaluate(self, *args: Any, **kwargs: Any) -> str:
-        return await self._call("evaluate", args, kwargs)
-
-    async def final_action(self, *args, **kwargs):
-        return await self._call("final_action", args, kwargs)
-
-    async def request_merge(self, *args: Any, **kwargs: Any) -> str:
-        return await self._call("request_merge", args, kwargs)
-
-    async def withdraw_merge(self, *args: Any, **kwargs: Any) -> str:
-        return await self._call("withdraw_merge", args, kwargs)
-
-    async def on_verdict(self, *args: Any, **kwargs: Any) -> str:
-        return await self._call("on_verdict", args, kwargs)
-
-    async def on_findings(self, *args: Any, **kwargs: Any) -> bool:
-        return await self._call("on_findings", args, kwargs)
-
-    async def on_design_review(self, *args: Any, **kwargs: Any) -> bool:
-        return await self._call("on_design_review", args, kwargs)
-
-    async def stale_findings(self, *args: Any, **kwargs: Any) -> str:
-        return await self._call("stale_findings", args, kwargs)
-
-    async def reorder_and_wake(self, repository: str, pulls: list[str]) -> list[dict]:
-        return await self._call("reorder_and_wake", (repository, list(pulls)), {})
-
-    async def release_press(
-        self, work_id: str, repositories: list[str], trackers: dict | None = None
-    ) -> dict:
-        return await self._call(
-            "release_press", (work_id, list(repositories), dict(trackers or {})), {}
-        )
-
-    async def prepare_release(
-        self, work_id: str, repositories: list[str], trackers: dict | None = None
-    ) -> dict:
-        return await self._call(
-            "prepare_release", (work_id, list(repositories), dict(trackers or {})), {}
-        )
-
-    def live_recorded(self, work_id: str) -> None:
-        self._later.send("release", "live_recorded", work_id)
-
-    def star(self, work_id: str) -> None:
-        self._later.send("release", "star", work_id)
 
 
 # --- the changes the services process announces ---

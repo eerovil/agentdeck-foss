@@ -327,32 +327,24 @@ def test_issue_writes_through_in_the_pill_readers_shape(root, cache, service):
     assert stored_terminal(cache, ISSUE_KEY)
 
 
-def _commented(action: str, comments, updated_at: str) -> bytes:
-    body = json.loads(_issue_event(3, state="open", title="Hide me", action=action,
+def _commented(action: str, updated_at: str, title: str = "Links") -> dict:
+    body = json.loads(_issue_event(3, state="open", title=title, action=action,
                                    updated_at=updated_at))
-    body["issue"]["comments"] = comments
     body["comment"] = {"id": 1, "body": "anything at all"}
-    return json.dumps(body).encode()
+    return body
 
 
-def test_a_comment_writes_the_issues_new_comment_count_through(root, cache, service):
-    """#2238: a hidden Work comes back on any new comment, so the count must not wait for a
-    poll. A deleted comment is still the same issue: its list row stays."""
-    cache.offer(ISSUE_LIST_KEY, GitHubMetadata([_listed(3, "Hide me"), _listed(4, "Other")]))
-    deliver(root, _commented("created", 2, "2026-09-07T10:00:00Z"), event="issue_comment",
-            delivery="d-1")
-    apply_stream(root, service)
-    assert cache.peek(ISSUE_KEY).value["comments"] == 2
-
-    deliver(root, _commented("deleted", 1, "2026-09-07T11:00:00Z"), event="issue_comment",
-            delivery="d-2")
-    deliver(root, _commented("created", True, "2026-09-07T12:00:00Z"), event="issue_comment",
-            delivery="d-3")
-    apply_stream(root, service)
-
-    # A count that is not a count is left out rather than guessed.
-    assert "comments" not in cache.peek(ISSUE_KEY).value
-    assert [row["number"] for row in cache.peek(ISSUE_LIST_KEY).value] == [3, 4]
+def test_a_comment_writes_its_issue_through_and_keeps_its_list_row(root, cache, service):
+    """An ``issue_comment`` payload carries the whole issue; a deleted comment is still the
+    same issue, so its list row stays."""
+    cache.offer(ISSUE_LIST_KEY, GitHubMetadata([_listed(3, "Old title"), _listed(4, "Other")]))
+    for n, action in enumerate(("created", "deleted")):
+        body = _commented(action, f"2026-09-07T1{n}:00:00Z", f"Renamed {n}")
+        deliver(root, json.dumps(body).encode(), event="issue_comment", delivery=f"d-{n}")
+        apply_stream(root, service)
+        assert cache.peek(ISSUE_KEY).value["title"] == f"Renamed {n}"
+        assert "comments" not in cache.peek(ISSUE_KEY).value
+        assert [row["number"] for row in cache.peek(ISSUE_LIST_KEY).value] == [3, 4]
 
 
 def test_issue_closed_not_planned_reads_as_dropped(root, cache, service):
@@ -418,7 +410,7 @@ def test_the_work_search_holds_an_issues_body_from_its_deliveries(root, cache, s
         ("eerovil/agentdeck", 3): "map body"
     }
     deliver(root, issue_body(body="First words."), event="issues", delivery="d-1")
-    edited = json.loads(_commented("created", 1, "2026-09-07T11:00:00Z"))
+    edited = _commented("created", "2026-09-07T11:00:00Z")
     edited["issue"]["body"] = "Edited words."
     deliver(root, json.dumps(edited).encode(), event="issue_comment", delivery="d-2")
     pull = json.loads(issue_body(4, body="A pull request's body."))
@@ -431,7 +423,7 @@ def test_the_work_search_holds_an_issues_body_from_its_deliveries(root, cache, s
     ) == {("eerovil/agentdeck", 3): "Edited words.", ("eerovil/agentdeck", 9): "Map of usage"}
 
     # A deleted comment is the same issue still: its body stays.
-    gone = json.loads(_commented("deleted", 0, "2026-09-07T11:30:00Z"))
+    gone = _commented("deleted", "2026-09-07T11:30:00Z")
     gone["issue"]["body"] = "Edited words."
     deliver(root, json.dumps(gone).encode(), event="issue_comment", delivery="d-3b")
     apply_stream(root, service)

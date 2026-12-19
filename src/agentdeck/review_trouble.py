@@ -226,11 +226,15 @@ class Troubles:
         return found
 
     def _without_account(self):
-        """Targets no account can review now: target -> True, False, or None when unread."""
+        """Targets no account can review now: target -> why, "", or None when unread."""
         idle = {}
         for row in self.pool.rows(NOT_STARTED):
             try:
-                idle[row["target"]] = not review_pool.choose(self.config, row["target"])
+                idle[row["target"]] = (
+                    ""
+                    if review_pool.choose(self.config, row["target"])
+                    else review_pool.without_account(self.config, row["target"])
+                )
             except Exception:
                 log.warning("Accounts for %s unread", row["target"], exc_info=True)
                 idle[row["target"]] = None
@@ -282,7 +286,8 @@ class Troubles:
                 ).fetchone()
                 why = "its start was refused. " + str((said and said["result"]) or "")
             elif idle.get(target):
-                why = f"no {review_pool.model_for(target)} account can run it."
+                model = review_pool.model_for(target, self.config.review.pool_account)
+                why = f"no {model} account can run it: {idle[target]}."
             else:
                 if idle.get(target) is None:
                     unsure.add(key)

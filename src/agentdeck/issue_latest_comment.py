@@ -142,7 +142,7 @@ class LatestCommentService:
 
     def apply(self, delivery: Delivery) -> bool:
         """Both positions advance independently, in one transaction."""
-        from .work_router import configured_own_logins
+        from .chat_owners import configured_own_logins
 
         if delivery.event != "issue_comment":
             return False

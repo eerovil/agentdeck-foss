@@ -67,7 +67,10 @@ async def _watched(
         if thread.name == "loop-watchdog":
             thread.join(timeout=10)
             assert not thread.is_alive()
-    return [r for r in caplog.records if r.levelno >= logging.WARNING]
+    # #5778: only the watchdog's own lines. The tests share one loop, and a timer another test
+    # left on it wrote its warning here.
+    own = loop_watchdog.logger.name
+    return [r for r in caplog.records if r.levelno >= logging.WARNING and r.name == own]
 
 
 @pytest.mark.parametrize(("report_s", "blocks"), [(1.0, 1), (0.1, 1), (0.1, 2)])

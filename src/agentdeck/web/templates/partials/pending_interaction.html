@@ -34,7 +34,12 @@
         <button class="interaction-dismiss" type="submit" name="decision"
                 value="dismiss:{{ question.id }}" formnovalidate>Dismiss</button>
         {%- endif %}</legend>
-      <div class="interaction-prompt">{{ question.prompt }}</div>
+      {#- The first paragraph asks; the context under it is not bold (#5755). #}
+      {%- set asked, context = question.parts %}
+      <div class="interaction-prompt">{{ asked }}</div>
+      {%- if context %}
+      <div class="interaction-prompt interaction-context">{{ context }}</div>
+      {%- endif %}
       {%- set pick = (advice or {}).get(question.id) %}
       {%- if pick %}
       {# The epic's view (#4980): the epic chat's pick for its part's question; the owner answers. #}

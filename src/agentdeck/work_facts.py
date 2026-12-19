@@ -37,6 +37,7 @@ from typing import Any
 from .issue_context import issue_number_from_branch
 from .merge_checks import armed, head_committed_at, merge_answer, never_ran
 from .work import WorkRef
+from .work_date import WorkDate
 from .worktree_diff import KIND_SOURCE, classify_path
 
 # How an output was found (``OutputFact.found_by``), strongest first.
@@ -46,6 +47,8 @@ FOUND_BY_BRANCH = "branch"
 # An open or merged pull request a Work's chat registered (#2228, #2286): a pull request that
 # only says "Part of" never links its issue, so the chat's registration is the only link.
 FOUND_BY_CHAT = "chat_registration"
+# A pull request only the Work Controller links to the Work (#5826).
+FOUND_BY_CONTROLLER = "controller_link"
 
 MERGED = "merged"
 CLOSED = "closed"
@@ -354,19 +357,16 @@ class WorkFacts:
     # that branch, "" for none, and why Finish is not offered yet, "" when it may be.
     release_wait: str = ""
     finish_held: str = ""
-    # An ``epic-branch`` epic the deck releases: its one merge button is Release (#5261, #5269).
-    epic_release: bool = False
-    # Why such an epic's pull requests merge by Merge now, "" while Release is its button
-    # (#5317): its release is over, or what it has open is not its release.
-    epic_merges: str = ""
     # A pull request its chats registered that is not known to have settled, and is not placed
     # in another Work (#4631): ``outputs`` leaves out one the deck has not read yet.
     unsettled_registered: bool = False
     # A person starred the Work (#3116): it goes ahead of unstarred Works in every line.
     starred: bool = False
+    # Its date (``work_date``, #5766), while that is ahead: it does not wait for the person yet.
+    date: WorkDate | None = None
     # Its open issue's live check asks a person to try it (``needs_person``, #5325), recorded
     # in this round: the front page builds it however long ago its chats moved, as Waiting
-    # for a try has no time limit (#4210).
+    # for a try until somebody tries it or the deck closes it (#5789).
     try_wait: bool = False
     # What its agent left for a person (#5039), as "2 steps, 1 question"; "" for none.
     for_person: str = ""
@@ -379,6 +379,9 @@ class WorkFacts:
     # The branch staging copy that runs the head of every open pull request, so the change
     # can be tried there already (``staging_deploys.staging_copy``, #3180); None otherwise.
     staging: Any = None
+    # The Work Controller's last decision (``work_controller.view``, #5826) for a Work of a
+    # repository it runs; None for every other Work.
+    controller: Any = None
 
 
 def _stamp(value: Any) -> datetime | None:

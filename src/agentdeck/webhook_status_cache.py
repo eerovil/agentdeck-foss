@@ -9,8 +9,8 @@ that keeps the pill-facing cache rows fresh without spending GitHub API quota.
   restarts the ordinary TTL, exactly as a fetch would; while events flow, polled reads
   approach zero, and when the stream goes quiet the normal TTL brings polling back.
 * An ``issues`` event does both halves of the same move, and so does an
-  ``issue_comment`` event, whose payload is the same issue snapshot with its new comment
-  count (#2238). It **revises** the one row it is about in the repository's cached
+  ``issue_comment`` event, whose payload is the same issue snapshot. It **revises** the one
+  row it is about in the repository's cached
   open-issues list (#2226): the row's title, labels and state change in place, a closed
   issue leaves the list and an opened one joins it. The list keeps the age of its last real
   read, so it is re-read exactly when it would have been. Dropping the whole list
@@ -325,8 +325,7 @@ class WebhookStatusCacheService:
         if delivery.event == "pull_request":
             self._apply_pull(delivery)
         elif delivery.event in {"issues", "issue_comment"}:
-            # An ``issue_comment`` payload carries the whole issue too, with its new comment
-            # count: a hidden Work comes back on the next pass, not the next poll (#2238).
+            # An ``issue_comment`` payload carries the whole issue too.
             self._apply_issue(delivery)
             self._keep_issue_text(delivery)
         elif delivery.event == "sub_issues":
@@ -730,13 +729,6 @@ class WebhookStatusCacheService:
                     ]
                 }
                 if isinstance(issue.get("labels"), list)
-                else {}
-            ),
-            # How many comments it has (#2238); a payload without the count leaves it out.
-            **(
-                {"comments": issue["comments"]}
-                if isinstance(issue.get("comments"), int)
-                and not isinstance(issue.get("comments"), bool)
                 else {}
             ),
             # Its first assignee's login, or None (#3731: which deck works it), as

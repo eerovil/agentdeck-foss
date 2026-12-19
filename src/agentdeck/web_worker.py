@@ -14,7 +14,7 @@ import uvicorn
 from fastapi import FastAPI
 
 from . import loop_watchdog
-from .app import create_app
+from .app import create_app, hold_templates
 from .config import config_path, load_config
 from .error_reporting import initialize_error_reporting
 from .github_accounts import check_at_start
@@ -252,6 +252,7 @@ def main(argv: list[str] | None = None) -> None:
     check_at_start("web-worker")
     config = load_config(config_path())
     app = create_app(config)
+    hold_templates(app)
     # Not serving until the supervisor's activation command (``A``) says so.
     _set_accepting(app, False)
     listener = socket.socket(fileno=args.listener_fd)

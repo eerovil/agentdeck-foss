@@ -19,72 +19,9 @@
 <main class="work-main" data-work-id="{{ detail.card.work_id }}"
   {%- if parent %} data-parent-work="{{ parent.href }}"{% endif %}
   {%- if open_chat %} data-open-chat-key="{{ open_chat[0] }}" data-open-chat="{{ open_chat[1] }}"{% endif %}>
+  {#- The fresh build's choice of chat, sent once to a page drawn from the last pass (#5785). #}
+  <div id="work-chat-choice" sse-swap="work-chat" hx-swap="innerHTML" hidden></div>
   {%- for name, html in sections %}
-  {%- if name == "message" %}
-  {#- Message this Work (#2218): the deck picks the chat when the message is sent. The text box
-      is outside the swapped section, so a live update never clears what is being typed.
-      `data-agentdeck-action` gives each send the chat composer's stable action ID. #}
-  <form class="wd-message" id="work-message" hx-post="{{ message_url }}" hx-target="#work-message-result"
-        hx-swap="innerHTML" hx-disabled-elt="find .wd-message-send" data-work-message
-        data-agentdeck-action="send">
-    <textarea name="message" rows="1" required
-              aria-label="Message this Work" placeholder="{{ 'Answer the question…' if detail.message_target and detail.message_target.answer else 'Message this Work…' }}"></textarea>
-    {%- if issue_post_target %}
-    {#- Outside the swapped section, so a live update never resets the tick (#2416). #}
-    {% include "partials/issue_post_menu.html" %}
-    {%- endif %}
-    <div class="work-sec wd-message-bar" id="work-sec-message">{{ html | safe }}</div>
-    {%- if new_chat %}
-    {#- New chat (#2388): beside Send, so shut it adds no height. #}
-    <button type="button" class="wd-new-chat-open" data-work-new-chat-open aria-controls="work-new-chat" aria-expanded="false">New chat</button>
-    {%- endif %}
-    {%- if side_chat %}
-    {#- Side chat (#4199): a copy of the working chat to ask questions in while it works. On the
-        "Goes to" line under the text box (app.css), so it adds no height. While the Work's side chat is fresh it is a link to it. #}
-    {%- if side_chat.href %}
-    <a class="wd-new-chat-open wd-side-chat" href="{{ side_chat.href }}" data-work-side-chat>Side chat ↗</a>
-    {%- else %}
-    <button type="button" class="wd-new-chat-open wd-side-chat" data-work-side-chat
-            hx-post="{{ side_chat.url }}" hx-vals='{"client_action_id": "{{ side_chat.action_id }}"}'
-            hx-target="#work-side-chat-slot" hx-swap="innerHTML" hx-disabled-elt="this"
-            {#- Refused, it stays tappable: a press answers the reason in the slot below, which a
-                phone shows and a hover title would not. #}
-            {%- if side_chat.refusal %} aria-disabled="true" title="{{ side_chat.refusal }}"{% endif %}>Side chat</button>
-    {%- endif %}
-    {%- endif %}
-    <div class="wd-message-result" id="work-message-result" aria-live="polite"></div>
-  </form>
-  {%- if new_chat %}
-  {#- A side chat for this Work (#2388): part of the Work, never a Run. Shut until New chat
-      opens it, and outside every swapped section, so a live update never closes it or
-      touches the text. Its action ID is minted when it opens (work_list.js), so pressing
-      Start twice, or again after no answer, is the same press and never a second chat. #}
-  <form class="wd-new-chat" id="work-new-chat" hidden hx-post="{{ new_chat.url }}"
-        hx-target="#work-new-chat-slot" hx-swap="innerHTML"
-        hx-disabled-elt="find .wd-new-chat-start" data-work-new-chat>
-    <input type="hidden" name="client_action_id" value="">
-    <p class="wd-new-chat-where" data-work-new-chat-folder="{{ new_chat.folder }}">Runs in
-      {% if new_chat.folder %}<code>{{ new_chat.folder }}</code>{% else %}a local checkout of {{ new_chat.repository }}{% endif %}</p>
-    <textarea name="message" rows="2" required aria-label="First message for the new chat"
-              placeholder="What should the new chat do?"></textarea>
-    {%- set chosen = new_chat.accounts | selectattr("key", "equalto", new_chat.account_key) | first %}
-    <details class="wd-new-chat-account">
-      <summary>Account: <span data-work-new-chat-account>{{ chosen.label }} · {{ chosen.provider_id }}</span></summary>
-      {%- for account in new_chat.accounts %}
-      <label><input type="radio" name="account_key" value="{{ account.key }}"{% if account.key == new_chat.account_key %} checked{% endif %}> {{ account.label }} · {{ account.provider_id }}</label>
-      {%- endfor %}
-    </details>
-    <div class="wd-new-chat-buttons">
-      <button type="submit" class="wd-new-chat-start">Start</button>
-      <button type="button" class="secondary" data-work-new-chat-cancel>Cancel</button>
-    </div>
-  </form>
-  <div class="wd-new-chat-slot" id="work-new-chat-slot" aria-live="polite"></div>
-  {%- endif %}
-  {%- if side_chat %}
-  <div class="wd-new-chat-slot" id="work-side-chat-slot" aria-live="polite"></div>
-  {%- endif %}
-  {%- else %}
   <div class="work-sec" id="work-sec-{{ name }}" sse-swap="work-{{ name }}" hx-swap="innerHTML" data-hold-in-use>{{ html | safe }}</div>
   {%- if name == "status" %}
   {#- What a Work action press did (#2237): outside the swapped section, so it stays put. #}
@@ -101,7 +38,7 @@
     <button type="button" class="secondary" data-work-rename-cancel>Cancel</button>
   </form>
   <div class="wd-rename-result" id="work-rename-result" aria-live="polite"></div>
-  {%- elif name == "workspace" and diff_url %}
+  {%- elif name == "resolution" %}
   {#- The Work's diff (#2379), without going through a chat. Shut by default, and read each
       time it is opened, never on the stream, because reading it runs git in the checkouts.
       Outside every swapped section, so a live update never throws away a diff being read. #}
@@ -114,34 +51,6 @@
         <span class="diff-spinner" aria-hidden="true"></span>Reading this Work's checkouts…</p>
     </div>
   </details>
-  {%- endif %}
-  {%- if name == "workspace" and keeper %}
-  {#- The Work keeper (#4865), an epic's hourly wake (#5092): shut by default, read once with the page, outside every swapped
-      section, so a live update never closes it. Its presses answer in the slot inside. #}
-  <details class="wd-section wd-fold wd-keeper" id="work-keeper" data-work-keeper
-           data-keep-open="work-keeper:{{ detail.card.work_id }}">
-    {%- from "partials/work_keeper_switch.html" import keeper_switch, keeper_button %}
-    <summary>Keeper<span class="wd-fold-note" data-work-keeper-state>hourly wake {{ keeper_switch(keeper.on) }}{% if keeper.steps %} · {{ keeper.open }} part{{ "" if keeper.open == 1 else "s" }} open{% endif %}</span></summary>
-    <p class="wd-keeper-what">While the hourly wake is on, the deck messages this Work's chat
-      each time it has been quiet for an hour, to plan and file the next parts as sub-issues.</p>
-    {{ keeper_button(keeper.on, keeper.url) }}
-    <div class="wd-new-chat-slot" id="work-keeper-result" aria-live="polite"></div>
-    {%- if keeper.steps %}
-    <ul class="wd-keeper-steps">
-      {%- for step in keeper.steps %}
-      <li data-keeper-step="{{ step.issue }}"{% if step.needs_you %} class="wd-keeper-needs"{% endif %}><a href="{{ step.url }}" target="_blank" rel="noopener">{{ step.issue }}</a> {{ step.title }} ·
-        {% if step.closed %}closed{% elif step.work %}{{ step.work }}{% else %}not started{% endif %}</li>
-      {%- endfor %}
-    </ul>
-    {%- endif %}
-  </details>
-  {%- endif %}
-  {%- if name == "workspace" and detail.card.source_url %}
-  {#- The Work's issue conversation lives on GitHub (#2591, replacing #2420's in-deck reader):
-      one line, no GitHub reads, outside every swapped section. #}
-  <p class="wd-section wd-conv-link-row" id="work-conversation">
-    <a href="{{ detail.card.source_url|issue_href }}" target="_blank" rel="noopener">Open the conversation on GitHub ↗</a></p>
-  {%- endif %}
   {%- endif %}
   {%- endfor %}
 </main>

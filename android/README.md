@@ -67,17 +67,18 @@ Downloads (the deck has no login, so no cookies are needed); a download from
 another address is dropped. Agent-written frames are sandboxed without
 `allow-downloads`, so they cannot start one.
 
-## Deck chat 🎙: straight into voice mode
+## Deck chat 🎙: straight into talking
 
-One tap opens the deck chat with voice mode on (#4978): long-press the app icon
-for **Deck chat 🎙** (drag it out to pin it to the home screen), or add the
-**Deck chat 🎙** tile to Quick Settings (on a locked phone the tile asks to unlock
-first). Either opens `/meta?voice=on`, which the deck sends on to the deck chat with
-the flag. There `voice_mode.js` drops the flag from the address and starts voice
-mode as a carried-over one starts, once the app has answered: 🎧 reads replies and
-🎤 waits for "Hey Jarvis", or listens as 🎤 last did since the app was opened (Always
-stays Always). Nothing needs a tap: the app lets the page play sound unasked and
-grants it the microphone once Android has. With the app already open, the deck chat
+One tap opens the deck chat with the voice conversation running (#4978, #5767):
+long-press the app icon for **Deck chat 🎙** (drag it out to pin it to the home
+screen), or add the **Deck chat 🎙** tile to Quick Settings (on a locked phone the
+tile asks to unlock first). Either opens `/meta?voice=on`, which the deck sends on to
+the deck chat with the flag. There `voice_mode.js` drops the flag from the address and
+starts the conversation once the app has answered. It hears everything from then on,
+a car's radio too. With "Conversation" unticked in the 🎤 menu it starts voice mode
+instead: 🎧 reads replies and 🎤 waits for "Hey Jarvis", or listens as 🎤 last did since
+the app was opened (Always stays Always). Nothing needs a tap: the app lets the page
+play sound unasked and grants it the microphone once Android has. With the app already open, the deck chat
 loads afresh, and Retry after a failed load (no network yet) opens it with voice on
 too. Opening the app the normal way is unchanged, and so is reopening it from recents
 after Android closed it. Limit: another app on the phone can open the same page with

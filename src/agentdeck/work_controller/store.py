@@ -1,0 +1,931 @@
+"""The Work Controller's own rows in the deck database (#5822).
+
+One connection, opened by the services process alone. Every state change that must not
+happen twice runs in one short ``BEGIN IMMEDIATE`` transaction with no network call inside:
+the reservation of an attempt, the phase flip just before a send, the completion. Attempts
+live in the existing ``work_actions`` table (an unsettled row may have landed and is never
+repeated); their ``result`` column holds a JSON object with the attempt's ``phase``, what it
+was for and, for a review, its verdict and findings (#5842).
+
+Besides the deck's ``works`` row of each Work (its id comes from its issue), the tables are
+defined in ``schema.py``:
+
+- ``work_lifecycle``: started and completed, in order. A completion's seq names the close it
+  owes (``policy.close_intent``).
+- ``work_pull_links``: add and remove events per pull request. A pull request is active while
+  its newest event is ``add``; the Work's membership seq is its newest event's.
+- ``work_ready``: each Ready the agent reported, with the heads and targets it was checked
+  against. Only the newest counts.
+- ``work_claims``: who runs a pass now; the lock lives here, never in a process's memory, so
+  two processes are safe (#5838).
+"""
+
+from __future__ import annotations
+
+import hmac
+import json
+import secrets
+import sqlite3
+import threading
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+
+from ..db import ensure_deck_schema
+from ..sqlite_open import OPEN_LOCK_WAIT_S, use_wal
+from . import policy as p
+
+
+def new_token(attempt: str) -> str:
+    """A review attempt's one-time session token: its id and a secret (#5838)."""
+    return f"{attempt}.{secrets.token_hex(16)}"
+
+
+class Refused(Exception):
+    """A command the stored facts do not allow; ``str`` is the reason shown to the caller."""
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _load(text: str | None) -> dict:
+    try:
+        value = json.loads(text or "{}")
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+class WorkStore:
+    def __init__(self, path: Path | str) -> None:
+        # The deck's default names its file under ``~`` (#2199): unexpanded, it is a folder
+        # named ``~`` in the working directory, a second database nobody else reads.
+        self.path = Path(path).expanduser()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(
+            str(self.path),
+            timeout=OPEN_LOCK_WAIT_S,
+            check_same_thread=False,
+            isolation_level=None,
+        )
+        use_wal(self._conn)
+        # The deck's one schema, with its ordered migrations: never a copy of its own.
+        ensure_deck_schema(self._conn)
+        self._conn.execute(f"PRAGMA busy_timeout = {int(OPEN_LOCK_WAIT_S * 1000)}")
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    @contextmanager
+    def _tx(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._conn
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+            self._conn.execute("COMMIT")
+
+    def _rows(self, sql: str, params: tuple = ()) -> list[tuple]:
+        with self._lock:
+            return self._conn.execute(sql, params).fetchall()
+
+    # --- Works and lifecycle ---------------------------------------------------------------
+
+    def ensure_work(self, issue: str) -> str:
+        """The Work of ``owner/repo#n``: its id is its issue's, so it never moves."""
+        work_id = p.work_id_of(issue)
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO works(work_id, source_kind, source_key, created_at)"
+                " VALUES (?, 'github_issue', ?, ?)",
+                (work_id, p.issue_of(work_id), _now()),
+            )
+        return work_id
+
+    def active_works(self) -> list[str]:
+        """Every Work the Controller acted for; one not acted for yet comes from intake."""
+        rows = self._rows(
+            "SELECT work_id FROM work_lifecycle UNION"
+            " SELECT work_id FROM work_actions WHERE substr(action_id, 1, 3) = 'wc-'"
+        )
+        return sorted(str(r[0]) for r in rows)
+
+    def lifecycle(self, work_id: str) -> tuple[p.LifecycleEvent, ...]:
+        return tuple(
+            p.LifecycleEvent(int(seq), str(event), _load(detail))
+            for seq, event, detail in self._rows(
+                "SELECT seq, event, detail FROM work_lifecycle WHERE work_id = ? ORDER BY seq",
+                (work_id,),
+            )
+        )
+
+    def work_of_session(self, session_key: str, chat_id: str = "") -> str | None:
+        """The Work whose main chat ``session_key`` is, or whose main chat continued as
+        ``chat_id`` (a restart continues a chat under a new session key). A leg of the same
+        chat counts too, its alias followed: a usage move continues the chat on another
+        account before ``note_chat`` may have named it, and it must keep the Work (#5827)."""
+        canon = "COALESCE((SELECT chat_id FROM chat_aliases WHERE alias_chat_id = {c}), {c})"
+        legs = {session_key} | {
+            str(key)
+            for (key,) in self._rows(
+                f"SELECT l2.session_key FROM chat_legs l1 JOIN chat_legs l2"
+                f" ON {canon.format(c='l2.chat_id')} = {canon.format(c='l1.chat_id')}"
+                " WHERE l1.session_key = ?",
+                (session_key,),
+            )
+        }
+        for work_id, detail in self._rows(
+            "SELECT work_id, detail FROM work_lifecycle WHERE event = 'started' ORDER BY seq DESC"
+        ):
+            data = _load(detail)
+            if data.get("session_key") in legs or (chat_id and data.get("chat_id") == chat_id):
+                return str(work_id)
+        return None
+
+    def record_started(self, work_id: str, attempt: str, session_key: str, chat: str = "") -> bool:
+        with self._tx() as c:
+            if c.execute(
+                "SELECT 1 FROM work_lifecycle WHERE work_id = ? AND event = 'started'",
+                (work_id,),
+            ).fetchone():
+                return False
+            detail = {"session_key": session_key, "attempt": attempt, "chat_id": chat}
+            _lifecycle(c, work_id, "started", detail)
+            _settle(c, attempt, "done", {"session_key": session_key})
+        return True
+
+    def note_chat(self, work_id: str, chat: str) -> bool:
+        """Fill in the started chat's id once the runtime reports it, so a Continue under a new
+        session key still finds the Work (helps the agent). Set once, never changed."""
+        with self._tx() as c:
+            row = c.execute(
+                "SELECT seq, detail FROM work_lifecycle WHERE work_id = ? AND event = 'started'",
+                (work_id,),
+            ).fetchone()
+            if row is None or not chat or _load(row[1]).get("chat_id"):
+                return False
+            detail = {**_load(row[1]), "chat_id": chat}
+            c.execute(
+                "UPDATE work_lifecycle SET detail = ? WHERE seq = ?", (json.dumps(detail), row[0])
+            )
+        return True
+
+    def reopen(self, work_id: str, completed_seq: int, membership_seq: int) -> bool:
+        """Continue a completed Work whose issue was reopened, if that completion is still the
+        newest event. ``membership_seq`` is the completion's: only a pull request joined after
+        it lets the Work complete again."""
+        with self._tx() as c:
+            last = c.execute(
+                "SELECT seq, event FROM work_lifecycle WHERE work_id = ? ORDER BY seq DESC LIMIT 1",
+                (work_id,),
+            ).fetchone()
+            if last is None or (int(last[0]), last[1]) != (completed_seq, "completed"):
+                return False
+            detail = {"completed_seq": completed_seq, "membership_seq": membership_seq}
+            _lifecycle(c, work_id, "reopened", detail)
+        return True
+
+    def complete(self, work_id: str, membership_seq: int, merges: Mapping[str, str]) -> bool:
+        """Record the completion, and with it the close it owes, if nothing moved meanwhile."""
+        with self._tx() as c:
+            last = c.execute(
+                "SELECT event FROM work_lifecycle WHERE work_id = ? ORDER BY seq DESC LIMIT 1",
+                (work_id,),
+            ).fetchone()
+            if last is None or last[0] == "completed" or _membership(c, work_id) != membership_seq:
+                return False
+            detail = {"merges": dict(merges), "membership_seq": membership_seq}
+            _lifecycle(c, work_id, "completed", detail)
+        return True
+
+    # --- pull requests -------------------------------------------------------------------
+
+    def links(self, work_id: str) -> tuple[tuple[p.Link, ...], int]:
+        with self._lock:
+            active = _active(self._conn, work_id)
+            membership = _membership(self._conn, work_id)
+        return tuple(p.Link(pull, target) for pull, target in active.items()), membership
+
+    def work_of_pull(self, pull: str) -> str | None:
+        rows = self._rows(
+            "SELECT work_id, event FROM work_pull_links WHERE pull = ? ORDER BY seq DESC LIMIT 1",
+            (pull,),
+        )
+        return str(rows[0][0]) if rows and rows[0][1] == "add" else None
+
+    def add_pull(
+        self, work_id: str, pull: str, target: str, by_chat: str, check: Callable[[], str]
+    ) -> None:
+        """Associate a pull request. Refuses one active in another Work and whatever ``check``
+        (read in the same transaction) names. A Work may hold several, in any repository (§5)."""
+        with self._tx() as c:
+            why = check()
+            if why:
+                raise Refused(why)
+            _add_link(c, work_id, pull, target, by_chat)
+
+    def link_created(self, work_id: str, pull: str, target: str, by_chat: str, attempt: str) -> str:
+        """Link a created pull request and settle its create ``done``, together. A link the
+        Work refuses still settles the create with the number, so it is never posted again;
+        the reason comes back (empty: linked). A create settled meanwhile links nothing."""
+        with self._tx() as c:
+            row = c.execute(
+                "SELECT outcome, result FROM work_actions WHERE action_id = ?", (attempt,)
+            ).fetchone()
+            if row is None or row[0] is not None:
+                done = _load(row[1]).get("pull") if row else None
+                return "" if done == pull else "the create was settled meanwhile"
+            why = ""
+            c.execute("SAVEPOINT link")
+            try:
+                _add_link(c, work_id, pull, target, by_chat)
+            except Refused as exc:
+                c.execute("ROLLBACK TO link")
+                why = str(exc)
+            c.execute("RELEASE link")
+            _settle(c, attempt, "done", {"pull": pull, **({"conflict": why} if why else {})})
+            return why
+
+    def remove_pull(self, work_id: str, pull: str, by_chat: str) -> None:
+        with self._tx() as c:
+            target = _active(c, work_id).get(pull)
+            if target is None:
+                raise Refused(f"{pull} is not in this Work")
+            for (result,) in c.execute(
+                "SELECT result FROM work_actions WHERE substr(action_id, 1, ?) = ?"
+                " AND outcome IS NULL",
+                (len(p.merge_prefix(pull)), p.merge_prefix(pull)),
+            ).fetchall():
+                if _load(result).get("phase") == "sent":
+                    raise Refused(f"a merge of {pull} may have happened; it stays until checked")
+            _link_event(c, work_id, pull, target, "remove", by_chat)
+
+    def creates_in_flight(self, work_id: str) -> list[str]:
+        """The Work's pull-request creates not settled yet."""
+        return [
+            str(r[0])
+            for r in self._rows(
+                "SELECT action_id FROM work_actions WHERE work_id = ? AND outcome IS NULL"
+                " AND substr(action_id, 1, 6) = 'wc-pr:'",
+                (work_id,),
+            )
+        ]
+
+    def creates(self, work_id: str) -> int:
+        return len(
+            self._rows(
+                "SELECT 1 FROM work_actions WHERE work_id = ?"
+                " AND substr(action_id, 1, 6) = 'wc-pr:'",
+                (work_id,),
+            )
+        )
+
+    # --- Ready and reviews ---------------------------------------------------------------
+
+    def store_ready(
+        self,
+        work_id: str,
+        chat: str,
+        pulls: Mapping[str, tuple[str, str]],
+        membership_seq: int,
+        considered: frozenset[str],
+        attestation: str,
+    ) -> None:
+        """Store one Ready; the latest one counts, so a repeated Ready is harmless (#5838). A
+        membership that moved since it was checked is refused."""
+        with self._tx() as c:
+            if _membership(c, work_id) != membership_seq:
+                raise Refused("the Work's pull requests changed meanwhile; send it again")
+            c.execute(
+                "INSERT INTO work_ready(work_id, chat, pulls, membership_seq, considered,"
+                " attestation, at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    work_id,
+                    chat,
+                    json.dumps({k: list(v) for k, v in pulls.items()}, sort_keys=True),
+                    membership_seq,
+                    json.dumps(sorted(considered)),
+                    attestation,
+                    _now(),
+                ),
+            )
+
+    def ready(self, work_id: str) -> p.Ready | None:
+        rows = self._rows(
+            "SELECT seq, chat, pulls, membership_seq, considered FROM work_ready"
+            " WHERE work_id = ? ORDER BY seq DESC LIMIT 1",
+            (work_id,),
+        )
+        if not rows:
+            return None
+        seq, chat, pulls, membership, considered = rows[0]
+        return p.Ready(
+            int(seq),
+            str(chat),
+            {k: (str(v[0]), str(v[1])) for k, v in _load(pulls).items()},
+            int(membership),
+            frozenset(json.loads(considered or "[]")),
+        )
+
+    def note_findings(self, attempt: str, token: str, text: str) -> str:
+        """A reviewer's findings, kept on its attempt until its verdict carries them. Empty
+        when kept, else why not: only the attempt's own open review speaks for it."""
+        with self._tx() as c:
+            why, outcome, result = _speaker(c, attempt, token)
+            if why:
+                return why
+            if outcome is not None:
+                return "this review already has a result"
+            result["findings"] = text[:16000]
+            c.execute(
+                "UPDATE work_actions SET result = ? WHERE action_id = ?",
+                (json.dumps(result), attempt),
+            )
+            return ""
+
+    def record_verdict(self, attempt: str, token: str, verdict: str) -> str:
+        """A reviewer's verdict settles its review's own row: ``recorded``, ``again`` (the
+        same verdict replayed), or the reason it is refused. The token, its binding and the
+        attempt are checked in the write's own transaction (#5838)."""
+        with self._tx() as c:
+            why, outcome, result = _speaker(c, attempt, token)
+            if why:
+                return why
+            if outcome is not None:
+                same = result.get("verdict") == verdict
+                return "again" if same else "this review already has another result"
+            _settle(c, attempt, "done", {"verdict": verdict})
+            return "recorded"
+
+    def review_open(self, token: str) -> bool:
+        """Whether the review a reviewer's ledger line names may still run: its record is
+        missing, unreadable or unsettled. Only a verdict or a refusal frees its checkout."""
+        try:
+            rows = self._rows(
+                "SELECT outcome FROM work_actions WHERE action_id = ?", (p.attempt_of_token(token),)
+            )
+        except sqlite3.Error:
+            return True
+        return not rows or rows[0][0] is None
+
+    # --- claims ----------------------------------------------------------------------------
+
+    def claim(self, name: str, holder: str, ttl: float, now: float) -> bool:
+        """Take the claim ``name`` unless another holder has it unexpired. A pass is the only
+        holder; the new-to-sent flip still guards each send (#5842)."""
+        with self._tx() as c:
+            row = c.execute("SELECT until FROM work_claims WHERE name = ?", (name,)).fetchone()
+            if row is not None and float(row[0]) > now:
+                return False
+            c.execute(
+                "INSERT OR REPLACE INTO work_claims(name, holder, until) VALUES (?, ?, ?)",
+                (name, holder, now + ttl),
+            )
+            return True
+
+    def drop(self, name: str, holder: str) -> None:
+        with self._tx() as c:
+            c.execute("DELETE FROM work_claims WHERE name = ? AND holder = ?", (name, holder))
+
+    # --- release slots (#5825) -------------------------------------------------------------
+    # Stops a wrong release: one Work at a time updates and merges into a target. A slot is
+    # a claim held by the Work, renewed by each of its passes and changed only by the pass
+    # that holds ``reconcile:<work>``, so a stale pass changes nothing.
+
+    def slots(self, work_id: str, names: list[str], now: float) -> dict[str, str]:
+        """``slot -> holding Work`` of each unexpired slot in ``names`` or held by the Work."""
+        marks = ",".join("?" * len(names)) or "''"
+        return {
+            str(n): str(h)
+            for n, h in self._rows(
+                "SELECT name, holder FROM work_claims WHERE until > ? AND substr(name, 1, 8) ="
+                f" 'release:' AND (name IN ({marks}) OR holder = ?)",
+                (now, *names, work_id),
+            )
+        }
+
+    def hold_slot(self, name: str, work_id: str, holder: str, ttl: float, now: float) -> bool:
+        """Take or renew the slot for the Work; False when another Work holds it or the
+        pass is no longer the Work's current one."""
+        with self._tx() as c:
+            if not pass_current(c, work_id, holder, now):
+                return False
+            row = c.execute(
+                "SELECT holder, until FROM work_claims WHERE name = ?", (name,)
+            ).fetchone()
+            if row is not None and row[0] != work_id and float(row[1]) > now:
+                return False
+            c.execute(
+                "INSERT OR REPLACE INTO work_claims(name, holder, until) VALUES (?, ?, ?)",
+                (name, work_id, now + ttl),
+            )
+            return True
+
+    def free_slot(self, name: str, work_id: str, holder: str, now: float) -> bool:
+        with self._tx() as c:
+            if not pass_current(c, work_id, holder, now):
+                return False
+            cursor = c.execute(
+                "DELETE FROM work_claims WHERE name = ? AND holder = ?", (name, work_id)
+            )
+            return cursor.rowcount == 1
+
+    def may_send(self, work_id: str, holder: str, slot: str, now: float) -> bool:
+        """For a send's check inside its write transaction: the pass is the Work's current
+        one and the Work holds ``slot`` (#5825)."""
+        with self._lock:
+            c = self._conn
+            return pass_current(c, work_id, holder, now) and holds_slot(c, slot, work_id, now)
+
+    def carry_ready(
+        self, work_id: str, source_seq: int, pull: str, head: str, new_head: str, update: str
+    ) -> bool:
+        """Carry the Ready ``source_seq`` and its Merge press over to ``new_head``, the head
+        the deck's own update ``update`` made: once, and only while that Ready is still the
+        latest for the same membership; otherwise nothing is written (#5825, gap 1)."""
+        with self._tx() as c:
+            row = c.execute(
+                "SELECT outcome, result FROM work_actions WHERE action_id = ?", (update,)
+            ).fetchone()
+            result = _load(row[1]) if row else {}
+            if row is None or row[0] == "failed" or result.get("phase") != "sent":
+                return False
+            if result.get("carried_to"):
+                return False
+            latest = c.execute(
+                "SELECT seq, chat, pulls, membership_seq, considered, attestation"
+                " FROM work_ready WHERE work_id = ? ORDER BY seq DESC LIMIT 1",
+                (work_id,),
+            ).fetchone()
+            if latest is None or int(latest[0]) != source_seq:
+                return False
+            pulls = _load(latest[2])
+            if int(latest[3]) != _membership(c, work_id) or (pulls.get(pull) or [""])[0] != head:
+                return False
+            pulls[pull] = [new_head, pulls[pull][1]]
+            cursor = c.execute(
+                "INSERT INTO work_ready(work_id, chat, pulls, membership_seq, considered,"
+                " attestation, at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    work_id,
+                    latest[1],
+                    json.dumps(pulls, sort_keys=True),
+                    latest[3],
+                    latest[4],
+                    f"carried from Ready {source_seq}: the deck updated {head} to {new_head}",
+                    _now(),
+                ),
+            )
+            seq = int(cursor.lastrowid or 0)
+            pressed = c.execute(
+                "SELECT 1 FROM work_actions WHERE action_id = ? AND outcome = 'done'",
+                (p.press_intent(work_id, source_seq),),
+            ).fetchone()
+            if pressed is not None:
+                # The owner's press approved this Ready; the deck's clean update keeps it.
+                press = p.press_intent(work_id, seq)
+                _insert(c, press, work_id, "wc_press", {"ready_seq": seq, "carried": source_seq})
+                _settle(c, press, "done", {})
+            result.update(carried_to=new_head, carried_seq=seq)
+            c.execute(
+                "UPDATE work_actions SET result = ? WHERE action_id = ?",
+                (json.dumps(result), update),
+            )
+            return True
+
+    def deliver(self, attempt: str, work_id: str, chat: str, text: str) -> bool:
+        """Hand a message to the web's delivery loop: the attempt and the scheduled message
+        are written together, keyed by the attempt id, so a repeat sends nothing new."""
+        from ..db import Db
+        from ..scheduled_messages import ScheduledMessage
+
+        now = datetime.now(UTC)
+        with self._tx() as c:
+            row = c.execute(
+                "SELECT outcome FROM work_actions WHERE action_id = ?", (attempt,)
+            ).fetchone()
+            if row is not None and row[0] is not None:
+                return False
+            if row is None:
+                _insert(c, attempt, work_id, "wc_deliver", {"chat_id": chat})
+            message = ScheduledMessage(
+                id=attempt, chat_id=chat, text=text, due_at=now, created_at=now
+            )
+            stored = Db.reserve_scheduled_message(c, message)
+            _settle(
+                c,
+                attempt,
+                "done" if stored else "failed",
+                {"chat_id": chat} if stored else {"reason": "another message holds its id"},
+            )
+        return True
+
+    # --- New work's early start (#5868) ---------------------------------------------------
+    # A New work press starts its agent while GitHub creates the issue. Its record, ``nw:<press>``
+    # (not ``wc-``, so no scan reads it as a Work), keeps what a retry of the create needs and
+    # what the early start gave, until the issue is linked.
+
+    def note_new_work(self, press: str, repository: str, detail: Mapping) -> bool:
+        with self._tx() as c:
+            return _insert(c, f"nw:{press}", f"new-work:{repository}", "wc_new_work", detail)
+
+    def new_work(self, press: str) -> p.Attempt | None:
+        found = self.attempt(f"nw:{press}")
+        return found[1] if found else None
+
+    def link_new_work(self, press: str, issue: str) -> str:
+        """Settle the press on its issue and, unless its agent is known not to have started,
+        make that agent the Work's start: the start attempt is written ``sent`` with the
+        agent's token, branch and checkout, so the Controller never sends one of its own.
+        Empty when linked; else why not."""
+        work_id = p.work_id_of(issue)
+        intent = p.start_intent(work_id)
+        with self._tx() as c:
+            row = c.execute(
+                "SELECT result FROM work_actions WHERE action_id = ? AND outcome IS NULL",
+                (f"nw:{press}",),
+            ).fetchone()
+            if row is None:
+                return "this press has no open record"
+            record = _load(row[0])
+            _settle(c, f"nw:{press}", "done", {"issue": issue})
+            if record.get("early") == "none":
+                return ""  # nothing started: the Controller starts the agent
+            c.execute(
+                "INSERT OR IGNORE INTO works(work_id, source_kind, source_key, created_at)"
+                " VALUES (?, 'github_issue', ?, ?)",
+                (work_id, p.issue_of(work_id), _now()),
+            )
+            detail = {k: record.get(k) for k in _EARLY_START_KEYS}
+            detail.update(new_work=press, phase="sent")
+            row = c.execute(
+                "SELECT outcome, result FROM work_actions WHERE action_id = ?", (intent,)
+            ).fetchone()
+            if row is None:
+                _insert(c, intent, work_id, "wc_start", {})
+            elif row[0] is not None or _load(row[1]).get("phase") != "new":
+                return "the Work Controller had already started an agent for it"
+            # A start the Controller reserved but has not sent yet is taken over: its send
+            # is refused, as the phase is no longer ``new``.
+            c.execute(
+                "UPDATE work_actions SET result = ? WHERE action_id = ?",
+                (json.dumps(detail), intent),
+            )
+            # Its agent's token already bound: the link is its start, in this same
+            # transaction (#5880). One bound later starts it at its bind (``start_on_bind``).
+            token = str(detail.get("token") or "")
+            bound = c.execute(
+                "SELECT t.session_key, l.chat_id FROM session_tokens t"
+                " LEFT JOIN chat_legs l ON l.session_key = t.session_key WHERE t.token = ?",
+                (token,),
+            ).fetchone()
+            if token and bound:
+                start_on_bind(c, token, str(bound[0]), str(bound[1] or ""))
+        return ""
+
+    def finish_new_work(self, press: str, outcome: Mapping) -> None:
+        """Record what the early start gave. One known not to have started, already linked
+        to its issue, hands the start back to the Controller (phase ``new``): nothing was
+        sent under it, and no chat holds its token."""
+        with self._tx() as c:
+            row = c.execute(
+                "SELECT outcome, result FROM work_actions WHERE action_id = ?", (f"nw:{press}",)
+            ).fetchone()
+            if row is None:
+                return
+            record = {**_load(row[1]), **outcome}
+            c.execute(
+                "UPDATE work_actions SET result = ? WHERE action_id = ?",
+                (json.dumps(record), f"nw:{press}"),
+            )
+            issue = str(record.get("issue") or "")
+            if row[0] != "done" or not issue or outcome.get("early") != "none":
+                return
+            intent = p.start_intent(p.work_id_of(issue))
+            start = c.execute(
+                "SELECT outcome, result FROM work_actions WHERE action_id = ?", (intent,)
+            ).fetchone()
+            data = _load(start[1]) if start else {}
+            bound = c.execute(
+                "SELECT 1 FROM session_tokens WHERE token = ?", (str(data.get("token") or ""),)
+            ).fetchone()
+            if start is None or start[0] is not None or data.get("new_work") != press or bound:
+                return
+            c.execute(
+                "UPDATE work_actions SET result = ? WHERE action_id = ?",
+                (json.dumps({"phase": "new"}), intent),
+            )
+
+    # --- attempts ------------------------------------------------------------------------
+
+    def reserve(
+        self,
+        attempt: str,
+        work_id: str,
+        action: str,
+        detail: Mapping | None = None,
+        check: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Reserve one attempt in phase ``new``; ``check`` is read in the same transaction.
+        False: the id is spent or not allowed now."""
+        with self._tx() as c:
+            if check is not None and not check():
+                return False
+            return _insert(c, attempt, work_id, action, detail or {})
+
+    def mark_sent(
+        self,
+        attempt: str,
+        detail: Mapping | None = None,
+        check: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Flip ``new`` to ``sent`` right before the send. False: someone else sent it, it is
+        settled, or ``check`` (the caller's comparison of the facts it decided on, read on this
+        same connection inside the write transaction) failed; the caller must not send."""
+        with self._tx() as c:
+            if check is not None and not check():
+                return False
+            row = c.execute(
+                "SELECT outcome, result FROM work_actions WHERE action_id = ?", (attempt,)
+            ).fetchone()
+            if row is None or row[0] is not None:
+                return False
+            result = _load(row[1])
+            if result.get("phase") != "new":
+                return False
+            result.update(detail or {})
+            result["phase"] = "sent"
+            c.execute(
+                "UPDATE work_actions SET result = ? WHERE action_id = ?",
+                (json.dumps(result), attempt),
+            )
+        return True
+
+    def settle(self, attempt: str, outcome: str, detail: Mapping | None = None) -> None:
+        with self._tx() as c:
+            _settle(c, attempt, outcome, detail or {})
+
+    def settle_unsent(self, attempt: str, outcome: str, detail: Mapping) -> bool:
+        """Settle an attempt only while nothing was sent for it (phase ``new``)."""
+        with self._tx() as c:
+            return _settle(c, attempt, outcome, detail, unsent_only=True)
+
+    def note_unsent(self, attempt: str, detail: Mapping) -> bool:
+        """Add to an unsent, unsettled attempt's detail (its head, why it has not started)."""
+        with self._tx() as c:
+            row = c.execute(
+                "SELECT result FROM work_actions WHERE action_id = ? AND outcome IS NULL",
+                (attempt,),
+            ).fetchone()
+            result = _load(row[0]) if row else {}
+            if result.get("phase") != "new" or all(result.get(k) == v for k, v in detail.items()):
+                return False
+            result.update(detail)
+            c.execute(
+                "UPDATE work_actions SET result = ? WHERE action_id = ?",
+                (json.dumps(result), attempt),
+            )
+            return True
+
+    def attempt(self, attempt: str) -> tuple[str, p.Attempt] | None:
+        rows = self._rows(
+            "SELECT work_id, outcome, result FROM work_actions WHERE action_id = ?", (attempt,)
+        )
+        if not rows:
+            return None
+        work_id, outcome, result = rows[0]
+        return str(work_id), _attempt(attempt, outcome, result)
+
+    def attempts(self, work_id: str) -> dict[str, p.Attempt]:
+        """``intent -> attempt`` of the Work, in the order they were reserved."""
+        return {
+            str(action_id): _attempt(str(action_id), outcome, result)
+            for action_id, outcome, result in self._rows(
+                "SELECT action_id, outcome, result FROM work_actions WHERE work_id = ?"
+                " AND substr(action_id, 1, 3) = 'wc-' ORDER BY rowid",
+                (work_id,),
+            )
+        }
+
+    def live_check_after(self, work_id: str, request: str) -> tuple[str, str] | None:
+        """``(result, note)`` of the agent's live check (the deck's ``work_metadata``, #3141)
+        when it was recorded after ``request`` was delivered; an older one is another
+        version's (#5825)."""
+        rows = self._rows(
+            "SELECT m.live_check_result, m.live_check_note FROM work_metadata m"
+            " JOIN work_actions a ON a.action_id = ? AND a.outcome = 'done'"
+            " WHERE m.work_id = ? AND m.live_check_result IS NOT NULL"
+            " AND m.live_check_at > a.settled_at",
+            (request, work_id),
+        )
+        return (str(rows[0][0]), str(rows[0][1] or "")) if rows else None
+
+    def press_merge(self, work_id: str, ready_seq: int) -> bool:
+        """Record the owner's Merge press for the Ready they saw; False when it already
+        stands. A press for a Ready that is no longer the latest is refused (#5825)."""
+        intent = p.press_intent(work_id, ready_seq)
+        with self._tx() as c:
+            latest = c.execute(
+                "SELECT max(seq) FROM work_ready WHERE work_id = ?", (work_id,)
+            ).fetchone()
+            if latest is None or latest[0] is None or int(latest[0]) != ready_seq:
+                raise Refused("the Work has a newer Ready than the page showed; look again")
+            if not _insert(c, intent, work_id, "wc_press", {"ready_seq": ready_seq}):
+                return False
+            return _settle(c, intent, "done", {})
+
+    def starts_bound_since(self, since: str) -> list[tuple[str, str]]:
+        """``(attempt, work id)`` of each Work start a token's bind settled at or after
+        ``since`` (#5880), for the pass that shows it."""
+        return [
+            (str(attempt), str(work_id))
+            for attempt, work_id, result in self._rows(
+                "SELECT action_id, work_id, result FROM work_actions WHERE action = 'wc_start'"
+                " AND outcome = 'done' AND settled_at >= ?",
+                (since,),
+            )
+            if _load(result).get("bound")
+        ]
+
+    def open_test_jobs(self) -> dict[str, set[str]]:
+        """``work id -> job ids`` of each test run sent to the queue and not settled (#5893)."""
+        found: dict[str, set[str]] = {}
+        for work_id, result in self._rows(
+            "SELECT work_id, result FROM work_actions WHERE action = 'wc_test' AND outcome IS NULL"
+        ):
+            job = str(_load(result).get("job") or "")
+            if job:
+                found.setdefault(str(work_id), set()).add(job)
+        return found
+
+    def bound(self, tokens: list[str]) -> dict[str, str]:
+        """``token -> session key`` for each token the runtime bound to a chat."""
+        if not tokens:
+            return {}
+        marks = ",".join("?" * len(tokens))
+        return {
+            str(t): str(k)
+            for t, k in self._rows(
+                f"SELECT token, session_key FROM session_tokens WHERE token IN ({marks})",
+                tuple(tokens),
+            )
+        }
+
+
+#: What New work's early start gives the Work's start attempt (#5868).
+_EARLY_START_KEYS = ("account", "checkout", "cwd", "branch", "token")
+
+
+def start_on_bind(c: sqlite3.Connection, token: str, session_key: str, chat: str = "") -> str:
+    """Make the bind of a Work's start token that Work's start, in the caller's write
+    transaction (#5880). The runtime binds the token the moment the chat has a key, so the
+    agent's own Work routes accept it from then on, not from the Controller's next pass.
+
+    Only a start attempt that holds ``token`` (its id, or a ``token`` it stores), was sent and
+    is not settled counts, and only while the Work has no ``started`` row: a bind repeated by
+    a restart writes nothing. Returns the Work id when it wrote the start, else empty."""
+    if not token.startswith("wc-"):
+        return ""  # never a Controller token: no read on an ordinary chat's bind
+    rows = c.execute(
+        "SELECT action_id, work_id, result FROM work_actions"
+        " WHERE action = 'wc_start' AND outcome IS NULL"
+    ).fetchall()
+    for attempt, work_id, result in rows:
+        data = _load(result)
+        held = str(data.get("token") or attempt)
+        if held != token or data.get("phase") != "sent":
+            continue
+        if c.execute(
+            "SELECT 1 FROM work_lifecycle WHERE work_id = ? AND event = 'started'", (work_id,)
+        ).fetchone():
+            return ""
+        detail = {"session_key": session_key, "attempt": str(attempt), "chat_id": chat}
+        _lifecycle(c, str(work_id), "started", detail)
+        _settle(c, str(attempt), "done", {"session_key": session_key, "bound": True})
+        return str(work_id)
+    return ""
+
+
+def _attempt(action_id: str, outcome: str | None, result: str | None) -> p.Attempt:
+    data = _load(result)
+    return p.Attempt(action_id, outcome, str(data.get("phase") or "new"), data)
+
+
+def _insert(
+    c: sqlite3.Connection, attempt: str, work_id: str, action: str, detail: Mapping
+) -> bool:
+    cursor = c.execute(
+        "INSERT OR IGNORE INTO work_actions"
+        "(action_id, work_id, action, reserved_at, settled_at, outcome, result)"
+        " VALUES (?, ?, ?, ?, NULL, NULL, ?)",
+        (attempt, work_id, action, _now(), json.dumps({**detail, "phase": "new"})),
+    )
+    return cursor.rowcount == 1
+
+
+def _speaker(c: sqlite3.Connection, attempt: str, token: str) -> tuple[str, str | None, dict]:
+    """Why ``token`` may not speak for review ``attempt`` (empty when it may: the attempt's
+    own stored token, bound to a chat, on an attempt sent and not refused, #5838), and the
+    attempt's outcome and result."""
+    row = c.execute(
+        "SELECT outcome, result FROM work_actions WHERE action_id = ?", (attempt,)
+    ).fetchone()
+    if row is None:
+        return "this session token names no review the Controller started", None, {}
+    outcome, result = row[0], _load(row[1])
+    stored = str(result.get("token") or "")
+    if not stored or not hmac.compare_digest(stored.encode(), token.encode()):
+        why = "this session token is not this review's own"
+    elif outcome == "failed":
+        why = "this review attempt was refused; it cannot report"
+    elif result.get("phase") != "sent":
+        why = "this review was never started"
+    elif not c.execute("SELECT 1 FROM session_tokens WHERE token = ?", (token,)).fetchone():
+        why = "no reviewer chat holds this review yet"
+    else:
+        why = ""
+    return why, outcome, result
+
+
+def _lifecycle(c: sqlite3.Connection, work_id: str, event: str, detail: Mapping) -> None:
+    c.execute(
+        "INSERT INTO work_lifecycle(work_id, event, at, detail) VALUES (?, ?, ?, ?)",
+        (work_id, event, _now(), json.dumps(detail)),
+    )
+
+
+def _settle(
+    c: sqlite3.Connection, attempt: str, outcome: str, detail: Mapping, unsent_only: bool = False
+) -> bool:
+    row = c.execute(
+        "SELECT result FROM work_actions WHERE action_id = ? AND outcome IS NULL", (attempt,)
+    ).fetchone()
+    if row is None:
+        return False
+    result = _load(row[0])
+    if unsent_only and result.get("phase") != "new":
+        return False
+    result.update(detail)
+    c.execute(
+        "UPDATE work_actions SET settled_at = ?, outcome = ?, result = ? WHERE action_id = ?",
+        (_now(), outcome, json.dumps(result), attempt),
+    )
+    return True
+
+
+def _add_link(c: sqlite3.Connection, work_id: str, pull: str, target: str, by_chat: str) -> None:
+    other = c.execute(
+        "SELECT work_id, event FROM work_pull_links WHERE pull = ? ORDER BY seq DESC LIMIT 1",
+        (pull,),
+    ).fetchone()
+    if other is not None and other[1] == "add":
+        if other[0] == work_id:
+            return
+        # Stops a wrong release: one pull request is released by one Work only.
+        raise Refused(f"{pull} belongs to another Work")
+    _link_event(c, work_id, pull, target, "add", by_chat)
+
+
+def _link_event(
+    c: sqlite3.Connection, work_id: str, pull: str, target: str, event: str, by_chat: str
+) -> None:
+    c.execute(
+        "INSERT INTO work_pull_links(work_id, pull, target, event, at, by_chat)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (work_id, pull, target, event, _now(), by_chat),
+    )
+
+
+def _active(c: sqlite3.Connection, work_id: str) -> dict[str, str]:
+    """``pull -> target`` of the pull requests whose newest event in this Work is ``add``."""
+    newest: dict[str, tuple[str, str]] = {}
+    for pull, target, event in c.execute(
+        "SELECT pull, target, event FROM work_pull_links WHERE work_id = ? ORDER BY seq",
+        (work_id,),
+    ).fetchall():
+        newest[str(pull)] = (str(event), str(target))
+    return {pull: target for pull, (event, target) in newest.items() if event == "add"}
+
+
+def _membership(c: sqlite3.Connection, work_id: str) -> int:
+    row = c.execute("SELECT MAX(seq) FROM work_pull_links WHERE work_id = ?", (work_id,)).fetchone()
+    return int(row[0] or 0)
+
+
+def pass_current(c: sqlite3.Connection, work_id: str, holder: str, now: float) -> bool:
+    """Whether ``holder`` is still the Work's current, unexpired reconcile pass (#5825)."""
+    row = c.execute(
+        "SELECT holder, until FROM work_claims WHERE name = ?", (f"reconcile:{work_id}",)
+    ).fetchone()
+    return row is not None and row[0] == holder and float(row[1]) > now
+
+
+def holds_slot(c: sqlite3.Connection, name: str, work_id: str, now: float) -> bool:
+    row = c.execute("SELECT holder, until FROM work_claims WHERE name = ?", (name,)).fetchone()
+    return row is not None and row[0] == work_id and float(row[1]) > now

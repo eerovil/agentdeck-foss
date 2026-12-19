@@ -73,6 +73,8 @@
   <div class="front-rows" id="works" sse-swap="works-active" hx-swap="keyed-works">
     {%- set part = "active" %}{% include "partials/work_front.html" %}
   </div>
+  {#- The search's active Works past the limit above (#5885), from `/works/finished`. #}
+  <div class="front-rows front-found-rows" id="front-found-rows"></div>
 </section>
 {{ place("cleanup", "cleanup", "Clean-up") }}
 {%- for part, label in (("testing", "In testing"), ("waiting", "Waiting"), ("live", "Live checking"),
@@ -131,11 +133,11 @@
 <div class="work-action-result" id="work-action-result" aria-live="polite"></div>
 <section class="work-other" id="work-other" sse-swap="work-other" hx-swap="innerHTML"
          data-skip-unchanged>
-  {%- include "partials/work_other.html" %}
+  {%- if work_overview is not none %}{%- include "partials/work_other.html" %}{% endif %}
 </section>
 <section class="work-other work-other-decks" id="work-other-decks" sse-swap="work-other-decks"
          hx-swap="innerHTML" data-skip-unchanged>
-  {%- include "partials/work_other_decks.html" %}
+  {%- if work_overview is not none %}{%- include "partials/work_other_decks.html" %}{% endif %}
 </section>
 {#- Containers no chat owns (#4884): outside every streamed region, so no push replaces it. #}
 {%- with report = containers, now = containers_now, notice = "" %}{% include "partials/containers_front.html" %}{% endwith %}
@@ -147,4 +149,6 @@
 <footer class="front-board" id="front-board" sse-swap="works-board" hx-swap="innerHTML">
   {%- set part = "board" %}{% include "partials/work_front.html" %}
 </footer>
+{#- The other front page (#5763, `chats_front.html`); the choice is kept per browser. #}
+<p class="front-switch"><a href="/?front=chats">Chats view</a></p>
 {% endblock %}

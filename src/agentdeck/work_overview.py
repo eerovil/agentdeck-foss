@@ -19,7 +19,7 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import quote
@@ -32,7 +32,8 @@ from .models import BACKGROUND_TASK_ACTIVITY, IssueRef
 from .poller_engine.schedules import LABEL as SCHEDULE_LABEL
 from .triage import KIND_FINISHED
 from .work import Work, WorkEvidence, WorkProjection, WorkRef
-from .work_derived import PARKED_LABEL
+from .work_date import WorkDate
+from .work_derived import PARKED_LABEL, first_sentence
 from .work_facts import (
     DiffStat,
     OutputFact,
@@ -42,8 +43,7 @@ from .work_facts import (
     merge_word,
     target_branches,
 )
-from .work_hidden import issue_comments
-from .work_wording import question
+from .work_wording import plain_words, question
 from .work_workspace import RunVerification, WorkWorkspace, parse_work_id
 from .work_workspace_claims import WorkspaceClaim
 
@@ -366,6 +366,7 @@ class WorkChat:
     use: ChatUse | None = None  # the cost dot's reading (#4163, #4168)
     reviewer: bool = False  # a deck-started reviewer's chat (#3101)
     delegated: bool = False  # started by another chat of the deck
+    said_at: datetime | None = None  # when the agent said ``last_text``, else None
 
 
 @dataclass(frozen=True)
@@ -434,6 +435,33 @@ def _last_word(chats: Sequence[WorkChat]) -> str:
     said = [chat for chat in chats if chat.last_text]
     latest = max(said, key=lambda chat: chat.last_activity or floor, default=None)
     return latest.last_text if latest is not None else ""
+
+
+SAID_READ = 1500  # characters of a reply read for its first sentence
+
+
+def own_chats(chats: Sequence[WorkChat]) -> tuple[WorkChat, ...]:
+    """The chats a person talks to: no reviewer's and no helper's."""
+    return tuple(chat for chat in chats if not (chat.reviewer or chat.delegated))
+
+
+def _last_said(chats: Sequence[WorkChat]) -> tuple[str, datetime | None]:
+    """(the last thing the Work's agent said, when), for a row that reads as a chat (#5763).
+
+    One sentence in plain words. A reviewer's and a helper's chats are left out: the person
+    talks to the Work's own. The time is None once a person has answered in every chat; one
+    they answered in does not hide another's reply, however lately it moved."""
+    floor = datetime.min.replace(tzinfo=UTC)
+    latest = max(
+        (chat for chat in own_chats(chats) if chat.last_text),
+        key=lambda chat: (chat.said_at or floor, chat.last_activity or floor),
+        default=None,
+    )
+    if latest is None:
+        return "", None
+    # A reply can be pages long, and only its first sentence is kept.
+    words = plain_words(latest.last_text[:SAID_READ], SAID_READ)
+    return first_sentence(words), latest.said_at
 
 
 def chat_legs(state: Any, chats: Any = None) -> dict[str, tuple[str, ...]]:
@@ -525,9 +553,6 @@ class WorkCard:
     unreadable: tuple[str, ...] = ()
     # When the Work finished (#2219): its issue's closing, never chat activity.
     finished_at: datetime | None = None
-    # What a hide is compared against (#2238, ``work_hidden``): the source issue's comment
-    # count, None when not known.
-    comments: int | None = None
     # What the Work's most recently active chat last asked, in one line (``work_wording``),
     # from the deck's own copy of its transcript: a parked Work's question (#2254).
     question: str = ""
@@ -536,12 +561,9 @@ class WorkCard:
     # The issue closed and no person has finished the Work yet (``work_facts.awaiting_finish``,
     # #2510): the front page keeps it in Needs you rather than Recently finished.
     awaiting_finish: bool = False
-    # A part that waits for its epic's release, why Finish is held, and an epic whose merge
-    # button is Release, or why it is Merge (``WorkFacts``, #5269, #5317).
+    # A part that waits for its epic's release, and why Finish is held (``WorkFacts``, #5269).
     release_wait: str = ""
     finish_held: str = ""
-    epic_release: bool = False
-    epic_merges: str = ""
     # A finished ChatGPT review chat on the chat board covered the head of every pull request
     # that is, or was merged as, the Work's result (``chat_reviewed``, #2411).
     chatgpt_reviewed: bool = False
@@ -560,6 +582,8 @@ class WorkCard:
     use: ChatUse | None = None
     # A person starred the Work (#3116): in the front page's Starred group, with a star mark.
     starred: bool = False
+    # Its date (``work_date``, #5766), while that is ahead: listed under Parked until then.
+    date: WorkDate | None = None
     # What its agent left for a person (#5039), as "2 steps, 1 question": a ✋ on the row.
     for_person: str = ""
     for_person_count: int = 0
@@ -590,9 +614,6 @@ class WorkCard:
     # The issue's own title, whatever ``title`` the deck shows: a wayfinder map is named by it
     # wherever its questions are pointed at (#3696). "" when no record holds it.
     issue_title: str = ""
-    # The one status line of a Work the deck runs itself (``work_derived``, #2895 step 3): a
-    # project's Work. ``None`` keeps today's status.
-    derived: Any = None
     # GitHub says the open issue was reopened (``state_reason``): it never counts as deployed
     # for the issues it blocks, however its live check reads (#4384).
     reopened: bool = False
@@ -600,6 +621,17 @@ class WorkCard:
     # (``WorkFacts``, #4585): shown as history, never read for its status.
     earlier_outputs: tuple[OutputFact, ...] = ()
     round_started_at: datetime | None = None
+    # The last thing its agent said, one sentence, and when (``_last_said``, #5763). Only the
+    # chats front page shows them, whose rows have their own revision, so this one leaves them out.
+    said: str = field(default="", repr=False)
+    said_at: datetime | None = field(default=None, repr=False)
+    # The Work Controller's last decision (``work_controller.view.ControllerView``, #5826)
+    # for a Work of a repository it runs: its status, blockers, pull requests and Ready
+    # number are the ones every screen shows. None for every other Work.
+    controller: Any = None
+    # ``(session key, path)`` of the chat the Work Controller started it in, on its current
+    # leg (``chat_owners.controller_chat_link``, #5886); None before a start or elsewhere.
+    main_chat: tuple[str, str] | None = None
 
     @property
     def diffstat(self) -> DiffStat | None:
@@ -677,6 +709,7 @@ def build_work_card(
         # No chat has moved: the issue's own last change, so no row reads as having waited
         # forever (#2226).
         latest = _stamp(issue_updated_at)
+    said, said_at = _last_said(chats)
     return WorkCard(
         work_id=work_id,
         href=work_href(work_id),
@@ -700,12 +733,9 @@ def build_work_card(
         working_count=sum(1 for chat in chats if chat.working),
         last_activity=latest,
         finished_at=finished_at,
-        comments=issue_comments(facts.record),
         awaiting_finish=facts.awaiting_finish,
         release_wait=facts.release_wait,
         finish_held=facts.finish_held,
-        epic_release=facts.epic_release,
-        epic_merges=facts.epic_merges,
         question=question(_last_word(chats)),
         project=project,
         chatgpt_reviewed=chat_reviewed(facts.outputs, chat_reviews or {}),
@@ -714,6 +744,7 @@ def build_work_card(
         woke_itself=any(chat.working for chat in chats)
         and all(chat.background for chat in chats if chat.working),
         starred=facts.starred,
+        date=facts.date,
         for_person=facts.for_person,
         for_person_count=facts.for_person_count,
         emoji=facts.emoji,
@@ -727,6 +758,9 @@ def build_work_card(
         labels=_labels(facts.record),
         issue_title=_issue_title(facts.record),
         reopened=_reopened(facts.record),
+        said=said,
+        said_at=said_at,
+        controller=facts.controller,
     )
 
 
@@ -826,7 +860,7 @@ def work_candidates(
     chats the live window let go is still built from that.
     ``unstarted`` are open issues no agent works on, by when each was opened
     (``unstarted_issues``, #3558): each is current, so it waits in Needs you until a person
-    starts an agent on it, hides it, or it ages past ``UNSTARTED_WINDOW``.
+    starts an agent on it or it ages past ``UNSTARTED_WINDOW``.
     """
     owned_insights = owned_insights or {}
     legs_by_chat = legs_by_chat or {}
@@ -876,6 +910,7 @@ def unstarted_issues(
     *,
     now: datetime,
     mine: Callable[[str, str], bool] | None = None,
+    dated: Collection[str] = (),
 ) -> dict[WorkRef, datetime]:
     """Open issues in a Poller repository that no agent works on, by when each was opened.
 
@@ -886,7 +921,8 @@ def unstarted_issues(
     else, and an unassigned one where another deck takes those. The owner chose that over
     offering it for Start agent there, which flooded that deck's list. Read
     from the backlog's cached issue lists only; a list read too long ago to say what is still
-    open names none, so a closed issue never shows.
+    open names none, so a closed issue never shows. A Work in ``dated`` (``work_date``, #5766)
+    is one however long ago it was opened: the person asked to see it on a day of its own.
     """
     found: dict[WorkRef, datetime] = {}
     if backlog is None:
@@ -900,10 +936,11 @@ def unstarted_issues(
             continue
         for issue in entry.issues:
             opened = _stamp(issue.created_at)
+            ref = WorkRef.from_issue(IssueRef(entry.repository, issue.number))
             if (
                 not issue.is_open
                 or opened is None
-                or now - opened > UNSTARTED_WINDOW
+                or (now - opened > UNSTARTED_WINDOW and ref.work_id not in dated)
                 or any(label.casefold() in labels for label in issue.labels)
                 or issue.has_label(SCHEDULE_LABEL)
                 or (
@@ -912,7 +949,7 @@ def unstarted_issues(
                 )
             ):
                 continue
-            found[WorkRef.from_issue(IssueRef(entry.repository, issue.number))] = opened
+            found[ref] = opened
     return found
 
 
@@ -1106,7 +1143,7 @@ def _waiting(insight: Any) -> bool:
 
 
 # Presentation buckets (#2201). Derived on every read from the candidate's facts; nothing
-# stores them, and archiving a Work deletes and hides nothing it owns.
+# stores them, and an Archived Work keeps everything it owns.
 ACTIVE = "active"
 RECENT = "recent"
 ARCHIVED = "archived"
@@ -1408,6 +1445,11 @@ def work_chats(
                 pull_requests=tuple(pulls.values()),
                 legs=tuple(legs),
                 last_text=str(getattr(session, "last_text", "") or "") if session else "",
+                said_at=(
+                    getattr(session, "last_message_at", None)
+                    if getattr(session, "last_role", None) == "agent"
+                    else None
+                ),
                 use=getattr(state, "chat_use", {}).get(key),
                 reviewer=is_reviewer_prompt(getattr(session, "initial_prompt", None)),
                 delegated=any(
@@ -1421,46 +1463,6 @@ def work_chats(
     return tuple(
         sorted(rows, key=lambda row: (row.working, row.last_activity or floor), reverse=True)
     )
-
-
-@dataclass(frozen=True)
-class UnplacedChat:
-    """A delegated chat this Work was one candidate for; it joined no Work (#2207)."""
-
-    chat_id: str
-    session_key: str
-    title: str
-    href: str
-    candidates: int  # how many Works its parent was in when it was delegated
-
-
-def unplaced_chats(
-    state: Any,
-    ref: WorkRef,
-    projection: WorkProjection,
-    *,
-    chats: Any = None,
-    legs_by_chat: Mapping[str, Sequence[str]] | None = None,
-    presentation: Any = None,
-) -> tuple[UnplacedChat, ...]:
-    """Chats saved as ambiguous with this Work among the candidates; never members."""
-    found = [item for item in projection.ambiguous if ref in item.candidates]
-    if not found:
-        return ()
-    legs_by_chat = legs_by_chat if legs_by_chat is not None else chat_legs(state, chats)
-    rows = []
-    for item in found:
-        legs = tuple(legs_by_chat.get(item.chat_id, ())) or (item.chat_id,)
-        session, legs = _chat_row(state, item.chat_id, legs, chats)
-        if session is not None:
-            shown = presentation.display(session) if presentation is not None else session
-            title = getattr(shown, "display_title", session.key)
-            href = getattr(session, "detail_path", f"/sessions/{session.key}")
-            key = session.key
-        else:
-            title, href, key = item.chat_id, f"/sessions/{legs[0]}", legs[0]
-        rows.append(UnplacedChat(item.chat_id, key, title, href, len(item.candidates)))
-    return tuple(rows)
 
 
 def work_title(

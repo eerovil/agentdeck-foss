@@ -12,7 +12,6 @@ from __future__ import annotations
 import asyncio
 import logging
 
-import httpx
 import pytest
 
 from agentdeck import shutdown
@@ -279,15 +278,6 @@ async def test_a_request_the_stopping_server_cancels_is_told_so_not_500():
     # Not 503: the services process reads that as "nothing was sent" and sends the call again,
     # which would start a Work's agent or a reviewer twice (#4013).
     assert sent[0]["status"] == 504
-    from agentdeck.services_process import WebCalls, WebNoAnswer
-
-    async def cut(request):
-        return httpx.Response(sent[0]["status"], content=sent[1]["body"])
-
-    calls = WebCalls("http://deck", "key", transport=httpx.MockTransport(cut))
-    with pytest.raises(WebNoAnswer):
-        await calls.post("start_work", {})
-    await calls.aclose()
 
     # A stream already answering is left as it was: no second response start.
     sent = await cut_off("/stream")

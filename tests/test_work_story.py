@@ -27,7 +27,6 @@ from agentdeck.work_overview import (
     VerificationSummary,
     WorkAttention,
     WorkChat,
-    WorkspaceLine,
     build_work_card,
     work_href,
 )
@@ -40,18 +39,6 @@ from agentdeck.work_story import (
     DONE,
     message_target,
     work_status,
-    workspace_rows,
-)
-from agentdeck.work_workspace import (
-    CwdObservation,
-    PathObservation,
-    RepositoryRole,
-    WorkRepositoryContext,
-    WorkspaceEvidence,
-    WorkspaceIssue,
-    WorkspaceIssueKind,
-    WorkspaceProvenance,
-    WorkWorkspace,
 )
 
 WORK = WorkRef("eerovil/agentdeck", 2218)
@@ -182,6 +169,13 @@ def test_a_chats_question_is_the_one_strong_attention_state():
 def test_a_long_question_is_shortened_and_a_textless_one_still_asks():
     status = work_status(_work(pull=True, attention=(_ask(question="why " * 80),)))
     assert status.summary.endswith("…") and len(status.summary) < 200
+    # A question asked first is quoted without the context under it (#5755).
+    for asked, shown in (
+        ("Fix it?\n\nLogs show 9 errors.", "Fix it?"),
+        ("Fix it here.\n\nWhy? Logs show 9.", "Fix it here."),
+    ):
+        status = work_status(_work(pull=True, attention=(_ask(question=asked),)))
+        assert status.summary == f"Worker chat asked: {shown}"
     status = work_status(_work(pull=True, attention=(_ask(),)))
     assert status.summary == "Worker chat is waiting for your answer."
 
@@ -288,59 +282,9 @@ def test_a_needs_you_wake_on_tells_the_question_and_knows_the_work_s_own_chats()
         assert (quiet.reason, quiet.asker) == ("", wordless.session_key)
         assert [each.reason for each in quiet.also_asking] == ["Other?"]
     # An approval whose chat's last reply also asked something is still no question box.
-    approving = SimpleNamespace(derived=None, question="Shall I run it?")
+    approving = SimpleNamespace(question="Shall I run it?")
     assert asked_questions(approving, (_approval(),)) == []
 
-    # A Work the deck runs: its derived state decides.
-    def deck_run(kind, words="", **fields):
-        fields.setdefault("summary", "x")
-        fields.setdefault("owner", "c:a:leg")
-        derived = SimpleNamespace(kind=kind, **fields)
-        return SimpleNamespace(derived=derived, question=words, work_id="github_issue:o/r#1")
-
-    # The turn that asked it is part of its name: the same words in a later turn, after an
-    # answer, are a new question; the same turn under a re-dated stop is not (#5535 review).
-    said, turn = 'answer in the chat: "A or B?"', datetime(2026, 12, 1, tzinfo=UTC)
-    asked = deck_run("asked_in_chat", summary=said, at=turn)
-    named = ("chat", "A or B?", f"text:github_issue:o/r#1:{turn.timestamp():.3f}:A or B?",
-             "c:a:leg")
-    assert asked_questions(asked, ()) == [named]
-    # The status speaks for its own chat only (review 11): that chat's record is the same
-    # question, another chat's stands beside it, in its text as in a box, after a leg change too.
-    texts = _ask("c:a:two", question="C or D?", question_key="chat:c:a:two:trailing:3")
-    second = ("chat", "C or D?", "chat:c:a:two:trailing:3", "c:a:two")
-    assert asked_questions(asked, (parked, texts, boxed)) == [named, second, box]
-    moved = _ask("c:b:leg", question="A or B?", question_key="chat:c:b:leg:trailing:7")
-    legs = {"c:a:leg": "chat-1", "c:b:leg": "chat-1"}
-    assert asked_questions(asked, (moved,), lambda key: legs.get(key, key)) == [
-        (*named[:3], "chat-1")
-    ]
-    later = deck_run("asked_in_chat", summary=said, at=turn + timedelta(hours=1))
-    assert asked_questions(later, ())[0][2] != named[2]
-    untimed = deck_run("asked_in_chat", summary=said)
-    assert asked_questions(untimed, ()) == [("chat", "A or B?", "", "c:a:leg")]
-    # The deck's own question box: its box's ids, not its words, the same with its chat's
-    # card or without, also for a box of several questions. Its turn is not another chat's.
-    # Its words are its own status's: the Work's last words may be another chat's (review 16).
-    own = deck_run("question", "C or D?", summary="Ship it?", question_ids=("c:q1", "c:q2"),
-                   at=turn)
-    card = _ask("c:a:leg", question="Ship it?", interaction="question",
-                question_key="questions-9", question_ids=("c:q1", "c:q2"))
-    ship = ("box", "Ship it?", "c:q1,c:q2", "c:a:leg")
-    for waiting in ((), (card,), (texted,), (unread,)):
-        assert asked_questions(own, waiting) == [ship]
-    assert asked_questions(own, (texts, card, boxed)) == [ship, second, box]
-    plain = deck_run("question", "C or D?", summary="Ship it?", at=turn)
-    assert asked_questions(plain, ()) == [("box", "Ship it?", "", "c:a:leg")]
-    assert asked_questions(plain, (texted,)) == []
-    assert asked_questions(plain, (parked, boxed)) == [record, box]
-    assert asked_questions(plain, (boxed,)) == [("box", "Ship it?", "", "c:a:leg"), box]
-    # A status with nothing to relay asks nothing itself, and hides no other chat's question.
-    mac = deck_run("question", approval_href="/mac/1")
-    kinds = ("spec_wait", "review_escalated", "live_failed", "not_live")
-    for status in (mac, *(deck_run(kind) for kind in kinds)):
-        assert asked_questions(status, (parked,)) == [("", "", "", "")]
-        assert asked_questions(status, (parked, boxed, texts)) == [("", "", "", ""), box, second]
     # #4358: where a Work is now, for the note once it no longer needs the owner.
     from agentdeck.web.work_view import needs_you_where
 
@@ -393,78 +337,6 @@ def test_a_done_work_is_settled_and_names_what_merged():
 def test_every_state_carries_a_text_mark_not_just_a_colour():
     status = work_status(_work(pull=True))
     assert status.mark and all(step.mark for step in status.milestones)
-
-
-# --- workspace in a line per repository -----------------------------------------------------
-
-
-def _cwd(dirty: bool | None) -> CwdObservation:
-    return CwdObservation(
-        session_key="claude_code:test:w",
-        chat_id="claude_code:test:w",
-        cwd="/w",
-        observation=PathObservation("/w", exists=True),
-        provenance=WorkspaceProvenance(WorkspaceEvidence.CHAT_SESSION),
-        dirty=dirty,
-    )
-
-
-def test_a_multi_repository_workspace_is_one_compact_row_each():
-    workspace = WorkWorkspace(
-        work_id=WORK.work_id,
-        repositories=(
-            WorkRepositoryContext(
-                "eerovil/agentdeck",
-                (RepositoryRole.SOURCE,),
-                branches=("agent/issue-2218",),
-                cwds=(_cwd(False),),
-            ),
-            WorkRepositoryContext(
-                "eerovil/trailhead",
-                (RepositoryRole.SOURCE,),
-                branches=("feature/foo",),
-                cwds=(_cwd(True),),
-            ),
-            WorkRepositoryContext(
-                "acmecorp/trailhead",
-                (RepositoryRole.BORROWED,),
-                issues=(WorkspaceIssue(WorkspaceIssueKind.REMOTE_MISMATCH, "gone"),),
-            ),
-        ),
-    )
-    rows = [(row.name, row.branch, row.state, row.problem) for row in workspace_rows(workspace)]
-
-    assert rows == [
-        ("agentdeck", "agent/issue-2218", "clean", False),
-        # Two repositories named "trailhead" keep their owners, so neither is taken for the other.
-        ("eerovil/trailhead", "feature/foo", "dirty", False),
-        ("acmecorp/trailhead", "", "1 problem", True),
-    ]
-
-
-def test_repository_names_are_compared_case_folded_and_once_each():
-    rows = workspace_rows(
-        None,
-        (
-            WorkspaceLine("Eerovil/Trailhead", "a", "claimed"),
-            WorkspaceLine("acmecorp/trailhead", "b", "claimed"),
-            WorkspaceLine("eerovil/agentdeck", "c", "claimed"),
-            WorkspaceLine("eerovil/agentdeck", "d", "released"),
-        ),
-    )
-    assert [row.name for row in rows] == [
-        "Eerovil/Trailhead",
-        "acmecorp/trailhead",
-        "agentdeck",
-        "agentdeck",
-    ]
-
-
-def test_without_an_inspected_workspace_the_rows_are_the_claims():
-    rows = workspace_rows(None, (WorkspaceLine("eerovil/agentdeck", "agent/x", "claimed"),))
-    assert [(row.name, row.branch, row.state) for row in rows] == [
-        ("agentdeck", "agent/x", "claimed")
-    ]
 
 
 # --- where a message goes -------------------------------------------------------------------
@@ -590,22 +462,6 @@ def _client(app):
     return TestClient(app)
 
 
-def test_the_page_offers_a_work_level_message_box_near_the_status(tmp_path):
-    html = _client(_app(tmp_path)).get(work_href(WORK.work_id)).text
-
-    main = html.split("<main", 1)[1]
-    assert (
-        main.index('id="work-status"')
-        < main.index('id="work-message"')
-        < main.index('id="work-lifecycle"')
-    )
-    assert 'placeholder="Message this Work…"' in main
-    assert 'data-wd-message-target="claude_code:test:worker"' in main
-    assert ">Send</button>" in main and "data-wd-answer" not in main
-    form = re.search(r'<form[^>]*id="work-message"[^>]*>', main).group(0)
-    assert f'hx-post="{work_href(WORK.work_id)}/message"' in form
-
-
 def _insight(**fields) -> AssistantView:
     fields.setdefault("kind", "waiting")
     return AssistantView(
@@ -616,7 +472,7 @@ def _insight(**fields) -> AssistantView:
     )
 
 
-def test_a_question_turns_the_box_into_answer_question(tmp_path):
+def test_a_question_asks_in_the_status_box_and_answer_opens_the_chat(tmp_path):
     app = _app(tmp_path)
     app.state.app_state.sessions["claude_code:test:worker"].question = "Ship it now?"
     app.state.assistant.config.enabled = True
@@ -634,7 +490,11 @@ def test_a_question_turns_the_box_into_answer_question(tmp_path):
     assert 'data-wd-tone="attention"' in main
     assert 'data-wd-attention-kind="chat_question"' in main
     assert "Worker chat asked: Ship it now?" in main
-    assert ">Answer question</button>" in main and 'placeholder="Answer the question…"' in main
+    # There is no message box (#5785): Answer opens the chat that asks.
+    path = app.state.app_state.sessions["claude_code:test:worker"].detail_path
+    answer = re.search(r"<a ([^>]*)>\s*Answer\s*</a>", main).group(1)
+    assert f'href="{path}"' in answer and 'data-session-key="claude_code:test:worker"' in answer
+    assert "work-message" not in main
 
 
 def test_only_a_real_question_makes_a_card_ask(tmp_path):
@@ -701,7 +561,7 @@ def test_an_answered_question_stops_asking_before_the_chat_replies(tmp_path):
     url = work_href(WORK.work_id)
 
     asking = client.get(url).text
-    assert "Worker chat asked: Which branch?" in asking and ">Answer question</button>" in asking
+    assert "Worker chat asked: Which branch?" in asking and ">Answer</a>" in asking
 
     # The operator answers; the agent has not written anything since.
     session.last_role, session.last_text, session.last_event_seq = "user", "main", 2
@@ -712,17 +572,17 @@ def test_an_answered_question_stops_asking_before_the_chat_replies(tmp_path):
     assert told() == []
     answered = client.get(url).text
     assert 'data-wd-attention-kind="chat_stopped"' in answered
-    assert "Needs your answer" not in answered and "data-wd-answer" not in answered
-    assert ">Send</button>" in answered
+    assert "Needs your answer" not in answered and ">Answer</a>" not in answered
+    assert "data-wd-open-chat" in answered
 
 
-def _interaction(monkeypatch, kind: str):
+def _interaction(monkeypatch, kind: str, prompt: str = "Which branch?"):
     from agentdeck.models import InteractionQuestion, PendingInteraction
     from agentdeck.providers import PROVIDERS
 
     questions = ()
     if kind in {"question", "mcp_form"}:
-        questions = (InteractionQuestion("q1", "Branch", "Which branch?"),)
+        questions = (InteractionQuestion("q1", "Branch", prompt),)
     pending = PendingInteraction("i-1", kind, "t", None, "Allow command?", questions=questions)
     monkeypatch.setattr(
         PROVIDERS["claude_code"],
@@ -731,11 +591,9 @@ def _interaction(monkeypatch, kind: str):
     )
 
 
-def _status_and_box(app) -> tuple[str, str]:
+def _status_box(app) -> str:
     main = _client(app).get(work_href(WORK.work_id)).text.split("<main", 1)[1]
-    status = main.split('id="work-status"', 1)[1].split("</section>", 1)[0]
-    box = main.split('id="work-sec-message"', 1)[1].split("</div>", 1)[0]
-    return status, box
+    return main.split('id="work-status"', 1)[1].split("</section>", 1)[0]
 
 
 @pytest.mark.parametrize("kind", ["question", "mcp_form"])
@@ -745,16 +603,13 @@ def test_a_question_form_asks_but_is_answered_on_the_chats_page(tmp_path, monkey
     app.state.assistant.config.enabled = True
     app.state.assistant.view = _insight(cause=CAUSE_PENDING_INTERACTION)
 
-    status, box = _status_and_box(app)
+    status = _status_box(app)
 
     assert 'data-wd-attention-kind="chat_question"' in status
     assert "Needs your answer" in status and "Worker chat asked: Which branch?" in status
     assert "Answer the question on the chat&#39;s page" in status
-    # A message cannot answer an interaction form, so the box is not an answer box.
-    assert ">Send</button>" in box and "data-wd-answer" not in box
-    assert "a message does not settle that" in box
     # Open chat leads to the chat that asks (#5282).
-    asking = re.search(r'href="([^"]+)" data-session-key="claude_code:test:worker"', box).group(1)
+    asking = app.state.app_state.sessions["claude_code:test:worker"].detail_path
     assert f'<a class="wd-open-chat" href="{asking}"' in status
 
 
@@ -771,7 +626,7 @@ def test_the_you_line_keeps_a_link_the_open_chat_button_does_not_lead_to(tmp_pat
         lambda card, *args: replace(real(card, *args), where="#2300", where_href=pull),
     )
 
-    status, _ = _status_and_box(_app(tmp_path))
+    status = _status_box(_app(tmp_path))
 
     assert 'class="wd-open-chat"' in status
     assert f'<a href="{pull}" data-wd-where' in status and "wd-where-repeat" not in status
@@ -791,7 +646,7 @@ def test_an_approval_or_browser_step_is_not_a_question(tmp_path, monkeypatch, ki
     app.state.assistant.config.enabled = True
     app.state.assistant.view = _insight(cause=CAUSE_PENDING_INTERACTION)
 
-    status, box = _status_and_box(app)
+    status = _status_box(app)
 
     assert 'data-wd-attention-kind="chat_action"' in status
     assert "Chat is waiting on you" in status
@@ -800,9 +655,8 @@ def test_an_approval_or_browser_step_is_not_a_question(tmp_path, monkeypatch, ki
     # The operator's category files it under Needs answer (#2236); the story itself never
     # calls an approval a question.
     op, _, story = status.partition("</div>")
-    assert 'data-op-category="needs_answer"' in op and 'data-op-actions="open hide"' in op
+    assert 'data-op-category="needs_answer"' in op and 'data-op-actions="open"' in op
     assert "answer" not in story.lower()
-    assert ">Send</button>" in box and "data-wd-answer" not in box
 
 
 def test_a_message_to_the_work_is_sent_through_the_chosen_chats_own_send(tmp_path, monkeypatch):
@@ -888,86 +742,8 @@ def test_a_rows_panel_answers_the_chats_question_it_shows(tmp_path, monkeypatch)
     assert sent == [("claude_code:test:worker", "main")]
 
 
-def test_a_rows_panel_answers_a_reply_that_ended_on_a_question(tmp_path, monkeypatch):
-    """#5341: the common Needs answer, a Work whose chat's last reply asked the person
-    (``ASKED_IN_CHAT``, #3887), is answered from its row too, bound to that turn: a newer
-    turn is a new question, and an answer for the older one is refused."""
-    from dataclasses import replace
-
-    from agentdeck.web import routes_actions, routes_works
-    from agentdeck.work_derived import ASKED_IN_CHAT, DerivedStatus
-
-    sent: list[tuple[str, str]] = []
-
-    down = [False]
-
-    async def fake_inject(request, session_key):
-        if down[0]:
-            raise HTTPException(status_code=503, detail="the runtime is restarting")
-        form = await request.form()
-        sent.append((session_key, form["message"]))
-        return HTMLResponse(
-            "chat status", status_code=202, headers={"X-AgentDeck-Action-State": "accepted"}
-        )
-
-    ended = [NOW - timedelta(minutes=5)]
-    real = routes_works.load_work_detail
-
-    async def asking(*args, **kwargs):
-        detail = await real(*args, **kwargs)
-        summary = 'answer in the chat: "Which branch?"'
-        derived = DerivedStatus(
-            ASKED_IN_CHAT, f"Needs you — {summary}", at=ended[0], summary=summary
-        )
-        card = replace(detail.card, derived=derived, chat_key="claude_code:test:worker")
-        return replace(detail, card=card)
-
-    monkeypatch.setattr(routes_actions, "inject_message", fake_inject)
-    monkeypatch.setattr(routes_works, "load_work_detail", asking)
-    client = _client(_app(tmp_path))
-    url = work_href(WORK.work_id)
-
-    html = client.get(url + "/inbox").text
-    key = f"asked:claude_code:test:worker:{ended[0].isoformat()}"
-    assert 'class="fr-reply"' in html and "Which branch?" in html
-    assert f'name="expect_question" value="{key}"' in html
-    assert 'name="expect_chat" value="claude_code:test:worker"' in html
-    shown = {"message": "main", "expect_chat": "claude_code:test:worker", "expect_question": key}
-
-    ended[0] = NOW  # the chat ran another turn and asked again
-    refused = client.post(url + "/message", data=shown)
-    assert refused.status_code == 409 and sent == []
-    assert refused.headers["X-AgentDeck-Question-Changed"] == "1"
-
-    # A send the chat never took (it failed before admission) passed nothing: once the
-    # question moved on, its Retry is checked again and refused, not delivered late.
-    ended[0] = NOW - timedelta(minutes=5)
-    down[0] = True
-    failed = client.post(url + "/message", data=shown | {"client_action_id": "row-answer-0"})
-    assert failed.status_code == 409 and "X-AgentDeck-Question-Changed" not in failed.headers
-    down[0] = False
-    ended[0] = NOW
-    late = client.post(url + "/message", data=shown | {"client_action_id": "row-answer-0"})
-    assert late.status_code == 409 and late.headers["X-AgentDeck-Question-Changed"] == "1"
-    assert sent == []
-
-    ended[0] = NOW - timedelta(minutes=5)
-    shown["client_action_id"] = "row-answer-1"
-    assert client.post(url + "/message", data=shown).status_code == 202
-    assert sent == [("claude_code:test:worker", "main")]
-
-    # The reply was lost and the question moved on, as an answer makes it: a Retry of the
-    # same action reaches the send's own fence by action id, which says whether it landed.
-    # Another action for the old question is still refused.
-    ended[0] = NOW
-    assert client.post(url + "/message", data=shown).status_code == 202
-    assert len(sent) == 2
-    again = client.post(url + "/message", data=shown | {"client_action_id": "row-answer-2"})
-    assert again.status_code == 409 and len(sent) == 2
-
-
 def test_a_rows_panel_draws_a_question_box_scoped_to_the_row(tmp_path, monkeypatch):
-    _interaction(monkeypatch, "question")
+    _interaction(monkeypatch, "question", "Which branch?\n\nLogs show 9 errors.\n\nNot why.")
     app = _app(tmp_path)
     app.state.assistant.config.enabled = True
     app.state.assistant.view = _insight(cause=CAUSE_PENDING_INTERACTION)
@@ -980,10 +756,42 @@ def test_a_rows_panel_draws_a_question_box_scoped_to_the_row(tmp_path, monkeypat
 
     # The Work page offers the same box (#5400): it fetches it, and the fetch draws it.
     page = _client(app).get(work_href(WORK.work_id)).text
-    assert f'hx-get="{work_href(WORK.work_id)}/questions"' in page
+    assert f'hx-get="{work_href(WORK.work_id)}/questions?chat=' in page
     boxes = _client(app).get(work_href(WORK.work_id) + "/questions").text
     assert "fr-panel-box" in boxes and 'name="box_scope" value="row"' in boxes
     assert 'id="pending-interaction"' not in boxes
+    # #5755: the question stands apart from the context asked with it, in both.
+    for shown in (html, boxes):
+        assert '<div class="interaction-prompt">Which branch?</div>' in shown
+        context = '<div class="interaction-prompt interaction-context">'
+        assert f"{context}Logs show 9 errors.\n\nNot why.</div>" in shown
+
+
+@pytest.mark.asyncio
+async def test_the_question_boxes_need_no_whole_build(tmp_path, monkeypatch):
+    """#5785: the boxes are read live, so the last pass will do to name the chats that ask;
+    when the page named one it does not know of, the Work is built whole."""
+    from test_work_ui import _whole_builds
+
+    _interaction(monkeypatch, "question")
+    app = _app(tmp_path)
+    record = {"title": "Work story", "state": "open", "is_pr": False}
+    app.state.issues.cached_issues = lambda refs: {
+        (repo, number): record for repo, number in refs if number == WORK.number
+    }
+    app.state.assistant.config.enabled = True
+    app.state.assistant.view = _insight(cause=CAUSE_PENDING_INTERACTION)
+    await app.state.work_overview.refresh()
+    built = _whole_builds(monkeypatch)
+    url = work_href(WORK.work_id)
+
+    page = _client(app).get(url).text
+    asked = re.search(r'hx-get="([^"]+/questions[^"]*)"', page).group(1)
+    assert "chat=claude_code%3Atest%3Aworker" in asked or "chat=claude_code:test:worker" in asked
+    assert "Which branch?" in _client(app).get(asked).text
+    assert built == []
+    _client(app).get(url + "/questions?chat=claude_code:test:newer")
+    assert built == [WORK.work_id]
 
 
 def test_a_work_page_with_no_question_box_fetches_none(tmp_path):
@@ -1197,68 +1005,6 @@ def _merged(number=2300, state="merged", hours=2):
     return OutputFact(url, "eerovil/agentdeck", number, "registered", state, merged_at=when)
 
 
-def _send_after(tmp_path, monkeypatch, outputs, result, *, send_state=202):
-    """A Work-page message to a Work whose card shows ``outputs`` and whose agent recorded
-    ``result`` as its live check; the Work's round afterwards (#4585)."""
-    from dataclasses import replace
-
-    from agentdeck.web import routes_actions, routes_works
-
-    async def fake_inject(request, session_key):
-        if send_state != 202:
-            raise HTTPException(status_code=send_state, detail="not taken")
-        return HTMLResponse(
-            "chat status", status_code=202, headers={"X-AgentDeck-Action-State": "accepted"}
-        )
-
-    real = routes_works.start_follow_up_round
-    monkeypatch.setattr(routes_actions, "inject_message", fake_inject)
-    monkeypatch.setattr(
-        routes_works,
-        "start_follow_up_round",
-        lambda app, card: real(app, replace(card, outputs=tuple(outputs))),
-    )
-    app = _app(tmp_path)
-    if result:
-        app.state.control_db.set_work_live_check(WORK.work_id, result, "looked", "")
-    response = _client(app).post(
-        work_href(WORK.work_id) + "/message", data={"message": "next: the docs page too"}
-    )
-    assert response.status_code == send_state
-    return app.state.control_db.load_work_rounds().get(WORK.work_id)
-
-
-def test_a_message_on_a_fully_merged_checked_work_starts_a_round(tmp_path, monkeypatch):
-    """#4585: the round was merged and checked live, so the person's next step is a new
-    round: its pull requests stop counting for the release and the page."""
-    outputs = (_merged(), _merged(2301, "closed"))
-    round_ = _send_after(tmp_path, monkeypatch, outputs, "verified")
-    assert round_ is not None
-    assert round_.earlier == {"eerovil/agentdeck#2300", "eerovil/agentdeck#2301"}
-
-
-@pytest.mark.parametrize(
-    ("outputs", "result", "send_state"),
-    [
-        # `_merged` arguments: its clock is read when the test runs, not at collection (#5630).
-        # The answer to a Waiting-for-a-try belongs to the round it was asked in.
-        ((dict(),), "needs_person", 202),
-        ((dict(),), "not_live", 202),
-        # Merged, not yet checked live: "how is it going?" stays in its round.
-        ((dict(),), "", 202),
-        # The next pull request is already open.
-        ((dict(), dict(number=2301, state="open")), "verified", 202),
-        # The check was recorded before the newest merge.
-        ((dict(), dict(number=2301, hours=-1)), "verified", 202),
-        # A message the chat did not take starts nothing.
-        ((dict(),), "verified", 422),
-    ],
-)
-def test_a_message_mid_round_starts_no_round(tmp_path, monkeypatch, outputs, result, send_state):
-    outputs = [_merged(**output) for output in outputs]
-    assert _send_after(tmp_path, monkeypatch, outputs, result, send_state=send_state) is None
-
-
 def test_a_refused_send_answers_in_words(tmp_path, monkeypatch):
     from agentdeck.web import routes_actions
 
@@ -1285,7 +1031,6 @@ def test_with_no_chat_able_to_take_it_nothing_is_sent(tmp_path, monkeypatch):
     client = _client(_app(tmp_path, injectable=False))
     response = client.post(work_href(WORK.work_id) + "/message", data={"message": "hi"})
     assert response.status_code == 409 and 'data-wd-receipt="refused"' in response.text
-    assert "data-wd-no-target" in client.get(work_href(WORK.work_id)).text
 
 
 def test_a_work_send_is_a_direct_send_action():
@@ -1381,7 +1126,6 @@ async def test_a_ticked_work_send_posts_to_the_works_own_issue(tmp_path, monkeyp
     monkeypatch.setattr(gh_cli, "run_once", run_once)
     url = work_href(WORK.work_id) + "/message"
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        page = await client.get(work_href(WORK.work_id))
         sent = await client.post(
             url,
             data={"message": "keep the old API", "post_to_issue": "eerovil/agentdeck#2218"},
@@ -1395,7 +1139,6 @@ async def test_a_ticked_work_send_posts_to_the_works_own_issue(tmp_path, monkeyp
         for _ in range(20):
             await asyncio.sleep(0)
 
-    assert 'name="post_to_issue" value="eerovil/agentdeck#2218"' in page.text
     assert sent.status_code == 202
     assert 'data-wd-issue-post="done"' in sent.text and "Posted to #2218" in sent.text
     assert posted == [("2218", "eerovil/agentdeck", posted[0][2])]
@@ -1405,247 +1148,6 @@ async def test_a_ticked_work_send_posts_to_the_works_own_issue(tmp_path, monkeyp
 
 
 # --- in the browser -------------------------------------------------------------------------
-
-
-@pytest.mark.browser
-@pytest.mark.asyncio
-async def test_a_live_attention_change_keeps_what_is_being_typed(tmp_path):
-    from conftest import async_playwright
-    from test_web import _live_server
-
-    app = _app(tmp_path)
-    async with _live_server(app) as base, async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        page = await browser.new_page(
-            viewport={"width": 390, "height": 844}, service_workers="block"
-        )
-        await page.add_init_script(
-            "document.addEventListener('htmx:sseOpen', () => { window.__sseOpen = true; }, true)"
-        )
-        await page.goto(base + work_href(WORK.work_id))
-        box = page.locator('#work-message textarea[name="message"]')
-        await box.fill("half-typed instruction")
-        await box.focus()
-
-        app.state.app_state.sessions["claude_code:test:worker"].question = "Ship it now?"
-        app.state.assistant.config.enabled = True
-        app.state.assistant.view = AssistantView(
-            state="ready",
-            insights=(
-                AssistantInsight(
-                    session_key="claude_code:test:worker", kind="needs_input", headline="asks"
-                ),
-            ),
-        )
-        app.state.app_state.bus.publish("assistant")
-
-        # The Work page has no stream since #2864: what is typed is never touched, and the
-        # question shows, with the box turned into an answer box, on the next load.
-        assert await box.input_value() == "half-typed instruction"
-        assert await page.locator("#work-message-result").inner_text() == ""
-        await page.reload()
-        await page.locator('#work-status[data-wd-tone="attention"]').wait_for(timeout=15000)
-        await page.locator("#work-sec-message button.is-answer").wait_for(timeout=15000)
-        box = page.locator('#work-message textarea[name="message"]')
-        assert await box.get_attribute("placeholder") == "Answer the question…"
-        # The story, the milestones and the answer box are all on the first phone screen.
-        for selector in ("#work-status", "#work-message", "#work-lifecycle"):
-            box_of = page.locator(selector)
-            bottom = await box_of.evaluate("el => el.getBoundingClientRect().bottom")
-            assert bottom <= 844, selector
-        await browser.close()
-
-
-@pytest.mark.browser
-@pytest.mark.asyncio
-async def test_an_unanswered_work_send_retries_under_the_same_action_id(tmp_path, monkeypatch):
-    from conftest import async_playwright
-    from test_web import _live_server
-
-    from agentdeck.web import routes_actions
-
-    seen: list[str | None] = []
-
-    async def fake_inject(request, session_key):
-        return HTMLResponse("ok", status_code=202, headers={"X-AgentDeck-Action-State": "accepted"})
-
-    monkeypatch.setattr(routes_actions, "inject_message", fake_inject)
-    app = _app(tmp_path)
-    async with _live_server(app) as base, async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        page = await browser.new_page(
-            viewport={"width": 390, "height": 844}, service_workers="block"
-        )
-
-        async def once_lost(route):
-            seen.append(route.request.headers.get("x-agentdeck-action-id"))
-            if len(seen) == 1:
-                await route.abort()  # the answer never arrives: an uncertain write
-            else:
-                await route.continue_()
-
-        await page.route("**/message", once_lost)
-        await page.goto(base + work_href(WORK.work_id))
-        box = page.locator('#work-message textarea[name="message"]')
-        # Several lines and edge spaces: an unchanged field still counts as unchanged.
-        first = "  run the migration\n  then stop  "
-        await box.fill(first)
-        await page.locator("#work-sec-message button[type=submit]").click()
-        retry = page.locator("#work-message-result .wd-message-retry")
-        await retry.wait_for(timeout=10000)
-        # Nothing was replayed on its own, and the text is still there.
-        assert len(seen) == 1 and await box.input_value() == first
-        # While Retry is offered it is the only way out: Send is off, edited field or not,
-        # and a submit not from the button (the keyboard's way) sends nothing (#5341).
-        send = page.locator("#work-sec-message button[type=submit]")
-        assert await send.is_disabled()
-        await box.fill("run it twice")
-        await box.press("Enter")  # a new line, typed: the Retry still has its first id
-        assert await send.is_disabled()
-        await page.locator("#work-message").evaluate("f => f.requestSubmit()")
-        await page.wait_for_timeout(300)
-        assert len(seen) == 1
-        # Put back with other end spaces and a new line: the server trims a message's ends,
-        # so this is the words that went, and the Retry's success clears it (#5341).
-        await box.fill(first.strip() + "\n ")
-        await retry.click()
-        await page.locator('#work-message-result [data-wd-receipt="accepted"]').wait_for(
-            timeout=10000
-        )
-        assert len(seen) == 2 and seen[0] and seen[0] == seen[1]
-        assert await box.input_value() == ""
-        assert await page.locator("#work-message-result [data-wd-kept]").count() == 0
-        assert await send.is_enabled()
-
-        # The answer is lost again and the field is changed before Retry: Retry sends the
-        # first words, and its success leaves the changed field as it is (#5341).
-        seen.clear()
-        await box.fill("run the migration")
-        await page.locator("#work-sec-message button[type=submit]").click()
-        await retry.wait_for(timeout=10000)
-        await box.fill("run the migration, then the backfill")
-        await retry.click()
-        await page.locator('#work-message-result [data-wd-receipt="accepted"]').wait_for(
-            timeout=10000
-        )
-        assert len(seen) == 2 and seen[0] == seen[1]
-        assert await box.input_value() == "run the migration, then the backfill"
-        await page.locator("#work-message-result [data-wd-kept]").wait_for()
-        assert await retry.count() == 0
-        assert await send.is_enabled()  # the changed field is free for its own send
-
-        # Lost once more, and the field emptied before Retry: nothing is kept, and no note
-        # says an empty field was not sent.
-        seen.clear()
-        await box.fill("and the docs")
-        await send.click()
-        await retry.wait_for(timeout=10000)
-        await box.fill("  \n")
-        await retry.click()
-        await page.locator('#work-message-result [data-wd-receipt="accepted"]').wait_for(
-            timeout=10000
-        )
-        assert await page.locator("#work-message-result [data-wd-kept]").count() == 0
-        assert await box.input_value() == ""
-        # The ends trimmed are the server's (`str.strip()`), not the browser's `trim()`.
-        same = await page.evaluate(
-            """() => [['Yes\\x1f', 'Yes'], ['\\x85Yes', 'Yes'], ['Yes\\ufeff', 'Yes'],
-                      ['Yes\\u3000', 'Yes'], ['Yes!', 'Yes']]
-                .map(([a, b]) => window.AgentDeckWorkMessage.same(a, b))"""
-        )
-        assert same == [True, True, False, True, False]
-        retried = seen[0]
-
-        # While a send is on its way its text cannot change, so the success clears only what
-        # went; and no copy of the text outlives the request (#5341).
-        gate = asyncio.Event()
-
-        async def held(route):
-            seen.append(route.request.headers.get("x-agentdeck-action-id"))
-            await gate.wait()
-            await route.continue_()
-
-        seen.clear()
-        await page.unroute("**/message")
-        await page.route("**/message", held)
-        await box.fill("first part")
-        await page.locator("#work-sec-message button[type=submit]").click()
-        await page.locator("#work-message.htmx-request").wait_for()
-        assert await box.evaluate("el => el.readOnly")
-        await box.press("End")
-        await page.keyboard.type(" and a second thought")
-        assert await box.input_value() == "first part"
-        gate.set()
-        await page.wait_for_function(
-            "() => { const box = document.querySelector('#work-message textarea');"
-            " return box.value === '' && !box.readOnly; }"
-        )
-        # The kept words go out as a new message, under a fresh action id.
-        assert seen and seen[0] != retried
-        kept = await page.locator("#work-message").evaluate(
-            "f => Object.keys(f).filter(k => String(f[k]).includes('first part'))"
-        )
-        assert kept == []
-        await browser.close()
-
-
-@pytest.mark.browser
-@pytest.mark.asyncio
-async def test_an_unanswered_work_secret_is_never_kept_for_a_retry(tmp_path):
-    """A temporary secret is typed again, never replayed from memory — the composer's rule."""
-    from conftest import async_playwright
-    from test_web import _live_server
-
-    app = _app(tmp_path)
-    async with _live_server(app) as base, async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        page = await browser.new_page(
-            viewport={"width": 390, "height": 844}, service_workers="block"
-        )
-        tries: list[str] = []
-
-        async def lost_then_refused(route):
-            tries.append(route.request.url)
-            if len(tries) == 2:  # the Retry: a definite refusal
-                await route.fulfill(status=422, content_type="text/html", body="<p>Not now.</p>")
-            else:
-                await route.abort()
-
-        await page.route("**/message", lost_then_refused)
-        await page.goto(base + work_href(WORK.work_id))
-        box = page.locator('#work-message textarea[name="message"]')
-        send = page.locator("#work-sec-message button[type=submit]")
-        result = page.locator("#work-message-result")
-
-        # An ordinary message that got no answer is kept, and offered for Retry...
-        await box.fill("run the migration")
-        await send.click()
-        await result.locator(".wd-message-retry").wait_for(timeout=10000)
-        assert await page.evaluate("() => Boolean(document.forms['work-message']._workSent)")
-        assert await send.is_disabled()
-        # A Retry the deck refuses in words ends the offer: Send is on again (#5341).
-        await result.locator(".wd-message-retry").click()
-        await page.wait_for_function(
-            "() => !document.querySelector('#work-sec-message button[type=submit]').disabled"
-        )
-        assert len(tries) == 2
-
-        # ...but a secret is not, and neither is the earlier message's copy. With nothing to
-        # replay there is no Retry, so Send stays on: it is the only way to send it again.
-        await box.fill("/secret DEPLOY_TOKEN hunter2-value")
-        await send.click()
-        await result.locator("text=Enter it again to resend.").wait_for(timeout=10000)
-        assert await result.locator(".wd-message-retry").count() == 0
-        assert await send.is_enabled()
-        kept = await page.evaluate(
-            """() => {
-                const form = document.forms['work-message'];
-                const copies = [form._workSent, form._agentdeckSendRetryPayload];
-                return copies.filter(Boolean).map(data => [...data.values()].join(' '));
-            }"""
-        )
-        assert kept == []
-        await browser.close()
 
 
 # --- a ChatGPT review opened by hand (#2411) -------------------------------------------------
@@ -1663,13 +1165,11 @@ def _finished(chat_reviews=None):
     )
 
 
-def test_a_finished_work_asks_for_no_review():
+def test_a_finished_work_says_chatgpt_reviewed_what_merged():
+    # With no review at all, a finished Work asks for none.
     status = work_status(_finished())
     assert status.headline == "Done"
     assert _steps(status)["review"] == ("idle", "None")
-
-
-def test_a_finished_work_says_chatgpt_reviewed_what_merged():
     reviewed = {("eerovil/agentdeck", 2300): ("0000000", HEAD[:7].upper())}
     assert _steps(work_status(_finished(reviewed)))["review"] == ("done", "ChatGPT reviewed")
     # A review of a commit the pull request moved past, or of another pull request, is not it.
@@ -1846,12 +1346,8 @@ def test_a_starred_work_is_listed_in_starred_and_in_its_own_group():
     assert dict((key, count) for key, count, _ in front.summary)["answer"] == 2
     assert quiet.section == QUIET and quiet.card.work_id in _ids(front.rows)
 
-    # A row the person hid stays hidden, quiet or not, and an unstarred quiet Work is counted.
-    put_away = front_sections(
-        [asking, quiet, rows[13]], now=now, hidden={asking.card.work_id, quiet.card.work_id}
-    )
-    assert put_away.starred == () and _ids(put_away.hidden) == [asking.card.work_id]
-    assert put_away.quiet == 2
+    # An unstarred quiet Work is only counted.
+    assert front_sections([asking, quiet, rows[13]], now=now).quiet == 1
 
 
 def test_a_star_takes_no_place_from_a_bounded_group_and_is_never_cut():
@@ -1888,7 +1384,7 @@ def test_a_star_takes_no_place_from_a_bounded_group_and_is_never_cut():
     assert _ids(front.recent)[0] == finished[-1].card.work_id
     assert len(front.recent) == MAX_FINISHED + 1 and front.finished_more == 1
 
-    # Finished long ago, it stays until its star goes; hidden or unstarred, it is only counted.
+    # Finished long ago, it stays until its star goes; unstarred, it is only counted.
     long_ago = now - timedelta(days=30)
     old = replace(done(1, starred=True), card=replace(
         done(1).card, starred=True, finished_at=long_ago, last_activity=long_ago
@@ -1900,7 +1396,6 @@ def test_a_star_takes_no_place_from_a_bounded_group_and_is_never_cut():
     undated = replace(old, card=replace(old.card, finished_at=None, last_activity=None))
     front = front_sections([undated], now=now)
     assert _ids(front.starred) == [old.card.work_id] and front.recent == ()
-    assert front_sections([old], now=now, hidden={old.card.work_id}).starred == ()
     plain = replace(old, card=replace(old.card, starred=False))
     front = front_sections([plain], now=now)
     assert front.starred == () and front.quiet == 1
@@ -2029,8 +1524,8 @@ def test_a_work_idle_over_48_hours_is_one_line_on_the_front_page():
         row(ago, section="finished", finished=now - ago) for ago in (90 * hour, hour)
     )
     assert "fr-idle" in html(old) and '<span class="fr-idle-age">3d</span>' in html(old)
-    assert "fr-line" not in html(old) and ">Archive<" not in html(old)
-    assert "fr-idle" not in html(fresh) and ">Archive<" in html(fresh)
+    assert "fr-line" not in html(old)
+    assert "fr-idle" not in html(fresh) and "fr-line" in html(fresh)
     assert "fr-idle-age" in html(stop, "stopped") and "fr-line" not in html(stop, "stopped")
     # The day is in the revision, so a row crossing it is sent again.
     revisions = {
@@ -2039,13 +1534,6 @@ def test_a_work_idle_over_48_hours_is_one_line_on_the_front_page():
                      fresh)
     }
     assert len(revisions) == 3
-    # Show older and Hidden keep whole rows.
-    hidden = front_sections(
-        [row(90 * hour, section="finished", finished=now - 90 * hour)], now=now,
-        hidden={old.card.work_id},
-    )
-    drawn = render_work_front(templates, WorkOverview(front=hidden), "hidden")
-    assert f'data-work-id="{old.card.work_id}"' in drawn and "fr-idle" not in drawn
 
 
 def _woken(key: str, title: str) -> WorkChat:
@@ -2083,7 +1571,6 @@ def test_a_woken_works_own_page_offers_and_plans_what_its_row_does():
     detail = WorkDetail(work, None, (), ())
 
     assert detail.attention == row.attention and detail.attention is not None
-    assert detail.buttons
     writes = [action for action in row.attention.actions if action in work_actions.WRITES]
     for action in writes:
         assert work_actions.plan(action, detail.card, detail.attention) is not None
@@ -2234,23 +1721,17 @@ def test_a_job_line_says_how_long_it_has_queued_or_run():
 
 
 def test_a_finished_work_is_never_working():
-    """#2590: only a finished Work outweighs a chat mid-turn."""
+    """#2590: only a finished Work outweighs a chat mid-turn, and Idle says only what the
+    turn already does."""
     from dataclasses import replace
 
     chats = (_chat("c:a:worker", "Worker", working=True),)
     work = _work(pull=True, chats=chats)
-    assert work_status(work).headline == "Working"
-
-    assert work_status(replace(work, work_state="done")).headline == "Done"
-
-
-def test_a_turn_only_reading_adds_nothing_to_working():
-    """#2590: Idle says only what the turn already does."""
-    work = _work(pull=True, chats=(_chat("c:a:worker", "Worker", working=True),))
     status = work_status(work)
-
     assert (status.headline, status.summary) == ("Working", "Worker is working.")
     assert not status.detail.startswith("When it finishes")
+
+    assert work_status(replace(work, work_state="done")).headline == "Done"
 
 
 # --- Works as a tree of parent and sub-issues (#3622) ------------------------------------------
@@ -2288,31 +1769,6 @@ def _tree_rows():
     return rows, parents
 
 
-def test_a_folded_rows_finish_reads_the_work_it_leads_with():
-    """Finish on a folded row acts on its leading child, so that child decides it (#4126)."""
-    from dataclasses import replace
-
-    from agentdeck.work_derived import NOT_LIVE, DerivedStatus
-    from agentdeck.work_story import front_row
-    from agentdeck.work_tree import fold
-
-    rows, parents = _tree_rows()
-    said = "not live yet: VPS connector"
-
-    def unproven(row):
-        derived = DerivedStatus(NOT_LIVE, f"Needs you — {said}", summary=said)
-        return front_row(replace(row.card, derived=derived), current=False)
-
-    [child_leads] = fold([rows[10], unproven(rows[13])], parents=parents)
-    assert child_leads.lead.card.work_id == rows[13].card.work_id
-    assert child_leads.finish_unproven and child_leads.finish.action == "finish"
-
-    # The parent is the unproven one, and a child's question leads: Finish would act on it.
-    [parent_unproven] = fold([unproven(rows[10]), rows[11]], parents=parents)
-    assert parent_unproven.lead.card.work_id == rows[11].card.work_id
-    assert not parent_unproven.finish_unproven
-
-
 def test_a_parent_row_folds_its_children_and_leads_with_the_one_that_needs_you():
     from agentdeck.work_story import NEEDS_YOU, front_sections
     from agentdeck.work_tree import fold
@@ -2342,8 +1798,7 @@ def test_a_parent_row_folds_its_children_and_leads_with_the_one_that_needs_you()
 def test_a_parent_row_with_working_children_is_active_and_redraws_when_one_moves():
     from dataclasses import replace
 
-    from agentdeck.work_derived import DerivedInputs, derived_status
-    from agentdeck.work_story import IN_PROGRESS, NEEDS_YOU, front_row
+    from agentdeck.work_story import IN_PROGRESS
     from agentdeck.work_tree import fold
 
     rows, parents = _tree_rows()
@@ -2356,20 +1811,8 @@ def test_a_parent_row_with_working_children_is_active_and_redraws_when_one_moves
     [again] = fold(list(moved.values()), parents=parents)
     assert again.revision != row.revision
 
-    # #5745: a child whose live check failed asks for the parent only once its agent waits on
-    # nothing; while its own rerun is under way the parent does not need the person.
-    failed = DerivedInputs(
-        live_result="failed", live_line="live check failed: disk full", ended_at=NOW
-    )
-    for waits, section in (((("the rerun", None),), IN_PROGRESS), ((), NEEDS_YOU)):
-        derived = derived_status(replace(failed, waits=waits), now=NOW)
-        child = front_row(replace(rows[13].card, derived=derived), current=False)
-        [parent] = fold([rows[10], child], parents=parents)
-        assert (parent.section, child.section) == (section, section)
 
-
-def test_a_tree_folds_to_its_root_survives_a_cycle_and_drops_a_hidden_child():
-    from agentdeck.work_story import front_sections
+def test_a_tree_folds_to_its_root_and_survives_a_cycle():
     from agentdeck.work_tree import ancestors, fold
 
     rows, parents = _tree_rows()
@@ -2382,30 +1825,6 @@ def test_a_tree_folds_to_its_root_survives_a_cycle_and_drops_a_hidden_child():
     looped = {ids[10]: ids[11], ids[11]: ids[10]}
     assert ancestors(ids[10], looped) == (ids[11],)
     assert len(fold([rows[10], rows[11]], parents=looped)) == 1
-    # A hidden child is left out of its parent's row and its count, and stays its own row
-    # for the Hidden list to bring back.
-    shown, alone = fold(list(rows.values()), parents=parents, hidden={ids[11]})
-    assert ids[11] not in {child.card.work_id for child in shown.children}
-    assert "waits for you" not in shown.progress and alone is rows[11]
-    assert [row.card.work_id for row in front_sections([shown, alone], hidden={ids[11]}).hidden
-            ] == [ids[11]]
-    # An archived finished parent stays hidden when a child only starts working; only a
-    # question brings it back (second escalated review).
-    from dataclasses import replace
-
-    from agentdeck.work_story import FINISHED
-
-    archived = replace(rows[10], section=FINISHED, card=replace(
-        rows[10].card, finished_at=datetime.now(UTC) - timedelta(hours=1)))
-    [kept] = fold([archived, rows[12]], parents=parents, hidden={ids[10]})
-    assert kept.section == FINISHED and kept.lead is None
-    placed = front_sections([kept], now=datetime.now(UTC), hidden={ids[10]})
-    assert placed.hidden == (kept,) and placed.active == () and placed.finished == ()
-    # A hidden middle parent keeps what hangs under it: 13 under hidden 11 under 10.
-    middle = {**parents, ids[13]: ids[11]}
-    top, put = fold(list(rows.values()), parents=middle, hidden={ids[11]})
-    assert [child.card.work_id for child in top.children] == [ids[12]]
-    assert put.card.work_id == ids[11] and [c.card.work_id for c in put.children] == [ids[13]]
 
 
 def test_a_parent_no_agent_works_on_is_not_needs_you_by_itself():
@@ -2501,30 +1920,6 @@ def test_a_parent_no_agent_works_on_is_not_needs_you_by_itself():
     assert alone.progress == "1/1 done" and outer.lead is grandchild
 
 
-def test_a_child_that_newly_needs_you_ends_its_parents_hide():
-    """Owner's choice on #3622: a question is never buried under a hidden parent."""
-    from dataclasses import replace
-
-    from agentdeck.work_tree import hides_ended
-
-    rows, parents = _tree_rows()
-    parent_id = rows[10].card.work_id
-    hidden_at = datetime.now(UTC) - timedelta(hours=1)
-    later = replace(rows[11], stopped_at=hidden_at + timedelta(minutes=5))
-    earlier = replace(rows[11], stopped_at=hidden_at - timedelta(minutes=5))
-    assert hides_ended([rows[10], later], parents=parents,
-                       hidden_at={parent_id: hidden_at}) == {parent_id}
-    assert hides_ended([rows[10], earlier], parents=parents,
-                       hidden_at={parent_id: hidden_at}) == frozenset()
-    # Under a hidden grandparent too, and under a hidden middle parent.
-    middle = rows[13].card.work_id
-    deep = {**parents, later.card.work_id: middle}
-    assert hides_ended([rows[10], rows[13], later], parents=deep,
-                       hidden_at={middle: hidden_at}) == {middle}
-    assert hides_ended([rows[10], rows[13], later], parents=deep,
-                       hidden_at={parent_id: hidden_at}) == {parent_id}
-
-
 def test_the_parent_row_and_the_work_page_draw_the_tree():
     """#3622: the row's progress line opens the child that asks; the Work page lists the
     sub-issues with their state and says what the issue is part of."""
@@ -2541,7 +1936,7 @@ def test_the_parent_row_and_the_work_page_draw_the_tree():
         render_work_front,
         render_work_sections,
     )
-    from agentdeck.work_story import front_sections
+    from agentdeck.work_story import IN_PROGRESS, front_sections
 
     templates = Jinja2Templates(directory=str(app_mod._TEMPLATES_DIR))
     render_mod.register_filters(templates)
@@ -2555,8 +1950,9 @@ def test_the_parent_row_and_the_work_page_draw_the_tree():
     assert f'data-work-tree="{rows[11].card.work_id}"' in html
     assert f'href="{rows[11].card.href}"' in html and "1/4 done · 1 waits for you" in html
     assert f'data-work-id="{rows[11].card.work_id}"' not in html  # never a row of its own
-    # A phone opens the parent's own chat on its row too (#4949, was its Work page under D8),
-    # even while the row shows a child; with no chat of its own, its Work page.
+    # A phone opens the chat of the child that needs the person (#5793), else the parent's own
+    # (#4949): while the child only works, has no chat, or the parent itself asks. With no
+    # chat of its own either, its Work page.
     lead = folded[0].lead
     shown = replace(lead, card=replace(lead.card, chat_href="/chats/child"))
     with_chat = replace(folded[0], card=replace(folded[0].card, chat_href="/chats/x"))
@@ -2565,10 +1961,15 @@ def test_the_parent_row_and_the_work_page_draw_the_tree():
         page = render_work_front(templates, WorkOverview(front=front_sections([row])), "needs")
         return page.split('class="fr-body"', 1)[1].split(">", 1)[0]
 
-    assert 'data-chat-href="/chats/x"' in tap(replace(with_chat, lead=shown))
+    assert 'data-chat-href="/chats/child"' in tap(replace(with_chat, lead=shown))
+    assert 'data-chat-href="/chats/child"' in tap(replace(folded[0], lead=shown))
+    assert f'href="{with_chat.card.href}"' in tap(replace(with_chat, lead=shown))
     assert 'data-chat-href="/chats/x"' in tap(replace(with_chat, lead=None))
-    assert "data-chat-href" not in tap(replace(folded[0], lead=shown))
-    # Its Inbox card (#5349) does the same: no opening in place, the parent's own chat on a
+    assert 'data-chat-href="/chats/x"' in tap(with_chat)
+    assert "data-chat-href" not in tap(folded[0])
+    working = replace(with_chat, lead=shown, section=IN_PROGRESS, attention=None)
+    assert working.opens is working.card
+    # Its Inbox card (#5349) does the same: no opening in place, that child's chat on a
     # phone, and the progress line one tap from the child that asks.
     marked = replace(
         with_chat,
@@ -2579,7 +1980,7 @@ def test_the_parent_row_and_the_work_page_draw_the_tree():
     # The row's marks too: steps left for a person, and ready to test.
     assert 'class="fr-person"' in card and "✋1<" in card and "data-work-staging" in card
     head = card.split('class="fr-body ib-head"', 1)[1].split(">", 1)[0]
-    assert 'data-chat-href="/chats/x"' in head and "aria-expanded" not in head
+    assert 'data-chat-href="/chats/child"' in head and "aria-expanded" not in head
     assert " data-inbox" not in card and "1/4 done · 1 waits for you · 1 working &rarr;</a>" in card
     assert f'class="fr-tree ib-tree" href="{rows[11].card.href}"' in card
     # Its Recently stopped shortcut opens the same chat (review of 0a2d65c).
@@ -2587,8 +1988,8 @@ def test_the_parent_row_and_the_work_page_draw_the_tree():
     front = front_sections([stopped], now=datetime.now(UTC))
     assert front.stopped == (stopped,)
     page = render_work_front(templates, WorkOverview(front=front), "stopped")
-    assert 'class="fr fr-stopped' in page and 'data-chat-href="/chats/x"' in page
-    assert 'data-chat-href="/chats/child"' not in page
+    assert 'class="fr fr-stopped' in page and 'data-chat-href="/chats/child"' in page
+    assert 'data-chat-href="/chats/x"' not in page
 
     home = WorkRef("eerovil/agentdeck", 10)
     tree = work_tree.WorkTree(
@@ -2604,8 +2005,7 @@ def test_the_parent_row_and_the_work_page_draw_the_tree():
         ),
         counts=(1, 2),
     )
-    detail = WorkDetail(card=rows[10].card, workspace=None, chats=(),
-                        verifications=(), tree=tree)
+    detail = WorkDetail(card=rows[10].card, workspace=None, chats=(), tree=tree)
     section = dict(render_work_sections(templates, detail))["tree"]
     assert "Part of" in section and "#9 The map" in section
     assert "Sub-issues" in section and "1/2 done" in section
@@ -2632,8 +2032,7 @@ def test_the_parent_row_and_the_work_page_draw_the_tree():
     assert f'data-front-action="{button.action}"' in section
     assert (button.href or rows[11].card.href) in section
     # A Work in no tree draws nothing there.
-    plain = WorkDetail(card=rows[10].card, workspace=None, chats=(),
-                       verifications=())
+    plain = WorkDetail(card=rows[10].card, workspace=None, chats=())
     assert "data-work-tree" not in dict(render_work_sections(templates, plain))["tree"]
 
 
@@ -2703,8 +2102,7 @@ async def test_a_maps_work_page_draws_its_tickets_from_cached_reads():
     templates = Jinja2Templates(directory=str(app_mod._TEMPLATES_DIR))
     render_mod.register_filters(templates)
     tree = work_tree.WorkTree(counts=(1, 3), diagram=diagram)
-    detail = WorkDetail(card=rows[10].card, workspace=None, chats=(),
-                        verifications=(), tree=tree)
+    detail = WorkDetail(card=rows[10].card, workspace=None, chats=(), tree=tree)
     section = dict(render_work_sections(templates, detail))["tree"]
     assert "Map" in section and "1/3 done" in section and "data-work-tree-child" not in section
     assert 'href="/works/github_issue:eerovil%2Fagentdeck%2312"' in section
@@ -2817,11 +2215,11 @@ async def test_a_maps_pages_and_pushes_point_at_its_waiting_questions():
     from fastapi.templating import Jinja2Templates
 
     from agentdeck import app as app_mod
-    from agentdeck import work_tree
+    from agentdeck import work_chats, work_tree
     from agentdeck.web import render as render_mod
     from agentdeck.web import work_view
     from agentdeck.web.work_view import WorkDetail, WorkOverview, render_work_front
-    from agentdeck.work_story import front_row, front_sections
+    from agentdeck.work_story import IN_PROGRESS, front_row, front_sections
 
     rows, parents = _tree_rows()
     asks = WorkAttention("c:a:t11", "Ticket chat", "waiting", "/chats/t11", asks=True,
@@ -2842,11 +2240,13 @@ async def test_a_maps_pages_and_pushes_point_at_its_waiting_questions():
     # Only the sentence that asks, not what the agent found (#3736).
     assert asked.line == "Lists: Which lists does the deck keep?"
     assert asked.href == "/chats/t11#pending-interaction" and asked.title == "Decide lists"
-    # A ticket the owner hid keeps its own row for the Hidden list: listed, so not blocked.
-    put = work_tree.fold(list(rows.values()), parents=parents, counts={map_id: (1, 5)},
-                         hidden={ticket})
-    shown = next(item for item in put if item.card.work_id == map_id)
-    assert shown.progress == "1/5 done · 1 working · 1 blocked"
+    # One that only asks Finish is done on GitHub: a row of its own, and never blocked (#5786).
+    closed = front_row(replace(rows[13].card, work_state="done", awaiting_finish=True),
+                       current=False)
+    shown, apart = work_tree.fold(list({**rows, 13: closed}.values()), parents=parents,
+                                  counts={map_id: (2, 5)})
+    assert apart is closed
+    assert shown.progress == "2/5 done · 1 asks you · 1 working · 1 blocked"
     # A ticket no agent started waits on the open ones, not on the owner (#3736): it neither
     # leads the row nor counts as Not started, until it is all that is left.
     unstarted = front_row(replace(rows[13].card, start_label="agent"), current=False)
@@ -2860,16 +2260,6 @@ async def test_a_maps_pages_and_pushes_point_at_its_waiting_questions():
     quiet = {10: rows[10], 13: unstarted}
     [alone] = work_tree.fold(list(quiet.values()), parents=parents, counts={map_id: (1, 5)})
     assert alone.lead.card.work_id == unstarted.card.work_id
-    # A deck-run ticket asking in its own chat, with no Deckhand card, asks too.
-    from agentdeck.work_derived import QUESTION, DerivedStatus
-
-    chat_asks = front_row(replace(rows[13].card, derived=DerivedStatus(
-        QUESTION, "Needs you — Which?", summary="Which?", chat_href="/chats/t12")),
-        current=True)
-    [derived] = work_tree.fold([rows[10], chat_asks], parents=parents, counts={map_id: (1, 5)})
-    assert [(q.line, q.href) for q in derived.map.questions] == [
-        ("Which?", "/chats/t12#pending-interaction")
-    ]
 
     templates = Jinja2Templates(directory=str(app_mod._TEMPLATES_DIR))
     render_mod.register_filters(templates)
@@ -2878,8 +2268,34 @@ async def test_a_maps_pages_and_pushes_point_at_its_waiting_questions():
     assert "Make wayfinder great" in html and "Issue 10" not in html
     assert "Lists: Which lists does the deck keep?" in html and "never read" not in html
     assert 'class="fr-tree" href="/chats/t11#pending-interaction"' in html
-    # A phone tap on the map's row opens the map's own chat, not the one that asks (#4949).
-    assert 'data-chat-href="/chats/t11"' not in html
+    # A phone tap on the map's row opens the leading ticket's chat, and every list shows that
+    # ticket's words (#5793); the map's own chat when that ticket has none (#4949).
+    assert "data-chat-href" not in html
+    tickets = tuple(
+        replace(child, card=replace(child.card, chat_href=f"/chats/t{number}"))
+        for number, child in enumerate(row.children, start=11)
+    )
+    asking = next(child for child in tickets if child.card.work_id == ticket)
+    other = next(child for child in tickets if child.card.work_id != ticket)
+    other = replace(other, section="needs_you", attention=replace(
+        asking.attention, reason="Says it in prose"))
+    moved = datetime.now(UTC)
+    led = {
+        child.card.work_id: replace(row, children=tickets, lead=child, stopped_at=moved)
+        for child in (asking, other)
+    }
+    quiet = replace(led[ticket], section=IN_PROGRESS, attention=None)
+    assert led[ticket].asked == asked and quiet.asked is None and quiet.opens is quiet.card
+    for work_id, led_row in led.items():
+        assert led_row.opens.work_id == work_id
+        front = WorkOverview(front=front_sections([led_row], now=moved))
+        pages = [render_work_front(templates, front, part)
+                 for part in ("needs", "inbox", "stopped")]
+        for page in (*pages, repr(work_chats.chat_row(led_row))):
+            assert led_row.opens.chat_href in page
+            assert ("Which lists does the deck keep?" in page) is (work_id == ticket)
+    # Another leader alone draws the row again, though no ticket changed.
+    assert len({led_row.revision for led_row in led.values()}) == 2
     mapped = replace(row, card=replace(row.card, chat_href="/chats/map"))
     mapped_html = render_work_front(
         templates, WorkOverview(front=front_sections([mapped])), "needs"
@@ -2936,8 +2352,7 @@ async def test_a_maps_pages_and_pushes_point_at_its_waiting_questions():
     assert box["11"].href == asked.href and box["12"].href.startswith("/works/")
     assert [item.work_id for item in diagram.questions] == [ticket]
     tree = work_tree.WorkTree(counts=(1, 5), diagram=diagram)
-    detail = WorkDetail(card=rows[10].card, workspace=None, chats=(),
-                        verifications=(), tree=tree)
+    detail = WorkDetail(card=rows[10].card, workspace=None, chats=(), tree=tree)
     section = dict(work_view.render_work_sections(templates, detail))["tree"]
     assert "Waiting for you" in section and f'data-wm-question="{ticket}"' in section
     assert asked.line in section and "never read" not in section
@@ -3048,24 +2463,18 @@ def test_a_changed_question_box_redraws_the_work_pages_questions(tmp_path):
     render.register_filters(templates)
     section = templates.get_template("partials/work_detail.html")
 
-    def detail(ids, owner_ids=()):
+    def detail(ids):
         ask = WorkAttention(
             "codex:test:thread-1", "Chat", "needs_input", "/sessions/x", asks=True,
             question="Which colour?", interaction="question", question_ids=ids,
         )
-        derived = SimpleNamespace(kind="question", question_ids=owner_ids)
-        card = SimpleNamespace(
-            derived=derived, work_id=WORK.work_id, attention=(ask,), href="/works/x"
-        )
+        card = SimpleNamespace(work_id=WORK.work_id, attention=(ask,), href="/works/x")
         return WorkDetail(card, None, (), ())
 
     def drawn(d):
         return section.render(section="questions", detail=d, status=None)
 
+    line = SimpleNamespace(asks_held=False)
     both, one = detail(("msg-1:0", "msg-1:1")), detail(("msg-1:1",))
-    assert SECTION_INPUTS["questions"](both, None) != SECTION_INPUTS["questions"](one, None)
+    assert SECTION_INPUTS["questions"](both, line) != SECTION_INPUTS["questions"](one, line)
     assert drawn(both) != drawn(one) and 'hx-trigger="load"' in drawn(one)
-    # The owning chat's box, read from the Work's line, moves it the same way.
-    mine, other = detail((), ("q1",)), detail((), ("q2",))
-    assert SECTION_INPUTS["questions"](mine, None) != SECTION_INPUTS["questions"](other, None)
-    assert drawn(mine) != drawn(other)

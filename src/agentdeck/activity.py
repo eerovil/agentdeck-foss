@@ -173,22 +173,32 @@ def _payload(line: bytes) -> tuple[str, str, dict] | None:
     return str(record.get("event") or ""), str(record.get("received_at") or ""), body
 
 
-def read_github(root: Path, since: datetime, repo: str = "") -> GitHubActivity:
-    """Merges and closes after ``since`` from the webhook streams, and every title seen."""
+def read_github(
+    root: Path, since: datetime, repo: str = "", merged_since: datetime | None = None
+) -> GitHubActivity:
+    """Merges and closes after ``since`` from the webhook streams, and every title seen. With
+    ``merged_since``, a merge after that counts in every notice received after ``since``."""
     found = GitHubActivity()
     for live in streams(root, repo):
         try:
             for line in stream_lines(live, since, found.unreadable):
                 parsed = _payload(line)
                 if parsed is not None:
-                    _apply(found, since, *parsed)
+                    _apply(found, since, merged_since or since, *parsed)
         except OSError as exc:
             logger.warning("activity: stream %s unreadable: %s", live, exc)
             found.unreadable.append(f"{live.parent.name}/{live.stem}")
     return found
 
 
-def _apply(found: GitHubActivity, since: datetime, event: str, received: str, body: dict) -> None:
+def _apply(
+    found: GitHubActivity,
+    since: datetime,
+    merged_since: datetime,
+    event: str,
+    received: str,
+    body: dict,
+) -> None:
     repository = body.get("repository")
     name = repository.get("full_name") if isinstance(repository, dict) else None
     if not isinstance(name, str):
@@ -201,7 +211,7 @@ def _apply(found: GitHubActivity, since: datetime, event: str, received: str, bo
             return
         key = (name, pull["number"])
         merged_at = _parse_time(pull.get("merged_at"))
-        if action == "closed" and pull.get("merged") and merged_at and merged_at >= since:
+        if action == "closed" and pull.get("merged") and merged_at and merged_at >= merged_since:
             found.merged[key] = {
                 "ref": f"{name}#{pull['number']}",
                 "title": str(pull.get("title") or ""),

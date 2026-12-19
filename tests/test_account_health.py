@@ -163,3 +163,30 @@ def test_provider_quota_reset_handles_twelve_hour_boundaries(text, now, expected
 )
 def test_provider_quota_reset_rejects_malformed_boundaries(text):
     assert account_health.stated_reset_at(text) is None
+
+
+def test_a_refusal_that_arrives_while_an_older_one_is_cleared_stays(tmp_path, monkeypatch):
+    """#5749: both ways to forget a refusal read it first; a newer one may come in between."""
+    now = datetime(2026, 9, 9, 8, 0, tzinfo=UTC)
+    account, newer = "claude_code:main", now + timedelta(hours=2)
+    original = account_health.clear
+
+    def late(*args):
+        account_health.trip_hard_quota(tmp_path, account, reason="newer", now=newer)
+        return original(*args)
+
+    def older(clears_at=None):
+        original(tmp_path, account)
+        account_health.trip_hard_quota(
+            tmp_path, account, reason="older", clears_at=clears_at, now=now
+        )
+
+    monkeypatch.setattr(account_health, "clear", late)
+    older(now + timedelta(hours=1))
+    kept = account_health.open_circuit(tmp_path, account, now=newer)
+    assert kept is not None and kept.reason == "newer"
+    older()
+    assert not account_health.reconcile_healthy_usage(
+        tmp_path, account, fetched_at=now + timedelta(hours=1), percentages=(10.0, 20.0)
+    )
+    assert account_health.open_circuit(tmp_path, account, now=newer).reason == "newer"

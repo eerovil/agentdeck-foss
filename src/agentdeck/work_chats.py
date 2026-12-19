@@ -1,0 +1,277 @@
+"""The front page as chats (#5763): one list of Works, newest first, each row read like a
+messenger's: a face, the last thing said, a time.
+
+Built from the same ``FrontSections`` as the status page, so the two can never disagree about
+what a Work is doing; this module only says it another way. A row carries what it shows and
+nothing more, so its ``revision`` moves only when the reader would see a change: a working
+chat moves every few seconds, and its row is neither sent again nor moved for that.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, fields
+from datetime import UTC, datetime
+from functools import cached_property
+
+from .work_attention import ISSUE_CLOSED, NEEDS_ANSWER, UNSTARTED
+from .work_facts import MERGED
+from .work_overview import WorkCard
+from .work_story import FINISHED, IN_PROGRESS, NEEDS_YOU, FrontRow, FrontSections
+
+# What a row is, which draws its face, its line and the chip that lists it.
+ASK = "ask"  # asks a question
+STUCK = "stuck"  # waits on the person for anything else: a review, a merge, a retry
+TIDY = "tidy"  # a quick clean-up: its issue closed, or no agent works on it
+RUN = "run"
+WAIT = "wait"  # waits on something automatic, or has nothing current
+TEST = "test"  # a person tests it before the merge
+LIVE = "live"  # merged, its live check still to come
+TRY = "try"  # live, and only a person can see whether it works
+DONE = "done"
+PARK = "park"
+
+_FLOOR = datetime.min.replace(tzinfo=UTC)
+# ``<kind> until 14:20`` or ``until Dec 18 09:00`` (``clock``): the next look.
+_UNTIL = re.compile(r",? until ((?:[A-Z][a-z]{2} \d{1,2} )?\d{1,2}:\d{2})")
+_LEAD = re.compile(r"^[\w.-]*#\d+: ")  # a child's ``#12: `` or ``repo#12: ``
+_ASKED = re.compile(r"^answer in the chat: ")
+# How a chat ended without a next step (the retired Work status line, #5826), after what is known of
+# the live check: the reader wants the agent's own words, else that note.
+_ENDED = re.compile(
+    r"^(?:no live check recorded · |(?P<note>.+) · )?the agent ended without a next step"
+    r'(?: · last said "(?P<said>.+)")?(?: · [^"]*)?$'
+)
+
+
+@dataclass(frozen=True)
+class ChatRow:
+    work_id: str
+    href: str
+    chat_href: str
+    project: str
+    source: str  # owner/repo#number, the row's tooltip
+    emoji: str
+    title: str
+    state: str
+    label: str  # the bold start of the line: the question, "Try it:", what it waits for
+    line: str
+    foot: str
+    at: datetime | None  # the row's place in the list and the time it shows
+    unread: bool = False
+    # The newest thing that makes it unread: "Mark all read" reads up to this, no further.
+    newest: datetime | None = None
+    starred: bool = False
+    # Needs you only: what the stop sound tells a new stop by (``work_stop_sound.js``).
+    category: str = ""
+    stopped_at: datetime | None = None
+    unseen: bool = False
+    # The old page's group it is in, when a link can ask for that group alone (``_groups``).
+    group: str = ""
+    # The Work a swipe to the left finishes: only when nothing but Finish is left to do.
+    finish: str = ""
+
+    @cached_property
+    def revision(self) -> str:
+        return self._revision([item.name for item in fields(self)])
+
+    @cached_property
+    def star_revision(self) -> str:
+        """Its face in the strip above the list, which shows less: a reply does not redraw it."""
+        return "s-" + self._revision(
+            ["work_id", "project", "href", "chat_href", "title", "emoji", "state"]
+        )
+
+    def _revision(self, names: list[str]) -> str:
+        shown = repr([getattr(self, name) for name in names])
+        return hashlib.sha1(shown.encode(), usedforsecurity=False).hexdigest()[:12]
+
+
+def state_of(row: FrontRow) -> str:
+    if row.section == NEEDS_YOU:
+        category = getattr(row.attention, "category", "")
+        if category == NEEDS_ANSWER:
+            return ASK
+        return TIDY if category in {ISSUE_CLOSED, UNSTARTED} else STUCK
+    if row.section == FINISHED:
+        return RUN if row.continued and row.card.working_count else DONE
+    if row.section == IN_PROGRESS:
+        if row.parked:
+            return PARK
+        if row.trying:
+            return TRY
+        if row.testing:
+            return TEST
+        if row.live:
+            return LIVE
+        return WAIT if row.waits else RUN
+    return WAIT
+
+
+def _placed(row: FrontRow, state: str, since: Mapping[str, datetime]) -> datetime | None:
+    """When the row last had something to say. A working one keeps the moment it began: its
+    chat moves all the time, and rows trading places under a thumb cannot be tapped."""
+    card, actor = row.card, row.actor
+    moved = max((c.last_activity for c in (card, actor) if c.last_activity), default=None)
+    if row.section == FINISHED:
+        moved = row.finished_order or moved
+    if state != RUN:
+        return moved
+    # A finished Work whose chat carried on keeps its status, and a step listed only inside its
+    # epic has none logged, so nothing says when these began: ten-minute steps, so the place
+    # does not move with every step of the agent either.
+    began = since.get(actor.work_id) if row.section != FINISHED else None
+    if began or moved is None:
+        return began
+    return moved.replace(minute=moved.minute // 10 * 10, second=0, microsecond=0)
+
+
+def _says(row: FrontRow, state: str) -> tuple[str, str]:
+    """(the bold start, the rest) of what the row says under its name."""
+    line = _UNTIL.sub("", row.line)
+    said = row.actor.said
+    if state == RUN:
+        rest = _LEAD.sub("", line)
+        return "", "" if rest == "Working" else rest
+    if state in {ASK, STUCK}:
+        asked = row.asked
+        bare = _ASKED.sub("", _LEAD.sub("", asked.line if asked else line))
+        if ended := _ENDED.match(bare):
+            bare = ended["said"] or ended["note"] or "Stopped without a next step"
+        bare = bare.strip('"')
+        if state == ASK:
+            return bare or row.status.headline, ""
+        return getattr(row.attention, "label", "") or row.status.headline, bare
+    if state == TRY:
+        return "Try it:", re.sub(r"^.*?Try it: ?", "", _LEAD.sub("", line)) or said
+    if state == TIDY:
+        return getattr(row.attention, "label", ""), said
+    if state == DONE and not said:
+        # The deck lets a finished Work's chat go from memory (#2841), its words with it.
+        merged = [f"#{output.number}" for output in row.card.outputs if output.state == MERGED]
+        said = f"Merged {', '.join(merged)}" if merged else ""
+    if state in {WAIT, TEST, LIVE, PARK}:
+        # No ring or badge says which of these it is, so the words do; a date (#5766) says when.
+        label = line if line.startswith("Waiting until ") else row.status.headline
+        return label, said or ("" if line == label else line)
+    return "", said or line or row.status.headline
+
+
+def _foot(row: FrontRow, state: str) -> str:
+    until = _UNTIL.search(row.line) if state not in {ASK, RUN} else None
+    steps = row.card.for_person
+    return " · ".join(
+        part
+        for part in (
+            row.card.project,
+            f"next look {until[1]}" if until else "",
+            row.progress,
+            f"✋ {steps} for you" if steps else "",
+        )
+        if part
+    )
+
+
+def _speakers(row: FrontRow) -> tuple[WorkCard, ...]:
+    """The Works whose replies make the row unread: while a tap opens a sub-issue's chat
+    (#5793), that one alone, so opening the row always reads it."""
+    return (row.card, row.actor) if row.opens is row.card else (row.opens,)
+
+
+def _said(row: FrontRow) -> list[datetime]:
+    return [card.said_at for card in _speakers(row) if card.said_at is not None]
+
+
+def _read(opened: Mapping[str, datetime], *cards: WorkCard) -> datetime | None:
+    return max((opened[c.work_id] for c in cards if c.work_id in opened), default=None)
+
+
+def replied(row: FrontRow, opened: Mapping[str, datetime]) -> bool:
+    """Its agent answered after a person last opened it, and is not working on. A sub-issue's
+    reply is read by opening either its own Work or the row's."""
+    said = any(
+        card.said_at is not None
+        and (read := _read(opened, row.card, card)) is not None
+        and card.said_at > read
+        for card in _speakers(row)
+    )
+    return said and state_of(row) != RUN
+
+
+def chat_row(
+    row: FrontRow,
+    *,
+    since: Mapping[str, datetime] | None = None,
+    opened: Mapping[str, datetime] | None = None,
+    group: str = "",
+) -> ChatRow:
+    """One Work as a chat. ``since`` is when each Work began what it does now and ``opened``
+    when a person last opened it: its agent's reply after that makes the row unread. A Work
+    never opened is unread only when it needs the person, or a new deck would be all unread."""
+    card = row.card
+    state = state_of(row)
+    label, line = _says(row, state)
+    opened = opened or {}
+    read = _read(opened, card, row.actor)
+    # The stop is as the last pass saw it; the opening may be newer.
+    new = row.unseen and (read is None or row.stopped_at is None or row.stopped_at > read)
+    unread = new or replied(row, opened)
+    stopped = [row.stopped_at] if new and row.stopped_at is not None else []
+    return ChatRow(
+        work_id=card.work_id,
+        href=card.href,
+        chat_href=row.opens.chat_href,
+        project=card.project,
+        source=card.source_label,
+        emoji=card.emoji,
+        title=row.map.title if row.map is not None else card.title,
+        state=state,
+        label=label,
+        line=line,
+        foot=_foot(row, state),
+        at=_placed(row, state, since or {}),
+        unread=unread,
+        newest=max([*_said(row), *stopped], default=None) if unread else None,
+        starred=row.starred,
+        category=getattr(row.attention, "category", "") if row.section == NEEDS_YOU else "",
+        stopped_at=row.stopped_at,
+        unseen=new,
+        group=group,
+        finish=row.finish_all_id if row.section == NEEDS_YOU else "",
+    )
+
+
+def _groups(front: FrontSections) -> dict[str, str]:
+    """The old page's groups a link can land on that have no chip of their own (#5349), by
+    Work. ``state`` is not enough: a quiet starred Work also says it waits, and one finished
+    long ago, listed for its star, is not in Recently finished."""
+    return {
+        row.card.work_id: group
+        for group, rows in (
+            (WAIT, front.waiting),
+            (TEST, front.testing),
+            (LIVE, front.live),
+            (PARK, front.parked),
+            (DONE, front.recent),
+        )
+        for row in rows
+    }
+
+
+def chat_rows(
+    front: FrontSections,
+    *,
+    since: Mapping[str, datetime] | None = None,
+    opened: Mapping[str, datetime] | None = None,
+) -> tuple[ChatRow, ...]:
+    """Every Work the front page lists, once each, the newest first."""
+    groups = _groups(front)
+    rows = [
+        chat_row(row, since=since, opened=opened, group=groups.get(row.card.work_id, ""))
+        for row in front.rows
+    ]
+    rows.sort(key=lambda row: row.work_id)
+    rows.sort(key=lambda row: row.at or _FLOOR, reverse=True)
+    return tuple(rows)

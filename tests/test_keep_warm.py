@@ -137,45 +137,6 @@ def test_a_chat_whose_only_wait_is_a_time_over_five_hours_away_is_not_pinged(wai
     assert keep_warm.waits_only_on_a_far_time(waits, T0) is far
 
 
-def test_the_deck_pass_skips_a_far_wait_unless_something_else_may_wake_the_chat(monkeypatch):
-    """#4752: a wake that far away is cold whatever was sent, unless a review, a merge
-    queue, a test run or a job may wake the chat before it."""
-    from agentdeck import work_router
-
-    owners = {1: "far", 2: "near", 3: "review", 4: "tests", 5: "job", 6: "none"}
-    monkeypatch.setattr(
-        work_router, "owner_of_issue", lambda state, repo, number, proj: (owners[number],)
-    )
-    waits = {chat: (_wait(),) for chat in owners.values()}
-    waits |= {"near": (_wait(hours=2),), "none": ()}
-    tended = []
-    app = SimpleNamespace(
-        state=SimpleNamespace(
-            keep_warm=SimpleNamespace(
-                tend=lambda chats, now: tended.append(list(chats)),
-                # Counted from the last real turn: at 15:00 a wait at 17:30 is 2.5 hours
-                # away, and still past any cache a ping of a turn at 12:00 can leave.
-                last_turn=lambda chat: None if chat == "none" else T0,
-            ),
-            app_state=SimpleNamespace(work_projection=lambda: None),
-            wake_on=SimpleNamespace(registry=SimpleNamespace(for_chat=waits.__getitem__)),
-        )
-    )
-    cards = [_card(f"github_issue:o/r#{n}", "review" if n == 3 else "waiting") for n in owners]
-    cards[3].verification = SimpleNamespace(status="running")
-    cards[4].jobs = (object(),)
-
-    waits["late"] = (_wait(hours=5.5),)
-    owners[7] = "late"
-    cards.append(_card("github_issue:o/r#7", "waiting"))
-    keep_warm.tend_waiting_chats(app, cards, now=T0 + timedelta(hours=3))
-    assert tended == [["near", "review", "tests", "job", "none"]]
-    # A deck with no wait registry judges as before.
-    del app.state.wake_on
-    keep_warm.tend_waiting_chats(app, cards, now=T0 + timedelta(hours=3))
-    assert tended[1] == ["far", "near", "review", "tests", "job", "none", "late"]
-
-
 def test_an_account_at_its_limit_or_of_unknown_usage_is_not_spent_on():
     def usage(*values, stale=False):
         return UsageSnapshot(

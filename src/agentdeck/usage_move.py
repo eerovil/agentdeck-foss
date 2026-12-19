@@ -324,7 +324,7 @@ async def start_moved_leg(app: Any, move: Move) -> str:
         mid_task=True,
     )
     if move.repository:
-        from .work_start import work_accounts
+        from .chat_start import work_accounts
 
         eligible = work_accounts(app, move.repository)
         if not any(candidate.key == account.key for candidate in eligible or ()):

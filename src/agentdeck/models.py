@@ -897,6 +897,21 @@ class InteractionOption:
     value: str | None = None
 
 
+def question_parts(prompt: str) -> tuple[str, str]:
+    """``prompt``'s first paragraph, which asks, and the context under it (#5755).
+
+    A blank line inside a code block ends no paragraph: the block is the one thing the
+    page's markdown reads across lines, so cutting it would spoil both parts.
+    """
+    # Blank lines around it go; the first line's own indent stays.
+    prompt = re.sub(r"\A(?:[^\S\n]*\n)+", "", prompt).rstrip()
+    for gap in re.finditer(r"\n[ \t\r]*\n", prompt):
+        asked = prompt[: gap.start()]
+        if asked.count("```") % 2 == 0:
+            return asked.rstrip(), prompt[gap.end() :].strip("\r\n")
+    return prompt, ""
+
+
 @dataclass(frozen=True)
 class InteractionQuestion:
     id: str
@@ -906,6 +921,10 @@ class InteractionQuestion:
     allow_other: bool = False
     secret: bool = False
     multiselect: bool = False  # render checkboxes (many answers) rather than radios
+
+    @property
+    def parts(self) -> tuple[str, str]:
+        return question_parts(self.prompt)
 
 
 @dataclass(frozen=True)

@@ -3662,6 +3662,10 @@ _BUBBLE = ("(s => s.hidden ? null : s.textContent)("
 _VOICE_MODE_JS = "**/static/voice_mode.js*"
 
 
+# In the deck chat 🎧 opens the voice conversation (#5767) unless this device chose voice
+# mode, as these tests of voice mode there do.
+_NO_CONVERSATION = "localStorage.setItem('agentdeck:voice-talk-off', '1')"
+
 # Someone who taps 🎤 each time it goes back to waiting for the name in After replies, so
 # it listens on as these tests need.
 _TAPS_ON = """(() => { if (window.__tapsOn) return; window.__tapsOn = setInterval(() => {
@@ -5876,13 +5880,14 @@ async def test_after_replies_listens_by_itself_once_the_agent_has_spoken(tmp_pat
               + '<form data-interaction-kind="question">'
               + '<input type="hidden" name="interaction_id" value="' + id + '">'
               + '<fieldset><p class="interaction-prompt">Which one?</p>'
+              + '<p class="interaction-prompt interaction-context">Nine errors.</p>'
               + '<label><input type="radio" name="a" value="Bravo"><strong>Bravo</strong>'
               + '</label></fieldset></form></div>';
             slot.dispatchEvent(new CustomEvent('htmx:sseMessage', { bubbles: true })); }"""
         host.hold = True
         await page.evaluate(box, "q-5628")
-        await _until(page, "the box is read",
-                     lambda: any("Which one?" in line for line in host.said))
+        await _until(page, "the box and its context are read (#5755)", lambda: all(
+            any(part in line for line in host.said) for part in ("Which one?", "Nine errors.")))
         await page.wait_for_timeout(500)
         await headphones.click()
         await page.wait_for_timeout(500)
@@ -6181,7 +6186,8 @@ async def test_voice_mode_stays_on_the_deck_chat_while_another_page_is_open_over
     app.state.db.record_deck_chat_start("deck-token", meta_chat.FIRST)
     state.budget_db.record_session_token("deck-token", "codex:test:sid")
     async with _live_server(app) as base_url, async_playwright() as playwright:
-        browser, page, host = await _voice_page(playwright, base_url)
+        browser, page, host = await _voice_page(
+            playwright, base_url, scripts=(_NO_CONVERSATION,))
         sent = []
 
         async def fulfil(route):

@@ -7,6 +7,7 @@ import http.client
 import json
 import re
 import subprocess
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -1252,6 +1253,99 @@ def test_outcome_failures(raw: str, code: int, reason: str) -> None:
     assert run.status == rp.FAILED and reason in run.reason
 
 
+def _result(**fields) -> dict:
+    """The last line of a real ``claude -p --output-format stream-json`` run, cut to size."""
+    usage = {
+        "input_tokens": 900,
+        "cache_creation_input_tokens": 90,
+        "cache_read_input_tokens": 10,
+        "output_tokens": 50,
+    }
+    return {
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "num_turns": 1,
+        "result": "VERDICT: pass",
+        "total_cost_usd": 0.0123,
+        "usage": usage,
+    } | fields
+
+
+def _said(*blocks: dict) -> dict:
+    return {"type": "assistant", "message": {"content": list(blocks)}}
+
+
+LIMIT = "You've hit your session limit · resets 3pm (Europe/Helsinki)"
+
+
+def test_claude_runs_with_every_tool_off(tmp_path: Path, monkeypatch) -> None:
+    """#5749 A1: the measured call, on the pool account's own home, with nothing it could use."""
+    monkeypatch.setattr(rp.shutil, "which", lambda name: "/usr/bin/true")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "not-for-the-review")
+    seen = {}
+
+    def call(argv, **kw):
+        seen.update(kw, argv=argv)
+        return rp.subprocess.CompletedProcess(argv, 0, _events(_said(), _result()), "")
+
+    monkeypatch.setattr(rp.subprocess, "run", call)
+    done = rp.run("text", tmp_path / "a", model="m", effort="high", claude_home=tmp_path)
+    assert (done.status, done.answer, done.cost) == (rp.PACKAGE, "VERDICT: pass", 0.0123)
+    # Cached input is inside the total, as the pool counts it.
+    assert done.usage == dict(input_tokens=1000, cached_input_tokens=10, output_tokens=50)
+    argv, env = seen["argv"], seen["env"]
+    for flag, value in (
+        ("--tools", ""),
+        ("--setting-sources", ""),
+        ("--model", "m"),
+        ("--effort", "high"),
+        ("--system-prompt", rp.CLAUDE_SYSTEM),
+    ):
+        assert argv[argv.index(flag) + 1] == value
+    assert {"--strict-mcp-config", "--disable-slash-commands"} <= set(argv)
+    assert "--no-session-persistence" in argv and seen["input"] == "text"
+    assert env["CLAUDE_CONFIG_DIR"] == str(tmp_path) and env["DISABLE_PROMPT_CACHING"] == "1"
+    assert env["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false"  # else the account's connectors are on
+    assert "ANTHROPIC_API_KEY" not in env
+    gone = rp.run("text", tmp_path / "a", claude_home=tmp_path / "gone")
+    assert gone.status == rp.FAILED and "account folder" in gone.reason
+
+
+@pytest.mark.parametrize(
+    ("raw", "code", "reason"),
+    [
+        (_events(_result()), 124, "timed out"),
+        (_events(_said()) + '{"type": "assi', 137, "timed out"),
+        (_events(_result()), 1, "did not finish (exit 1)"),
+        (_events(_said()), 0, "did not finish"),
+        ("not json\n", 0, "not JSON"),
+        (_events(_result(), _result()), 0, "more than one turn"),
+        (_events(_result(num_turns=2)), 0, "more than one turn"),
+        (_events(_result(result=None)), 0, "no answer"),
+        (_events(_result(is_error=True, result="overloaded")), 1, "error: overloaded"),
+        (_events(_result(subtype="error_during_execution", result=None)), 0, "reported an error"),
+        (_events(_said({"type": "tool_use", "name": "Bash"}), _result()), 0, "a tool: Bash"),
+        (_events(_said({"type": "server_tool_use"}), _result()), 0, "a tool: server_tool_use"),
+    ],
+)
+def test_claude_outcome_failures(raw: str, code: int, reason: str) -> None:
+    """#5749 A5: every way a call can end other than one answer is a failed run with why."""
+    run = rp.claude_outcome(raw, code)
+    assert run.status == rp.FAILED and reason in run.reason and run.refusal is None
+
+
+@pytest.mark.parametrize("code", [0, 1])
+def test_a_used_up_claude_account_is_reported_with_its_reset(code: int) -> None:
+    """#5749 A7: the account's own limit, never one model's."""
+    run = rp.claude_outcome(_events(_result(is_error=True, result=LIMIT)), code)
+    assert run.status == rp.FAILED and "used up" in run.reason
+    assert run.refusal["evidence"] == LIMIT and run.refusal["clears"] > run.refusal["seen"]
+    cap = "You've hit your Sonnet limit · resets 3pm (Europe/Helsinki)"
+    run = rp.claude_outcome(_events(_result(is_error=True, result=cap)), code)
+    assert run.status == rp.FAILED and run.refusal is None
+
+
 def test_build_only_prints_the_package(repo: Path, capsys) -> None:
     """A10: the command builds without running Codex or reading GitHub."""
     base, head = _branch(repo)
@@ -1280,6 +1374,24 @@ def test_the_pool_runs_a_built_package_and_keeps_its_report_whole(
     assert json.loads(report.read_text()) == printed
     assert (printed["route"], printed["verdict"]) == ("package", "pass")
     assert not report.with_suffix(".tmp").exists()
+    # #5749 A22: the pool may have given a late unit up, so it makes no call.
+    report.unlink()
+    assert rp.main([*args, "--not-after", str(time.time() - 1)]) == 1
+    assert len(seen) == 1 and not report.exists() and "too late" in capsys.readouterr().err
+    assert rp.main([*args, "--not-after", str(time.time() + 60)]) == 0 and len(seen) == 2
+    # A3, A7: a Claude run's own price and refusal are kept, on the chosen model's defaults.
+    monkeypatch.setattr(
+        rp,
+        "run",
+        lambda text, _, **k: (
+            seen.append(k) or rp.Run(rp.FAILED, "used up", cost=0.5, refusal={"seen": 1.0})
+        ),
+    )
+    rp.main([*args, "--claude-home", str(tmp_path)])
+    assert seen[-1] == dict(model="claude-sonnet-5-5", effort="high", claude_home=tmp_path)
+    kept = json.loads(report.read_text())
+    assert (kept["route"], kept["cost_usd_estimate"]) == ("failed", 0.5)
+    assert kept["refusal"] == {"seen": 1.0}
     with pytest.raises(SystemExit):
         rp.main(["--head", "abc"])
 
@@ -1355,51 +1467,6 @@ def _consumer(repo, tmp_path_factory):
     return other
 
 
-def test_work_package_reviews_both_sides_of_a_contract(repo, tmp_path_factory):
-    from agentdeck import work_review_inputs
-    from agentdeck.review_refs import ReviewBusy
-
-    other = _consumer(repo, tmp_path_factory)
-    base = _git(repo, "rev-parse", "HEAD")
-    _git(repo, "update-ref", "refs/remotes/origin/master", base)
-    producer = _commit(repo, {"api.py": "return_field = 'total'\n"}, "producer")
-    consumer = _commit(other, {"client.py": "print(reply['amount'])\n"}, "consumer")
-    issue = _for(producer)
-    walk = issue["comments"][1]
-    sibling = "o/client#9"
-    issue["comments"].append(
-        dict(
-            walk,
-            url=walk["url"] + "2",
-            body=walk["body"].replace("#7", sibling).replace(producer, consumer),
-        )
-    )
-    single = rp.build(repo, base=base, head=producer, issue=issue, pull=PULL, others=(sibling,))
-    assert "return_field" in single.text and "reply['amount']" not in single.text
-    group = dict(
-        strictness=rp.DEFAULT_REVIEW_STRICTNESS,
-        inputs={
-            p: dict(state="OPEN", base="master", head=h)
-            for p, h in [(PULL, producer), (sibling, consumer)]
-        },
-    )
-    paths = {PULL: repo, sibling: other}
-    result = work_review_inputs.combined(paths, group, PULL, issue, "", (), ())
-    assert "return_field" in result.text and "reply['amount']" in result.text
-    assert set(group["records"]) == set(paths)
-    patch = _git(other, "diff", base, consumer)
-    _git(other, "update-ref", "refs/remotes/origin/master", consumer)
-    group["inputs"][sibling]["state"] = "MERGED"
-    merged = work_review_inputs.combined(
-        {PULL: repo, sibling: (other, patch)}, group, PULL, issue, "", (), ()
-    )
-    assert "reply['amount']" in merged.text and "(MERGED)" in merged.text
-    group["inputs"][sibling]["state"] = "OPEN"
-    issue["comments"].pop()
-    with pytest.raises(ReviewBusy, match="walkthrough: none is for o/client#9"):
-        work_review_inputs.combined(paths,group,PULL,issue,"",(),())
-
-
 SIBLING = "o/client#9"
 
 
@@ -1407,56 +1474,6 @@ def _sized(size: int, word: str) -> str:
     """About ``size`` characters of code lines that name ``word``."""
     line = f"{word} = '{'x' * 80}'\n"
     return line * (size // (len(line) + 1))
-
-
-@pytest.fixture
-def work(repo, tmp_path_factory):
-    """Two pull requests of one Work, with their code and issue text of any size (#5727)."""
-    from agentdeck import work_review_inputs
-
-    class Work:
-        def __init__(self):
-            self.fills = 0
-            self.other = _consumer(repo, tmp_path_factory)
-            self.base = _git(repo, "rev-parse", "HEAD")
-            _git(repo, "update-ref", "refs/remotes/origin/master", self.base)
-
-        def fill(self, *, api=100, client=100, body=0, merged=False, notes=()):
-            self.fills += 1
-            code = {"api.py": _sized(api, "api") + f"# {self.fills}\n"}
-            other = {"client.py": _sized(client, "client") + f"# {self.fills}\n"}
-            self.heads = {
-                PULL: _commit(repo, code, "api"),
-                SIBLING: _commit(self.other, other, "client"),
-            }
-            self.issue = _for(self.heads[PULL])
-            self.issue["body"] = "b" * body
-            walk = self.issue["comments"][1]
-            text = walk["body"].replace("#7", SIBLING)
-            text = text.replace(self.heads[PULL], self.heads[SIBLING])
-            self.issue["comments"] += [dict(walk, url=walk["url"] + "2", body=text), *notes]
-            inputs = {p: dict(state="OPEN", base="master", head=h) for p, h in self.heads.items()}
-            self.group = dict(
-                work="github_issue:o/r#1", strictness=rp.DEFAULT_REVIEW_STRICTNESS, inputs=inputs
-            )
-            self.paths = {PULL: repo, SIBLING: self.other}
-            if merged:
-                inputs[SIBLING]["state"] = "MERGED"
-                patch = _git(self.other, "diff", self.base, self.heads[SIBLING])
-                self.paths[SIBLING] = (self.other, patch)
-            return self
-
-        def shared(self, *, lead=PULL, reviewed=(), asked=()):
-            return work_review_inputs.combined(
-                self.paths, self.group, lead, self.issue, "", asked, (), frozenset(reviewed)
-            )
-
-        def single(self, **more):
-            return rp.build(
-                repo, base=self.base, head=self.heads[PULL], issue=self.issue, pull=PULL, **more
-            )
-
-    return Work()
 
 
 def _whole(package, *words):
@@ -1467,259 +1484,3 @@ def _whole(package, *words):
         assert package.text.count(word) >= size
 
 
-def test_long_issue_text_goes_in_whole_when_the_code_leaves_room(work):
-    """#5727 L1: the issue's 100,000 is no limit while the whole text has room."""
-    work.fill(body=110_000)
-    for package in (work.shared(), work.single()):
-        _whole(package, ("b", 110_000))
-
-
-@pytest.mark.parametrize(
-    ("body", "api", "client"),
-    [(102_825, 100_000, 75_000), (108_557, 40_000, 30_000), (30_000, 149_400, 172_984)],
-    ids=["long-issue", "longer-issue", "merged-code"],
-)
-def test_the_stuck_reviews_start(work, body, api, client):
-    """#5727 L6, at the sizes of the reviews that were held."""
-    merged = client > 100_000
-    work.fill(body=body, api=api, client=client, merged=merged)
-    _whole(work.shared(reviewed={SIBLING} if merged else ()), ("b", body))
-
-
-def test_a_text_too_big_names_everything_to_shorten(work):
-    """#5727 L2: the issue and the code both, with sizes; a single pull request still gets its
-    review, inside the budget, with the deck's own request to shorten."""
-    from agentdeck.review_refs import ReviewTooBig
-
-    work.fill(body=150_000, api=200_000, client=150_000)
-    with pytest.raises(ReviewTooBig) as refused:
-        work.shared()
-    why = str(refused.value)
-    assert "Edit the issue body shorter" in why and "Make an open pull request smaller" in why
-    assert f"{PULL} 2" in why and f"{SIBLING} 1" in why and "No review round was used." in why
-    work.fill(body=150_000, api=380_000)
-    package = work.single()
-    assert package.route == rp.PACKAGE and len(package.text) <= rp.BUDGET
-    assert package.cut == ["api.py"] and package.condense == ["the issue body"]
-
-
-def test_code_goes_before_optional_comments(work):
-    """#5727 L3: the code is whole, and what comments did not fit are named."""
-    notes = [_note(n, f"chat {n} " + "c" * 60_000) for n in (51, 52, 53)]
-    work.fill(api=130_000, client=125_000, notes=notes)
-    package = work.shared()
-    _whole(package, ("api = ", 1_400), ("client = ", 1_300))
-    assert "chat 53" in package.text and "chat 51" not in package.text
-    assert "issuecomment-51" in package.text.partition("=== Unavailable, left out ===")[2]
-
-
-def test_the_list_of_left_out_parts_has_its_own_limit(work):
-    """#5727 L4: hundreds of names never push a full text over the budget."""
-    notes = [_note(n, "c" * 3_000) for n in range(1_000, 1_600)]
-    work.fill(api=180_000, client=170_000, notes=notes)
-    package = work.shared()
-    _whole(package)
-    listed = package.text.partition("=== Unavailable, left out ===")[2]
-    assert len(package.unavailable) > 500 and len(listed) <= rp.LIST_ROOM
-    assert "issuecomment-1599" not in listed and " more" in listed
-
-
-def test_one_guide_text_goes_in_once(work):
-    """#5727 L5: the same guide in both repositories is read once, another one beside it."""
-    assert work.fill().shared().text.count("\nRoot guide: keep it short.") == 1
-    _commit(work.other, {"AGENTS.md": "The client's own guide.\n"}, "guide")
-    _git(work.other, "update-ref", "refs/remotes/origin/master", "HEAD")  # not a change of its own
-    text = work.fill().shared().text
-    for guide in ("Root guide: keep it short.", "The client's own guide."):
-        assert text.count("\n" + guide) == 1
-
-
-def test_fixed_parts_that_do_not_fit_are_named(work, repo):
-    """#5727 L7: no text at all, rather than one over the budget."""
-    from agentdeck.review_refs import ReviewTooBig
-
-    asked = (("The owner's answer", "o" * 450_000),)
-    with pytest.raises(ReviewTooBig, match=r"The owner's answer \(450,000\)"):
-        work.fill().shared(asked=asked)
-    package = work.single(asked=asked)
-    assert package.route == rp.FAILED and not package.text and package.sizes["over"] > 50_000
-    why = str(rp.too_big(package, "o/r#1", {PULL: ("OPEN", "a")}))
-    assert "The owner's answer (450,000)" in why and "Shorten the largest one you can edit" in why
-    # Each of them is named, not the largest few: the long one may be out of the agent's hands.
-    asked = tuple((f"Note {n}", "o" * 100_000) for n in range(5))
-    with pytest.raises(ReviewTooBig) as refused:
-        work.shared(asked=asked)
-    for name in (*(name for name, _body in asked), "the record this review checks"):
-        assert f"{name} (" in str(refused.value)
-    # The text around them counts too: every character that always goes in has a name.
-    previous = rp.Previous(work.base, "1. **bug** old")
-    for budget, name in ((2_000, "instructions"), (rp.BUDGET, "the list of changed files")):
-        if budget == rp.BUDGET:
-            names = [f"{n:04}-{'f' * 190}/{'g' * 190}.py" for n in range(1_050)]
-            work.heads[PULL] = _commit(repo, dict.fromkeys(names, "x = 1\n"), "many files")
-            work.issue = _for(work.heads[PULL])
-        package = work.single(previous=previous, budget=budget)
-        assert package.incremental and package.sizes["fixed_over"]
-        largest = max(package.sizes["fixed"], key=lambda part: part[1])
-        assert name in largest[0]
-        why = str(rp.too_big(package, "o/r#1", {PULL: ("OPEN", "a")}))
-        assert f"{largest[0]} ({largest[1]:,})" in why
-        assert ("Change fewer files" in why) == (budget == rp.BUDGET)
-
-
-def test_merged_and_reviewed_code_gives_way_first(work):
-    """#5727 M1: only it is cut, by what is missing and no more, and it asks for no change."""
-    work.fill(body=130_000, api=225_000, client=100_000, merged=True)
-    package = work.shared(reviewed={SIBLING})
-    _whole(package, ("b", 130_000), ("api = ", 2_400))
-    assert package.shortened == ["client.py"] and not rp.deck_findings(dict(cut=package.cut))
-    assert f"{SIBLING}: merged after a reviewer passed this" in package.text
-    assert len(package.text) > rp.BUDGET - 2_000 and package.text.count("client = ") > 100
-
-
-@pytest.mark.parametrize(
-    ("api", "merged", "reviewed"),
-    [(225_000, True, ()), (225_000, False, (SIBLING,)), (420_000, True, (SIBLING,))],
-    ids=["unproven", "open", "open-code-alone-too-big"],
-)
-def test_code_nobody_passed_is_never_cut_in_a_shared_review(work, api, merged, reviewed):
-    """#5727 M2, M3."""
-    from agentdeck import work_review_inputs
-    from agentdeck.review_refs import ReviewTooBig
-
-    work.fill(body=130_000, api=api, client=100_000, merged=merged)
-    with pytest.raises(ReviewTooBig, match="Make an open pull request smaller") as refused:
-        work.shared(reviewed=reviewed)
-    if merged and reviewed:
-        built, plain = (
-            work_review_inputs._build(work.paths, work.group, PULL, work.issue, "", (), (), gives)[
-                0
-            ]
-            for gives in (reviewed, ())
-        )
-        assert not built.shortened and built.sizes["code"][SIBLING] > 99_000
-        # Measured as if nothing could be shortened.
-        assert built.sizes["over"] > 240_000
-        for size in ("over", "issue", "code_room"):
-            assert built.sizes[size] == plain.sizes[size]
-        # What it could give up is not asked of the open change.
-        assert "The code that goes in whole is 420," in str(refused.value)
-        assert f"{SIBLING} (merged and reviewed, shortened when needed) 100," in str(refused.value)
-
-
-def test_merged_code_too_large_by_itself_is_not_blamed_on_the_open_change(work):
-    """#5727 T6: nobody can make merged code smaller, so the owner is the way on."""
-    from agentdeck.review_refs import ReviewTooBig
-
-    work.fill(client=420_000, merged=True)
-    with pytest.raises(ReviewTooBig, match="ask the owner how to go on") as refused:
-        work.shared()
-    assert "Make an open pull request smaller" not in str(refused.value)
-
-
-def test_a_mark_never_used_does_not_send_the_agent_to_the_owner(work):
-    """#5727 T6: a few characters of reviewed code count as they are, not as the longer note
-    about shortening them."""
-    tiny = rp.Member("o/a#1", "o/a#1 (MERGED)", "t" * 200, reviewed=True, merged=True)
-
-    def sizes(stuck):
-        large = rp.Member(SIBLING, SIBLING + " (MERGED)", "s" * stuck, merged=True)
-        return work.single(members=(tiny, large)).sizes
-
-    work.fill(body=2_000)
-    small = sizes(1)
-    available = small["issue"][0] + small["code_room"]
-    # All the code fits beside each other, and only the issue is too long.
-    fits = available - small["code"][PULL] - 10
-    for stuck, owner in ((fits, False), (500_000, True)):
-        assert sizes(stuck)["over"] > 0 and sizes(stuck)["stuck"] is owner
-
-
-@pytest.mark.parametrize(
-    ("body", "api", "advice"),
-    [(95_000, 100, "Edit the issue body shorter"), (100, 100_000, "Make an open pull request")],
-)
-def test_the_advice_leaves_room_for_large_merged_code(work, body, api, advice):
-    """#5727 T6: merged code nobody passed fits once the rest is shorter, so the owner is not
-    asked, and doing what the text says starts the review."""
-    from agentdeck.review_refs import ReviewTooBig
-
-    work.fill(body=body, api=api, client=310_000, merged=True)
-    with pytest.raises(ReviewTooBig, match=advice) as refused:
-        work.shared()
-    why = str(refused.value)
-    assert "ask the owner" not in why
-    fits = int(re.search(r"and ([\d,]+) fit", why)[1].replace(",", ""))
-    if api == 100:
-        assert "open pull request" not in why
-        work.fill(body=fits - 2_000, api=api, client=310_000, merged=True)
-    else:
-        assert "issue" not in why
-        work.fill(body=body, api=fits - 312_000, client=310_000, merged=True)
-    _whole(work.shared())
-
-
-def test_either_pull_request_asks_for_the_same_text(work):
-    """#5727 T3: they can never disagree on whether it fits; each gets its own record."""
-    work.fill(body=110_000)
-    ours, theirs = work.shared(), work.shared(lead=SIBLING)
-    assert ours.text == theirs.text
-    records = work.group["records"]
-    assert (ours.record, theirs.record) == (records[PULL], records[SIBLING])
-    assert ours.record != theirs.record
-
-
-def test_one_cause_has_one_key(work):
-    """#5727 T2, T3: whichever pull request leads, and beside a closed one, which has no
-    commit; a new commit, size or cut comment is another cause."""
-    from agentdeck.review_refs import ReviewTooBig
-
-    def key(**more):
-        with pytest.raises(ReviewTooBig) as refused:
-            work.shared(**more)
-        return refused.value.key
-
-    design = _note(60, "**Design:** " + "d" * 50_000)
-    work.fill(body=120_000, api=200_000, client=100_000, notes=[design])
-    work.group["inputs"]["o/r#8"] = dict(state="CLOSED")
-    first = key()
-    assert key() == first == key(lead=SIBLING)
-    # The note and what may be shortened change the sizes and the advice.
-    note = (("The agent's note", "n" * 500),)
-    assert key(asked=note) == key(asked=note, lead=SIBLING) != first
-    work.paths[SIBLING] = (work.other, _git(work.other, "diff", work.base, work.heads[SIBLING]))
-    work.group["inputs"][SIBLING]["state"] = "MERGED"
-    work.issue["body"] += "b" * 150_000
-    assert key() != key(reviewed={SIBLING})
-    work.issue["body"] = work.issue["body"][:-150_000]
-    work.group["inputs"][SIBLING]["state"] = "OPEN"
-    work.paths[SIBLING] = work.other
-    work.issue["body"] += "b"
-    longer = key()
-    design["html_url"] = design["html_url"].replace("-60", "-61")
-    moved = key()
-    _git(work.other, "commit", "-q", "--allow-empty", "-m", "empty")
-    head = _git(work.other, "rev-parse", "HEAD")
-    walk = work.issue["comments"][-2]
-    walk["body"] = walk["body"].replace(work.heads[SIBLING], head)
-    work.group["inputs"][SIBLING]["head"] = head
-    assert len({first, longer, moved, key()}) == 4
-
-
-def test_the_advice_fits_what_is_too_long(work):
-    """#5727 T6: the body is edited, a design comment replaced, and the acceptance snapshot
-    this review checks is never offered for replacing."""
-    from agentdeck.review_refs import ReviewTooBig
-
-    work.fill(api=250_000, notes=[_note(60, "**Design:** " + "d" * 150_000)])
-    with pytest.raises(ReviewTooBig) as refused:
-        work.shared()
-    assert "a line `Replaces issuecomment-60`" in str(refused.value)
-    assert "Edit the issue body" not in str(refused.value)
-    work.fill(api=250_000)
-    # A link to a comment that is gone changes nothing.
-    work.issue["comments"][0]["body"] += " issuecomment-999" + " s" * 80_000
-    with pytest.raises(ReviewTooBig) as refused:
-        work.shared()
-    why = str(refused.value)
-    assert "issuecomment-10 is evidence this review checks" in why and "Replaces" not in why

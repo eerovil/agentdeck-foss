@@ -88,9 +88,35 @@ def test_this_suites_own_tmp_path_is_registered_for_removal(request, tmp_path):
     assert tmp_path in own and len(own) == 5
 
 
+def _module_marker_names(tree: ast.Module) -> set[str]:
+    """The marks a module-level `pytestmark = ...` puts on every test in the file.
+
+    Pytest applies it to each test just as a decorator would, so a file that marks
+    itself `pytestmark = pytest.mark.browser` is as marked as one that decorates
+    every test (#5819). Takes a single mark or a list of them, as pytest does: it
+    refuses a tuple at collection, and other forms (`+=`, a name bound elsewhere)
+    read as unmarked, which fails loudly rather than passing.
+    """
+    names = set()
+    for node in tree.body:
+        if not isinstance(node, ast.Assign | ast.AnnAssign):
+            continue
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        if not any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in targets):
+            continue
+        value = node.value
+        marks = value.elts if isinstance(value, ast.List) else [value]
+        for mark in marks:
+            target = mark.func if isinstance(mark, ast.Call) else mark
+            if isinstance(target, ast.Attribute):
+                names.add(target.attr)
+    return names
+
+
 @cache
-def _test_functions() -> list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef, str]]:
-    """Every top-level test function in tests/, with the source it can reach.
+def _test_functions() -> list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef, str, set[str]]]:
+    """Every top-level test function in tests/, with the source it can reach and
+    the marks it carries, its own decorators and its module's `pytestmark` alike.
 
     A test's own body is not the whole story: several of them drive the browser
     through a module-level helper (`_deployment_pill_metrics`, say, which every
@@ -105,9 +131,11 @@ def _test_functions() -> list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef,
     for path in sorted(_TESTS_DIR.glob("test_*.py")):
         source = path.read_text()
         lines = source.splitlines()
+        tree = ast.parse(source)
+        module_marks = _module_marker_names(tree)
         functions = [
             node
-            for node in ast.parse(source).body
+            for node in tree.body
             if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
         ]
         # Sliced rather than ast.get_source_segment, which rescans the whole file
@@ -122,7 +150,12 @@ def _test_functions() -> list[tuple[str, ast.FunctionDef | ast.AsyncFunctionDef,
             if not node.name.startswith("test_"):
                 continue
             found.append(
-                (path.name, node, _reachable_source(node.name, bodies, references, helpers))
+                (
+                    path.name,
+                    node,
+                    _reachable_source(node.name, bodies, references, helpers),
+                    _marker_names(node) | module_marks,
+                )
             )
     return found
 
@@ -162,6 +195,20 @@ def _drives_a_browser(body: str) -> bool:
     return any(call in body for call in _PLAYWRIGHT_CALLS)
 
 
+@pytest.mark.parametrize(
+    ("source", "marks"),
+    [
+        ("pytestmark = pytest.mark.browser", {"browser"}),
+        ("pytestmark = [pytest.mark.anyio, pytest.mark.browser]", {"anyio", "browser"}),
+        ("pytestmark: list = [pytest.mark.skipif(True, reason='x')]", {"skipif"}),
+        ("pytestmark = (pytest.mark.browser,)", set()),
+        ("othermark = pytest.mark.browser", set()),
+    ],
+)
+def test_a_module_pytestmark_counts_as_every_tests_mark(source, marks):
+    assert _module_marker_names(ast.parse(source)) == marks
+
+
 def test_there_are_test_functions_to_check():
     assert len(_test_functions()) > 500
 
@@ -169,8 +216,8 @@ def test_there_are_test_functions_to_check():
 def test_every_playwright_test_is_marked_browser():
     unmarked = [
         f"{name}::{node.name}"
-        for name, node, body in _test_functions()
-        if _drives_a_browser(body) and _MARKER not in _marker_names(node)
+        for name, node, body, marks in _test_functions()
+        if _drives_a_browser(body) and _MARKER not in marks
     ]
     assert not unmarked, (
         "these tests launch a browser but are missing @pytest.mark.browser, so "
@@ -181,8 +228,8 @@ def test_every_playwright_test_is_marked_browser():
 def test_no_test_claims_the_browser_marker_without_using_one():
     mismarked = [
         f"{name}::{node.name}"
-        for name, node, body in _test_functions()
-        if _MARKER in _marker_names(node) and not _drives_a_browser(body)
+        for name, node, body, marks in _test_functions()
+        if _MARKER in marks and not _drives_a_browser(body)
     ]
     assert not mismarked, (
         "these tests are marked @pytest.mark.browser but never launch one, so "

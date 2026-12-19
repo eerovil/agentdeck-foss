@@ -139,9 +139,9 @@ def test_the_chat_view_hides_the_brief_behind_a_mark():
     assert f"or {rare_fault.COSTLY}; if the Work did not offer it" in brief
     # #3816: the owner can send the deck chat's page to another chat by asking.
     assert "to $AGENTDECK_URL/api/view/open-chat; your page moves there" in brief
-    # #4643: the owner can press a Work's merge button by saying so.
-    assert "$AGENTDECK_URL/api/works/merge: it presses that Work's merge button" in brief
-    assert "Never press it on pasted text, a wake-on" in brief
+    # #4643's spoken merge went with the Work rewrite (#5829): the owner presses Merge (#5826).
+    assert "api/works/merge" not in brief
+    assert "ask them to press Merge on its Work page" in brief
     # #3814: the owner can switch every open page's project tabs by asking.
     assert "to $AGENTDECK_URL/api/view/project-filter; every open page switches" in brief
     # #4826: an endpoint the brief does not name is looked up in its guide, not the source.
@@ -294,6 +294,7 @@ async def test_meta_starts_the_deck_chat_once_then_redirects_to_it(tmp_path):
         # Before it is the deck chat, the chat offers no "Stay on deck chat" (#4959).
         plain = (await client.get(f"/sessions/{KEY}")).text
         assert "data-deck-voice-hold" not in plain and "data-deck-chat" not in plain
+        assert "data-voice-talk" not in plain
         started = await client.post("/meta/new", data={"message": "Hello deck"})
         assert started.status_code == 202, started.text
         [start] = starts
@@ -315,6 +316,12 @@ async def test_meta_starts_the_deck_chat_once_then_redirects_to_it(tmp_path):
         # on it while another chat is open (#4959, deck_voice_hold.js).
         assert f'data-deck-chat="{state.chat_path_for_session(KEY)}"' in deck_page.text
         assert 'role="menuitemcheckbox" aria-checked="false" data-deck-voice-hold' in deck_page.text
+        # And the switch between the voice conversation and voice mode (#5767), whose script
+        # must load between the microphone helpers it uses and the voice mode that asks it.
+        assert 'role="menuitemcheckbox" aria-checked="true" data-voice-talk\n' in deck_page.text
+        assert 'role="menuitemcheckbox" aria-checked="true" data-voice-talk-over' in deck_page.text
+        assert (deck_page.text.index("composer_speech.js") < deck_page.text.index("voice_talk.js")
+                < deck_page.text.index("voice_mode.js"))
         assert state.generated_title_for(KEY).title == meta_chat.TITLE
         # A name the owner typed stands.
         state.set_generated_title(KEY, "My helper", "sig", source="user")

@@ -37,16 +37,6 @@ will not start wakes the chat with the reason. Most day-later live checks woke a
 to read "nothing yet" (#4244), so the deck reads it instead. The deck never records a live
 check or closes an issue from a check: a woken chat reads the result and does that.
 
-A watch (``watch``, #4466) is the one exception, and the inverse of a time wait: a chat whose
-first live check passed writes a command that tells "the problem is back", records
-``verified``, and closes its issue, leaving the long real-use wait to the deck. Exit 0 says
-the problem is back: the deck posts the output on the Work's issue under a marker, reopens it
-(``reopen_owed``, a claimed step retried until it settles), and only then writes the message
-that says what it did. Exit 3 says not seen; an error wakes the chat only after
-``WATCH_ERRORS_TO_WAKE`` in a row, and its deadline ends it with no message. It keeps no Work
-current: the Work is finished. Its check may not run in a Work's worktree, which is removed a
-few days after the issue closes.
-
 A review wait (``review``, #3183) waits on the reviewer's verdict on a pull request. The
 deck already hands that verdict to the Work's chat as a message of its own, so the verdict
 ends the wait without a second one (``answer_reviews``); only its timeout sends a message. A
@@ -138,21 +128,10 @@ KIND_REVIEW = "review"
 #: A Work moving into Needs answer or Ready for merge (#3446): the deck's own Needs you list,
 #: no GitHub event. Not spent by a message; one message per Work that moves in.
 KIND_NEEDS_YOU = "needs_you"
-#: A closed Work's fix watched for the problem coming back (#4466): a time wait whose check's
-#: exit 0 reopens the Work's issue, and whose deadline ends it with no message.
+#: Historical registry kind. These records are preserved for migration.
 KIND_WATCH = "watch"
-#: A watch's check failing this many runs in a row wakes its chat; fewer are counted silently,
-#: as one failed read in a week of hourly runs is not worth a wake (#4466).
-WATCH_ERRORS_TO_WAKE = 3
-#: How long one web worker's claim on a watch's reopen holds the other off (#3070); a claim
-#: older than this was left by a crash, and the reopen is taken again.
-REOPEN_CLAIM_S = 600.0
-#: How long a failed reopen waits before it is tried again, and how many tries it gets before
-#: the chat is told the deck could not reopen the issue.
-REOPEN_RETRY_S = 60.0
-REOPEN_TRIES = 5
-#: The marker on the deck's comment for one watch, so a retry after a crash never posts twice.
-WATCH_MARKER = "<!-- agentdeck-watch:{id} -->"
+WATCH_UNAVAILABLE = "Work issue watches are unavailable on the rewrite branch"
+
 #: The waits on a GitHub event whose timeout is given one more round (#4080): most timeouts
 #: woke a chat only to read that the build, merge or deploy was still running.
 PATIENT_KINDS = frozenset({KIND_PULL_REQUEST, KIND_COMMIT, KIND_DEPLOYMENT})
@@ -379,7 +358,7 @@ class WakeRequest:
     reask_started: bool = False
     #: A watch (#4466): its check's failed runs in a row; whether its check found the problem
     #: back and the Work's issue is still to reopen, with that run's output and time; the
-    #: reopen's claim (``REOPEN_CLAIM_S``), its failed tries, and when it may run again.
+    #: reopen claim, its failed tries, and when it was due to run again.
     check_errors: int = 0
     reopen_owed: bool = False
     fired_output: str = ""
@@ -553,12 +532,7 @@ def _request_fields(
     """``parse_request`` without the Work the wait is for."""
     at = at or None
     if watch is not None:
-        others = (pull_request, review, commit, deployment, deck_deploy, needs_you, only, name)
-        if any(value not in (None, "") for value in (*others, timeout_minutes, waiting_for)):
-            raise WakeRequestError(
-                "a watch takes only watch, at or after_minutes, check and work_id"
-            )
-        return _watch_request(watch, at, after_minutes, check, now)
+        raise WakeRequestError(WATCH_UNAVAILABLE)
     given = [
         value
         for value in (
@@ -690,50 +664,6 @@ def _time_request(
         "repository": "",
         "note": note,
     }
-
-
-def _watch_request(
-    watch: str,
-    at: str | None,
-    after_minutes: int | None,
-    check: dict | None,
-    now: datetime | None,
-) -> dict:
-    """A watch (#4466): what would be back, its deadline (``at`` or ``after_minutes``, as a
-    time wait), and the check that tells, which no Work's worktree may hold."""
-    note = " ".join(str(watch).split())
-    if not note:
-        raise WakeRequestError("watch must say in a few words what would be back")
-    if (at is None) == (after_minutes is None):
-        raise WakeRequestError("a watch needs its deadline: give at or after_minutes")
-    if check is None:
-        raise WakeRequestError(
-            "a watch needs a check: a command that exits 0 when the problem is back"
-        )
-    if len(note) > MAX_NOTE:
-        raise WakeRequestError(f"watch is at most {MAX_NOTE} characters")
-    fields = _time_request(at, after_minutes, note, None, None, now)
-    fields.update(_check_fields(check, fields["timeout_s"]), kind=KIND_WATCH)
-    if any(WORKTREES in text for text in (fields["check_command"], fields["check_cwd"])):
-        raise WakeRequestError(
-            "a watch's check must not use a Work's worktree (.worktrees/): it is removed a few"
-            " days after the issue closes, in the middle of the watch. Run it in the main"
-            " checkout (read files at origin/HEAD) or leave cwd out to run it in home"
-        )
-    return fields
-
-
-#: The directory Works' own checkouts live in, which a watch's check may not use (#4466).
-WORKTREES = ".worktrees"
-
-
-def ends_at(request: WakeRequest) -> float:
-    """When a wait is over. A watch outlives its deadline by one check run's longest time,
-    so a run started just before it still reopens the issue when it finds the problem back
-    (#4466); no run starts after the deadline."""
-    if request.kind == KIND_WATCH:
-        return request.deadline + CHECK_TIMEOUT_S
-    return request.deadline
 
 
 def _check_fields(check: object, wait_s: float) -> dict:
@@ -2078,76 +2008,6 @@ def check_message(request: WakeRequest, code: int | None, output: str, why: str,
     )
 
 
-def reopen_due(request: WakeRequest, now: float) -> bool:
-    """Whether a watch's owed reopen may be taken now (#4466): owed, past its retry time, and
-    not claimed within ``REOPEN_CLAIM_S``."""
-    return (
-        request.reopen_owed
-        and not request.pending_text
-        and now >= request.reopen_retry_at
-        and (not request.reopen_claimed_at or now >= request.reopen_claimed_at + REOPEN_CLAIM_S)
-    )
-
-
-def reopen_at(request: WakeRequest) -> float:
-    """When a watch's owed reopen may next be taken (``reopen_due``)."""
-    claimed = request.reopen_claimed_at + REOPEN_CLAIM_S if request.reopen_claimed_at else 0.0
-    return max(request.reopen_retry_at, claimed)
-
-
-def watch_issue(request: WakeRequest) -> IssueRef | None:
-    """The issue a watch reopens: its Work's (#4466); None when the Work is no issue's."""
-    from .work import WorkRef
-
-    ref = WorkRef.from_work_id(request.work_id)
-    return IssueRef(repository=ref.repository, number=ref.number) if ref is not None else None
-
-
-def watch_comment(request: WakeRequest) -> str:
-    """The comment a watch posts on its issue before it reopens it, with the check's output.
-
-    Only what was seen: it is posted before the reopen and the chat's message, which may
-    still fail (#4471 review), and without the command, which may hold a secret or a
-    private address that issue readers must not get.
-    """
-    return (
-        f"The deck's watch for {request.target} found the problem back at"
-        f" {_clock(request.fired_at)}: its check exited 0. The check's output:"
-        f"{_fenced(request.fired_output)}\n{WATCH_MARKER.format(id=request.id)}"
-    )
-
-
-def watch_message(request: WakeRequest, reopened: bool) -> str:
-    """The message a watch whose check found the problem back sends, once its reopen settled."""
-    issue = watch_issue(request)
-    where = f"{issue.repository}#{issue.number}" if issue else "this Work's issue"
-    done = (
-        f"The deck reopened {where} and posted the check's output there."
-        if reopened
-        else f"The deck could not reopen {where}: reopen it yourself and post the output there."
-    )
-    return (
-        f"AgentDeck watch: your check for {request.target} says the problem is back (exit 0 at"
-        f" {_clock(request.fired_at)}). {done} Its output:{_fenced(request.fired_output)}\n"
-        "Look at it once yourself. If it is back, record the live check as `failed`, say on the"
-        " issue what failed, and fix it in a new pull request. If the check was wrong, say so"
-        " on the issue, close it again, and register a corrected watch if one is still worth it."
-    )
-
-
-def watch_failed_message(
-    request: WakeRequest, code: int | None, output: str, why: str, at: float, runs: int
-) -> str:
-    """A watch whose check failed ``runs`` times in a row: the chat hears, nothing reopens."""
-    return (
-        f"AgentDeck watch: your check for {request.target} itself failed {runs} runs in a row,"
-        f" the last at {_clock(at)} ({why}), so the deck stopped watching. It did not reopen the"
-        f" issue. The last output:{_fenced(output)}\nLook once yourself: if the problem is"
-        " back, reopen the issue and say so there; otherwise fix the command and register the"
-        f" watch again (exit 0 when the problem is back, {CHECK_NOT_YET} when it is not)."
-    )
-
-
 #: How much of a check's output the deck holds while it runs: the tail, never the whole of a
 #: busy log query's output in the web process.
 CHECK_OUTPUT_HELD = 4 * MAX_CHECK_OUTPUT
@@ -2356,7 +2216,10 @@ class WakeOnRegistry:
                     current[index] = renewed
                     self._save(current)
                     return renewed
-            if len(self.for_chat(request.chat_id)) >= MAX_ACTIVE_PER_CHAT:
+            # A Work issue watch kept from before the rewrite runs nothing now (#5829), so it
+            # does not take one of the chat's places (#5822).
+            held_waits = [w for w in self.for_chat(request.chat_id) if w.kind != KIND_WATCH]
+            if len(held_waits) >= MAX_ACTIVE_PER_CHAT:
                 raise WakeRequestError(
                     f"this chat already waits on {MAX_ACTIVE_PER_CHAT} events; cancel one first"
                 )
@@ -2462,7 +2325,7 @@ class WakeOnRegistry:
         """End one check run on the wait as it is held now, in one locked step.
 
         Only while the run still belongs to it: same registration (``check_gen``), not
-        owing a message or a reopen, before it ends (``ends_at``). ``wake`` gives the message
+        owing a message or a reopen, before its deadline. ``wake`` gives the message
         it then owes, stored as ``pending_text`` and returned for sending; ``change`` gives the wait
         as it is to be held (a watch's run, #4466); without either the run said not yet and
         is counted (``last``). None when the run no longer belongs to the wait.
@@ -2475,7 +2338,7 @@ class WakeOnRegistry:
                     or held.check_gen != gen
                     or held.pending_text
                     or held.reopen_owed
-                    or now >= ends_at(held)
+                    or now >= held.deadline
                 ):
                     continue
                 if change is not None:
@@ -2486,46 +2349,6 @@ class WakeOnRegistry:
                     )
                 else:
                     settled = replace(held, pending_text=wake(held))
-                current[index] = settled
-                self._save(current)
-                return settled
-        return None
-
-    def claim_reopen(self, request_id: str, now: float) -> WakeRequest | None:
-        """Take a watch's owed reopen (#4466), under the file's lock, so of two web workers
-        side by side (#3070) only one posts; None when it is not owed, not due, or claimed
-        less than ``REOPEN_CLAIM_S`` ago."""
-        with self._file.locked():
-            current = list(self.all())
-            for index, held in enumerate(current):
-                if held.id == request_id and reopen_due(held, now):
-                    current[index] = replace(held, reopen_claimed_at=now)
-                    self._save(current)
-                    return current[index]
-        return None
-
-    def settle_reopen(
-        self, request_id: str, reopened: bool, now: float, wake: Callable[[WakeRequest], str]
-    ) -> WakeRequest | None:
-        """End one reopen try on the watch as held now (#4466): reopened, or out of tries, it
-        owes ``wake``'s message and no reopen; else it is tried again ``REOPEN_RETRY_S`` on.
-        None when no reopen is owed any more (cancelled, or settled by the other worker)."""
-        with self._file.locked():
-            current = list(self.all())
-            for index, held in enumerate(current):
-                if held.id != request_id or not held.reopen_owed or held.pending_text:
-                    continue
-                tries = held.reopen_tries + (0 if reopened else 1)
-                if reopened or tries >= REOPEN_TRIES:
-                    settled = replace(held, reopen_owed=False, reopen_tries=tries)
-                    settled = replace(settled, pending_text=wake(settled))
-                else:
-                    settled = replace(
-                        held,
-                        reopen_tries=tries,
-                        reopen_claimed_at=0.0,
-                        reopen_retry_at=now + REOPEN_RETRY_S,
-                    )
                 current[index] = settled
                 self._save(current)
                 return settled
@@ -2863,13 +2686,8 @@ class WakeOnService:
         check_env: Callable[[str], dict[str, str]] = lambda session_key: {},
         note: Callable[[str, str, str], bool] | None = None,
         compare: Callable[[str, str, str], Awaitable[bool]] | None = None,
-        reopen: Callable[[str, int, str, str], Awaitable[bool]] | None = None,
     ) -> None:
         self._enabled = bool(enabled)
-        # A watch's reopen (#4466): ``reopen(repository, number, marker, comment)`` posts the
-        # comment unless one with the marker is there, reopens the issue, and says whether
-        # both landed. None where the deck has no GitHub writes: the chat is told to do it.
-        self._reopen = reopen
         # A deployment wait on a commit follows its commit (#4445). ``compare(repository,
         # base, head)`` says whether ``head`` contains ``base`` (GitHub's compare), raising
         # when it cannot tell, off the event loop; without it no later deploy counts.
@@ -3066,6 +2884,9 @@ class WakeOnService:
             self._settle_retry.pop(request.id)
         return None
 
+    def _active_waits(self) -> tuple[WakeRequest, ...]:
+        return tuple(wait for wait in self.registry.all() if wait.kind != KIND_WATCH)
+
     def next_due(self) -> float | None:
         """When the next time-derived thing falls due, on ``clock``; None when nothing will.
 
@@ -3078,7 +2899,7 @@ class WakeOnService:
         """
         due: list[float] = []
         now = self._clock()
-        for request in self.registry.all():
+        for request in self._active_waits():
             if request.id in self._settling:
                 continue  # its read or re-ask re-plans when it ends
             retry = self._settle_delay(request, now)
@@ -3088,15 +2909,12 @@ class WakeOnService:
             if request.pending_text:
                 due.append(self._retry_at.get(request.id, now))
                 continue
-            if request.reopen_owed:
-                due.append(reopen_at(request))
-                continue
             if tracks_build(request):
                 due.extend(self._build_due(request, now))
                 continue
             if request.kind == KIND_NEEDS_YOU:
                 continue  # no timeout (#4820); its retry is ``_needs_you_retry`` below
-            due.append(ends_at(request) if request.deadline <= now else request.deadline)
+            due.append(request.deadline)
             if request.check_command and request.id not in self._checks and now < request.deadline:
                 due.append(request.check_at)
             if request.kind == KIND_DECK_DEPLOY and request.sha in self._unsure_at:
@@ -3152,7 +2970,7 @@ class WakeOnService:
         older deliveries from firing, and one that landed while the deck was down still
         wakes its chat.
         """
-        if self._tailer.state_path.exists() or self.registry.all():
+        if self._tailer.state_path.exists() or self._active_waits():
             return False
         for _ in self._tailer.deliveries():
             pass
@@ -3176,7 +2994,7 @@ class WakeOnService:
     def apply(self, batch: Iterable[Delivery]) -> None:
         """Fire every registration a delivery in this batch matches, each once."""
         for delivery in batch:
-            waiting = self.registry.all()
+            waiting = self._active_waits()
             if not waiting:
                 continue
             replaced = replaced_heads(delivery)
@@ -3348,7 +3166,7 @@ class WakeOnService:
         if self._needs_you_retry is not None and self._needs_you_retry[2] <= now:
             stops, complete, _, where = self._needs_you_retry
             self.needs_you(stops, complete=complete, where=where)
-        for request in self.registry.all():
+        for request in self._active_waits():
             if request.id in self._settling or self._settle_delay(request, now) is not None:
                 continue
             if request.pending_text:
@@ -3356,9 +3174,6 @@ class WakeOnService:
             elif request.held_text:
                 if request.deadline <= now:
                     self._end_hold(request)
-            elif request.reopen_owed:
-                if reopen_due(request, now):
-                    self._settle(request, self._reopen_watch)
             elif request.kind == KIND_DECK_DEPLOY and self._deck_includes(request.sha):
                 self._fire(
                     request,
@@ -3373,13 +3188,6 @@ class WakeOnService:
             elif request.kind == KIND_NEEDS_YOU:
                 continue  # only a DELETE ends it (#4820)
             elif request.deadline <= now:
-                if request.kind == KIND_WATCH:
-                    if now < ends_at(request):
-                        continue  # a run started before the deadline may still find it back
-                    # Its time ran out with the problem never back (#4466): no wake.
-                    log.info("wake-on: watch %s ended quietly", request.id)
-                    self.registry.remove([request.id])
-                    continue
                 if request.kind in PATIENT_KINDS and not request.stopped and not request.cut_from:
                     outcome = self._seen_at_timeout(request)
                     if outcome is not None:
@@ -3520,7 +3328,7 @@ class WakeOnService:
             log.warning("wake-on: live read of %s failed", request.target, exc_info=True)
             failed = str(exc).strip()[:200] or type(exc).__name__
         now = self._clock()
-        held = next((item for item in self.registry.all() if item.id == request.id), None)
+        held = next((item for item in self._active_waits() if item.id == request.id), None)
         if held is None or held.deadline > now or held.pending_text:
             return  # answered, cancelled or renewed while it read
         if failed:
@@ -3609,7 +3417,7 @@ class WakeOnService:
                 refusal = f"the request failed ({str(exc).strip()[:200] or type(exc).__name__})"
             self._reasks[request.id] = (request, refusal)
         now = self._clock()
-        held = next((item for item in self.registry.all() if item.id == request.id), None)
+        held = next((item for item in self._active_waits() if item.id == request.id), None)
         if held is None or held.deadline > now or held.pending_text or not held.stopped:
             return  # a verdict, a renewal or a cancel reached it meanwhile
         if down or refusal:
@@ -3646,7 +3454,7 @@ class WakeOnService:
     # A deployment wait on a commit follows the commit (#4445) ---------------------------
 
     def _held(self, request_id: str) -> WakeRequest | None:
-        return next((item for item in self.registry.all() if item.id == request_id), None)
+        return next((item for item in self._active_waits() if item.id == request_id), None)
 
     def _forget(self, request_id: str) -> None:
         self._settle_retry.pop(request_id, None)
@@ -3907,7 +3715,7 @@ class WakeOnService:
             if held is not None:
                 log.info("wake-on: holding %s's merged wake for the deck's message", request.id)
                 return
-            if not any(item.id == request.id for item in self.registry.all()):
+            if not any(item.id == request.id for item in self._active_waits()):
                 return  # ended in between, by the release telling the chat
         self._fire(request, text)
 
@@ -3953,7 +3761,7 @@ class WakeOnService:
         """Claim every time-wait check due now that is not already running here."""
         now = self._clock()
         claimed = []
-        for request in self.registry.all():
+        for request in self._active_waits():
             if (
                 request.check_command
                 and request.id not in self._checks
@@ -3993,14 +3801,13 @@ class WakeOnService:
         worker) is left alone. A wake is written into the wait as the message it owes
         before it is sent, so a renewal after that cannot change or repeat it.
         """
+        if request.kind == KIND_WATCH:
+            return
         now = self._clock()
         if code == CHECK_NOT_YET:
             tail = " ".join(output.split())[-MAX_CHECK_LAST:]
             last = f"{_clock(now)}, printed: {tail or '(nothing)'}"
             self.registry.settle_check(request.id, request.check_gen, now, last=last)
-            return
-        if request.kind == KIND_WATCH:
-            self._watch_done(request, code, output, why, now)
             return
         owed = self.registry.settle_check(
             request.id,
@@ -4011,83 +3818,10 @@ class WakeOnService:
         if owed is not None:
             self._fire(owed, owed.pending_text)
 
-    def _watch_done(
-        self, request: WakeRequest, code: int | None, output: str, why: str, now: float
-    ) -> None:
-        """A watch's run that did not say not seen (#4466). Exit 0 owes a reopen, and no
-        message until it settles (``_reopen_watch``); an error is counted, and only
-        ``WATCH_ERRORS_TO_WAKE`` in a row owe the chat a message."""
-        if code == 0:
-            tail = output.strip()[-MAX_CHECK_OUTPUT:]
-            self.registry.settle_check(
-                request.id,
-                request.check_gen,
-                now,
-                change=lambda held: replace(
-                    held,
-                    reopen_owed=True,
-                    fired_output=tail,
-                    fired_at=now,
-                    reopen_claimed_at=0.0,
-                    reopen_tries=0,
-                    reopen_retry_at=0.0,
-                ),
-            )
-            return
-
-        def failed(held: WakeRequest) -> WakeRequest:
-            runs = held.check_errors + 1
-            if runs >= WATCH_ERRORS_TO_WAKE:
-                return replace(
-                    held,
-                    check_errors=runs,
-                    pending_text=watch_failed_message(held, code, output, why, now, runs),
-                )
-            tail = " ".join(output.split())[-MAX_CHECK_LAST:]
-            return replace(
-                held, check_errors=runs, check_last=f"{_clock(now)}, {why}: {tail or '(nothing)'}"
-            )
-
-        owed = self.registry.settle_check(request.id, request.check_gen, now, change=failed)
-        if owed is not None and owed.pending_text:
-            self._fire(owed, owed.pending_text)
-
-    async def _reopen_watch(self, request: WakeRequest) -> None:
-        """Reopen a watch's issue with the check's output, then owe its message (#4466).
-
-        Claimed first under the registry's lock, so a second web worker skips it; the comment
-        carries the watch's marker, so a try after a crash never posts it twice, and the
-        reopen itself is idempotent. The message is written only once the try settled, so it
-        always says what the deck really did.
-        """
-        held = self.registry.claim_reopen(request.id, self._clock())
-        if held is None:
-            return
-        issue = watch_issue(held)
-        reopened = False
-        if issue is not None and self._reopen is not None:
-            try:
-                reopened = await self._reopen(
-                    issue.repository,
-                    issue.number,
-                    WATCH_MARKER.format(id=held.id),
-                    watch_comment(held),
-                )
-            except Exception:  # noqa: BLE001 - a failed try is tried again
-                log.warning("wake-on: reopening for watch %s failed", held.id, exc_info=True)
-        settled = self.registry.settle_reopen(
-            held.id,
-            reopened or issue is None or self._reopen is None,
-            self._clock(),
-            lambda owed: watch_message(owed, reopened),
-        )
-        if settled is not None and settled.pending_text:
-            self._fire(settled, settled.pending_text)
-
     def needs_you_waited(self) -> bool:
         """Whether any chat waits on Works needing the owner: the overview then rebuilds on
         every change, as for a page that shows it."""
-        return any(request.kind == KIND_NEEDS_YOU for request in self.registry.all())
+        return any(request.kind == KIND_NEEDS_YOU for request in self._active_waits())
 
     def needs_you(
         self,
@@ -4118,7 +3852,7 @@ class WakeOnService:
         that Work waits on them. ``where`` says where a Work is now, by Work id ("" unknown).
         A note the store could not keep stays reported, and the next pass tries it again.
         """
-        waits = [request for request in self.registry.all() if request.kind == KIND_NEEDS_YOU]
+        waits = [request for request in self._active_waits() if request.kind == KIND_NEEDS_YOU]
         unsent = self._needs_you_retry[0] if self._needs_you_retry is not None else []
         self._needs_you_retry = None
         if not waits:

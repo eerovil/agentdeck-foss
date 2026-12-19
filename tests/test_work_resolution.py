@@ -657,6 +657,30 @@ async def test_the_worker_records_its_live_check_apart_from_the_resolution(tmp_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fails", [False, True])
+async def test_a_recorded_live_check_wakes_the_work_controller(tmp_path, monkeypatch, fails):
+    """#5825: the Controller judges the record at once; a failed wake keeps the record."""
+    from agentdeck.web import routes_controller
+
+    app = _history_deck(tmp_path)
+    app.state.config.work_controller.enabled = True
+    app.state.app_state.bind_session_run(KEY, WORK_ID, "run-1")
+    calls = []
+
+    async def call(_request, method, **kwargs):
+        calls.append((method, kwargs))
+        if fails:
+            raise RuntimeError("services down")
+        return {"woken": True}
+
+    monkeypatch.setattr(routes_controller, "controller_call", call)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
+        put = await client.put(f"/api/sessions/{KEY}/live-check", json={"result": "verified"})
+    assert put.status_code == 200 and put.json()["live_check"]["result"] == "verified"
+    assert calls == [("live_checked", {"work_id": WORK_ID})]
+
+
+@pytest.mark.asyncio
 async def test_the_worker_lists_steps_for_a_person_until_it_or_the_person_clears_them(tmp_path):
     """#5039: steps and a question left for the owner beside a wait are stored per Work; each
     PUT replaces the list, DELETE clears it, and the person's own message to the chat does."""
@@ -718,6 +742,25 @@ async def test_a_chat_in_no_run_cannot_write_a_resolution(tmp_path):
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
         response = await client.put(f"/api/sessions/{key}/work-resolution", json=_BODY)
     assert response.status_code == 409 and "not part of any Work" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_b10_a_chat_the_work_controller_started_writes_its_works_summary(tmp_path):
+    """#5823 B10: the Controller's start is the chat's Work; no Run binding is needed, and a
+    side chat (another key) is still refused."""
+    from agentdeck.work_controller.store import WorkStore
+
+    app = _history_deck(tmp_path)
+    store = WorkStore(tmp_path / "budgets.db")
+    store.record_started(WORK_ID, "start#a1", KEY, "chat-1")
+    url = f"/api/sessions/{KEY}/work-resolution"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
+        put = await client.put(url, json=_BODY)
+        side = await client.put("/api/sessions/claude_code:test:side/work-resolution", json=_BODY)
+    assert put.status_code == 200, put.text
+    assert put.json()["work_id"] == WORK_ID
+    assert app.state.control_db.work_resolution(WORK_ID).solution == "S"
+    assert side.status_code in (404, 409), "a key with no Controller start has no Work"
 
 
 OTHER_WORK = "github_issue:eerovil/agentdeck#99"

@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from agentdeck.work_overview import work_href, work_title
+from agentdeck.work_overview import work_title
 
 WORK_ID = "github_issue:eerovil/agentdeck#2147"
 
@@ -60,51 +60,6 @@ def test_the_operator_beats_the_worker_who_beats_the_issue_and_the_state_stays()
     assert work_title(WORK, record=record, chat="zoined: spec") == ("zoined: spec", "open")
     assert work_title(WORK, record=record, chat="Spec:") == ("Spec:", "open")
     assert work_title(WORK, record=record, agent="Trip video", chat="Cut") == ("Trip video", "open")
-
-
-def test_only_a_works_own_agent_chat_names_it(tmp_path):
-    from agentdeck.db import Db
-    from agentdeck.work_actions import NEW_CHAT
-    from agentdeck.work_start import start_action_id
-
-    db = Db(tmp_path / "control.sqlite3")
-    usual, early = WORK_ID, "github_issue:eerovil/agentdeck#2148"
-
-    def name(key, title, source="agent"):
-        db.record_generated_title(key, title, "", source=source)
-
-    # A helper chat that joined before the start is not the Work's agent.
-    db.bind_session_work("k:before", early, "side_chat")
-    name("k:before", "helper")
-    # The usual start: the chat runs under the Work's start token.
-    db.reserve_work_action(start_action_id(usual), usual, NEW_CHAT)
-    db.record_session_token(start_action_id(usual), "k:own")
-    db.bind_session_work("k:own", usual, "side_chat")
-    name("k:own", "usual agent")
-    # A start that took a chat begun before its issue (#3590): its token is another one, so
-    # it is the first side chat bound after the start; a helper bound later is not.
-    db.reserve_work_action(start_action_id(early), early, NEW_CHAT)
-    db.record_session_token("3f1c0ffee", "k:early")
-    db.bind_session_work("k:early", early, "side_chat")
-    db.bind_session_work("k:helper", early, "side_chat")
-    name("k:early", "early agent")
-    name("k:helper", "helper")
-    assert titles(db) == {usual: "usual agent", early: "early agent"}
-
-    # A Deckhand guess, or a name typed on the chat, does not name the Work.
-    name("k:early", "guess", source="deckhand")
-    name("k:own", "typed", source="user")
-    assert titles(db) == {}
-
-    # Continued on another account, the chat's name lives on its new leg and still counts.
-    db.append_chat_leg("k:own", "k:next")
-    name("k:next", "renamed")
-    assert titles(db) == {usual: "renamed"}
-    # The key the chat started under, so the front page can ask which Works it is in.
-    assert db.work_start_chats() == {usual: ("renamed", "k:own")}
-    # The same chat, untitled too, is what a New work pick follows (#4181); a helper is not.
-    assert (db.work_agent_chat(usual), db.work_agent_chat(early)) == ("k:own", "k:early")
-    assert db.work_agent_chat("github_issue:eerovil/agentdeck#1") is None
 
 
 def test_a_chat_in_several_works_names_none_of_them():
@@ -243,46 +198,3 @@ def _front_titles(overview) -> set[str]:
     return {row.card.title for row in (*front.needs_you, *front.active, *front.finished)}
 
 
-@pytest.mark.asyncio
-async def test_the_worker_name_shows_on_the_work_page_and_the_front_page(tmp_path):
-    from fastapi.testclient import TestClient
-    from test_work_ui import WORK, _add, _app
-
-    app = _app(tmp_path)
-    _add(app, "claude_code:test:worker", WORK, thinking=True)
-    app.state.issues.cached_issues = lambda refs: {
-        ("eerovil/agentdeck", 2147): {
-            "title": "https://deck/chats/abc",
-            "state": "open",
-            "is_pr": False,
-        }
-    }
-    client = TestClient(app)
-    assert (
-        '<h1 class="wd-title">https://deck/chats/abc<button' in client.get(work_href(WORK_ID)).text
-    )
-
-    # The chat the deck started for the Work named itself (#3597): that names the Work, less
-    # its "Spec:" label. A Deckhand guess on that chat, or any name on another chat, would not.
-    from agentdeck.work_actions import NEW_CHAT
-    from agentdeck.work_start import start_action_id
-
-    db = app.state.control_db
-    db.reserve_work_action(start_action_id(WORK_ID), WORK_ID, NEW_CHAT)
-    db.record_session_token(start_action_id(WORK_ID), KEY)
-    db.record_generated_title(KEY, "Spec: Trip video cut", "", source="agent")
-    await app.state.work_overview.refresh()
-    assert "Trip video cut" in _front_titles(app.state.work_overview.overview)
-
-    app.state.control_db.set_work_agent_title(WORK_ID, "Trip video follow-up", KEY)
-    await app.state.work_overview.refresh()
-
-    page = client.get(work_href(WORK_ID)).text
-    assert '<h1 class="wd-title">Trip video follow-up<button' in page
-    assert 'value=""' in page  # the ✎ box still holds only the operator's own name
-    assert "Trip video follow-up" in _front_titles(app.state.work_overview.overview)
-
-    app.state.control_db.set_work_title(WORK_ID, "Mine")
-    await app.state.work_overview.refresh()
-    assert '<h1 class="wd-title">Mine<button' in client.get(work_href(WORK_ID)).text
-    assert "Mine" in _front_titles(app.state.work_overview.overview)

@@ -1116,7 +1116,8 @@ def test_a_run_that_cannot_start_says_why_and_exits_0(
         assert not usage_log.exists(), "no helper started, none skipped"
     monkeypatch.setattr(helpers, "read_pull", lambda spec, cwd: pull(body="nothing"))
     assert helpers.run_helpers(args) == 0
-    assert "names no issue" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "names no issue" in out and "`Refs <owner>/<repo>#<issue>`" in out
     # #4532 review: a lock that cannot be taken stops the run, rather than letting a second
     # paid run go beside another.
     usage_log.unlink(missing_ok=True)

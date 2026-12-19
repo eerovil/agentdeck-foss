@@ -39,6 +39,7 @@ from .deps import (
     require_access,
     resolve_session,
 )
+from .front_choice import CHATS, CHOICES, front_choice, keep_choice
 from .render import (
     SessionView,
     all_accounts_chart,
@@ -423,7 +424,20 @@ async def dashboard(request: Request) -> Response:
         # `/?chats=1` opened the old deck's chat list (#1498): a stale link or history entry
         # lands on the chats view, never on the old deck (#2256).
         return RedirectResponse("/chats", status_code=307)
-    from .work_view import StepTimes, front_row_html, opened_rows, row_renders
+    if (asked := request.query_params.get("front")) in CHOICES:
+        # The switch between the two front pages (#5763): kept, then the plain address.
+        response = RedirectResponse("/", status_code=303)
+        keep_choice(response, asked)
+        return response
+    from .work_view import (
+        StepTimes,
+        chats_front,
+        front_row_html,
+        opened_rows,
+        render_chat_rows,
+        render_chats_more,
+        row_renders,
+    )
 
     times = StepTimes(getattr(request.state, "received_at", None))
     templates = get_templates(request)
@@ -435,21 +449,35 @@ async def dashboard(request: Request) -> Response:
     # has been built yet or it is stale — and nothing here builds the chat list or its
     # presentation. A stale one gets a short moment to rebuild, so a quick
     # rebuild is drawn at once (#3108); a slower one swaps the cards when it lands (#4639).
-    work_overview = await request.app.state.work_overview.current(wait=FRESH_WAIT_S)
+    work_overview = await request.app.state.work_overview.front_page(wait=FRESH_WAIT_S)
     times.lap("overview")
     rows = _usage_rows(accounts, state, request.app.state.auth_watch)
     new_work = new_work_form(request)
     times.lap("forms")
     controls = _session_list_controls_context(request, accounts, state)
     times.lap("controls")
+    # The rows its stream sends, from one shared render per revision (#3228).
+    renders = row_renders(request.app.state)
+    if front_choice(request) == CHATS:
+        page = "chats_front.html"
+        chats = chats_front(request.app, work_overview)
+        listed = {
+            "chat_list": render_chat_rows(templates, chats, "list", renders=renders),
+            "chat_stars": render_chat_rows(templates, chats, "starred", renders=renders),
+            "chat_more": render_chats_more(templates, work_overview) if work_overview else "",
+        }
+    else:
+        page = "dashboard.html"
+        listed = {
+            "row_html": front_row_html(work_overview, renders=renders) if work_overview else {},
+            "opened_rows": opened_rows(request.app, work_overview),
+        }
     resp = templates.TemplateResponse(
         request,
-        "dashboard.html",
+        page,
         {
             "work_overview": work_overview,
-            # The rows its stream sends, from one shared render per revision (#3228).
-            "row_html": front_row_html(work_overview, renders=row_renders(request.app.state)),
-            "opened_rows": opened_rows(request.app, work_overview),
+            **listed,
             "rows": rows,
             "host": state.host_stats,
             "containers": getattr(state, "container_report", None),
@@ -466,7 +494,7 @@ async def dashboard(request: Request) -> Response:
     return resp
 
 
-# How long the front page waits for a stale Work overview's rebuild (#3108). A rebuild was
+# How long the front page waits for a missing or stale Work overview (#3108). A rebuild was
 # 0.3-0.5 s on the settled live deck, and over 2 s when it was busy; one slower than this is
 # pushed to the page when it lands. The owner chose an open that is always fast over never
 # seeing the old cards for a moment (#4639).
@@ -922,15 +950,52 @@ async def starting_chat(request: Request, token: str) -> RedirectResponse:
     presses through to it now — a start runs in the background and its chat arrives in
     the chat list on its own — but the link itself outlives the page: a Continue handoff
     writes it into a message for a person to click later, and the machine callbacks
-    answer with it. So it forwards to the chat once the token names one, and to the chat
-    list until it does; a start that never binds simply lands there too, where a chat
-    that is running would be visible anyway.
+    answer with it. So it forwards to the chat once the token names one. A start still under
+    way is waited for a little first (#5891): a New work receipt links here, and opens it
+    by itself, about two seconds before the chat is named. One that never binds lands on
+    the chat list, where a chat that is running would be visible anyway.
     """
-    context = await starting_chat_context(request, token)
-    destination = context["chat_url"] or (
-        f"/sessions/{context['session_key']}" if context["session_key"] else "/"
-    )
-    return RedirectResponse(destination, status_code=303)
+    from .routes_works import WORK_CHAT_POLL_S, WORK_CHAT_WAIT_S
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + WORK_CHAT_WAIT_S
+    while True:
+        context = await starting_chat_context(request, token)
+        if context["session_key"]:
+            destination = context["chat_url"] or f"/sessions/{context['session_key']}"
+            return RedirectResponse(destination, status_code=303)
+        under_way, fallback = _start_under_way(request, token, context)
+        if not under_way or loop.time() >= deadline:
+            return RedirectResponse(fallback, status_code=303)
+        await asyncio.sleep(WORK_CHAT_POLL_S)
+
+
+def _start_under_way(request: Request, token: str, context: dict) -> tuple[bool, str]:
+    """Whether a start with no chat yet may still name one, and where its link goes if not.
+
+    A link pressed in the seconds before the provider names the chat used to land on the chat
+    list (#5891): so it waits, as ``/works/<id>/chat`` does, while this process's own start is
+    still starting, or while a New work press's early start (``wc-new:<press>``, #5868) may
+    still bind. A New work press whose issue is known falls back to its Work's chat, which is
+    the Controller's own agent when the early one did not start; anything else to the chat
+    list.
+    """
+    from ..work_controller import policy as p
+    from ..work_overview import work_href
+    from . import new_work_start
+    from .routes_controller import controller_store
+
+    under_way = context["starting_state"] == "starting"
+    prefix = new_work_start.token_of("")
+    if not token.startswith(prefix):
+        return under_way, "/"
+    found = controller_store(request).new_work(token.removeprefix(prefix))
+    if found is None:
+        return under_way, "/"
+    early = str(found.result.get("early") or "")
+    issue = str(found.result.get("issue") or "")
+    fallback = work_href(p.work_id_of(issue)) + "/chat" if issue else "/"
+    return under_way or early in {"pending", "started", "uncertain"}, fallback
 
 
 def _live_page_links(request: Request, session_key: str, repository: str = "") -> dict:
@@ -1072,7 +1137,6 @@ async def _render_session_detail(
     # the full page mounts them, through ``work_column_path``.
     from ..work_overview import work_href
     from .work_view import (
-        chat_final_review,
         chat_map_strip,
         chat_work_actions,
         chat_work_id,
@@ -1141,9 +1205,6 @@ async def _render_session_detail(
             "seen_now": (work_id,) if work_id is not None else (),
             "work_card": work_card,
             "work_buttons": work_buttons,
-            "final_review_html": await chat_final_review(
-                request.app, templates, state.chat_identity_key(session.key), work_id
-            ),
             # A wayfinder ticket's chat (#3696): its map above the question form.
             "map_strip": chat_map_strip(request.app, work_id),
             "pending_messages": pending_injection_messages(

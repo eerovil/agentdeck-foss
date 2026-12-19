@@ -132,7 +132,9 @@ def test_every_open_repository_must_run_its_head_in_one_copy(root, service):
     assert staging_copy([output(head="")], SITES, {}) is None
 
 
-def test_the_work_facts_carry_the_copy_from_the_manifest_policy(root, service):
+def test_the_work_facts_carry_the_copy_from_the_manifest_policy(root, service, monkeypatch):
+    from agentdeck.web import work_view
+
     deliver(root, deploy_body(11, "success"))
     apply_stream(root, service)
     policies = {
@@ -140,16 +142,12 @@ def test_the_work_facts_carry_the_copy_from_the_manifest_policy(root, service):
             staging=SITE, staging_repos=frozenset({"northwind/store"})
         ),
     }
-    app = SimpleNamespace(
-        state=SimpleNamespace(
-            staging_deploys=service,
-            work_release=SimpleNamespace(
-                ports=SimpleNamespace(
-                    policy=lambda repo: policies.get(repo, SimpleNamespace(staging=None))
-                )
-            ),
-        )
+    monkeypatch.setattr(
+        work_view,
+        "_policy",
+        lambda app, repo: policies.get(repo, SimpleNamespace(staging=None)),
     )
+    app = SimpleNamespace(state=SimpleNamespace(staging_deploys=service))
     facts = {"w": WorkFacts(outputs=(output(),)), "other": WorkFacts(outputs=(output(head=NEWER),))}
 
     found = _staging(app, dict(facts))

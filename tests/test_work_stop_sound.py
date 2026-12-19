@@ -145,9 +145,13 @@ async def test_a_new_stop_chimes_once_and_only_when_it_may(tmp_path, monkeypatch
 
 @pytest.mark.browser
 @pytest.mark.asyncio
-async def test_a_starred_works_stop_chimes_from_the_starred_list(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "rows", ["#works-starred", pytest.param("#works-chats", marks=pytest.mark.chats_front)]
+)
+async def test_a_starred_works_stop_chimes_from_the_starred_list(tmp_path, monkeypatch, rows):
     """#4121: a starred Work's stop chimes once, from Starred, which a push swaps first; the
-    Work's rows in its own group and in Recently stopped (#4745) add no second chime."""
+    Work's rows in its own group and in Recently stopped (#4745) add no second chime.
+    The Chats page (#5763) chimes from its one list."""
     from conftest import async_playwright
     from test_web import _live_server
     from test_work_stops import _deck, _pretend_it_left
@@ -157,7 +161,7 @@ async def test_a_starred_works_stop_chimes_from_the_starred_list(tmp_path, monke
     app.state.control_db.star_work(WORK.work_id)
     service = app.state.work_overview
     await service.refresh()
-    row = f'#works-starred [data-work-id="{WORK.work_id}"]'
+    row = f'{rows} [data-work-id="{WORK.work_id}"]'
 
     async with _live_server(app) as base, async_playwright() as playwright:
         browser = await playwright.chromium.launch()

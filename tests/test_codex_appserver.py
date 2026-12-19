@@ -13,7 +13,13 @@ from unittest.mock import AsyncMock, call
 import pytest
 
 from agentdeck import github_identity
-from agentdeck.models import Account, InjectResult, PendingInteraction, waits_on_person
+from agentdeck.models import (
+    Account,
+    InjectResult,
+    PendingInteraction,
+    question_parts,
+    waits_on_person,
+)
 from agentdeck.providers.codex import (
     APPROVALS_REVIEWER_CONFIG_OVERRIDE,
     LOGIN_SHELL_CONFIG_OVERRIDE,
@@ -2518,6 +2524,26 @@ async def _answers_settled(server: CodexAppServer) -> None:
         done, _ = await asyncio.wait(tasks, timeout=left)
         for task in done:
             task.result()  # a send that raised fails the test here
+
+
+async def test_an_async_questions_context_keeps_its_paragraphs(tmp_path):
+    """#5755: a question's title carries its context, in the box and in the answer's quote."""
+    server = _questions_server(tmp_path)
+    server._loaded.add("thread-1")
+    told = "Fix it now?\n\n- Logs\n  - 9 errors\n\n```\na\n\n\n  b   c\n```"
+    _asks(server, "msg-1", told, "Which colour?", " \n\n ")  # one with no text is skipped
+    box = server.interaction("thread-1")
+    assert [q.prompt for q in box.questions] == [told, "Which colour?"]
+    sent = _record_starts(server)
+    # The box keeps the first line's own indent, as the answer's quote does.
+    assert question_parts("\n    a\n    b\n\n\nNine.\n") == ("    a\n    b", "Nine.")
+    both = {"msg-1:0": ["Red"], "msg-1:1": ["Blue"]}
+    await server.answer("thread-1", box.id, answers=both, decision="accept")
+    await _answers_settled(server)
+    assert sent == [
+        "My answers to your questions:\n\n> Fix it now?\n> \n> - Logs\n>   - 9 errors\n> \n"
+        "> ```\n> a\n> \n> \n>   b   c\n> ```\n\nRed\n\n> Which colour?\n\nBlue"
+    ]
 
 
 async def test_a_dismissed_async_question_closes_without_a_message(tmp_path):

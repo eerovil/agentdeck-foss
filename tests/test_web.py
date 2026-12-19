@@ -249,8 +249,6 @@ def _session_action_bar(html: str) -> str:
     return body.split('id="worker-exit-slot"', 1)[0]
 
 
-
-
 def _add_large_session_history(app, count=70):
     """Add a deterministic recent-to-old history plus protected old families."""
     state = app.state.app_state
@@ -795,8 +793,6 @@ async def test_budget_free_dashboard_and_session_render_at_phone_and_desktop(
         await browser.close()
 
 
-
-
 async def test_chat_model_preference_is_stored_on_the_chat_and_survives_the_leg(
     tmp_path,
 ):
@@ -914,16 +910,6 @@ async def test_permission_prompt_checkbox_works_on_mobile_and_desktop(
         await checkbox.uncheck()
         await expect(checkbox).not_to_be_checked()
         await browser.close()
-
-
-
-
-
-
-
-
-
-
 
 
 async def test_bypass_permissions_chip_only_shows_when_offered_and_reports_a_refusal(
@@ -2034,10 +2020,6 @@ async def test_card_colour_class_and_direct_claudeai_button(tmp_path):
     # Trailing agent question surfaced separately.
     assert 'class="card-question"' in r.text
     assert "Should I push both commits?" in r.text
-
-
-
-
 
 
 async def test_session_card_shows_deckhand_status_pill(tmp_path):
@@ -3320,7 +3302,6 @@ async def _worker_claim_context(browser, width, height):
         """
     )
     return context
-
 
 
 async def _open_chat_from_chats_view(page, base, key):
@@ -7849,10 +7830,6 @@ def test_session_presentation_nests_subagents_under_parent():
     assert parent.key not in children
 
 
-
-
-
-
 def test_session_presentation_keeps_cross_account_subagents_visible():
     """A subagent of a delegated worker must not vanish from the session view.
 
@@ -11267,71 +11244,7 @@ async def test_unknown_session_cannot_report_attention(tmp_path):
     assert response.status_code == 404
 
 
-
-
-
-
-
-
-
-
-
-
 # --- the pinned desk row and the babysit button (#824) ---------------------
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 async def test_session_agent_can_name_its_own_chat(tmp_path):
@@ -11403,8 +11316,6 @@ async def test_operator_can_rename_a_chat_and_hand_naming_back(tmp_path):
 
     assert state.sessions[session_key].generated_title is None
     assert state.sessions[session_key].display_title == "Hello World Session"
-
-
 
 
 @pytest.mark.browser
@@ -13729,8 +13640,6 @@ async def test_settings_is_reachable_from_the_shared_topbar(tmp_path):
         assert 'href="/accounts"' in settings.text
 
 
-
-
 @pytest.mark.browser
 async def test_settings_say_the_phone_is_told_only_about_needs_more_info(tmp_path):
     """The finished-notification choice is gone (#2886); the page says what pushes."""
@@ -14087,89 +13996,6 @@ def _app_with_a_checkout(tmp_path):
     key = "claude_code:test:sid1"
     state.update_session(replace(state.sessions[key], cwd=_checkout_with_a_change(tmp_path)))
     return app
-
-
-@pytest.mark.skipif(not shutil.which("git"), reason="git is not installed")
-async def test_the_diff_reads_the_worktree_the_pull_requests_branch_is_in(tmp_path, monkeypatch):
-    """A chat started in a repository's main checkout made its own worktree for the
-    branch it opened a pull request from. The main checkout sat on an old, merged branch
-    and the pane said "Nothing has changed here yet." (#2993). Its second pull request is
-    in a repository it has no checkout of, found from that repository's clone (#3295)."""
-    import subprocess
-
-    from agentdeck import work_start
-
-    app = _app_with_state(tmp_path, with_transcript=True)
-    key = "claude_code:test:sid1"
-    state = app.state.app_state
-    main = _checkout_with_a_change(tmp_path)
-    subprocess.run(["git", "-C", str(main), "add", "-A"], check=True, capture_output=True)
-    subprocess.run(
-        ["git", "-C", str(main), "commit", "-m", "notes"], check=True, capture_output=True
-    )
-    for args in (
-        ["checkout", "master"],
-        ["merge", "--ff-only", "agent/issue-1114"],  # the old branch, merged
-        ["checkout", "agent/issue-1114"],
-        ["remote", "add", "origin", "https://github.com/shop/store.git"],
-    ):
-        subprocess.run(["git", "-C", str(main), *args], check=True, capture_output=True)
-    worktree = tmp_path / "klarna"
-    subprocess.run(
-        ["git", "-C", str(main), "worktree", "add", "-b", "hotfix/3548", str(worktree), "master"],
-        check=True,
-        capture_output=True,
-    )
-    (worktree / "klarna.py").write_text("TIMEOUT = 10\n")
-    web = tmp_path / "web"
-    web.mkdir()
-    for args in (
-        ["init", "--initial-branch=master"],
-        ["config", "user.email", "test@example.com"],
-        ["config", "user.name", "Test"],
-        ["remote", "add", "origin", "git@github.com:Shop/Web.git"],
-        ["commit", "--allow-empty", "-m", "base"],
-        ["worktree", "add", "-b", "hotfix/715-part", str(tmp_path / "web-wt")],
-    ):
-        subprocess.run(["git", "-C", str(web), *args], check=True, capture_output=True)
-    (tmp_path / "web-wt" / "transfer.py").write_text("DAY = 1\n")
-    monkeypatch.setattr(work_start, "checkout_candidates", lambda _app: [str(main), str(web)])
-    state.update_session(replace(state.sessions[key], cwd=main))
-    context = GitContext(
-        repository="shop/store",
-        branch=None,
-        dirty=False,
-        pull_requests=(
-            PullRequestContext(
-                repository="shop/store",
-                number=3549,
-                title="Klarna timeout",
-                url="https://github.com/shop/store/pull/3549",
-                status="open",
-                head_branch="hotfix/3548",
-                base_branch="master",
-            ),
-            PullRequestContext(
-                repository="shop/web",
-                number=3567,
-                title="Transfer day",
-                url="https://github.com/shop/web/pull/3567",
-                status="open",
-                head_branch="hotfix/715-part",
-                base_branch="master",
-            ),
-        ),
-    )
-    app.state.assistant._contexts.update({key: context})
-
-    async with _client(app) as client:
-        fragment = await client.get(f"/partials/sessions/{key}/diff")
-
-    body = fragment.text
-    assert "klarna.py" in body and "hotfix/3548" in body
-    assert "transfer.py" in body and "hotfix/715-part" in body
-    assert "Nothing has changed here yet." not in body
-    assert body.count('class="diff-checkout"') == 2
 
 
 @pytest.mark.skipif(not shutil.which("git"), reason="git is not installed")

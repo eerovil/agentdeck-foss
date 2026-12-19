@@ -779,30 +779,6 @@ def test_a_spare_that_is_not_plainly_untouched_is_never_adopted(service, checkou
     assert service.store.active() == []
 
 
-def test_old_untaken_spares_are_swept_and_one_in_use_never_is(checkout):
-    """#3590: a spare a restart or a refused filing left behind does not stay forever."""
-    import os
-    import time
-
-    from agentdeck import work_start
-
-    host = claims.GitHost(runner=_offline)
-    made = {}
-    for name in ("old", "new", "adopted", "edited"):
-        made[name] = checkout / ".worktrees" / f"work-spare-{name}"
-        assert host.create_spare(str(checkout), str(made[name]), "master") == ""
-    _git(made["adopted"], "switch", "-qc", "agent/issue-9")
-    (made["edited"] / "file.txt").write_text("edited\n")
-    hour_ago = time.time() - work_start.SPARE_SWEEP_AGE_S - 60
-    for name in ("old", "adopted", "edited"):
-        os.utime(made[name], (hour_ago, hour_ago))
-
-    work_start.sweep_spare_worktrees(str(checkout))
-
-    assert [name for name, path in made.items() if path.exists()] == ["new", "adopted", "edited"]
-    assert str(made["old"]) not in _registered(checkout)
-
-
 def test_a_run_ending_releases_nothing(service, checkout):
     """No Run-level call exists that deletes; the next Run finds the same tree."""
     first = service.ensure(_request(checkout, run_id="run-1"))

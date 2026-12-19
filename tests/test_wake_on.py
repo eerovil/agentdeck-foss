@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -44,6 +43,7 @@ from agentdeck.wake_on import (
     RECOVER_UNCERTAIN_NOTE,
     REVIEW_TIMEOUT_MINUTES,
     STOP_SETTLE_S,
+    WATCH_UNAVAILABLE,
     NeedsYouStop,
     NothingToReport,
     WakeOnRegistry,
@@ -61,7 +61,6 @@ from agentdeck.wake_on import (
     timeout_message,
 )
 from agentdeck.webhook_tailer import Delivery, WebhookTailer
-from agentdeck.work_router import AgainRefused
 
 REPO = Repository(owner="eerovil", name="agentdeck")
 OTHER = Repository(owner="eerovil", name="trailhead")
@@ -2862,7 +2861,6 @@ def test_a_time_wait_check_error_wakes_and_the_deadline_quotes_the_last_not_yet(
     assert "said not yet 1 time(s)" in text and "printed: no match" in text
 
 
-
 def test_a_check_result_and_the_other_workers_renewal_never_cross(root, service, scheduled, clock):
     """#4256: two web workers share the registry during a deploy. A renewal by the other
     one before a run ends turns that run's result away; one that lands after the result
@@ -2902,209 +2900,53 @@ def test_a_check_result_and_the_other_workers_renewal_never_cross(root, service,
     assert "b found it" in scheduled[0].text
     assert service.registry.all() == ()
 
-def _watch(service, session_key="claude_code:alt:one", **extra):
-    body = {
-        "watch": "the TypeError in the sync job",
-        "after_minutes": 3 * 24 * 60,
-        "work_id": "eerovil/agentdeck#41",
-        "check": {"command": "sentry-search", "every_minutes": 60},
-        **extra,
-    }
-    return register(service, session_key, **body)
-
-
-@pytest.mark.asyncio
-async def test_a_watch_reopens_its_issue_with_the_output_and_only_then_tells_the_chat(
-    root, scheduled, clock
-):
-    """#4466: a watch's not-seen runs and a lone error stay silent; exit 0 owes a reopen and
-    no message, which neither web worker can send early; a failed reopen is tried again a
-    minute on; once it lands, the chat hears once what the deck did. Its Work stays unheld."""
-    from agentdeck.wake_on import CHECK_NOT_YET, REOPEN_RETRY_S, WATCH_MARKER
-
-    reopens = []
-    answers = [False, True]
-
-    async def reopen(repository, number, marker, comment):
-        reopens.append((repository, number, marker, comment))
-        return answers.pop(0)
-
-    def schedule(message):
-        scheduled.append(message)
-        return message
-
+def test_legacy_watches_stay_in_the_registry_across_restart(root, scheduled, clock):
     def make():
         return WakeOnService(
             root,
-            schedule=schedule,
+            schedule=lambda message: scheduled.append(message) or message,
             message_exists=lambda message_id: any(m.id == message_id for m in scheduled),
             clock=clock,
-            reopen=reopen,
         )
 
-    service, other = make(), make()
-    request = _watch(service)
-    assert request.kind == "watch" and request.target == "the TypeError in the sync job"
-    assert request.payload()["check"]["errors_in_a_row"] == 0
-    # A finished Work keeps nothing current for its watch.
-    from agentdeck.web.work_view import waiting_work_ids
-    from agentdeck.work import WorkEvidence, WorkMembership, WorkProvenance, WorkRef
-
-    ref = WorkRef("eerovil/agentdeck", 41)
-    membership = WorkMembership(
-        ref, "claude_code:alt:one", (WorkProvenance(evidence=WorkEvidence.REGISTERED_ISSUE),)
+    service = make()
+    ordinary = register(service, after_minutes=5, waiting_for="the render")
+    legacy = WakeRequest(
+        id="pending-check",
+        kind="watch",
+        note="the sync error",
+        repository="",
+        session_key=ordinary.session_key,
+        chat_id=ordinary.chat_id,
+        registered_at=clock.now,
+        deadline=clock.now + 600,
+        check_at=clock.now + 1,
+        check_command="true",
     )
-    projection = SimpleNamespace(
-        works=(SimpleNamespace(work_id=ref.work_id, memberships=(membership,)),)
+    watches = (
+        legacy,
+        replace(legacy, id="backoff", reopen_owed=True, reopen_retry_at=clock.now + 2),
+        replace(legacy, id="expired-claim", reopen_owed=True, reopen_claimed_at=clock.now - 700),
+        replace(legacy, id="prepared", pending_text="reopen the issue and record the live check"),
     )
-    app = SimpleNamespace(state=SimpleNamespace(wake_on=service))
-    assert waiting_work_ids(app, projection) == frozenset()
+    for watch in watches:
+        service.registry.add(replace(watch, note=watch.id))
+    watches = tuple(replace(watch, note=watch.id) for watch in watches)
 
-    clock.now += 3600
-    (run,) = service.due_checks()
-    service.check_done(run, 1, "HTTP 502", "exit 1")  # one failed read: counted, silent
-    clock.now += 3600
-    (run,) = service.due_checks()
-    service.check_done(run, CHECK_NOT_YET, "0 events", "")  # a clean read clears the count
-    (held,) = service.registry.all()
-    assert held.check_errors == 0 and held.check_runs == 1 and scheduled == []
-
-    clock.now += 3600
-    (run,) = service.due_checks()
-    service.check_done(run, 0, "SENTRY-12 seen again at 14:02", "")
-    (held,) = service.registry.all()
-    assert held.reopen_owed and not held.pending_text and scheduled == []
-    # No more runs while the reopen is owed, and neither worker's pass sends anything yet.
-    clock.now += 3600
-    assert service.due_checks() == [] and other.due_checks() == []
-    # Both workers start a try at once: the claim lets one through, and that one fails.
-    other.expire_due()
-    service.expire_due()
-    assert scheduled == [] and held.id in other._settling and held.id in service._settling
-    await asyncio.gather(*other._side_tasks, *service._side_tasks)
-    assert len(reopens) == 1 and scheduled == []
-    (held,) = service.registry.all()
-    assert held.reopen_owed and held.reopen_tries == 1 and not held.reopen_claimed_at
-    assert service.next_due() == clock.now + REOPEN_RETRY_S
-    await service._reopen_watch(held)  # too soon: not taken
-    assert len(reopens) == 1
-    clock.now += REOPEN_RETRY_S
-    # The other worker claimed it and crashed: this one waits out the claim.
-    assert other.registry.claim_reopen(held.id, clock.now) is not None
-    await service._reopen_watch(held)
-    assert len(reopens) == 1
-    clock.now += 600
-    await service._reopen_watch(held)
-    assert len(reopens) == 2
-    repository, number, marker, comment = reopens[-1]
-    assert (repository, number) == ("eerovil/agentdeck", 41)
-    assert marker == WATCH_MARKER.format(id=request.id) and comment.endswith(marker)
-    assert "SENTRY-12 seen again at 14:02" in comment
-    # Only what was seen: no command (it may hold a secret), no claim the reopen landed.
-    assert "sentry-search" not in comment and "reopened" not in comment
-    [message] = scheduled
-    assert message.id == f"wake-on:{request.id}"
-    assert "says the problem is back" in message.text
-    assert "The deck reopened eerovil/agentdeck#41" in message.text
-    assert "SENTRY-12 seen again" in message.text and "`failed`" in message.text
-    assert service.registry.all() == ()
-
-
-@pytest.mark.asyncio
-async def test_a_watch_ends_quietly_and_only_errors_in_a_row_wake_it(root, scheduled, clock):
-    """#4466: the deadline with the problem never back sends nothing; three failed runs in a
-    row wake the chat without a reopen; a renewal keeps a reopen owed; with no way to reopen,
-    the chat is told to do it; a run started just before the deadline still counts."""
-    from agentdeck.wake_on import CHECK_NOT_YET, CHECK_TIMEOUT_S, WATCH_ERRORS_TO_WAKE
-
-    def schedule(message):
-        scheduled.append(message)
-        return message
-
-    service = WakeOnService(
-        root,
-        schedule=schedule,
-        message_exists=lambda message_id: any(m.id == message_id for m in scheduled),
-        clock=clock,
-    )
-    quiet = _watch(service, after_minutes=150)
-    for _ in range(2):
-        clock.now += 3600
-        (run,) = service.due_checks()
-        service.check_done(run, CHECK_NOT_YET, "", "")
-    clock.now += 30 * 60
-    service.expire_due()  # at its deadline: held while a last run could still be finishing
-    assert service.registry.all() and service.due_checks() == []
-    assert service.next_due() == quiet.deadline + CHECK_TIMEOUT_S
-    clock.now += CHECK_TIMEOUT_S
-    service.expire_due()
-    assert service.registry.all() == () and scheduled == []
-
-    broken = _watch(service)
-    for n in range(WATCH_ERRORS_TO_WAKE):
-        clock.now += 3600
-        (run,) = service.due_checks()
-        service.check_done(run, 2, f"mcp-call: refused {n}", "exit 2")
-        assert len(scheduled) == (1 if n == WATCH_ERRORS_TO_WAKE - 1 else 0)
-    assert scheduled[0].id == f"wake-on:{broken.id}" != f"wake-on:{quiet.id}"
-    assert "failed 3 runs in a row" in scheduled[0].text
-    assert "did not reopen" in scheduled[0].text and "refused 2" in scheduled[0].text
-    assert service.registry.all() == ()
-
-    found = _watch(service)
-    clock.now += 3600
-    (run,) = service.due_checks()
-    service.check_done(run, 0, "back", "")
-    renewed = _watch(service)  # the chat registers it again meanwhile
-    assert renewed.id == found.id and renewed.reopen_owed and renewed.check_gen == 1
-    clock.now += 14 * 24 * 3600  # past its deadline: still owed, never ended quietly
-    service.expire_due()
-    assert service.registry.all()[0].reopen_owed
-    await service._reopen_watch(renewed)  # this service has no way to reopen
-    assert "could not reopen eerovil/agentdeck#41" in scheduled[-1].text
-    assert service.registry.all() == ()
-
-    late = _watch(service, after_minutes=61)
-    clock.now += 3600
-    (run,) = service.due_checks()
-    clock.now += 2 * 60  # the run ends past the deadline, and finds it back
-    service.expire_due()
-    service.check_done(run, 0, "back late", "")
-    (held,) = service.registry.all()
-    assert held.id == late.id and held.reopen_owed and held.fired_output == "back late"
-    clock.now += 4 * 60  # a run that ends after the grace changes nothing
-    service.registry.remove([late.id])
-    late = _watch(service, after_minutes=61)
-    clock.now += 3600
-    (run,) = service.due_checks()
-    clock.now += 60 + CHECK_TIMEOUT_S
-    service.check_done(run, 0, "too late", "")
-    assert not service.registry.all()[0].reopen_owed
-
-
-def test_a_watch_needs_a_deadline_a_check_and_no_worktree():
-    """#4466: what a watch body must hold, and that its check stays out of `.worktrees/`,
-    which is removed a few days after its Work's issue closes."""
-    check = {"command": "sentry-search"}
-    fields = parse_request(watch=" the  error ", after_minutes=4320, check=check)
-    assert fields["kind"] == "watch" and fields["note"] == "the error"
-    for body, words in [
-        ({"after_minutes": 4320}, "needs a check"),
-        ({"check": check}, "needs its deadline"),
-        ({"after_minutes": 60, "at": "11:30", "check": check}, "needs its deadline"),
-        ({"after_minutes": 4320, "check": check, "waiting_for": "x"}, "takes only"),
-        ({"after_minutes": 4320, "check": check, "commit": f"a/b@{SHA}"}, "takes only"),
-        (
-            {"after_minutes": 4320, "check": {"command": "cd ~/x/.worktrees/issue-4 && t"}},
-            "worktree",
-        ),
-    ]:
-        with pytest.raises(WakeRequestError, match=words):
-            parse_request(watch="the error", **body)
-    with pytest.raises(WakeRequestError, match="few words"):
-        parse_request(watch="  ", after_minutes=4320, check=check)
-    with pytest.raises(WakeRequestError, match="watch is at most"):
-        parse_request(watch="x" * 81, after_minutes=4320, check=check)
+    restarted = make()
+    assert restarted.next_due() == ordinary.deadline
+    clock.now += 300
+    for worker in (restarted, service):
+        assert worker.due_checks() == []
+        worker.expire_due()
+        assert worker.next_due() is None
+        assert worker.registry.all() == watches
+    assert [message.id for message in scheduled] == [f"wake-on:{ordinary.id}"]
+    # A kept watch runs nothing, so it takes none of the chat's ten places (#5822).
+    for n in range(10):
+        register(service, after_minutes=10 + n, waiting_for=f"wait {n}")
+    with pytest.raises(WakeRequestError, match="already waits on 10"):
+        register(service, after_minutes=30, waiting_for="one too many")
 
 
 @pytest.mark.asyncio
@@ -3227,14 +3069,6 @@ def test_two_time_waits_for_different_work_are_kept_apart(service):
     assert {item.id for item in service.registry.all()} == {first.id, second.id}
 
 
-def test_the_next_step_request_names_the_time_wait():
-    from agentdeck.work_endings import NUDGE_TEXT
-
-    text = NUDGE_TEXT.format(ref="eerovil/agentdeck#2968")
-    assert "agentdeck job" in text
-    assert '{"at": "11:30", "waiting_for": "the render"}' in text
-
-
 def test_the_session_guide_offers_the_wait_next_to_the_no_polling_rule():
     for role in ("primary", "delegated", "work"):
         flat = " ".join(agentdeck_session_instructions(provider="claude_code", role=role).split())
@@ -3253,10 +3087,6 @@ def test_the_session_guide_offers_the_wait_next_to_the_no_polling_rule():
     assert "agentdeck mcp-call <server> <tool>" in waits
     guide_pattern = "out=$(<read>) || exit 1; grep -q '<what you wait for>' <<<\"$out\""
     assert guide_pattern + " || exit 3" in waits
-    # #4466: the watch body, and that its check stays out of a Work's worktree.
-    assert '{"watch": "<what would be back, in a few words>", "after_minutes": 4320,' in waits
-    assert "record the live check `verified` and close the issue" in waits
-    assert "Keep the command and its `\"cwd\"` out of a Work's worktree" in waits
 
 
 def test_a_finished_check_is_seen_in_each_ci_shape_until_it_runs_again(root, monkeypatch):
@@ -3311,6 +3141,29 @@ def test_a_finished_check_is_seen_in_each_ci_shape_until_it_runs_again(root, mon
 
 
 @pytest.mark.anyio
+async def test_the_api_refuses_a_work_issue_watch_and_keeps_nothing(tmp_path):
+    """#5829 P0-02: the lifecycle watch that reopened a Work's issue went with the Work
+    controller, so registering one answers unavailable and leaves no wait behind."""
+    config = AppConfig(
+        history=HistoryConfig(db_path=str(tmp_path / "budgets.db")),
+        restart_nudge=RestartNudgeConfig(file=str(tmp_path / "restart-nudge.json")),
+        github_webhook=GitHubWebhookConfig(state_dir=str(tmp_path / "github-webhooks")),
+        accounts=[
+            AccountConfig(provider="claude_code", label="alt", config_dir=str(tmp_path / "alt"))
+        ],
+    )
+    app = create_app(config)
+    key = "claude_code:alt:fresh"
+    app.state.app_state.session_key_has_token = lambda candidate: candidate == key
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        url = f"/api/sessions/{key}/wake-on"
+        refused = await client.post(url, json={"watch": "eerovil/agentdeck#5"})
+        held = (await client.get(url)).json()
+    assert refused.status_code == 503 and WATCH_UNAVAILABLE in refused.text
+    assert held["waits"] == []
+
+
+@pytest.mark.anyio
 async def test_the_api_tells_a_named_deploy_check_run_already_ended(tmp_path):
     """#4662: a named deploy on a commit that already ended as a check run is told at
     registration: a success keeps no wait, a failure is said and the wait is kept for a deploy
@@ -3345,640 +3198,6 @@ async def test_the_api_tells_a_named_deploy_check_run_already_ended(tmp_path):
     assert not later.json().get("already_happened") and "already_failed" not in later.json()
     ids = {wait["id"] for wait in held["waits"]}
     assert ids == {failed.json()["registered"]["id"], later.json()["registered"]["id"]}
-
-
-@pytest.mark.anyio
-async def test_the_api_registers_lists_and_cancels_a_wait(tmp_path, monkeypatch):
-    config = AppConfig(
-        history=HistoryConfig(db_path=str(tmp_path / "budgets.db")),
-        restart_nudge=RestartNudgeConfig(file=str(tmp_path / "restart-nudge.json")),
-        github_webhook=GitHubWebhookConfig(state_dir=str(tmp_path / "github-webhooks")),
-        accounts=[
-            AccountConfig(provider="claude_code", label="alt", config_dir=str(tmp_path / "alt"))
-        ],
-    )
-    app = create_app(config)
-    key = "claude_code:alt:fresh"
-    # #3584: the deploys already in a repository's stream, filed under GitHub's spelling.
-    abacus = Repository(owner="Northwind", name="abacus")
-    for n, (environment, state, sha, at) in enumerate(
-        [
-            ("prod", "success", SHA, "2026-10-26T10:00:00Z"),
-            ("staging", "success", "f" * 40, "2026-10-26T11:00:00Z"),
-            ("prod", "in_progress", "e" * 40, "2026-10-26T12:00:00Z"),
-        ]
-    ):
-        deliver(
-            tmp_path / "github-webhooks",
-            event="deployment_status",
-            delivery=f"dep{n}",
-            repository=abacus,
-            deployment_status={"state": state, "environment": environment, "updated_at": at},
-            deployment={"sha": sha, "environment": environment},
-        )
-    # #3863: drone went green on SHA, and a second CI wait on it was kept open. A check
-    # re-run since (``pending`` again) is still waited on, even when GitHub delivered the
-    # older success after it: the status's own time orders them, not arrival.
-    for n, (context, state, at) in enumerate(
-        [
-            ("drone/push", "pending", "10:00"),
-            ("drone/push", "success", "10:05"),
-            ("drone/pr", "pending", "10:09"),
-            ("drone/pr", "success", "10:05"),
-        ]
-    ):
-        deliver(
-            tmp_path / "github-webhooks",
-            event="status",
-            delivery=f"ci{n}",
-            repository=abacus,
-            sha=SHA,
-            context=context,
-            state=state,
-            updated_at=f"2026-10-29T{at}:00Z",
-        )
-    # A worker registers from its token before the deck has scanned its transcript.
-    app.state.app_state.session_key_has_token = lambda candidate: candidate == key
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        refused = await client.post(f"/api/sessions/{key}/wake-on", json={"commit": "x"})
-        deployed = await client.post(
-            f"/api/sessions/{key}/wake-on",
-            json={"deployment": f"northwind/abacus@{SHA[:10]}", "name": "prod"},
-        )
-        not_there = await client.post(
-            f"/api/sessions/{key}/wake-on",
-            json={"deployment": f"Northwind/abacus@{SHA[:10]}", "name": "staging"},
-        )
-        green = await client.post(
-            f"/api/sessions/{key}/wake-on",
-            json={"commit": f"northwind/abacus@{SHA}", "name": "drone/push"},
-        )
-        rerun = await client.post(
-            f"/api/sessions/{key}/wake-on",
-            json={"commit": f"northwind/abacus@{SHA}", "name": "drone/pr"},
-        )
-        await client.delete(
-            f"/api/sessions/{key}/wake-on", params={"id": rerun.json()["registered"]["id"]}
-        )
-        await client.delete(
-            f"/api/sessions/{key}/wake-on", params={"id": not_there.json()["registered"]["id"]}
-        )
-        made = await client.post(
-            f"/api/sessions/{key}/wake-on",
-            json={"pull_request": "eerovil/agentdeck#7", "timeout_minutes": 30},
-        )
-        # #3849: on a deck with no Work reviewer a review wait could only time out.
-        app.state.work_router.reviewer_off = True
-        no_reviewer = await client.post(
-            f"/api/sessions/{key}/wake-on", json={"review": "eerovil/agentdeck#7"}
-        )
-        app.state.work_router.reviewer_off = False
-        assert no_reviewer.status_code == 409 and "no Work reviewer" in no_reviewer.text
-        timed = await client.post(
-            f"/api/sessions/{key}/wake-on",
-            json={
-                "after_minutes": 45,
-                "waiting_for": "the render",
-                "work_id": "eerovil/agentdeck#7",
-                "check": {"command": "test -f done || exit 3", "every_minutes": 10},
-            },
-        )
-        # #4272: the Work the wait is for, in one spelling.
-        assert timed.json()["registered"]["work_id"] == "github_issue:eerovil/agentdeck#7"
-        # #4256: the check rides the time wait and comes back in the reply.
-        assert timed.json()["registered"]["check"]["every_minutes"] == 10
-        # #4466: a watch reopens one Work's issue; this chat is in none, so it must name it.
-        unnamed = await client.post(
-            f"/api/sessions/{key}/wake-on",
-            json={"watch": "the error", "after_minutes": 4320, "check": {"command": "true"}},
-        )
-        assert unnamed.status_code == 422 and "name it with work_id" in unnamed.text
-        watched = await client.post(
-            f"/api/sessions/{key}/wake-on",
-            json={
-                "watch": "the error",
-                "after_minutes": 4320,
-                "work_id": "eerovil/agentdeck#7",
-                "check": {"command": "true"},
-            },
-        )
-        assert watched.json()["registered"]["kind"] == "watch"
-        assert watched.json()["registered"]["work_id"] == "github_issue:eerovil/agentdeck#7"
-        await client.delete(
-            f"/api/sessions/{key}/wake-on", params={"id": watched.json()["registered"]["id"]}
-        )
-        # A chat directly in one Work watches that one; in two, it must say which.
-        works = {"one": ["github_issue:eerovil/agentdeck#9"]}
-        works["two"] = [*works["one"], "github_issue:eerovil/agentdeck#10"]
-        state = app.state.app_state
-        for shape, status in (("one", 200), ("two", 422)):
-            state.work_projection = lambda shape=shape: SimpleNamespace(
-                direct_works_for_chat=lambda chat: (
-                    works[shape] if chat == state.chat_identity_key(key) else ()
-                )
-            )
-            own = await client.post(
-                f"/api/sessions/{key}/wake-on",
-                json={"watch": "the error", "after_minutes": 4320, "check": {"command": "true"}},
-            )
-            assert own.status_code == status, own.text
-        assert "directly in 2 Works" in own.text
-        state.work_projection = lambda: SimpleNamespace(
-            direct_works_for_chat=lambda chat: works["one"]
-        )
-        own = await client.post(
-            f"/api/sessions/{key}/wake-on",
-            json={"watch": "the error", "after_minutes": 4320, "check": {"command": "true"}},
-        )
-        assert own.json()["registered"]["work_id"] == "github_issue:eerovil/agentdeck#9"
-        del state.work_projection
-        await client.delete(
-            f"/api/sessions/{key}/wake-on", params={"id": own.json()["registered"]["id"]}
-        )
-        bad_check = await client.post(
-            f"/api/sessions/{key}/wake-on",
-            json={"after_minutes": 45, "check": {"command": "true", "every_minutes": 50}},
-        )
-        assert bad_check.status_code == 422 and "shorter than the wait" in bad_check.text
-        await client.delete(
-            f"/api/sessions/{key}/wake-on", params={"id": timed.json()["registered"]["id"]}
-        )
-        # #3183: a fresh review of a pull request this chat registered, and its wait.
-        unregistered = await client.post(
-            f"/api/sessions/{key}/review-request", json={"pull_request": "eerovil/agentdeck#9"}
-        )
-        asks = []
-
-        async def ask_again(repository, number, note="", *, no_verdict=False):
-            asks.append((repository, number, note, no_verdict))
-            return {"pull_request": f"{repository}#{number}", "outcome": "asked"}
-
-        async def refuse(repository, number, note="", *, no_verdict=False):
-            raise AgainRefused("already reviewed again twice")
-
-        app.state.work_router = SimpleNamespace(enabled=True, ask_again=refuse)
-        app.state.app_state.add_pull_request(key, PullRequestRef.parse("eerovil/agentdeck#9"))
-        # #3344: a blank note is refused before a wait is registered.
-        blank = await client.post(
-            f"/api/sessions/{key}/review-request",
-            json={"pull_request": "eerovil/agentdeck#9", "note": "  "},
-        )
-        after_blank = await client.get(f"/api/sessions/{key}/wake-on")
-        # #3849: with no reviewer, said before the note is even read.
-        app.state.work_router = SimpleNamespace(enabled=True, ask_again=refuse, reviewer_off=True)
-        no_reviewer = await client.post(
-            f"/api/sessions/{key}/review-request", json={"pull_request": "eerovil/agentdeck#9"}
-        )
-        assert no_reviewer.status_code == 409 and "no Work reviewer" in no_reviewer.text
-        app.state.work_router = SimpleNamespace(enabled=True, ask_again=refuse)
-        capped = await client.post(
-            f"/api/sessions/{key}/review-request",
-            json={"pull_request": "eerovil/agentdeck#9", "note": "once more"},
-        )
-        after_cap = await client.get(f"/api/sessions/{key}/wake-on")
-
-        # A managed launch can be queued without an open review chat (#5474).
-        from test_work_router import Harness
-
-        from agentdeck.db import Db
-        from agentdeck.review_pool import Pool
-
-        queued = Harness(tmp_path / "queued")
-        queued.heads[("eerovil/agentdeck", 9)] = SHA
-        router = queued.service
-        router.managed_reviews = True
-        Db(tmp_path / "pool.db").close()
-        router.review_pool = pool = Pool(tmp_path / "pool.db", "codex:test")
-        pull = "eerovil/agentdeck#9"
-        row = pool.request(pull, SHA, "", {"work": "github_issue:eerovil/agentdeck#7"})
-        router.pending.put(f"review:{pull}@{SHA}", pool.projection(row), queued.now)
-        app.state.work_router = router
-        busy = await client.post(
-            f"/api/sessions/{key}/review-request",
-            json={"pull_request": "eerovil/agentdeck#9", "note": "no verdict", "no_verdict": True},
-        )
-        after_busy = await client.get(f"/api/sessions/{key}/wake-on")
-        # #5532: once a start was kept back, the answer says why and when it is tried again.
-        why = "no checkout of eerovil/agentdeck on this host to review from"
-        router.pending.put(
-            f"review:{pull}@{SHA}", {"held": why, "held_at": queued.now}, queued.now
-        )
-        retry_at = router.pending.entries[f"review:{pull}@{SHA}"]["next_at"]
-        held = await client.post(
-            f"/api/sessions/{key}/review-request",
-            json={"pull_request": "eerovil/agentdeck#9", "note": "no verdict", "no_verdict": True},
-        )
-
-        async def stopped(repository, number, note="", *, no_verdict=False):
-            # #4658: a start that stopped on a carried pass ended the wait meanwhile; the
-            # request's review needs one, so the reply names a wait that is live.
-            registry = app.state.wake_on.registry
-            registry.remove([item.id for item in registry.all() if item.kind == "review"])
-            return {"pull_request": f"{repository}#{number}", "outcome": "pending"}
-
-        app.state.work_router = SimpleNamespace(enabled=True, ask_again=stopped)
-        renewed = await client.post(
-            f"/api/sessions/{key}/review-request",
-            json={"pull_request": "eerovil/agentdeck#9", "note": "the owner decided"},
-        )
-        after_renewed = await client.get(f"/api/sessions/{key}/wake-on")
-        accepts = []
-
-        async def accept(repository, number, note):
-            accepts.append((repository, number, note))
-            if number != 9:
-                raise AgainRefused("never sent for review")
-            return {"pull_request": f"{repository}#{number}", "outcome": "review pass recorded"}
-
-        async def pre_review_done(repository, number, *, caller, prepare, action):
-            assert caller == app.state.app_state.chat_identity_key(key)
-            if prepare:
-                return dict(head="a" * 40, action="bound")
-            assert action == "bound"
-            if number != 9:
-                raise AgainRefused("no pre-review checklist waits for it")
-            return {"pull_request": f"{repository}#{number}", "outcome": "asked"}
-
-        from agentdeck.services_link import ServicesUncertain
-
-        ships = []
-
-        async def ship_now(repository, number, head=""):
-            ships.append((number, head))
-            if number == 10:
-                return {"pull_request": f"{repository}#10", "head": head, "state": "running"}
-            if number == 11:
-                raise ServicesUncertain()
-            if number != 9:
-                raise AgainRefused("its review has not come back with findings")
-            return {"pull_request": f"{repository}#{number}", "head": head, "outcome": "shipped"}
-
-        app.state.work_router = SimpleNamespace(
-            enabled=True,
-            ask_again=ask_again,
-            accept=accept,
-            pre_review_done=pre_review_done,
-            ship_now=ship_now,
-            note_registered=lambda repository, number: None,
-        )
-        app.state.app_state.add_pull_request(key, PullRequestRef.parse("eerovil/agentdeck#9"))
-        # #3828: the owner's acceptance passes the head with no review and no wait.
-        accepted = await client.post(
-            f"/api/sessions/{key}/review-accepted",
-            json={"pull_request": "eerovil/agentdeck#9", "note": " accept as is "},
-        )
-        # #3880: the agent went through its pre-review checklist; an unregistered one is refused.
-        url = f"/api/sessions/{key}/pre-review-done"
-        body = {"pull_request": "eerovil/agentdeck#9"}
-        assert (await client.post(url, json=body)).status_code == 409
-        prepared = await client.post(url, json=dict(body, prepare=True))
-        checked = await client.post(url, json=dict(body, action=prepared.json()["action"]))
-        checked_other = await client.post(
-            f"/api/sessions/{key}/pre-review-done", json={"pull_request": "eerovil/agentdeck#8"}
-        )
-        assert checked.status_code == 200 and checked.json()["outcome"] == "asked"
-        assert checked_other.status_code == 409 and "register it first" in checked_other.text
-        # #4579: the agent reports a deck bug; the deck names its Work, chat and the instance.
-        from agentdeck import issue_post
-        from agentdeck.poller_engine import bug_reports
-        from agentdeck.work import WorkRef
-
-        report = {
-            "topic": "pre_review_wrong",
-            "expected": "the minor verdict carries the pass to this head",
-            "observed": "the deck sent a pre-review checklist and held the merge",
-            "pull_request": "eerovil/agentdeck#9",
-        }
-        monkeypatch.setattr(issue_post, "issue_post_target", lambda state, chat: None)
-        no_work = await client.post(f"/api/sessions/{key}/deck-bug", json=report)
-        monkeypatch.setattr(
-            issue_post, "issue_post_target", lambda state, chat: WorkRef("eerovil/agentdeck", 7)
-        )
-        state_path = tmp_path / "poller" / "state.json"
-        scope = SimpleNamespace(org="eerovil", state_path=str(state_path))
-        app.state.issues = SimpleNamespace(
-            read_board=lambda: SimpleNamespace(managing=lambda repository: (scope,))
-        )
-        unregistered = await client.post(
-            f"/api/sessions/{key}/deck-bug", json={**report, "pull_request": "eerovil/x#1"}
-        )
-        terse = await client.post(f"/api/sessions/{key}/deck-bug", json={**report, "observed": "x"})
-        guessed = await client.post(f"/api/sessions/{key}/deck-bug", json={"bug": "it broke"})
-        # Every malformed report says the whole body (#4579 review): a bad pull request, a
-        # field that is not text, and a body that is no JSON object.
-        path = f"/api/sessions/{key}/deck-bug"
-        malformed = [
-            await client.post(path, json={**report, "pull_request": "x"}),
-            await client.post(path, json={**report, "topic": 5}),
-            await client.post(path, json=["not", "an", "object"]),
-            await client.post(path, content=b"{broken"),
-        ]
-        for answer in malformed:
-            assert answer.status_code == 422 and "GET this path" in answer.json()["detail"]
-        bare = {name: value for name, value in report.items() if name != "pull_request"}
-        unnamed = await client.post(f"/api/sessions/{key}/deck-bug", json=bare)
-        filed = await client.post(f"/api/sessions/{key}/deck-bug", json=report)
-        listed = await client.get(f"/api/sessions/{key}/deck-bug")
-        assert no_work.status_code == 409 and unregistered.status_code == 409
-        assert terse.status_code == 422 and "at least 20" in terse.text
-        # A guessed body learns the whole one, and the GET to try first (#4579 helper checks).
-        told = guessed.json()["detail"]
-        assert guessed.status_code == 422 and '"observed"' in told and "GET this path" in told
-        assert "usage" in listed.json()
-        # A chat with a pull request names it or its head: the report's evidence.
-        assert unnamed.status_code == 422 and "`pull_request` or `head`" in unnamed.text
-        assert filed.status_code == 200 and filed.json()["state"] == "filed"
-        waiting = json.loads(next(bug_reports.directory(state_path).glob("*.json")).read_text())
-        assert (waiting["cause"], waiting["work_id"], waiting["session_key"]) == (
-            "agent_report:pre_review_wrong", "github_issue:eerovil/agentdeck#7", key
-        )
-        assert waiting["pull_request"] == "eerovil/agentdeck#9"
-        assert listed.json()["topics"] == [
-            {"topic": "pre_review_wrong", "issue": None, "waiting": True}
-        ]
-        # #4212: the owner picked "Ship now, fix later" in the agent's question, at the head
-        # whose findings it showed (review): a head that is not a full commit id ships nothing.
-        # What may ship is the chat's Work's pull requests (`_work_pulls_of_chat`, tested in
-        # test_work_router); here, the ones this chat registered.
-        from agentdeck.web import routes_api
-
-        monkeypatch.setattr(
-            routes_api,
-            "_work_pulls_of_chat",
-            lambda state, chat: {
-                f"{ref.repository}#{ref.number}".lower() for ref in state.pull_requests_for(chat)
-            },
-        )
-        headless = await client.post(
-            f"/api/sessions/{key}/ship-now", json={"pull_request": "eerovil/agentdeck#9"}
-        )
-        assert headless.status_code == 422 and "full commit id" in headless.text
-        shipped = await client.post(
-            f"/api/sessions/{key}/ship-now",
-            json={"pull_request": "eerovil/agentdeck#9", "head": "C" * 40},
-        )
-        assert shipped.status_code == 200 and shipped.json()["outcome"] == "shipped"
-        assert ships == [(9, "c" * 40)]
-        not_mine = await client.post(
-            f"/api/sessions/{key}/ship-now",
-            json={"pull_request": "eerovil/agentdeck#8", "head": "c" * 40},
-        )
-        assert not_mine.status_code == 409 and "register it first" in not_mine.text
-        # Every pull request the question showed ships, in order, as the button ships them
-        # all (review); a refused one stops the rest and is named.
-        app.state.app_state.add_pull_request(key, PullRequestRef.parse("eerovil/agentdeck#8"))
-        both = await client.post(
-            f"/api/sessions/{key}/ship-now",
-            json={
-                "pull_requests": [
-                    {"pull_request": "eerovil/agentdeck#9", "head": "d" * 40},
-                    {"pull_request": "eerovil/agentdeck#8", "head": "e" * 40},
-                ]
-            },
-        )
-        assert both.status_code == 200, both.text
-        assert [item["head"] for item in both.json()["shipped"]] == ["d" * 40]
-        assert both.json()["not_shipped"] == ["eerovil/agentdeck#8"]
-        assert "findings" in both.json()["refused"]
-        assert ships[-2:] == [(9, "d" * 40), (8, "e" * 40)]
-        assert "same pull request and head is safe" in both.json()["next"]
-        # #4558: a press still running stops the rest, named as not started, and the reply
-        # says what the agent may do next; a merge service past the web's wait says a repeat
-        # is safe. A recorded one says it is not merged yet.
-        assert "not merged yet" in shipped.json()["next"]
-        app.state.app_state.add_pull_request(key, PullRequestRef.parse("eerovil/agentdeck#10"))
-        app.state.app_state.add_pull_request(key, PullRequestRef.parse("eerovil/agentdeck#11"))
-        slow = await client.post(
-            f"/api/sessions/{key}/ship-now",
-            json={
-                "pull_requests": [
-                    {"pull_request": "eerovil/agentdeck#9", "head": "d" * 40},
-                    {"pull_request": "eerovil/agentdeck#10", "head": "d" * 40},
-                    {"pull_request": "eerovil/agentdeck#8", "head": "e" * 40},
-                ]
-            },
-        )
-        assert slow.status_code == 200, slow.text
-        assert slow.json()["state"] == "running" and ships[-1] == (10, "d" * 40)
-        # The top of the reply is the running one, not the first, already shipped (#4559).
-        assert slow.json()["pull_request"] == "eerovil/agentdeck#10"
-        assert len(slow.json()["shipped"]) == 2
-        assert slow.json()["not_started"] == ["eerovil/agentdeck#8"]
-        assert "Do not poll" in slow.json()["next"] and "not_started" in slow.json()["next"]
-        stuck = await client.post(
-            f"/api/sessions/{key}/ship-now",
-            json={"pull_request": "eerovil/agentdeck#11", "head": "d" * 40},
-        )
-        assert stuck.status_code == 504 and "same pull request and head is safe" in stuck.text
-        # Stuck after one shipped: the shipped one is still named (#4559 helper checks).
-        late = await client.post(
-            f"/api/sessions/{key}/ship-now",
-            json={
-                "pull_requests": [
-                    {"pull_request": "eerovil/agentdeck#9", "head": "d" * 40},
-                    {"pull_request": "eerovil/agentdeck#11", "head": "d" * 40},
-                    {"pull_request": "eerovil/agentdeck#8", "head": "e" * 40},
-                ]
-            },
-        )
-        assert late.status_code == 200, late.text
-        assert late.json()["pull_request"] == "eerovil/agentdeck#9"
-        assert late.json()["uncertain"] == "eerovil/agentdeck#11"
-        assert late.json()["not_shipped"] == ["eerovil/agentdeck#11", "eerovil/agentdeck#8"]
-        assert "same pull request and head is safe" in late.json()["next"]
-        for number in (8, 10, 11):
-            app.state.app_state.remove_pull_request(
-                key, PullRequestRef.parse(f"eerovil/agentdeck#{number}")
-            )
-        # The fix of a shipped head is named when it is registered (#4212 review), and only for
-        # a pull request that shipped for the Work the fix is for.
-        monkeypatch.setattr(
-            routes_api, "_pull_work", lambda *args: "github_issue:eerovil/agentdeck#7"
-        )
-        pull_states = {"eerovil/agentdeck#11": "OPEN", "eerovil/agentdeck#12": "MERGED"}
-
-        async def pull_state(ref):
-            return pull_states.get(ref, "")
-
-        monkeypatch.setattr(routes_api, "_pull_state", pull_state)
-        stranger = await client.post(
-            f"/api/sessions/{key}/pull-requests",
-            json={"pull_request": "eerovil/agentdeck#11", "fixes": "eerovil/agentdeck#9"},
-        )
-        assert stranger.status_code == 409 and "did not ship" in stranger.text
-        assert "eerovil/agentdeck#11" not in {
-            f"{ref.repository}#{ref.number}" for ref in app.state.app_state.pull_requests_for(key)
-        }
-        state = app.state.app_state
-        assert state.claim_shipped("eerovil/agentdeck#9", "c" * 40, "eerovil/agentdeck#7")
-        assert state.note_shipped("eerovil/agentdeck#9", "c" * 40)
-        fixing = await client.post(
-            f"/api/sessions/{key}/pull-requests",
-            json={"pull_request": "eerovil/agentdeck#11", "fixes": "EEROVIL/agentdeck#9"},
-        )
-        assert fixing.status_code == 200, fixing.text
-        [record] = state.shipped_by_work("eerovil/agentdeck#7")
-        assert record.fix == "eerovil/agentdeck#11"
-        # Neither the shipped pull request itself nor one already merged can be its fix.
-        own = await client.post(
-            f"/api/sessions/{key}/pull-requests",
-            json={"pull_request": "eerovil/agentdeck#9", "fixes": "eerovil/agentdeck#9"},
-        )
-        assert own.status_code == 409 and "its own findings" in own.text
-        merged = await client.post(
-            f"/api/sessions/{key}/pull-requests",
-            json={"pull_request": "eerovil/agentdeck#12", "fixes": "eerovil/agentdeck#9"},
-        )
-        assert merged.status_code == 409 and "MERGED" in merged.text
-        [record] = state.shipped_by_work("eerovil/agentdeck#7")
-        assert record.fix == "eerovil/agentdeck#11"
-        app.state.app_state.remove_pull_request(key, PullRequestRef.parse("eerovil/agentdeck#11"))
-        blank_accept = await client.post(
-            f"/api/sessions/{key}/review-accepted",
-            json={"pull_request": "eerovil/agentdeck#9", "note": " "},
-        )
-        # #4797: the owner left #9's Ship now findings as shipped. Once it merged, its acceptance
-        # records that no fix follows and asks the router for no pass: it has one.
-        # Registered for no Work by name, it is the chat's own Work's (``_pull_work``).
-        assert not next(
-            ref for ref in state.pull_requests_for(key) if ref.number == 9
-        ).work_id
-        # Still open, it is the usual acceptance: findings at a newer head need their pass.
-        open_accept = await client.post(
-            f"/api/sessions/{key}/review-accepted",
-            json={"pull_request": "eerovil/agentdeck#9", "note": "accept the new findings"},
-        )
-        assert open_accept.status_code == 200 and "declined" not in open_accept.text
-        assert state.shipped_by_work("eerovil/agentdeck#7")[0].fix == "eerovil/agentdeck#11"
-        accepts.pop()
-        pull_states["eerovil/agentdeck#9"] = "MERGED"
-        from agentdeck.state import REVIEWS_TOPIC
-
-        drawn = state.bus.revision(REVIEWS_TOPIC)
-        declined = await client.post(
-            f"/api/sessions/{key}/review-accepted",
-            json={"pull_request": "eerovil/agentdeck#9", "note": "leave it as shipped"},
-        )
-        assert declined.status_code == 200, declined.text
-        # The Work page redraws: its Shipped line for #9 goes.
-        assert state.bus.revision(REVIEWS_TOPIC) > drawn
-        assert declined.json()["outcome"].startswith("fix declined")
-        [record] = state.shipped_by_work("eerovil/agentdeck#7")
-        assert record.fix == "declined"
-        after_accept = await client.get(f"/api/sessions/{key}/wake-on")
-        # #4016: the request crosses the services socket to the router and back, as it does
-        # once the router runs in agentdeck-services.service.
-        import httpx
-
-        from agentdeck import services_link
-        from agentdeck.services_process import create_services_app
-
-        services_app = create_services_app(app.state.config, watchdog=False)
-        crossed = []
-
-        class Services:
-            async def call(self, target, method, args, kwargs):
-                crossed.append((target, method))
-                if method == "recover_review":  # #4478: a timed-out wait's read-back
-                    return f"https://x/{args[1]}"
-                return await ask_again(*args, **kwargs)
-
-        services_app.state.services = Services()
-        app.state.work_router = services_link.RouterLink(
-            app.state.config,
-            services_link.SocketTransport(
-                lambda: tmp_path / "services.sock", transport=httpx.ASGITransport(services_app)
-            ),
-            app.state.app_state,
-        )
-        app.state.work_router.reviewer_off = False
-        # #5532: the web's stand-in reads the reason the router kept in its pending file, on
-        # the wall clock: the entry above, due on the test router's clock, says nothing.
-        assert app.state.work_router.review_hold("eerovil/agentdeck#9") is None
-        later = time.time() + 600
-        router.pending.put(f"review:{pull}@{SHA}", {"held": why}, 0, at=later)
-        assert app.state.work_router.review_hold("EEROVIL/agentdeck#9", SHA) == {
-            "held": why,
-            "retry_at": later,
-        }
-        assert app.state.work_router.review_hold("eerovil/agentdeck#8") is None
-        again = await client.post(
-            f"/api/sessions/{key}/review-request",
-            json={
-                "pull_request": "eerovil/agentdeck#9",
-                "note": " no verdict ",
-                "no_verdict": True,
-            },
-        )
-        await client.delete(
-            f"/api/sessions/{key}/wake-on", params={"id": again.json()["registered"]["id"]}
-        )
-        recovered = await app.state.wake_on._recover_review("eerovil/agentdeck", 9)
-        listed = await client.get(f"/api/sessions/{key}/wake-on")
-        cancelled = await client.delete(
-            f"/api/sessions/{key}/wake-on", params={"id": made.json()["registered"]["id"]}
-        )
-    assert refused.status_code == 422
-    latest = [
-        {"environment": "prod", "state": "in_progress", "sha": "e" * 40},
-        {"environment": "staging", "state": "success", "sha": "f" * 40},
-    ]
-    assert deployed.status_code == 200, deployed.text
-    assert deployed.json()["already_happened"] is True and "registered" not in deployed.json()
-    assert deployed.json()["deployment"]["sha"] == SHA
-    for reply in (deployed, not_there):
-        assert [
-            {k: v for k, v in item.items() if k != "time"} for item in reply.json()["latest"]
-        ] == latest
-    assert "already_happened" not in not_there.json()
-    assert green.json()["already_happened"] is True and "registered" not in green.json()
-    assert green.json()["result"].startswith("commit status drone/push on northwind/abacus@")
-    assert green.json()["result"].endswith("finished: success")
-    assert rerun.json()["registered"]["kind"] == "commit"
-    assert not_there.json()["registered"]["kind"] == "deployment"
-    assert unregistered.status_code == 409
-    assert blank.status_code == 422 and "what changed" in blank.text
-    assert [item["kind"] for item in after_blank.json()["waits"]] == ["pull_request"]
-    assert capped.status_code == 409 and "twice" in capped.text
-    assert [item["kind"] for item in after_cap.json()["waits"]] == ["pull_request"]
-    assert busy.status_code == 200 and busy.json()["outcome"] == "already asked", busy.text
-    assert busy.json()["detail"] == (
-        f"A review of {pull} at {SHA[:12]} is already asked for."
-        " The request is pending or being processed. Keep waiting for its verdict."
-    )
-    assert "not started yet" not in busy.json()["detail"]
-    assert "held" not in busy.json() and "retry_at" not in busy.json()
-    assert held.status_code == 200 and held.json()["outcome"] == "already asked", held.text
-    assert held.json()["held"] == why
-    assert held.json()["retry_at"] == datetime.fromtimestamp(retry_at, UTC).isoformat()
-    assert f"It has not started yet: {why}." in held.json()["detail"]
-    assert "The deck tries again by itself at " in held.json()["detail"]
-    assert not queued.asks and not pool.rows("SELECT * FROM review_retry")
-    assert pool.get(row["token"])["status"] == "waiting"
-    assert [item["kind"] for item in after_busy.json()["waits"]] == ["pull_request", "review"]
-    assert busy.json()["registered"]["id"] == after_busy.json()["waits"][-1]["id"]
-    assert renewed.json()["registered"]["id"] == after_renewed.json()["waits"][-1]["id"]
-    assert renewed.json()["registered"]["id"] != busy.json()["registered"]["id"]
-    assert accepted.status_code == 200, accepted.text
-    assert accepted.json()["outcome"] == "review pass recorded"
-    assert blank_accept.status_code == 422 and "decision" in blank_accept.text
-    assert accepts == [("eerovil/agentdeck", 9, "accept as is")]
-    assert [item["kind"] for item in after_accept.json()["waits"]] == ["pull_request", "review"]
-    assert again.status_code == 200, again.text
-    assert asks == [("eerovil/agentdeck", 9, "no verdict", True)]
-    assert crossed == [("router", "ask_again"), ("router", "recover_review")]
-    assert recovered == "https://x/9"
-    assert again.json()["registered"]["kind"] == "review"
-    assert made.status_code == 200, made.text
-    wait = made.json()["registered"]
-    assert wait["waiting_for"] == "pull request eerovil/agentdeck#7"
-    assert timed.status_code == 200, timed.text
-    assert timed.json()["registered"]["waiting_for"] == "the render"
-    assert timed.json()["registered"]["kind"] == "time"
-    assert wait["deadline"] - wait["registered_at"] == pytest.approx(30 * 60)
-    assert listed.json()["waits"] == [wait]
-    assert cancelled.json()["waits"] == []
-    assert (tmp_path / "wake-on.json").exists()
 
 
 @pytest.mark.asyncio
@@ -4467,331 +3686,6 @@ def test_a_wait_read_off_the_loop_is_taken_only_while_nothing_changed_here(tmp_p
     # An unreadable file is no waits, as ``all`` makes it.
     path.write_text("{not json")
     assert here.adopt(here.read_fresh()) == ()
-
-
-@pytest.mark.parametrize("recover", [False, True])
-async def test_local_review_timeout_snapshot(root, scheduled, clock, recover, monkeypatch):
-    from agentdeck import review_pool, work_router, work_services
-    from agentdeck.db import open_db
-
-    async def missing(*_):
-        return ""
-
-    db = open_db(str(root.parent / "review.db"), 30)
-    pool = review_pool.Pool(db.path, "codex:alt")
-    pull = "eerovil/agentdeck#12"
-    config = SimpleNamespace(
-        review=SimpleNamespace(pool_account="codex:alt", reviewer="codex"),
-        github_webhook=SimpleNamespace(path=root),
-    )
-    row = {"state": "OPEN", "headRefOid": SHA, "isDraft": False}
-    issue = "owner/other#45"
-    registered = {"github_issue:" + issue: (pull,)}
-    monkeypatch.setattr(work_services, "work_pulls", lambda state, key: registered.get(key, ()))
-    stale = dict(row, headRefOid="b" * 40, isDraft=True)
-    issues = SimpleNamespace(cached_pulls=lambda refs: {("eerovil/agentdeck", 12): stale})
-
-    async def live(repo, number):
-        if (repo, number) == ("eerovil/agentdeck", 12):
-            return dict(row, number=12)
-        return None
-
-    monkeypatch.setattr(work_services.review_refs, "pull_facts", live)
-    service = settling_service(
-        root,
-        scheduled,
-        clock,
-        recover_review=missing if recover else None,
-        review_progress=lambda request: work_services.review_progress(
-            config, db, issues, None, request
-        ),
-        review_chats="owner/board",
-        reviewer_down=lambda: "board down",
-    )
-
-    async def message(target=pull):
-        request = register(service, review=target)
-        clock.now = request.deadline
-        await settle(service)
-        text = scheduled.pop().text
-        for forbidden in (
-            "no verdict reached",
-            "Cached pull request",
-            "owner/board",
-            "board down",
-            "review-request",
-            "in-progress",
-            "wrong-head",
-            old,
-            latest,
-        ):
-            assert forbidden not in text
-        return text
-
-    def execute(sql, *args):
-        with pool.write() as c:
-            c.execute(sql, args)
-
-    wrong = pool.request(pull, "b" * 40, "", {})["token"]
-    db.record_session_token(wrong, "codex:alt:wrong-head")
-    execute("UPDATE review_attempt SET status='running'")
-    execute("INSERT INTO review_answer VALUES('other', ?, 'other', 1, 0)", wrong)
-    old, latest = "unused-old", "unused-new"
-    db.append_review_event(pull, SHA, "asked", "legacy", clock.now, {})
-    claim = pool.claim_retry(pull, SHA, "manual", legacy=True)
-    assert claim and "legacy" in claim
-    for target in (pull, issue):
-        text = await message(target)
-        assert "retry is queued" in text and "Renew" in text and "transcript.json" not in text
-    db.append_review_event(pull, SHA, "pass", "legacy-pass", clock.now, {})
-    text = await message()
-    assert "progress unknown" in text and "Renew" not in text and "retry is queued" not in text
-    execute("DELETE FROM review_events WHERE kind='pass'")
-    row["headRefOid"] = "c" * 40
-    text = await message(issue)
-    assert "progress unknown" in text and "Renew" not in text
-    row["headRefOid"] = SHA
-    pool.cancel_retry(pull, SHA, claim)
-    old = pool.request(pull, SHA, "", {})["token"]
-    execute("UPDATE review_attempt SET status='retried' WHERE token=?", old)
-    prior = pool.request(pull, SHA, "second", {})["token"]
-    execute("UPDATE review_attempt SET status='retried' WHERE token=?", prior)
-    latest = pool.request(pull, SHA, "third", {})["token"]
-    assert "transcript unavailable" in await message()
-    db.record_session_token(latest, "codex:alt:latest")
-    for status, words in [
-        ("waiting", "queued"),
-        ("prepared", "starting"),
-        ("dispatching", "starting"),
-        ("running", "last recorded running"),
-        ("stopped", "stopped with recovery unresolved"),
-        ("done", "done"),
-        ("refused", "refused"),
-        ("cancelled", "cancelled"),
-        ("exhausted", "exhausted"),
-        ("retried", "retried"),
-    ]:
-        execute("UPDATE review_attempt SET status=? WHERE token=?", status, latest)
-        text = await message()
-        assert SHA[:12] in text and words in text and "codex:alt:latest/transcript.json" in text
-        assert ("Renew" in text) == (
-            status in {"waiting", "prepared", "dispatching", "running", "stopped"}
-        )
-        assert "findings" not in text
-        if status == "waiting":
-            # #5727 W1, W3: a held start says why, on the pull request and on a Work with more
-            # than one; a file that cannot be read, or a start that is due, says nothing new.
-            starts = work_router.PendingActions(work_router.pending_path(root))
-            held = dict(intent=latest, held="the review text is too long.", held_at=1)
-            starts.put(f"review:{pull}@{SHA}+third", held, time.time())
-            registered["github_issue:" + issue] = (pull, "owner/other#46")
-            for target in (pull, issue):
-                text = await message(target)
-                assert "queued" in text and "the review text is too long." in text
-                assert f'{{"review":"{pull}"}}' in text and "Multiple" not in text
-            # An older start's newer reason neither hides this one's nor is said itself.
-            stale = dict(intent=old, held="the reviewer is busy", held_at=2)
-            starts.put(f"review:{pull}@{SHA}+second", stale, time.time())
-            text = await message(issue)
-            assert "the review text is too long." in text and "busy" not in text
-            starts.put(f"review:{pull}@{SHA}+third", {"intent": old}, time.time())
-            assert "Multiple pull requests" in await message(issue)
-            starts.path.write_text("{")
-            assert "Multiple pull requests" in await message(issue)
-            assert "too long" not in await message() and "queued" in await message()
-            registered["github_issue:" + issue] = (pull,)
-            starts.path.unlink()
-        if status == "running":
-            text = await message(issue)
-            assert "last recorded running" in text and "codex:alt:latest/transcript.json" in text
-            assert SHA[:12] in text and pull in text and "verdict processing" not in text
-            with monkeypatch.context() as patch:
-
-                def rounds(self, ids):
-                    raise OSError("rounds unreadable")
-
-                patch.setattr(type(db), "load_work_rounds", rounds)
-                text = await message(issue)
-                assert "registrations unreadable" in text and "transcript" not in text
-                assert "Renew" not in text and "last recorded running" in await message()
-                earlier = SimpleNamespace(earlier={pull})
-                patch.setattr(
-                    type(db),
-                    "load_work_rounds",
-                    lambda self, ids, earlier=earlier: {ids[0]: earlier},
-                )
-                text = await message(issue)
-                assert "progress unknown" in text and "Renew" not in text
-            registered["github_issue:" + issue] = (pull, "owner/other#46")
-            text = await message(issue)
-            assert (
-                "Multiple pull requests" in text
-                and "transcript" not in text
-                and "Renew" not in text
-            )
-            registered["github_issue:" + issue] = (pull,)
-    # A recorded result and a pending delivery are separate from process exit.
-    execute("UPDATE review_attempt SET status='stopped' WHERE token=?", latest)
-    db.append_review_event(
-        pull, SHA, "asked", "third", clock.now, {"again": "third", "request": latest}
-    )
-    execute(
-        "INSERT INTO review_answer VALUES('saved', ?, ?, 1, 0)",
-        latest,
-        f"/reviewed pass {SHA} {'d' * 64}",
-    )
-    text = await message()
-    assert "verdict processing" in text and "stopped" not in text
-    execute("UPDATE review_answer SET processed=1 WHERE action='saved'")
-    for status in ("running", "done", "stopped"):
-        execute("UPDATE review_attempt SET status=? WHERE token=?", status, latest)
-        assert "verdict saved" in await message()
-
-    db.append_review_event(
-        pull, SHA, "pass", "request:saved:" + pull, clock.now, {"request": latest}
-    )
-    execute("INSERT INTO review_retry VALUES(?, ?, 'again', '', 1)", pull, SHA)
-    for target in (pull, issue):
-        text = await message(target)
-        assert (
-            "pass verdict recorded" in text
-            and "retry is queued" not in text
-            and "Renew" not in text
-        )
-    execute("DELETE FROM review_retry")
-    row["headRefOid"] = "d" * 40
-    db.append_review_event(pull, "d" * 40, "waits", "linked", clock.now, {"on": SHA})
-    text = await message()
-    assert "waiting on " + SHA[:12] in text and "pass verdict recorded" in text
-    row["headRefOid"] = SHA
-    execute("DELETE FROM review_events WHERE kind='pass'")
-    execute("DELETE FROM review_answer WHERE action='saved'")
-    execute("UPDATE review_attempt SET status='exhausted' WHERE token=?", latest)
-    assert "without a verdict" not in await message()
-
-    def note(*args, data):
-        db.append_review_event(*args, clock.now, data)
-
-    for identity in (
-        {},
-        {"request": latest},
-        {"request": prior, "again": "third"},
-        {"request": latest, "again": "second"},
-    ):
-        note(
-            pull,
-            SHA,
-            "escalated",
-            f"closed-no-verdict:{pull}@{SHA}",
-            data={"closed": True, **identity},
-        )
-        text = await message(issue)
-        assert "progress unknown" in text and "without a verdict" not in text
-        execute("DELETE FROM review_events WHERE kind='escalated'")
-
-    def close(**identity):
-        key, data = work_router.missing_event(pull, SHA, "", **identity)
-        note(pull, SHA, "escalated", key, data=data)
-
-    close()
-    db.append_review_event(
-        pull, SHA, "asked", "prior-ask", clock.now, {"request": prior, "again": "third"}
-    )
-    close(request=prior, generation="third")
-    db.append_review_event(
-        pull, SHA, "asked", "current-ask", clock.now, {"request": latest, "again": "third"}
-    )
-    close(request=latest, generation="second")
-    assert "progress unknown" in await message()
-    for _ in range(2):
-        close(request=latest, generation="third")
-    closes = [e.key for e in db.review_events(pull) if e.kind == "escalated"]
-    assert len(closes) == 4 and f"closed-no-verdict:{pull}@{SHA}" in closes
-    assert "recovery exhausted without a verdict" in await message()
-    assert "recovery exhausted without a verdict" in await message(issue)
-    assert pool.save_answer(pull, latest, "late-pass", f"/reviewed pass {SHA} {'d' * 64}")
-    text = await message()
-    assert "verdict processing" in text and "Renew" not in text
-    execute("UPDATE review_answer SET processed=1 WHERE action='late-pass'")
-    assert "verdict saved" in await message()
-    stale.clear()
-    assert "verdict saved" in await message()
-    with monkeypatch.context() as patch:
-
-        async def renew(repo, number):
-            service.registry.add(wait)
-            return await live(repo, number)
-
-        patch.setattr(work_services.review_refs, "pull_facts", renew)
-        wait = register(service, review=pull)
-        clock.now = wait.deadline
-        await settle(service)
-        assert not scheduled and service.registry.all()[0].check_gen == wait.check_gen + 1
-        service.registry.remove([wait.id])
-    execute("INSERT INTO review_retry VALUES(?, ?, 'again', '', 1)", pull, SHA)
-    text = await message()
-    assert "verdict saved" in text and "retry is queued" not in text and "Renew" not in text
-    execute("INSERT INTO review_answer VALUES('find', ?, 'findings', 1, 3)", prior)
-    text = await message()
-    assert "findings awaiting Work delivery" in text and "verdict processing" not in text
-    assert "Renew" not in text and "retry is queued" not in text
-    for status in ("waiting", "prepared", "refused", "cancelled"):
-        execute("UPDATE review_attempt SET status=? WHERE token=?", status, latest)
-        assert pool.save_answer(
-            pull, prior, "pass", f"/reviewed pass {SHA} {'d' * 64}", plain=False
-        )
-        text = await message()
-        assert "Across attempts" in text and "findings awaiting Work delivery" in text
-        assert (
-            "verdict processing" in text and "retry is queued" not in text and "Renew" not in text
-        )
-        text = await message(issue)
-        assert "verdict processing" in text and "Renew" not in text
-    execute("INSERT INTO review_answer VALUES('late', ?, 'notes', 1, 0)", old)
-    assert "findings processing" in await message()
-    execute("UPDATE review_answer SET processed=1")
-    execute("UPDATE review_answer SET processed=2 WHERE action='pass'")
-    text = await message(issue)
-    assert "verdict saved" in text and "retry is queued" not in text and "Renew" not in text
-    execute("UPDATE review_answer SET processed=2 WHERE action='late-pass'")
-    text = await message()
-    assert "retry is queued" in text and "Renew" in text
-    execute("UPDATE review_attempt SET status='unexpected' WHERE token=?", latest)
-    assert "progress unknown" in await message()
-    execute("DROP INDEX review_owned")
-    execute("UPDATE review_attempt SET status='running'")
-    assert "unambiguous" in await message()
-    row["headRefOid"] = "c" * 40
-    assert "unambiguous" in await message()
-    row["headRefOid"] = SHA[:7]
-    assert "progress unknown" in await message()
-    for state in ("CLOSED", "MERGED", "OPEN"):
-        row.update(state=state, isDraft=state == "OPEN")
-        text = await message()
-        assert ("draft" if state == "OPEN" else state.lower()) in text and "Renew" not in text
-    row.clear()
-    assert "progress unknown" in await message()
-    row.update(state="OPEN", isDraft=False, headRefOid=SHA)
-    execute("DROP TABLE review_answer")
-    execute("DELETE FROM review_attempt WHERE token=?", old)
-    execute("DELETE FROM review_attempt WHERE token=?", prior)
-    assert "database unreadable" in await message()
-    issues.cached_pulls = lambda _: 1 / 0
-    assert "database unreadable" in await message()
-    config.review.reviewer = "claude"
-    assert "progress unknown" in await message()
-    config.review.pool_account = ""
-    for board, outage, expected in (
-        ("owner/board", "paused", "paused"),
-        ("owner/board", "", "owner/board"),
-        ("", "", "Work page links"),
-    ):
-        service._review_chats = board
-        service._reviewer_down = lambda outage=outage: outage
-        clock.now = register(service, review=pull).deadline
-        await settle(service)
-        assert expected in scheduled.pop().text
-    db.close()
 
 
 @pytest.mark.parametrize("uncertain", [False, True])

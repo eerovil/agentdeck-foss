@@ -331,8 +331,6 @@ async def test_wait_for_delivery_preserves_provider_handoff_when_caller_is_cance
     await service.stop()
 
 
-
-
 async def test_injection_service_keeps_each_queued_action_id(tmp_path):
     seen = []
 
@@ -1893,8 +1891,6 @@ async def test_start_session_passes_first_prompt_on_stdin(tmp_path, monkeypatch)
     assert spawned["kwargs"]["env"]["PATH"].startswith("/test-gh-shim:")
 
 
-
-
 def _web_app(
     tmp_path,
     *,
@@ -1953,6 +1949,12 @@ async def test_only_a_browser_send_records_a_persons_message(tmp_path):
         assert typed.status_code == 202
         assert state.person_message_at([chat_id]) is not None
         assert state.person_words[chat_id].words == "from the page"
+        # Kept past a later send, for the epic of a step it answered (#5753).
+        state.person_message_accepted("codex:test:sid", "send-from-page", "from the page")
+        state.person_message_arrived("codex:test:sid", "next")
+        state.person_message_accepted("codex:test:sid", "next", "and more")
+        said = [words for _, _, words in state.person_replies[chat_id]]
+        assert said == ["from the page", "and more"]
         # Each way to take a request back does so on arrival, whatever it answers (#4643).
         for path in (
             "inject", "steer", "interrupt", "interaction", "continue", "rollback",
@@ -3215,126 +3217,6 @@ async def test_continue_chat_leaves_a_link_and_stop_reply_in_the_source_chat(
     await app.state.injector.stop()
 
 
-async def test_continue_chat_can_ask_the_old_chat_to_write_the_new_context(
-    tmp_path, monkeypatch
-):
-    app = _continue_app(tmp_path)
-    handoff_request = {}
-    started = {}
-
-    async def fake_inject(account, session, message, **kwargs):
-        handoff_request.update(
-            account=account, session=session, message=message, kwargs=kwargs
-        )
-        return InjectResult(True)
-
-    async def fake_start(account, cwd, message, **kwargs):
-        started.update(account=account, cwd=cwd, message=message, kwargs=kwargs)
-        return InjectResult(True, session_id="handoff-sid")
-
-    from agentdeck.providers import PROVIDERS
-
-    monkeypatch.setattr(PROVIDERS["codex"], "inject", fake_inject)
-    monkeypatch.setattr(
-        PROVIDERS["claude_code"], "can_start_session", lambda account: True
-    )
-    monkeypatch.setattr(PROVIDERS["claude_code"], "start_session", fake_start)
-    # #5718: New work's pick for the Work's first chat reaches neither the handoff request
-    # nor the call that finishes it.
-    from agentdeck import work_start
-    from agentdeck.db import StartChoice
-
-    monkeypatch.setattr(
-        work_start,
-        "session_start_choice",
-        lambda app_, key: StartChoice(model="opus", effort="high"),
-    )
-    app.state.db.record_account_new_chat_defaults(
-        "claude_code:alt", model="sonnet", effort="medium"
-    )
-
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        # A pick made in the Continue form itself is what the old chat is told to send back.
-        await client.post(
-            "/sessions/codex:test:sid/continue",
-            data={
-                "account_key": "claude_code:alt",
-                "mode": "handoff",
-                "model": "opus",
-                "effort": "high",
-            },
-            headers={"origin": "http://test"},
-        )
-        for _ in range(20):
-            await asyncio.sleep(0)
-            if handoff_request:
-                break
-        assert "model='opus', effort='high'" in handoff_request["message"]
-        handoff_request.clear()
-
-        requested = await client.post(
-            "/sessions/codex:test:sid/continue",
-            data={"account_key": "claude_code:alt", "mode": "handoff"},
-            headers={"origin": "http://test"},
-        )
-        for _ in range(20):
-            await asyncio.sleep(0)
-            if handoff_request:
-                break
-
-        assert requested.status_code == 202
-        assert "Preparing the handoff in this chat" in requested.text
-        assert "hx-redirect" not in requested.headers
-        prompt = handoff_request["message"]
-        assert "assume no transcript access" in prompt
-        assert "mode=handoff-complete" in prompt
-        assert "account_key='claude_code:alt'" in prompt
-        assert "model='sonnet', effort='medium'" in prompt
-        token = prompt.split("session_token=", 1)[1].split(".", 1)[0]
-        assert len(token) == 32
-        assert f"[Continue in new chat](http://test/sessions/starting/{token})" in prompt
-
-        completed = await client.post(
-            "/sessions/codex:test:sid/continue",
-            data={
-                "account_key": "claude_code:alt",
-                "mode": "handoff-complete",
-                "session_token": token,
-                "handoff": "Goal: finish the feature.\nNext: run the focused tests.",
-            },
-            headers={"origin": "http://test"},
-        )
-        for _ in range(20):
-            await asyncio.sleep(0)
-            if started:
-                break
-
-    assert completed.status_code == 202
-    assert completed.text.startswith("/sessions/starting/")
-    assert started["account"].key == "claude_code:alt"
-    assert started["cwd"] == tmp_path
-    assert (started["kwargs"]["model"], started["kwargs"]["effort"]) == ("sonnet", "medium")
-    assert "Goal: finish the feature." in started["message"]
-    assert "Do not fetch the old chat transcript" in started["message"]
-    assert "/sessions/codex:test:sid/transcript.json" not in started["message"]
-
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        replay = await client.post(
-            "/sessions/codex:test:sid/continue",
-            data={
-                "account_key": "claude_code:alt",
-                "mode": "handoff-complete",
-                "session_token": token,
-                "handoff": "A replay must not create another chat.",
-            },
-            headers={"origin": "http://test"},
-        )
-    assert replay.status_code == 202
-    assert replay.text == completed.text
-    assert started["message"].count("Goal: finish the feature.") == 1
-    await app.state.injector.stop()
-
-
 async def test_continue_chat_handoff_is_hidden_when_the_old_chat_cannot_write(
     tmp_path, monkeypatch
 ):
@@ -3492,71 +3374,6 @@ async def test_continue_chat_control_respects_new_chat_kill_switch(
         detail = await client.get("/sessions/codex:test:sid")
 
     assert 'class="continue-chat"' not in detail.text
-    await app.state.injector.stop()
-
-
-async def test_continue_chat_uses_repository_once_the_source_worktree_is_gone(
-    tmp_path, monkeypatch
-):
-    """#1512: a removed worker worktree always continues in its repository."""
-    repository, gone_worktree = _merged_worker_worktree(tmp_path)
-    app = _continue_app(tmp_path, session_cwd=gone_worktree)
-    deck_default = tmp_path / "deck-default"
-    deck_default.mkdir()
-    app.state.config.inject.new_chat_default_cwd = str(deck_default)
-    started = {}
-
-    async def fake_start(account, cwd, message, **kwargs):
-        started.update(cwd=cwd, message=message, kwargs=kwargs)
-        return InjectResult(True, session_id="new-sid")
-
-    from agentdeck import work_start
-    from agentdeck.db import StartChoice
-    from agentdeck.providers import PROVIDERS
-
-    monkeypatch.setattr(
-        PROVIDERS["claude_code"], "can_start_session", lambda account: True
-    )
-    monkeypatch.setattr(PROVIDERS["claude_code"], "start_session", fake_start)
-    # #5718: what New work picked for the Work's first chat stays with that chat; nothing is
-    # picked here, so the destination account's saved defaults are used.
-    monkeypatch.setattr(
-        work_start,
-        "session_start_choice",
-        lambda app_, key: StartChoice(model="opus", effort="high"),
-    )
-    app.state.db.record_account_new_chat_defaults(
-        "claude_code:alt", model="sonnet", effort="medium"
-    )
-
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        detail = await client.get("/sessions/codex:test:sid")
-        control = detail.text.split('<div class="continue-chat">', 1)[1].split(
-            '<div id="continue-session-result"', 1
-        )[0]
-
-        continued = await client.post(
-            "/sessions/codex:test:sid/continue",
-            data={"account_key": "claude_code:alt"},
-            headers={"origin": "http://test"},
-        )
-        for _ in range(20):
-            await asyncio.sleep(0)
-            if started:
-                break
-
-    # The move is automatic, so the page neither names it nor asks for a directory.
-    assert "no longer exists" not in control
-    assert 'name="cwd"' not in control
-    assert str(deck_default) not in control
-
-    assert continued.status_code == 202
-    assert started["cwd"] == repository
-    assert (started["kwargs"].get("model"), started["kwargs"].get("effort")) == ("sonnet", "medium")
-    # The new agent is told its ground moved; the reader still points home.
-    assert f"That chat ran in {gone_worktree}, which no longer exists" in started["message"]
-    assert f"you are starting in {repository} instead" in started["message"]
-    assert "chat-read codex:test:sid --outline" in started["message"]
     await app.state.injector.stop()
 
 
@@ -4322,43 +4139,6 @@ async def test_the_api_says_when_an_answer_is_held(tmp_path, monkeypatch):
     assert [question["id"] for question in body["remaining"]["questions"]] == ["q2"]
 
 
-async def test_a_for_owner_answer_sent_again_while_held_is_held_once(tmp_path, monkeypatch):
-    """#5050 review: the held answer carries the for-owner note; its repeat still matches."""
-    from types import SimpleNamespace
-
-    import agentdeck.work_router as work_router
-
-    app = _web_app(tmp_path, max_message_chars=1000)
-    _restarting_box(app, monkeypatch, _box())
-    work = SimpleNamespace(memberships=[SimpleNamespace(chat_id="codex:test:sid")])
-    overview = SimpleNamespace(
-        open_parents={"github_issue:o/r#7": "github_issue:o/r#5"},
-        projection=SimpleNamespace(get=lambda ref: work),
-    )
-
-    class Overview:
-        async def current(self):
-            return overview
-
-    app.state.work_overview = Overview()
-    monkeypatch.setattr(
-        work_router, "owner_of_issue",
-        lambda state, repo, number, projection=None: ("claude_code:main:map", f"{repo}#{number}"),
-    )
-    body = {"interaction_id": "tok-1", "answers": {"q1": "yes"},
-            "for_owner_by": "claude_code:main:map"}
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        for _ in range(2):
-            answered = await client.post(
-                "/api/sessions/codex:test:sid/interaction", json=body,
-                headers={"origin": "http://test"},
-            )
-            assert answered.status_code == 200, answered.text
-            assert answered.json()["held"] is True
-    (row,) = _held_rows(app)
-    assert row.interaction_answer.answers["q1"][0].startswith("yes\n\n(Answered for the owner")
-
-
 async def test_an_answer_whose_connection_breaks_is_held_not_refused(tmp_path, monkeypatch):
     from agentdeck.providers import PROVIDERS
 
@@ -4475,9 +4255,13 @@ async def test_one_question_takes_one_answer_from_wherever_it_comes(tmp_path, mo
     assert late.status_code == 409
     assert (await _answer(app, {"interaction_id": "tok-1", "other__q1": "yes"})).status_code == 200
     assert sent == [{"q1": ["yes"]}, {"q1": ["yes"]}]
+    # #5753: its epic is told the question and the answer from that one claim.
+    chat = state.chat_identity_key(session.key)
+    assert app.state.db.claimed_answers(chat, ["tok-1"]) == [("tok-1", "q1?", "yes")]
 
     # Replacing the options under the same ID and prompt starts a new question.
     from agentdeck import step_questions
+    from agentdeck.question_answer_store import NewClaim
 
     before = box["now"]
     original = before.questions[0]
@@ -4486,7 +4270,7 @@ async def test_one_question_takes_one_answer_from_wherever_it_comes(tmp_path, mo
     db = app.state.control_db
     assert db.claim_answers(state.chat_identity_key(session.key), claims)[0] is None
     legacy = next(iter(claims)).split(":")[1]
-    db.claim_answers("old", {legacy: (step_questions.answer_digest(["yes"]), "yes")})
+    db.claim_answers("old", {legacy: NewClaim(step_questions.answer_digest(["yes"]), "yes")})
     assert db.claim_answers("old", claims)[0].answer == "yes"
 
     # That same answer refused outright, or a different one written uncertainly: neither
@@ -4547,6 +4331,29 @@ async def test_one_question_takes_one_answer_from_wherever_it_comes(tmp_path, mo
     fresh = await _answer(app, {"interaction_id": "tok-2", "other__q1": "no"})
     assert fresh.status_code == 200
     assert sent[-1] == {"q1": ["no"]}
+
+    # #5753: a dismissal and an answer to the same open question: whichever came first holds
+    # it, and the epic of either reads what it was under the question's own name.
+    for number, (first, second) in enumerate(
+        (
+            ({"decision": "dismiss:a"}, {"other__a": "yes"}),
+            ({"other__a": "yes"}, {"decision": "dismiss:a"}),
+        )
+    ):
+        ids = ("a", f"b{number}")
+        box["now"] = replace(
+            _box(dismissible=True, questions=ids), id=open_questions_id(ids), title=str(number)
+        )
+        form = {"interaction_id": box["now"].id}
+        assert (await _answer(app, form | first)).status_code == 200
+        refused = await _answer(app, form | second)
+        assert refused.status_code == 409, refused.text
+        chat = state.chat_identity_key(session.key)
+        names = [f"{session.key}:a"]
+        said = "dismissed without an answer" if number == 0 else "yes"
+        assert app.state.db.claimed_answers(chat, names) == [(*names, "a?", said)]
+        with app.state.db._conn:
+            app.state.db._conn.execute("DELETE FROM question_answer_claims")
 
 
 async def test_a_restart_holds_nothing_it_cannot_keep(tmp_path, monkeypatch):
@@ -6970,369 +6777,6 @@ async def test_delegation_status_hides_interaction_without_capability(
     assert response.json()["interaction"] is None
 
 
-async def test_owned_session_question_shows_stop_beside_send(tmp_path, monkeypatch):
-    app = _web_app(tmp_path)
-    session = app.state.app_state.sessions["codex:test:sid"]
-    session.capabilities = frozenset(
-        {
-            Capability.TRANSCRIPT,
-            Capability.INJECT,
-            Capability.INTERACT,
-            Capability.STEER,
-            Capability.INTERRUPT,
-        }
-    )
-    interaction = PendingInteraction(
-        id="opaque-token",
-        kind="question",
-        thread_id="sid",
-        turn_id="turn-1",
-        title="Codex needs your answer",
-        questions=(
-            InteractionQuestion(
-                id="database",
-                header="Database",
-                prompt="Which database should we use?",
-                options=(
-                    InteractionOption("Postgres", "Relational"),
-                    InteractionOption("SQLite", "Embedded"),
-                ),
-                allow_other=True,
-            ),
-        ),
-    )
-    from agentdeck.providers import PROVIDERS
-
-    provider = PROVIDERS["codex"]
-    monkeypatch.setattr(
-        provider, "pending_interaction", lambda account, session: interaction
-    )
-    answered = {}
-
-    async def answer(account, session, interaction_id, *, answers, decision):
-        answered.update(
-            interaction_id=interaction_id,
-            answers=answers,
-            decision=decision,
-        )
-        return InjectResult(True)
-
-    async def accepted(*args, **kwargs):
-        return InjectResult(True)
-
-    monkeypatch.setattr(provider, "answer_interaction", answer)
-    monkeypatch.setattr(provider, "steer", accepted)
-    monkeypatch.setattr(provider, "interrupt", accepted)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        page = await client.get("/sessions/codex:test:sid")
-        assert "Which database should we use?" in page.text
-        assert "Postgres" in page.text
-        assert "Send now" not in page.text
-        assert 'hx-post="/sessions/codex:test:sid/interrupt"' in page.text
-        assert 'form="interrupt-form"' in page.text
-        assert 'aria-label="Stop active turn">Stop</button>' in page.text
-        controls = page.text[page.text.index('id="composer-controls"') :]
-        controls = controls[: controls.index("</div>")]
-        assert controls.index(">Stop</button>") < controls.index(">Send</button>")
-        assert "owned-controls" not in page.text
-        response = await client.post(
-            "/sessions/codex:test:sid/interaction",
-            data={
-                "interaction_id": "opaque-token",
-                "answer__database": "Postgres",
-                "decision": "accept",
-            },
-            headers={"origin": "http://test"},
-        )
-        assert response.status_code == 200
-        assert answered == {
-            "interaction_id": "opaque-token",
-            "answers": {"database": ["Postgres"]},
-            "decision": "accept",
-        }
-        # Each send below stands for a fresh asking of the box: one asking takes one
-        # answer (#4980), which test_one_question_takes_one_answer_from_wherever_it_comes owns.
-        from agentdeck import step_questions
-
-        monkeypatch.setattr(step_questions, "answer_claims", lambda *_args: {})
-        # #3876: an answer sent while voice mode reads aloud asks for a spoken reply,
-        # but a secret answer is never changed.
-        from agentdeck.voice_mode import ANSWER_LINE_FI
-
-        voiced = {"interaction_id": "opaque-token", "answer__database": "Postgres",
-                  "decision": "accept", "voice_answer": "fi"}
-        headers = {"origin": "http://test"}
-        await client.post("/sessions/codex:test:sid/interaction", data=voiced, headers=headers)
-        assert answered["answers"] == {"database": [f"Postgres\n\n{ANSWER_LINE_FI}"]}
-        # #4927: spoken words that picked no option reach the agent as no choice. A
-        # picked option, or a field typed in after (no mark), stays as given.
-        from agentdeck.voice_mode import free_answer
-
-        free = {"interaction_id": "opaque-token", "other__database": 'What do you "think"?',
-                "decision": "accept", "voice_free": "database"}
-        said = await client.post(
-            "/sessions/codex:test:sid/interaction", data=free, headers=headers
-        )
-        assert said.status_code == 200, said.text
-        wrapped = free_answer('What do you "think"?')
-        assert answered["answers"] == {"database": [wrapped]}
-        assert '"' not in wrapped and "not a choice" in wrapped
-        picked = {**voiced, "voice_free": "database"}
-        await client.post("/sessions/codex:test:sid/interaction", data=picked, headers=headers)
-        assert answered["answers"] == {"database": [f"Postgres\n\n{ANSWER_LINE_FI}"]}
-        asked = interaction
-        # With no options to pick from, the words are the answer asked for.
-        interaction = replace(asked, questions=(replace(asked.questions[0], options=()),))
-        await client.post("/sessions/codex:test:sid/interaction", data=free, headers=headers)
-        assert answered["answers"] == {"database": ['What do you "think"?']}
-        # An MCP form's answer is data for a server: never wrapped (#4927 review).
-        interaction = replace(asked, kind="mcp_form")
-        await client.post("/sessions/codex:test:sid/interaction", data=free, headers=headers)
-        assert answered["answers"] == {"database": ['What do you "think"?']}
-        interaction = replace(asked, questions=(replace(asked.questions[0], secret=True),))
-        await client.post("/sessions/codex:test:sid/interaction", data=voiced, headers=headers)
-        assert answered["answers"] == {"database": ["Postgres"]}
-        interaction = asked
-        steer = await client.post(
-            "/sessions/codex:test:sid/steer",
-            data={"message": "Use SQLite instead"},
-            headers={"origin": "http://test"},
-        )
-        assert steer.status_code == 200
-        stop = await client.post(
-            "/sessions/codex:test:sid/interrupt",
-            headers={"origin": "http://test"},
-        )
-        assert stop.status_code == 200
-        assert 'id="inject-result" class="inject-result running"' in stop.text
-        assert 'aria-label="Stopping active turn"' in stop.text
-        # A Claude chat's open questions (#3451): any one is answered or dismissed on its
-        # own, an answer sent against an older set still counts, and the rest stay open.
-        from agentdeck.models import open_questions_id
-
-        def question(qid, prompt):
-            return InteractionQuestion(
-                id=qid, header="H", prompt=prompt,
-                options=(InteractionOption("Yes"), InteractionOption("No")), allow_other=True,
-            )
-
-        open_now = (question("r2.0", "Ship it?"), question("r1.0", "Which branch?"))
-        interaction = PendingInteraction(
-            id=open_questions_id(q.id for q in open_now), kind="question", thread_id="sid",
-            turn_id=None, title="Claude is asking", questions=open_now, dismissible=True,
-        )
-        page = await client.get("/sessions/codex:test:sid")
-        assert 'value="dismiss:r1.0" formnovalidate>Dismiss</button>' in page.text
-        assert 'data-question-drafts="codex:test:sid"' in page.text
-        box = page.text[page.text.index('id="pending-interaction"'):]
-        assert " required" not in box[: box.index("</section>")]
-        response = await client.post(
-            "/sessions/codex:test:sid/interaction",
-            data={"interaction_id": "questions-older", "answer__r1.0": "No", "decision": "accept"},
-            headers={"origin": "http://test"},
-        )
-        assert response.status_code == 200
-        assert answered["answers"] == {"r1.0": ["No"]}
-        assert "Ship it?" in response.text and "Which branch?" not in response.text
-        assert open_questions_id(["r2.0"]) in response.text
-        response = await client.post(
-            "/sessions/codex:test:sid/interaction",
-            data={"interaction_id": interaction.id, "answer__r1.0": "No",
-                  "decision": "dismiss:r2.0"},
-            headers={"origin": "http://test"},
-        )
-        assert response.status_code == 200
-        assert answered["answers"] == {} and answered["decision"] == "dismiss:r2.0"
-        assert "Ship it?" not in response.text and "Which branch?" in response.text
-        nothing = await client.post(
-            "/sessions/codex:test:sid/interaction",
-            data={"interaction_id": interaction.id, "decision": "accept"},
-            headers={"origin": "http://test"},
-        )
-        assert nothing.status_code == 422
-        # #3481: an agent relaying the owner's answer reads the Work's question box and
-        # answers it as JSON, without the page's form.
-        from types import SimpleNamespace
-
-        from agentdeck.work_overview import WorkAttention
-        from agentdeck.work_story import FrontSections
-
-        asks = [
-            WorkAttention("codex:test:sid", "Worker", "waiting", "/chats/w", asks=True,
-                          question="Ship it?", interaction="question"),
-            WorkAttention("claude_code:main:other", "Other", "waiting", "/chats/o", asks=True,
-                          question="Which colour?"),
-        ]
-        card = SimpleNamespace(work_id="github_issue:eerovil/agentdeck#7", attention=asks)
-
-        class Overview:
-            async def current(self):
-                return SimpleNamespace(cards=[card], front=FrontSections())
-
-        app.state.work_overview = Overview()
-        # #3503: the owning chat's box is listed once, Deckhand card or not.
-        import agentdeck.work_router as work_router
-
-        monkeypatch.setattr(
-            work_router, "owner_of_issue",
-            lambda state, repo, number, projection=None: ("codex:test:sid", f"{repo}#{number}"),
-        )
-        read = (await client.get("/api/works/eerovil/agentdeck/7/question")).json()
-        box, message = read["questions"]
-        card.attention = []
-        (alone,) = (await client.get("/api/works/eerovil/agentdeck/7/question")).json()[
-            "questions"
-        ]
-        assert alone["answer_url"] == box["answer_url"] and alone["question"] == "Ship it?"
-        card.attention = asks
-        assert box["answer_with"] == "question_box" and message["answer_with"] == "message"
-        assert box["answer_url"] == "/api/sessions/codex:test:sid/interaction"
-        assert [q["id"] for q in box["interaction"]["questions"]] == ["r2.0", "r1.0"]
-        # #4922: a relay asks a question that takes several picks the same way.
-        takes_several = {q.id: q.multiselect for q in interaction.questions}
-        assert {q["id"]: q["multiselect"] for q in box["interaction"]["questions"]} == takes_several
-        several = replace(interaction, questions=(replace(open_now[0], multiselect=True),))
-        assert several.answer_json()["questions"][0]["multiselect"] is True
-        assert message["answer_url"] == "/sessions/claude_code:main:other/inject"
-        # #4830: the body to POST, a placeholder where each answer goes, which the route
-        # refuses, so a body posted unchanged never answers for the owner.
-        assert message["answer_body"] is None
-        assert box["answer_body"] == {
-            "interaction_id": box["interaction"]["id"],
-            "answers": {"r2.0": ["<the owner's answer>"], "r1.0": ["<the owner's answer>"]},
-        }
-        answered.clear()
-        # A Work can withdraw one superseded question without a pick (#5423).
-        url = box["answer_url"]
-        current = (await client.get(url)).json()["interaction"]
-        withdrawn = await client.post(
-            url, json={"interaction_id": current["id"], "decision": "dismiss:r2.0"}
-        )
-        assert withdrawn.status_code == 200
-        assert answered["answers"] == {} and answered["decision"] == "dismiss:r2.0"
-        assert [q["id"] for q in withdrawn.json()["remaining"]["questions"]] == ["r1.0"]
-        answered.clear()
-        unchanged = await client.post(box["answer_url"], json=box["answer_body"])
-        assert unchanged.status_code == 422 and "owner's answer" in unchanged.json()["detail"]
-        assert not answered
-        response = await client.post(
-            box["answer_url"], json={**box["answer_body"], "answers": {"r2.0": ["Yes"]}}
-        )
-        assert response.status_code == 200
-        assert answered["answers"] == {"r2.0": ["Yes"]}
-        assert [q["id"] for q in response.json()["remaining"]["questions"]] == ["r1.0"]
-        # #5050: an open parent's own chat answers for the owner, marked as given by it;
-        # any other chat, or a Work with no open parent, is refused and nothing is sent.
-        mapped = {"github_issue:eerovil/agentdeck#7": "github_issue:eerovil/agentdeck#5"}
-        work = SimpleNamespace(memberships=[SimpleNamespace(chat_id="codex:test:sid")])
-        fake_overview = SimpleNamespace(
-            cards=[card], open_parents=mapped, projection=SimpleNamespace(get=lambda ref: work)
-        )
-
-        class MapOverview:
-            async def current(self):
-                return fake_overview
-
-        app.state.work_overview = MapOverview()
-        monkeypatch.setattr(
-            work_router, "owner_of_issue",
-            lambda state, repo, number, projection=None: (
-                ("claude_code:main:map" if number == 5 else "codex:test:sid"), f"{repo}#{number}"
-            ),
-        )
-        for_owner = {**box["answer_body"], "answers": {"r2.0": ["Yes"]}}
-        for by, status in (("claude_code:main:other", 403), ("claude_code:main:map", 200)):
-            answered.clear()
-            given = await client.post(box["answer_url"], json={**for_owner, "for_owner_by": by})
-            assert given.status_code == status, given.text
-            if status == 403:
-                # #5136: the refusal names the open parent another chat owns.
-                assert "only the chat that owns eerovil/agentdeck#5" in given.json()["detail"]
-        (note,) = answered["answers"]["r2.0"]
-        assert note.startswith("Yes\n\n(Answered for the owner by the chat of")
-        assert "eerovil/agentdeck#5" in note and "on the issue too" in note
-        # Every question answered carries the mark, and the asking chat never marks its own.
-        answered.clear()
-        both = {"r2.0": ["Yes"], "r1.0": ["No"]}
-        given = await client.post(
-            box["answer_url"],
-            json={**for_owner, "answers": both, "for_owner_by": "claude_code:main:map"},
-        )
-        assert given.status_code == 200, given.text
-        assert all("Answered for the owner" in v[-1] for v in answered["answers"].values())
-        # Here the asking chat also owns the parent, so only the own-box check refuses it.
-        monkeypatch.setattr(
-            work_router, "owner_of_issue",
-            lambda state, repo, number, projection=None: ("codex:test:sid", f"{repo}#{number}"),
-        )
-        own = await client.post(
-            box["answer_url"], json={**for_owner, "for_owner_by": "codex:test:sid"}
-        )
-        assert own.status_code == 403
-        # #5136: a parent whose issue is closed is named as closed, and nothing is sent.
-        fake_overview.open_parents, fake_overview.closed_parents = {}, mapped
-        answered.clear()
-        closed = await client.post(
-            box["answer_url"], json={**for_owner, "for_owner_by": "claude_code:main:map"}
-        )
-        assert closed.status_code == 403 and not answered
-        assert "eerovil/agentdeck#5 is this chat's Work's parent, but its issue is closed" in (
-            closed.json()["detail"]
-        )
-        # A parent whose issue is not read is in neither map: never called closed.
-        fake_overview.closed_parents = {}
-        orphan = await client.post(
-            box["answer_url"], json={**for_owner, "for_owner_by": "claude_code:main:map"}
-        )
-        assert orphan.status_code == 403 and not answered
-        assert "knows no open parent" in orphan.json()["detail"]
-        # An open parent no chat owns says so, rather than naming another owner.
-        fake_overview.open_parents = mapped
-        monkeypatch.setattr(
-            work_router, "owner_of_issue", lambda state, repo, number, projection=None: None
-        )
-        ownerless = await client.post(
-            box["answer_url"], json={**for_owner, "for_owner_by": "claude_code:main:map"}
-        )
-        assert ownerless.status_code == 403 and not answered
-        assert "has no chat of its own" in ownerless.json()["detail"]
-        fake_overview.open_parents = {}
-        app.state.work_overview = Overview()
-        empty = await client.post(
-            box["answer_url"], json={"interaction_id": interaction.id, "answers": {}}
-        )
-        assert empty.status_code == 422
-        # An MCP form has questions and decisions, so its body carries both (#4830).
-        form = PendingInteraction(
-            id="form-1", kind="mcp_form", thread_id="sid", turn_id="turn-1", title="Input",
-            questions=(InteractionQuestion(id="name", header="", prompt="Name?"),),
-            decisions=("accept", "decline", "cancel"),
-        )
-        monkeypatch.setattr(provider, "pending_interaction", lambda account, session: form)
-        (form_box,) = [
-            q for q in (await client.get("/api/works/eerovil/agentdeck/7/question")).json()[
-                "questions"
-            ] if q["answer_with"] == "question_box"
-        ]
-        assert form_box["answer_body"] == {
-            "interaction_id": "form-1",
-            "answers": {"name": ["<the owner's answer>"]},
-            "decision": "<the owner's answer>",
-        }
-        answered.clear()
-        unfilled = {**form_box["answer_body"], "answers": {"name": ["Ada"]}}
-        assert (await client.post(form_box["answer_url"], json=unfilled)).status_code == 422
-        assert not answered
-        filled = await client.post(form_box["answer_url"], json={**unfilled, "decision": "accept"})
-        assert filled.status_code == 200
-        assert answered["answers"] == {"name": ["Ada"]} and answered["decision"] == "accept"
-        # #5050: a form (like a permission) is never answered for the owner.
-        answered.clear()
-        by_map = {**unfilled, "decision": "accept", "for_owner_by": "claude_code:main:map"}
-        assert (await client.post(form_box["answer_url"], json=by_map)).status_code == 403
-        assert not answered
-
-
 def test_a_question_boxs_answer_body_fits_a_decision_and_a_free_text_question():
     """#4830: every answer and a permission box's decision is the placeholder, never a
     real option or decision that would answer for the owner."""
@@ -7395,42 +6839,6 @@ async def test_pending_interaction_requires_interact_capability(tmp_path, monkey
     assert answered is False
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 async def test_only_secretary_can_use_steer_to_start_an_idle_turn(tmp_path):
     app = _web_app(tmp_path)
     session = app.state.app_state.sessions["codex:test:sid"]
@@ -7446,38 +6854,6 @@ async def test_only_secretary_can_use_steer_to_start_an_idle_turn(tmp_path):
 
     assert response.status_code == 403
     assert response.json()["detail"] == "active-turn steering unavailable"
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 async def test_interaction_sse_uses_replaced_session_capabilities(tmp_path, monkeypatch):
@@ -8498,7 +7874,7 @@ async def test_question_prompt_renders_markdown_e2e(tmp_path, monkeypatch):
         "tok-md",
         "Merge #165",
         "**[#164](https://example.test/164)** is finished and waiting on you."
-        " Ship it?",
+        " Ship it?\n```\na\n\n  b\n```\n\nNine errors.",
         "Ship it",
         "Hold",
     )
@@ -8527,6 +7903,9 @@ async def test_question_prompt_renders_markdown_e2e(tmp_path, monkeypatch):
               const legend = document.querySelector('.pending-interaction legend');
               return {
                 bold: !!prompt.querySelector('strong'),
+                // A blank line in a code block does not cut the question there (#5755).
+                code: prompt.querySelector('pre').textContent,
+                context: document.querySelector('.interaction-context').textContent,
                 href: link && link.getAttribute('href'),
                 linkText: link && link.textContent,
                 rawSyntax: /\\*\\*|\\]\\(/.test(prompt.textContent),
@@ -8541,6 +7920,8 @@ async def test_question_prompt_renders_markdown_e2e(tmp_path, monkeypatch):
 
     assert rendered == {
         "bold": True,
+        "code": "a\n\n  b",
+        "context": "Nine errors.",
         "href": "https://example.test/164",
         "linkText": "#164",
         "rawSyntax": False,
@@ -10097,8 +9478,6 @@ async def test_deliver_now_tracks_and_steers(tmp_path):
     assert receipt.item.after_seq == 3  # the cursor read is tracked on the row
 
 
-
-
 async def test_deliver_now_cleans_images_immediately_on_rejection(tmp_path):
     class Provider:
         async def transcript_cursor(self, account, session):
@@ -10577,8 +9956,6 @@ async def test_quick_phrases_are_editable_on_the_settings_page(tmp_path):
         assert len(re.findall(chips_pattern, back.text)) == len(
             DEFAULT_COMPOSER_PHRASES
         )
-
-
 
 
 @pytest.mark.asyncio
@@ -11267,89 +10644,3 @@ async def test_new_chat_takes_the_spare_cli_booted_for_exactly_that_start(
     await app.state.injector.stop()
 
 
-async def test_an_open_new_work_form_keeps_a_work_spare_in_its_own_worktree(
-    tmp_path, monkeypatch
-):
-    """#3590: booted with the Work role in a spare worktree, taken once, and swept after."""
-    from agentdeck import work_start
-    from agentdeck.providers import PROVIDERS
-    from agentdeck.web import start_spares
-
-    config = AppConfig(
-        history=HistoryConfig(db_path=str(tmp_path / "history.db")),
-        inject=InjectConfig(enabled=True, max_message_chars=500),
-        accounts=[AccountConfig(provider="claude_code", label="main", config_dir=str(tmp_path))],
-    )
-    app = create_app(config)
-    claude = PROVIDERS["claude_code"]
-    asked: list[tuple] = []
-    booted: list[tuple] = []
-    made: list[str] = []
-    removed: list[str] = []
-
-    async def prepare_spare(account, shape, key, **kwargs):
-        asked.append((shape, kwargs["cwd"], kwargs.get("role")))
-        booted.append((kwargs["model"], kwargs["effort"]))
-        return "booted"
-
-    async def drop_spare(account, shape):
-        return "none"
-
-    def make_spare_worktree(main):
-        made.append(f"{main}/.worktrees/work-spare-{len(made)}")
-        return made[-1]
-
-    (account,) = app.state.accounts
-    monkeypatch.setattr(claude, "prepare_spare", prepare_spare)
-    monkeypatch.setattr(claude, "drop_spare", drop_spare)
-    monkeypatch.setattr(work_start, "start_account", lambda app_, repository: account)
-    monkeypatch.setattr(work_start, "checkout_candidates", lambda app_: [])
-    monkeypatch.setattr(
-        "agentdeck.work_side_chat.local_repository_checkout", lambda repo, found: "/src/deck"
-    )
-    monkeypatch.setattr(work_start, "make_spare_worktree", make_spare_worktree)
-    monkeypatch.setattr(work_start, "remove_spare_worktree", removed.append)
-    spares = app.state.start_spares
-    spares.want_work("eerovil/agentdeck")
-
-    await spares.refresh()
-    await spares.refresh()  # the same spare is kept, not made again
-
-    work = [entry for entry in asked if entry[0] == start_spares.WORK]
-    assert made == ["/src/deck/.worktrees/work-spare-0"]
-    assert set(work) == {(start_spares.WORK, made[0], "work")}
-    # Only a press in that repository on that account takes it, and only once.
-    assert spares.claim_work("eerovil/other", account_key="claude_code:main") is None
-    # A press that picked a model or effort (#4181) is not what the spare was booted with.
-    picked = {"account_key": "claude_code:main"}
-    assert spares.claim_work("eerovil/agentdeck", **picked, model="opus") is None
-    assert spares.claim_work("eerovil/agentdeck", **picked, effort="high") is None
-    taken = spares.claim_work("EEROVIL/agentdeck", account_key="claude_code:main")
-    assert taken is not None and taken[2] == made[0]
-    assert spares.claim_work("eerovil/agentdeck", account_key="claude_code:main") is None
-    spares.release(start_spares.WORK)
-    await spares.refresh()
-    assert made[-1] == "/src/deck/.worktrees/work-spare-1"
-    # #5735: it boots on what a press that picks nothing is sent: the account's saved model
-    # and effort, or the project's own model with that effort. A start then takes it warm.
-    for project_model, model in (("", "sonnet"), ("opus", "opus")):
-        app.state.db.record_account_new_chat_defaults("claude_code:main", "sonnet", "high")
-        monkeypatch.setattr(
-            "agentdeck.poller_ops.work_models",
-            lambda root, found=project_model: {"eerovil/agentdeck": found},
-        )
-        await spares.refresh()
-        assert booted[-1] == (model, "high")
-        assert spares.claim_work("eerovil/agentdeck", **picked) is None
-        choice = work_start.with_project_model(app, "eerovil/agentdeck")
-        options = work_start.chosen_options(app, account, choice)
-        assert spares.claim_work("eerovil/agentdeck", **picked, **options) is not None
-        spares.release(start_spares.WORK)
-    await spares.refresh()
-    removed.clear()
-    # Ten minutes after the form last asked, the untaken spare and its worktree go.
-    spares._work_wanted = ("eerovil/agentdeck", 0.0)
-    await spares.refresh()
-    assert removed == [made[-1]] and made[0] not in removed
-    await spares.stop()
-    await app.state.injector.stop()

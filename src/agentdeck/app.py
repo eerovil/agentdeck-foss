@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import functools
 import json
 import logging
 import secrets
@@ -18,10 +17,9 @@ import httpx
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.templating import Jinja2Templates
-from jinja2 import BytecodeCache
+from jinja2 import BytecodeCache, FunctionLoader
 
 from . import (
-    agent_review,
     deck_bug,
     github_suspension,
     keep_warm,
@@ -31,15 +29,8 @@ from . import (
     review_refs,
     runtime_feed,
     services_link,
-    session_copy,
     shutdown,
-    spec_approval,
     wayfinder_map,
-    work_endings,
-    work_published,
-    work_release,
-    work_services,
-    work_signals,
     work_status_log,
 )
 from .action_context import client_action_context
@@ -52,11 +43,14 @@ from .chat_board import ChatBoardService
 from .chat_jump import ChatJumps
 from .chat_notes import TOPIC as CHAT_NOTES_TOPIC
 from .chat_notes import ChatNotesService
+from .chat_owners import configured_own_logins
+from .chat_owners import owner_of_issue as work_owner_of_issue
+from .chat_owners import owner_of_pull as work_owner_of_pull
+from .chat_start import session_start_choice, work_accounts
 from .collector import Collector
 from .config import AppConfig
 from .db import open_db
 from .deployment import current_deployment_status, skills_sha
-from .epic_prepare import EpicPrepareService
 from .epic_preview import EpicPreviewService
 from .epic_preview import layout as epic_preview_layout
 from .github_webhook_log import WebhookLog
@@ -89,15 +83,13 @@ from .review_fallback import tell_model_change as review_fallback_tell_model_cha
 from .review_fallback import tell_takeover as review_fallback_tell_takeover
 from .run_execution import MAX_CONTINUATIONS
 from .scheduled_messages import ScheduledMessage, ScheduledMessageService, replaced_web_workers
-from .shared_file import add_drained_hook
 from .staging_deploys import StagingDeployService
 from .state import AppState
 from .usage_move import UsageMoveService, start_moved_leg
 from .view_commands import ViewCommands
 from .voice_mode import deck_line
-from .wake_on import WakeOnService, check_account_env, read_live, settled_head
+from .wake_on import WakeOnService, check_account_env, read_live
 from .web import render as render_mod
-from .web import services_hooks
 from .web.account_settings import saved_chat_defaults
 from .web.action_timing import ActionTiming, identify_action
 from .web.compression import RangeSafeGZipMiddleware
@@ -107,6 +99,7 @@ from .web.routes_api import router as api_router
 from .web.routes_auth import router as auth_router
 from .web.routes_chat_board import router as chat_board_router
 from .web.routes_chat_notes import router as chat_notes_router
+from .web.routes_controller import router as controller_router
 from .web.routes_files import router as files_router
 from .web.routes_guide import router as guide_router
 from .web.routes_live_prototype import router as live_prototype_router
@@ -118,10 +111,10 @@ from .web.routes_push import router as push_router
 from .web.routes_pwa import cache_stamp
 from .web.routes_pwa import router as pwa_router
 from .web.routes_rollback import router as rollback_router
-from .web.routes_services import router as services_router
 from .web.routes_side_chat import router as side_chat_router
 from .web.routes_speech import router as speech_router
 from .web.routes_sse import router as sse_router
+from .web.routes_voice_talk import router as voice_talk_router
 from .web.routes_webhook import router as webhook_router
 from .web.routes_works import router as works_router
 from .web.shared_fragments import SharedFragments
@@ -139,15 +132,9 @@ from .web.work_view import (
 )
 from .webhook_status_cache import WebhookStatusCacheService
 from .webhook_tailer import WebhookWatcher
-from .work_keeper import KeeperService, wake_wanted
+from .work_claims import make_deck_claims
 from .work_message import notice_wake_wanted
 from .work_message import on_delivered as work_message_delivered
-from .work_router import PendingActions, configured_own_logins, pending_path
-from .work_router import issue_owner_of_pull as work_issue_owner_of_pull
-from .work_router import owner_of_issue as work_owner_of_issue
-from .work_router import owner_of_pull as work_owner_of_pull
-from .work_signals import open_blockers
-from .work_start import session_start_choice, work_accounts
 from .worktree_diff import WorktreeDiffReader
 
 log = logging.getLogger(__name__)
@@ -180,6 +167,29 @@ class _ProcessBytecodeCache(BytecodeCache):
 
 
 _TEMPLATE_BYTECODE = _ProcessBytecodeCache()
+
+
+def hold_templates(app: FastAPI) -> None:
+    """Read every template now and take the disk away from this worker's pages (#5760).
+
+    A deploy puts the new files in the checkout while the old worker still serves, for
+    minutes when the replacement starts slowly. New templates rendered by the old code
+    answered 500. Jinja asks its loader again for a template that fell out of its cache or
+    failed before, so the loader itself must know only what was read here. A file that
+    cannot be read is logged and fails only on its own page.
+    """
+    env = app.state.templates.env
+    held: dict[str, tuple[str, str | None, None]] = {}
+    for name in env.list_templates(extensions=["html"]):
+        try:
+            source, filename, _changed = env.loader.get_source(env, name)
+        except (OSError, UnicodeDecodeError):
+            log.exception("template %s cannot be read", name)
+        else:
+            # No "has it changed" check: what was read here never does.
+            held[name] = (source, filename, None)
+    env.loader = FunctionLoader(held.get)
+
 
 # How often the web checks for session tokens and card registrations the runtime wrote (#2144)
 # when the runtime cannot say they moved: one from before its change feed, or none reachable
@@ -324,11 +334,7 @@ def create_app(config: AppConfig) -> FastAPI:
 
     def resolve_scheduled_target(chat_id: str):
         session = current_chat_session(chat_id)
-        return (
-            delivery_target_for(session, collector.accounts)
-            if session is not None
-            else None
-        )
+        return delivery_target_for(session, collector.accounts) if session is not None else None
 
     def scheduled_chat_leg(chat_id: str) -> tuple[str | None, str | None]:
         # The last agent is read from disk first: another process may have moved the chat
@@ -355,9 +361,6 @@ def create_app(config: AppConfig) -> FastAPI:
         return client is not None and await client.delivered(session_id, message_id)
 
     made: dict[str, object] = {}
-    # The release reads review histories through the pool's resolution only while it runs;
-    # its reminder's delivery check reads them the same way (#5519).
-    reviews_pooled = work_services.reviews_managed(config)
     scheduled_messages = ScheduledMessageService(
         db,
         injector,
@@ -378,19 +381,10 @@ def create_app(config: AppConfig) -> FastAPI:
             language=config.speech.language,
             too_long=config.inject.too_long,
         ),
-        # An epic's hourly wake goes only while it is still wanted (#5092). The app is
-        # made below; a row is only ever sent once it runs.
         # A memory wake goes only while its chat is still stopped by the same death (#5204).
         # A Work notice's wake goes only while its note still waits (#5333).
-        # A spec approval goes only while its chat owns the Work and its spec is the same (#5383).
-        # A "waits on you" reminder goes only while its checklist is still owed (#5519).
         still_wanted=lambda message, session: (
             notice_wake_wanted(db, message)
-            and work_release.pre_review_notice_wanted(
-                db.review_events_or_raise, message, pooled=reviews_pooled
-            )
-            and spec_approval.still_wanted(made["app"], message)
-            and wake_wanted(made["app"], message, session)
             and memory_wake_wanted(
                 message,
                 session,
@@ -421,6 +415,7 @@ def create_app(config: AppConfig) -> FastAPI:
         scheduled_messages.exists,
         bus=state.bus,
     )
+
     def memory_retry_work(session) -> str | None:
         """The Work this chat owns, or None (#5204): an older leg of the Work, or a chat a
         poller Run holds (left to the poller), is not woken."""
@@ -491,9 +486,7 @@ def create_app(config: AppConfig) -> FastAPI:
     # The board strip reads the shared GitHub cache and never refreshes it, so
     # somebody has to keep it warm. That is the deck's own job, because the
     # front page must stay fresh with no background agent behind it (#1115).
-    issue_refresh = IssueRefreshService(
-        issues, interval_s=config.poller.issue_refresh_interval_s
-    )
+    issue_refresh = IssueRefreshService(issues, interval_s=config.poller.issue_refresh_interval_s)
     # First webhook consumer (#1642): pull_request deliveries write through into the
     # shared status cache and issues deliveries invalidate the repo's list, so the
     # pills stay fresh without spending GitHub quota. Rides the same streams the
@@ -565,59 +558,6 @@ def create_app(config: AppConfig) -> FastAPI:
             return False
         raise RuntimeError(f"compare {base[:12]}...{head[:12]} said {status!r}")
 
-    async def wake_ask_review(repository: str, number: int, note: str) -> str:
-        # The deck's own ``review-request`` with ``no_verdict`` (#4253): "" when asked.
-        from .review_refs import REVIEWER_OFF_TEXT
-        from .work_router import AgainBusy, AgainRefused
-
-        router_service = getattr(app.state, "work_router", None)
-        if router_service is None or not router_service.enabled:
-            return "this deck does not route Work events, so it starts no review"
-        if getattr(router_service, "reviewer_off", False):
-            return REVIEWER_OFF_TEXT
-        try:
-            await router_service.ask_again(repository, number, note, no_verdict=True)
-        except AgainBusy:
-            return ""  # a review is already coming: the wait keeps waiting for it
-        except AgainRefused as exc:
-            return str(exc) or "refused"
-        return ""
-
-    async def wake_recover_review(repository: str, number: int) -> str:
-        # A verdict posted for a timed-out review wait whose webhook never came (#4478): the
-        # comment's URL once taken in, "" when none. ``ServicesUncertain`` is raised on.
-        router_service = getattr(app.state, "work_router", None)
-        if router_service is None or not router_service.enabled:
-            return ""
-        return str(await router_service.recover_review(repository, number) or "")
-
-    def wake_owns_pull(request) -> bool:
-        # A merge wait of the chat the release tells of this pull request's merge (#4753):
-        # the chat that owns the issue of the pull request's Work (``release_chat``), in a
-        # repository the release merges.
-        router_service = getattr(app.state, "work_router", None)
-        if router_service is None or not router_service.enabled or request.number is None:
-            return False
-        if not router_service.runs_pull(request.repository, request.number):
-            return False
-        owner = work_issue_owner_of_pull(state, request.repository, request.number)
-        return owner is not None and owner[0] == request.chat_id
-
-    def wake_ready_head(request) -> bool:
-        # A commit wait on the head of a ready or merged pull request this chat registered in a
-        # repository the release merges (#4253), from cached rows alone.
-        router_service = getattr(app.state, "work_router", None)
-        if router_service is None or not router_service.enabled:
-            return False
-        refs = {
-            ref.identity
-            for ref in state.pull_requests_for(request.session_key)
-            if ref.identity[0] == request.repository
-        }
-        refs = {ref for ref in refs if router_service.runs_pull(*ref)}
-        rows = issues.cached_pulls(refs).values() if refs else ()
-        return any(settled_head(row, request.sha) for row in rows)
-
     def wake_deploy_name(repository: str) -> str:
         # The commit status the repository's manifest names as its production deploy (#4726).
         # Read only for a green status at a ready head, so the manifests are read rarely.
@@ -644,65 +584,19 @@ def create_app(config: AppConfig) -> FastAPI:
         review_chats=config.chat_board.repository if config.chat_board.enabled else "",
         # A deck-deploy wait also waits for the deploy's bundled skills (#3584).
         skills_sha=skills_sha,
-        # A review wait's timeout says when no reviewer can start at all (#4064).
-        review_progress=lambda request: work_services.review_progress(
-            config, db, issues, state, request
-        ),
         reviewer_down=lambda: review_reviewer_down(config, config.build_accounts()),
         # The routine wakes the deck settles itself (#4253).
         live_read=lambda request: read_live(request, wake_fetch),
         compare=wake_compare,
-        ask_review=wake_ask_review,
-        # A timed-out review wait reads back a verdict whose webhook never came (#4478).
-        recover_review=wake_recover_review,
-        ready_head=wake_ready_head,
         deploy_name=wake_deploy_name,
-        release_notices=lambda chat_id, since: scheduled_messages.ids_since(
-            chat_id, "work-release:", since
-        ),
-        owns_pull=wake_owns_pull,
         # A time wait's check runs as its chat's own Claude account (#4256).
         check_env=lambda session_key: check_account_env(config, session_key),
         # The routine ends that wake nobody leave a pending note for the chat (#4306).
         note=lambda chat_id, note_id, text: pending_events.add(chat_id, note_id, text),
-        # A watch that found its problem back reopens its Work's issue (#4466).
-        reopen=work_signals.reopen_with_comment,
     )
-    # A Work hears its own GitHub events (#2895, ADR 0008), and the deck merges a switched
-    # Work itself (#2895 step 2): the Work router, the merge release and the missed-start
-    # backstop. They run in the services process (#4016), where a walk over every pull
-    # request delays a merge rather than freezing pages; the web keeps stand-ins that read
-    # the config, the release store and the review history here and send every act to the
-    # services socket (``services_link``). The tests' stand-in builds them in this process
-    # instead (``work_services.build`` below).
+    # The services process keeps the shared feeds (#4016); the Work router, the merge release
+    # and their services calls were removed for the Work rewrite (#5829).
     services_in_web = services_link.runs_in_web()
-    services_transport = (
-        services_link.InProcessTransport(None)
-        if services_in_web
-        else services_link.SocketTransport(lambda: services_link.services_socket_path(config))
-    )
-    services_later = services_link.Later(services_transport)
-    work_router = services_link.RouterLink(config, services_transport, state, services_later)
-    # A registration or a new round here records its Work's published-label sync in the
-    # shared pending file and wakes the router (#4794).
-    work_published.configure(
-        PendingActions(pending_path(config.github_webhook.path)),
-        nudge=work_router.note_published,
-    )
-    work_release_service = services_link.ReleaseLink(
-        config, services_transport, state, services_later
-    )
-    # The web's live chats, copied to the services process, which has no collector (#4001).
-    session_copy_feed = (
-        None
-        if services_in_web
-        else session_copy.SessionCopyFeed(
-            state,
-            scanned=collector.initial_scans_settled,
-            # A design review runs a Claude reviewer even when ChatGPT reviews code (#4458).
-            shown=work_services.work_reviewer(config) != agent_review.OFF,
-        )
-    )
     # What the services process changed, republished on this bus (#4003).
     services_follower = (
         None
@@ -712,7 +606,11 @@ def create_app(config: AppConfig) -> FastAPI:
             state=state,
             scheduled_messages=scheduled_messages,
             wake_on=wake_on,
-            enabled=work_services.services_enabled(config),
+            enabled=(
+                config.github_webhook.enabled
+                if config.services.enabled is None
+                else bool(config.services.enabled)
+            ),
         )
     )
     if services_follower is not None:
@@ -787,7 +685,7 @@ def create_app(config: AppConfig) -> FastAPI:
         watcher=webhook_watcher,
     )
     # The Work list leaves out an unlabelled issue another deck would work (#3731).
-    deck_claims = work_services.make_deck_claims(config)
+    deck_claims = make_deck_claims(config)
 
     # Third webhook consumer (#1807): the issue-as-chat board for the review-chat repository.
     # It reads the same streams, keeps its rows on disk so a deploy serves the page
@@ -803,16 +701,6 @@ def create_app(config: AppConfig) -> FastAPI:
         on_change=lambda: state.bus.publish(CHAT_BOARD_TOPIC),
         watcher=webhook_watcher,
     )
-    # An escalation goes into the history of each pull request it names (#3957). The
-    # public copy's stand-in has no board at all (#3623).
-    if chat_board_service.board is not None:
-        chat_board_service.board.on_escalated = lambda *escalation: work_release.note_escalation(
-            config.chat_board.repository,
-            state.chat_review_heads(config.chat_board.repository),
-            state.record_review_event,
-            *escalation,
-            full_head=lambda pull, sha: review_history.full_head(state.review_events(pull), sha),
-        )
     # And Claude reviewing in ChatGPT's place while the operator's timed switch is on (#2736).
     review_fallback = ReviewFallbackService(
         config.chat_board, chat_board_service if config.chat_board.enabled else None
@@ -824,8 +712,6 @@ def create_app(config: AppConfig) -> FastAPI:
             state=state,
             accounts=config.build_accounts(),
             providers=PROVIDERS,
-            releases=work_release_service.handles,
-            strictness=work_release_service.review_strictness,
             # A chat whose every head already has a verdict starts no reviewer (#3584).
             answered=lambda pull, head: review_history.answered(state.review_events(pull), head),
         ),
@@ -886,8 +772,6 @@ def create_app(config: AppConfig) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        # A round started in a worker thread nudges the router through this loop (#4794).
-        work_published.bind_loop()
         sweep_abandoned_uploads()
         relation_follower = asyncio.create_task(
             follow_runtime_relations_forever(), name="runtime-relation-follower"
@@ -923,15 +807,12 @@ def create_app(config: AppConfig) -> FastAPI:
         quota_retries.start()
         memory_retries.start()
         usage_moves.start()
-        # Work keepers (#4865, #5092): each epic's hourly wake, while it is on.
-        app.state.keeper_service.start()
         issue_refresh.start()
         webhook_status_cache.start()
         latest_comments.start()
         issue_marks.start()
         staging_deploys.start()
         epic_preview.start()
-        app.state.epic_prepare.start()
         # Stops the containers agent chats leave running, and lists unowned ones (#4884).
         app.state.container_sweep = ContainerSweep(
             app, config.containers, config.claude_workers.state_path
@@ -940,20 +821,9 @@ def create_app(config: AppConfig) -> FastAPI:
         chat_notes.start()
         poller_wake.start()
         wake_on.start()
-        if work_services_host is not None:
-            work_services_host.start()
-        if session_copy_feed is not None:
-            session_copy_feed.start()
         if services_follower is not None:
             services_follower.start()
 
-        def learn_registrations() -> None:
-            # A pull request registered with the old worker during a deploy was unknown here,
-            # so its ready event found no Work and no review started (#3244): look again now.
-            for ref in state.reload_pull_requests():
-                work_router.note_registered(ref.repository, ref.number)
-
-        forget_drained_hook = add_drained_hook(learn_registrations)
         chat_board_service.start()
         review_fallback.start()
         if config.auto_dream.enabled:
@@ -964,7 +834,6 @@ def create_app(config: AppConfig) -> FastAPI:
         try:
             yield
         finally:
-            forget_drained_hook()
             await app.state.start_spares.stop()
             await app.state.work_overview.stop()
             await board_watch.stop()
@@ -981,21 +850,14 @@ def create_app(config: AppConfig) -> FastAPI:
             await review_fallback.stop()
             await auto_dream.stop()
             await chat_board_service.stop()
-            if work_services_host is not None:
-                await work_services_host.stop()
             if services_follower is not None:
                 services_follower.stop()
-            if session_copy_feed is not None:
-                await session_copy_feed.stop()
-            await services_later.flush()
-            await services_transport.aclose()
             await wake_on.stop()
             await poller_wake.stop()
             await latest_comments.stop()
             await issue_marks.stop()
             await staging_deploys.stop()
             await epic_preview.stop()
-            await app.state.epic_prepare.stop()
             await app.state.container_sweep.stop()
             await chat_notes.stop()
             await webhook_status_cache.stop()
@@ -1004,7 +866,6 @@ def create_app(config: AppConfig) -> FastAPI:
             await quota_retries.stop()
             await memory_retries.stop()
             await usage_moves.stop()
-            await app.state.keeper_service.stop()
             await scheduled_messages.stop()
             await injector.stop()
             await collector.stop()
@@ -1040,39 +901,20 @@ def create_app(config: AppConfig) -> FastAPI:
     app.state.webhook_status_cache = webhook_status_cache
     app.state.staging_deploys = staging_deploys
     app.state.epic_preview = epic_preview
-    # Each epic's release pull requests, opened before its Release press (#5269); only where
-    # this deck releases the epic's Work.
-    app.state.epic_prepare = EpicPrepareService(
-        app,
-        config.github_webhook.path if config.github_webhook.enabled else None,
-        layout=lambda: epic_preview_layout(config.poller.root),
-        watcher=webhook_watcher,
-    )
     app.state.chat_notes = chat_notes
     app.state.github_image_cache = config.github_webhook.store_path / "github-images"
     app.state.poller_wake = poller_wake
     app.state.wake_on = wake_on
-    app.state.keeper_service = KeeperService(app)
-    app.state.work_router = work_router
+    # The Work router and merge release were removed for the Work rewrite (#5829); a route
+    # that needs them answers that Work automation is unavailable.
+    app.state.work_router = None
+    app.state.work_release = None
     app.state.services_follower = services_follower
     # The Work list leaves out an unlabelled issue another deck would work (#3731).
     app.state.deck_claims = deck_claims
-    # The Start button says when an open blocker holds the agent back (#4216); a blocker
-    # deployed and waiting only for a person's try does not (#4384), nor one whose Work's
-    # registered pull request merged (#4398).
-    app.state.open_blockers = functools.partial(open_blockers, deployed=db.load_done_blockers)
-    app.state.work_release = work_release_service
-    app.state.services_later = services_later
-    app.state.session_copy = session_copy_feed
-    # A deck-run Work's turn that ends without a next step is asked about once (#2960). Off
-    # where the router is off (staging), so that deck never messages a real chat.
-    app.state.work_endings = (
-        work_endings.EndingLedger(
-            config.github_webhook.store_path / work_endings.STORE_FILENAME
-        )
-        if config.github_webhook.enabled
-        else None
-    )
+    # Open blockers were the Work router's start gate, removed for the rewrite (#5829).
+    app.state.open_blockers = None
+    app.state.work_endings = None
     # A chat waiting on the deck is pinged before its prompt cache runs out (#4737). Off
     # wherever the deck asks its chats nothing, for the same reason.
     app.state.keep_warm = (
@@ -1139,27 +981,7 @@ def create_app(config: AppConfig) -> FastAPI:
         else None
     )
 
-    # The moved services inside this process: only the tests' stand-in (#4016).
-    work_services_host = None
-    if services_in_web:
-        work_services_host = work_services.build(
-            config,
-            state=state,
-            db=db,
-            issues=issues,
-            hooks=services_hooks.in_process_hooks(
-                app,
-                scheduled_messages=scheduled_messages,
-                chat_board=chat_board_service,
-                collector=collector,
-            ),
-            watcher=webhook_watcher,
-        )
-        services_transport.services = work_services_host
-    # A dropped ready event leaves the cached row a draft until the hourly refresh rewrites
-    # it; that rewrite wakes the backstop, with no delivery needed (#3903 review).
-    issues.on_pull_rows = work_router.wake_sweep
-    app.state.work_services = work_services_host
+    app.state.work_services = None
 
     @app.exception_handler(services_link.ServicesUnavailable)
     async def services_unavailable(_request, exc):
@@ -1236,15 +1058,16 @@ def create_app(config: AppConfig) -> FastAPI:
     app.include_router(webhook_router)
     app.include_router(chat_board_router)
     app.include_router(mac_runner_router)
+    app.include_router(controller_router)
     app.include_router(works_router)
     app.include_router(chat_notes_router)
     app.include_router(speech_router)
+    app.include_router(voice_talk_router)
     app.include_router(meta_chat_router)
     app.include_router(rollback_router)
     app.include_router(side_chat_router)
     app.include_router(live_prototype_router)
     app.include_router(guide_router)
-    app.include_router(services_router)
     # Deliberately last: the local-file route is a catch-all for absolute paths
     # such as /tmp/report.md:12 and must never shadow AgentDeck's own routes.
     app.include_router(files_router)

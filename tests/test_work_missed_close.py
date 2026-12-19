@@ -11,82 +11,20 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 from dataclasses import replace
-from types import SimpleNamespace
 
 import pytest
 
-from agentdeck import wayfinder_map
 from agentdeck.issue_context import IssueResolver
 from agentdeck.kanban import KanbanTitleCache
 from agentdeck.web import work_view
-from agentdeck.web.work_view import WORK_INPUTS_TOPIC, _reread_issue_behind, _reread_settled_issue
 from agentdeck.work import WorkRef
-from agentdeck.work_facts import OutputFact, WorkFacts
+from agentdeck.work_facts import OutputFact
 
 REF = WorkRef("eerovil/agentdeck", 2943)
 PULL = OutputFact(
     "https://github.com/eerovil/agentdeck/pull/2945", REF.repository, 2945, "registered", "merged"
 )
 OPEN = {"title": "t", "state": "open", "is_pr": False}
-
-
-def _app(*, switched=True, read=True):
-    asked: list = []
-    published: list = []
-
-    async def refresh(refs):
-        asked.append(list(refs))
-        if read == "boom":
-            raise RuntimeError("gh is down")
-        return read
-
-    app = SimpleNamespace(
-        state=SimpleNamespace(
-            work_router=SimpleNamespace(switched=lambda repository: switched),
-            issues=SimpleNamespace(refresh_stale_issue_records=refresh),
-            app_state=SimpleNamespace(bus=SimpleNamespace(publish=published.append)),
-        )
-    )
-    return app, asked, published
-
-
-def _facts(**fields):
-    return replace(WorkFacts(ref=REF, record=OPEN, outputs=(PULL,)), **fields)
-
-
-@pytest.mark.asyncio
-async def test_a_deck_run_works_open_issue_is_reread_once_its_pulls_settled():
-    app, asked, published = _app()
-    assert await _reread_settled_issue(app, REF, _facts())
-    assert asked == [[(REF.repository, REF.number)]]
-    assert published == [WORK_INPUTS_TOPIC]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("switched", "fields"),
-    [
-        (False, {}),  # its project's Poller still runs it
-        (True, {"record": {**OPEN, "state": "closed"}}),  # the close is already known
-        (True, {"record": None}),  # never resolved: the overview's backfill reads it
-        (True, {"record": {**OPEN, "is_pr": True}}),
-        (True, {"outputs": ()}),  # nothing produced yet
-        (True, {"outputs": (PULL, replace(PULL, number=2946, state="open"))}),
-    ],
-)
-async def test_anything_else_is_not_reread(switched, fields):
-    app, asked, published = _app(switched=switched)
-    assert not await _reread_settled_issue(app, REF, _facts(**fields))
-    assert asked == [] and published == []
-
-
-@pytest.mark.asyncio
-async def test_a_fresh_record_or_a_failed_read_changes_nothing():
-    app, asked, published = _app(read=False)
-    assert not await _reread_settled_issue(app, REF, _facts())
-    app, asked, published = _app(read="boom")
-    assert not await _reread_settled_issue(app, REF, _facts())
-    assert len(asked) == 1 and published == []
 
 
 @pytest.mark.asyncio
@@ -117,27 +55,6 @@ async def test_the_resolver_reads_only_a_stale_record(tmp_path, monkeypatch):
     with pytest.raises(sqlite3.OperationalError):
         resolver.cached_issues(refs)
     assert resolver._metadata.peek_values(["issue:v1:x#1"]) == {}  # other readers unchanged
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("read", "moved"), [(True, True), (True, False), (False, False), ("boom", False)]
-)
-async def test_a_page_rereads_behind_itself_once_and_redraws_only_on_a_change(read, moved):
-    """#4639: an open page never waits for GitHub, and an unchanged or failed read builds
-    nothing again (which would read again, without end)."""
-    app, asked, published = _app(read=read)
-    records = [OPEN, {**OPEN, "state": "closed"} if moved else dict(OPEN)]
-    app.state.issues.cached_issues = lambda refs: {refs[0]: records[min(len(asked), 1)]}
-    generation = wayfinder_map.generation()
-    _reread_issue_behind(app, REF, _facts())
-    _reread_issue_behind(app, REF, _facts())
-    assert asked == []  # nothing awaited by the page
-    await app.state.work_issue_rereads[REF.work_id]
-    await asyncio.sleep(0)
-    assert len(asked) == 1 and app.state.work_issue_rereads == {}
-    assert published == ([WORK_INPUTS_TOPIC] if moved else [])
-    assert (wayfinder_map.generation() != generation) is moved
 
 
 @pytest.mark.asyncio

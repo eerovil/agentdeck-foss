@@ -18,14 +18,12 @@ import pytest
 
 from agentdeck.work_status_log import (
     GONE,
-    HIDDEN,
     PRUNE_BATCH,
     PRUNE_BATCH_WAIT_S,
     PRUNE_IDLE_WAIT_S,
     StatusPoint,
     changes,
     flaps,
-    point,
     prune_forever,
 )
 
@@ -122,13 +120,6 @@ def test_a_work_the_pass_no_longer_builds_is_logged_gone_once():
     # Coming back is a row again.
     (back,) = changes({A: gone}, [_row()], now=NOW + timedelta(minutes=3))
     assert back.prev_section == GONE and back.section == "needs_you"
-
-
-def test_a_hidden_needs_you_work_is_logged_as_hidden():
-    assert point(_row(), at=NOW, hidden=True).section == HIDDEN
-    assert point(_active(), at=NOW, hidden=True).section == "active"
-    (row,) = changes({}, [_row()], now=NOW, hidden=frozenset({A}))
-    assert row.section == HIDDEN
 
 
 # --- flaps ---------------------------------------------------------------------------------------
@@ -349,7 +340,7 @@ async def test_no_overview_is_built_before_every_accounts_first_scan(monkeypatch
 
     async def load(app, **kwargs):
         built.append(scanned)
-        return WorkOverview(hidden=len(built) - 1)
+        return WorkOverview(other_hidden=len(built) - 1)
 
     bus = SimpleNamespace(publish=lambda topic: None)
     state = SimpleNamespace(
@@ -368,7 +359,7 @@ async def test_no_overview_is_built_before_every_accounts_first_scan(monkeypatch
     # #3108: a page load waits briefly for a stale overview's rebuild, rather than painting
     # the old cards and swapping in the new ones a moment later.
     service._stale = True
-    assert (await service.current(wait=2.0)).hidden == 1 and built == [True, True]
+    assert (await service.current(wait=2.0)).other_hidden == 1 and built == [True, True]
 
 
 @pytest.mark.asyncio
@@ -381,7 +372,7 @@ async def test_a_front_page_open_is_not_held_for_a_slow_rebuild(monkeypatch):
 
     async def slow(app, **kwargs):
         await release.wait()
-        return WorkOverview(hidden=2)
+        return WorkOverview(other_hidden=2)
 
     async def scanned(timeout: float) -> bool:
         return True
@@ -391,7 +382,7 @@ async def test_a_front_page_open_is_not_held_for_a_slow_rebuild(monkeypatch):
         app_state=SimpleNamespace(bus=SimpleNamespace(publish=lambda topic: None)),
     )
     service = WorkOverviewService(SimpleNamespace(state=state))
-    service.overview = WorkOverview(hidden=1)
+    service.overview = WorkOverview(other_hidden=1)
     monkeypatch.setattr(work_view, "load_work_overview", slow)
 
     # The limit asked for, not the time it took: a busy host can hold the event loop for
@@ -407,11 +398,11 @@ async def test_a_front_page_open_is_not_held_for_a_slow_rebuild(monkeypatch):
     monkeypatch.setattr(asyncio, "wait", wait)
     assert routes_pages.FRESH_WAIT_S < 1.0
     async with asyncio.timeout(30):  # only so that a page held for the rebuild fails, not hangs
-        assert (await service.current(wait=routes_pages.FRESH_WAIT_S)).hidden == 1
+        assert (await service.front_page(wait=routes_pages.FRESH_WAIT_S)).other_hidden == 1
     assert limits == [routes_pages.FRESH_WAIT_S] and not service._soon.done()
     release.set()
     await service._soon
-    assert service.overview.hidden == 2
+    assert service.overview.other_hidden == 2
 
 
 def _first_build(monkeypatch, outcomes=()):
@@ -429,13 +420,84 @@ def _first_build(monkeypatch, outcomes=()):
         await release.wait()
         if number <= len(outcomes) and outcomes[number - 1] is not None:
             raise outcomes[number - 1]
-        return WorkOverview(hidden=number)
+        return WorkOverview(other_hidden=number)
 
     state = SimpleNamespace(
         app_state=SimpleNamespace(bus=SimpleNamespace(publish=lambda topic: None)),
     )
     monkeypatch.setattr(work_view, "load_work_overview", load)
     return WorkOverviewService(SimpleNamespace(state=state)), release, built
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("startup", [False, True])
+async def test_front_pages_and_stream_share_a_slow_first_build(monkeypatch, startup):
+    service, release, built = _first_build(monkeypatch)
+    running = asyncio.create_task(service.refresh()) if startup else None
+    visitor = asyncio.create_task(service.front_page(wait=10))
+    assert await service.front_page(wait=0) is None
+    service.connected()
+    visitor.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await visitor
+    assert service.overview is None and built == [1]
+    release.set()
+    assert (await service.front_page(wait=1)).other_hidden == 1
+    if running:
+        await running
+    assert built == [1]
+
+
+@pytest.mark.asyncio
+async def test_next_visit_retries_a_cancelled_first_build(monkeypatch):
+    service, release, built = _first_build(monkeypatch)
+    assert await service.front_page(wait=0) is None
+    service._soon.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await service._soon
+    release.set()
+    assert (await service.front_page(wait=1)).other_hidden == 2
+    assert built == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_change_before_first_task_runs_still_builds_after_startup(monkeypatch):
+    service, release, built = _first_build(monkeypatch)
+    service.connected()
+    service.refresh_soon()
+    release.set()
+    await service.refresh()
+    await service._soon
+    assert built == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_first_list_still_rebuilds_for_a_change(monkeypatch):
+    service, release, built = _first_build(monkeypatch)
+    assert await service.front_page(wait=0) is None
+    assert built == [1]
+    service.refresh_soon()
+    release.set()
+    await service._soon
+    assert built == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_watched_first_list_retries_after_scan_and_failure(monkeypatch):
+    from agentdeck.web import work_view
+
+    service, release, built = _first_build(monkeypatch, [RuntimeError("failed")])
+    scans = iter([False, True, True])
+
+    async def scanned(app):
+        return next(scans)
+
+    monkeypatch.setattr(work_view, "sessions_scanned", scanned)
+    monkeypatch.setattr(service, "_watched", lambda: True)
+    monkeypatch.setattr(service, "RETRY_MIN_S", 0.001)
+    release.set()
+    assert (await service.front_page(wait=1)).other_hidden == 2
+    assert built == [1, 2]
 
 
 @pytest.mark.asyncio
@@ -453,7 +515,7 @@ async def test_pages_with_no_overview_share_the_build_already_running(monkeypatc
     service._stale = True
     release.set()
     await running
-    assert [(await page).hidden for page in pages] == [1, 1, 1] and built == [1]
+    assert [(await page).other_hidden for page in pages] == [1, 1, 1] and built == [1]
     assert service._due() and service._stale_since == changed
 
     # A change, a retry or a forced rebuild always builds, with an overview there or not.
@@ -475,7 +537,7 @@ async def test_a_page_builds_when_the_build_it_waited_for_stored_nothing(monkeyp
     release.set()
     with pytest.raises(RuntimeError if outcome else asyncio.CancelledError):
         await running
-    assert [(await page).hidden for page in pages] == [2, 2] and built == [1, 2]
+    assert [(await page).other_hidden for page in pages] == [2, 2] and built == [1, 2]
 
 
 # --- through the deck ----------------------------------------------------------------------------

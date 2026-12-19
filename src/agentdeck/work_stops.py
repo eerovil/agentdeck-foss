@@ -48,7 +48,7 @@ class WorkStop:
 def facts_mark(card: Any) -> str:
     """The facts a Work's category is read from, in one short string (#2332).
 
-    Each output's state and head, and the chats' attention states. A category that
+    Each output's state and head, the chats' attention states and the Work's date. A category that
     changes while this does not was changed by how the deck reads the facts — a deploy of new
     classification code — not by anything that happened to the Work.
     """
@@ -65,6 +65,9 @@ def facts_mark(card: Any) -> str:
         repr(outputs),
         ",".join(sorted(item.state for item in getattr(card, "attention", ()))),
     )
+    # Only while it has a date (#5766), so a date that passes is a new stop, dated then.
+    if (date := getattr(card, "date", None)) is not None:
+        parts = (*parts, date.written_at)
     return hashlib.sha1("|".join(parts).encode(), usedforsecurity=False).hexdigest()[:16]
 
 

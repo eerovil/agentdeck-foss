@@ -238,8 +238,9 @@ def test_a_filing_creates_the_issue_with_one_request_and_answers_with_the_link(
     assert response.status_code == 200
     assert response.headers["X-AgentDeck-New-Work"] == "filed"
     assert 'data-new-work-receipt="sent"' in response.text
-    # No Work router starts it here: the Poller does, and no chat link is offered.
-    assert "the Work card appears after the Poller" in response.text
+    # No Work router starts it here, and no chat link is offered.
+    assert "Poller" not in response.text  # no Poller starts Works now (#5822)
+    assert "only where the Work Controller manages its repository" in response.text
     assert "data-new-work-chat" not in response.text
     assert "https://github.com/eerovil/agentdeck/issues/77" in response.text
     # One REST request, not `gh issue create`'s repository and label lookups (#3590).
@@ -250,7 +251,9 @@ def test_a_filing_creates_the_issue_with_one_request_and_answers_with_the_link(
     assert repo == "eerovil/agentdeck"
     assert json.loads(stdin) == {
         "title": "Chart labels overlap on phone",
-        "body": "Chart labels overlap on phone\n\nUnder 400px.\n",
+        # The hidden marker a retry finds the issue by (#5868).
+        "body": "Chart labels overlap on phone\n\nUnder 400px.\n\n"
+        "<!-- agentdeck-new-work press-0001 -->\n",
         "labels": ["agent", "spec-only"],
     }
     (press,) = app.state.control_db.load_work_actions("new-work:eerovil/agentdeck")
@@ -301,93 +304,6 @@ async def _post_and_settle(app, **fields):
     return response, replay
 
 
-async def test_the_agent_starts_before_github_answers_and_the_receipt_links_its_chat(
-    tmp_path, monkeypatch
-):
-    """#3590: the start runs while the issue is created, then is bound to the new Work."""
-    from agentdeck import work_start
-
-    app, gh = _app(tmp_path, monkeypatch)
-    filing: list = []
-    app.state.work_router = _router(filing=filing)
-    gh.gate = asyncio.Event()
-    early = object()
-    calls: list = []
-
-    async def start_before_issue(app_, repository, *, request, press, choice):
-        # GitHub has not answered yet: the create waits on this very start.
-        assert choice is None  # nothing picked: the deck chooses, as before #4181
-        calls.append(("start", repository, request, press, len(_creates(gh))))
-        gh.gate.set()
-        return early
-
-    async def bind_before_issue(app_, started, ref, *, url, labels, on_refused, reserved, filed_at):
-        # D19: the router is held only for the create; the Work's own start is reserved.
-        held = filing[-1][0] == "held"
-        spent = app.state.control_db.work_action(work_start.start_action_id(ref.work_id))
-        calls.append(("bind", started, ref.work_id, url, list(labels), held, reserved, bool(spent)))
-        return "started"
-
-    monkeypatch.setattr(work_start, "start_before_issue", start_before_issue)
-    monkeypatch.setattr(work_start, "bind_before_issue", bind_before_issue)
-
-    response, replay = await asyncio.wait_for(_post_and_settle(app), 5)
-
-    assert response.status_code == 200
-    assert "Filed eerovil/agentdeck#77 — its Work is starting" in response.text
-    link = 'href="/works/github_issue:eerovil%2Fagentdeck%2377/chat" data-new-work-chat'
-    assert link in response.text and ">issue</a>" in response.text
-    body = "Chart labels overlap on phone\n\nUnder 400px.\n"
-    assert calls == [
-        ("start", "eerovil/agentdeck", body, "press-0001", 1),
-        (
-            "bind",
-            early,
-            "github_issue:eerovil/agentdeck#77",
-            "https://github.com/eerovil/agentdeck/issues/77",
-            ["agent", "spec-only"],
-            False,
-            True,
-            True,
-        ),
-    ]
-    # The router's own starts in the repository wait until the Work's start is recorded.
-    assert filing == [("held", "eerovil/agentdeck"), ("released", "eerovil/agentdeck")]
-    # A replay answers with the same link and starts nothing more.
-    assert "Already filed" in replay.text and link in replay.text
-    assert len(calls) == 2 and len(_creates(gh)) == 1
-
-
-@pytest.mark.parametrize("policy", [False, True, None])
-async def test_with_no_early_start_the_work_starts_once_the_issue_exists(
-    tmp_path, monkeypatch, policy
-):
-    """No account or spare could start early: the usual start, as #3371 made it."""
-    from agentdeck import work_start
-    from agentdeck.web import routes_works
-
-    app, _gh = _app(tmp_path, monkeypatch)
-    filed: list = []
-    app.state.work_router = _router(filed=filed)
-
-    monkeypatch.setattr(work_start, "codex_policy", lambda *args: policy)
-    calls = []
-
-    async def start_before_issue(*_args, **_kwargs):
-        calls.append(True)
-        return None
-
-    monkeypatch.setattr(work_start, "start_before_issue", start_before_issue)
-    # Filed to this deck's person, which the router's start is told too (#4455).
-    monkeypatch.setattr(routes_works, "own_assignee", lambda repository, claims: "me")
-
-    response, _replay = await _post_and_settle(app)
-
-    assert "its Work is starting" in response.text and "data-new-work-chat" in response.text
-    assert calls == ([True] if policy is False else [])
-    assert filed == [("eerovil/agentdeck", 77, ["agent", "spec-only"], "me")]
-
-
 def _startable(app, monkeypatch):
     """The deck may start chats, its Claude account and a Codex one may start one now, and
     its Work router starts Works in eerovil/agentdeck only: elsewhere a Poller worker does."""
@@ -408,221 +324,29 @@ def _startable(app, monkeypatch):
     app.state.work_router = router
 
 
-@pytest.mark.parametrize("mixed", [True, False])
-@pytest.mark.parametrize("outage", [True, False])
-async def test_mixed_start_waits_when_the_explicit_choice_cannot_be_saved(
-    tmp_path, monkeypatch, mixed, outage
-):
-    from agentdeck import work_start
-
-    app, _gh = _app(tmp_path, monkeypatch)
-    _startable(app, monkeypatch)
-    filed = []
-    app.state.work_router = _router(filed=filed)
-    stopped = []
-
-    async def early(*args, **kwargs):
-        return object()
-
-    async def stop(*args, filed):
-        stopped.append(filed)
-
-    monkeypatch.setattr(work_start, "start_before_issue", early)
-    monkeypatch.setattr(work_start, "stop_before_issue", stop)
-    monkeypatch.setattr(work_start, "codex_policy", lambda *args: mixed)
-    db = app.state.control_db
-    monkeypatch.setattr(db, "record_work_start_choice", lambda *args: False)
-    action = work_start.start_action_id("github_issue:eerovil/agentdeck#77")
-    original = db.reserve_work_action
-    if outage:
-        monkeypatch.setattr(
-            db,
-            "reserve_work_action",
-            lambda key, *args: None if key == action else original(key, *args),
-        )
-    response, _ = await _post_and_settle(app, effort="high")
-    assert "start blocked" in response.text
-    assert stopped == ([] if mixed else [True])
-    assert not filed
-    if outage:
-        from test_work_start import fake_app
-
-        from agentdeck.db import Db
-
-        recovered = Db(db.path)
-        backstop, _, injector = fake_app(tmp_path)
-        backstop.state.control_db = recovered
-        assert (
-            await work_start.start_work_agent(backstop, "eerovil/agentdeck", 77)
-            == "already started"
-        )
-        assert not injector.calls
-        assert recovered.work_action(action).outcome is None
-        recovered.close()
-    assert db.work_action(action).outcome is None
-
-
-async def test_a_picked_account_and_model_start_the_agent_and_stay_with_the_work(
-    tmp_path, monkeypatch
-):
-    """#4181: Edit advanced's pick reaches the early start and is saved under the Work."""
-    from agentdeck import work_start
-    from agentdeck.db import StartChoice
-    from agentdeck.providers import PROVIDERS
-
-    app, _gh = _app(tmp_path, monkeypatch)
-    _startable(app, monkeypatch)
-    app.state.work_router = _router()
-    picks: list = []
-
-    async def start_before_issue(app_, repository, *, request, press, choice):
-        picks.append(choice)
-        return None
-
-    monkeypatch.setattr(work_start, "start_before_issue", start_before_issue)
-
-    response, replay = await _post_and_settle(
-        app, account_key="claude_code:test", model="opus", effort="high"
-    )
-
-    assert response.status_code == 200, response.text
-    picked = StartChoice("claude_code:test", "opus", "high")
-    assert picks == [picked]
-    # A resend of the same press is a replay, even once the picked account cannot start:
-    # it answers what was filed and starts nothing more.
-    assert "Already filed" in replay.text
-    monkeypatch.setattr(PROVIDERS["claude_code"], "can_start_session", lambda account: False)
-    _response, late = await _post_and_settle(
-        app, account_key="claude_code:test", model="opus", effort="high"
-    )
-    assert late.status_code == 200 and "Already filed" in late.text
-    assert picks == [picked]
-    work_id = "github_issue:eerovil/agentdeck#77"
-    assert app.state.control_db.work_start_choice(work_id) == picked
-    # Nothing picked saves nothing: the Work's starts choose for themselves.
-    assert app.state.control_db.work_start_choice("github_issue:eerovil/agentdeck#78") is None
-
-
-async def test_a_codex_account_its_project_names_may_be_picked(tmp_path, monkeypatch):
-    """#4181: a Codex account, with Codex's own model and effort, is a pick too."""
-    from agentdeck import work_start
-    from agentdeck.db import StartChoice
-
-    app, _gh = _app(tmp_path, monkeypatch)
-    _startable(app, monkeypatch)
-    app.state.work_router = _router()
-    picks: list = []
-
-    async def start_before_issue(app_, repository, *, request, press, choice):
-        picks.append(choice)
-        return None
-
-    monkeypatch.setattr(work_start, "start_before_issue", start_before_issue)
-
-    response, _replay = await _post_and_settle(
-        app, account_key="codex:cx", model="gpt-6-sol", effort="ultra"
-    )
-
-    assert response.status_code == 200, response.text
-    assert picks == [StartChoice("codex:cx", "gpt-6-sol", "ultra")]
-    # The project's own model (#4723) fills a press that picked none, never a Codex pick.
-    from agentdeck import poller_ops
-
-    monkeypatch.setattr(poller_ops, "work_models", lambda root: {"eerovil/agentdeck": "sonnet"})
-    await _post_and_settle(app, client_action_id="press-0002", account_key="codex:cx")
-    await _post_and_settle(app, client_action_id="press-0003")
-    assert picks[1:] == [StartChoice("codex:cx"), StartChoice(model="sonnet")]
-
-
 @pytest.mark.parametrize(
-    ("field", "value", "why", "repository"),
-    [
-        ("account_key", "claude_code:nobody", "may not start a Work in eerovil/agentdeck now",
-         "eerovil/agentdeck"),
-        ("model", "gpt-9", "the model “gpt-9” is not offered", "eerovil/agentdeck"),
-        ("effort", "ludicrous", "the effort “ludicrous” is not offered", "eerovil/agentdeck"),
-        # A model or effort is the picked account's provider's own: none of Claude's on Codex.
-        ({"account_key": "codex:cx", "model": "opus"}, None, "the model “opus” is not offered",
-         "eerovil/agentdeck"),
-        ({"account_key": "claude_code:test", "effort": "ultra"}, None,
-         "the effort “ultra” is not offered", "eerovil/agentdeck"),
-        # A Poller worker starts this Work and never reads a pick: refused, not dropped.
-        ("model", "opus", "is started by its Poller", "Northwind/store"),
-    ],
+    "pick",
+    [{"account_key": "claude_code:test"}, {"model": "opus"}, {"effort": "high"}],
 )
-def test_a_pick_the_work_cannot_run_on_files_nothing(
-    tmp_path, monkeypatch, field, value, why, repository
-):
+def test_a_pick_files_nothing_while_no_work_is_started(tmp_path, monkeypatch, pick):
+    """#5829: nothing reads an account, model or effort pick, so it is refused, not dropped."""
     app, gh = _app(tmp_path, monkeypatch)
-    _startable(app, monkeypatch)
     client = _client(app)
     data = {
         "message": "Chart labels overlap",
-        "repository": repository,
+        "repository": "eerovil/agentdeck",
         "client_action_id": "press-0001",
-        **(field if isinstance(field, dict) else {field: value}),
+        **pick,
     }
 
     response = client.post("/works/new", data=data)
 
-    assert response.status_code == 422 and why in response.text
+    assert response.status_code == 422 and "would be dropped" in response.text
     assert gh.calls == []
     assert app.state.control_db.work_action("press-0001") is None
 
 
-async def test_the_work_chat_link_opens_the_chat_once_it_exists_else_the_work_page(
-    tmp_path, monkeypatch
-):
-    """#3590: the receipt's link is drawn before the chat exists; it waits a little for it."""
-    import httpx
-
-    from agentdeck.web import routes_works
-    from agentdeck.work_start import start_action_id
-
-    app, _gh = _app(tmp_path, monkeypatch)
-    monkeypatch.setattr(routes_works, "WORK_CHAT_POLL_S", 0.01)
-    state, db = app.state.app_state, app.state.control_db
-    key = "claude_code:test:sid1"
-    work_id = "github_issue:eerovil/agentdeck#77"
-    page = "/works/github_issue:eerovil%2Fagentdeck%2377"
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        # No start recorded: straight to the Work page.
-        nothing = await client.get(f"{page}/chat")
-        assert (nothing.status_code, nothing.headers["location"]) == (303, page)
-        # Tapped while the early start is still being bound to the new Work, before its
-        # start is recorded: it waits, and its chat opens once it appears.
-        start_id = start_action_id(work_id)
-        routes_works._EARLY_BINDING.add(work_id)
-
-        async def appear():
-            await asyncio.sleep(0.03)
-            db.reserve_work_action(start_id, work_id, "new_chat")
-            db.claim_start_spare(start_id, "spare-token", "chat-spare")
-            routes_works._EARLY_BINDING.discard(work_id)
-            await asyncio.sleep(0.03)
-            state.session_tokens["spare-token"] = key
-
-        appearing = asyncio.create_task(appear())
-        found = await client.get(f"{page}/chat")
-        await appearing
-        assert found.status_code == 303
-        assert found.headers["location"] == state.chat_path_for_session(key)
-        assert found.headers["cache-control"] == "no-store"
-        # The early start was refused and the usual one runs under the start id: its chat.
-        state.session_tokens.pop("spare-token")
-        state.session_tokens[start_id] = key
-        fallback = await client.get(f"{page}/chat")
-        assert fallback.headers["location"] == state.chat_path_for_session(key)
-        # A refused start: the Work page, which says why.
-        other = "github_issue:eerovil/agentdeck#78"
-        db.reserve_work_action(start_action_id(other), other, "new_chat")
-        db.settle_work_action(start_action_id(other), "failed", "at_capacity")
-        refused = await client.get("/works/github_issue:eerovil%2Fagentdeck%2378/chat")
-        assert refused.headers["location"] == "/works/github_issue:eerovil%2Fagentdeck%2378"
-
-
-def test_an_open_form_asks_for_a_work_spare_only_where_the_deck_starts_works(
+def test_an_open_form_asks_for_no_work_spare_while_no_work_is_started(
     tmp_path, monkeypatch
 ):
     app, _gh = _app(tmp_path, monkeypatch)
@@ -635,49 +359,12 @@ def test_an_open_form_asks_for_a_work_spare_only_where_the_deck_starts_works(
         response = client.post("/works/new/warm", data={"repository": repository})
         assert response.status_code == 204
 
-    # Only the repository whose ownership label the router starts on; never a stranger.
-    assert wanted == ["eerovil/agentdeck"]
+    # No Work is started from this deck while it is rewritten (#5829): no spare is warmed.
+    assert wanted == []
     assert client.post(
         "/works/new/warm", data={"repository": "eerovil/agentdeck"},
         headers={"origin": "https://evil.example"},
     ).status_code == 403
-
-
-@pytest.mark.parametrize(
-    ("answer", "maybe", "said"),
-    [
-        ((1, b"", b"gh: Validation Failed (HTTP 422)\n"), False, "its agent is being stopped"),
-        ((1, b"", b"HTTP 502: Bad Gateway\n"), True, "its agent was told to wait"),
-    ],
-    ids=["refused", "uncertain"],
-)
-async def test_an_early_start_whose_issue_was_not_filed_is_stopped_or_told_to_wait(
-    tmp_path, monkeypatch, answer, maybe, said
-):
-    from agentdeck import work_start
-
-    app, _gh = _app(tmp_path, monkeypatch, gh=_Gh(answer))
-    app.state.work_router = _router()
-    early = SimpleNamespace(token="early-token")
-    stopped: list = []
-
-    async def start_before_issue(*_args, **_kwargs):
-        return early
-
-    async def stop_before_issue(app_, started, why, *, maybe=False):
-        stopped.append((started, why, maybe))
-        return True
-
-    monkeypatch.setattr(work_start, "start_before_issue", start_before_issue)
-    monkeypatch.setattr(work_start, "stop_before_issue", stop_before_issue)
-
-    response, _replay = await _post_and_settle(app)
-
-    assert said in response.text
-    # Its chat is linked either way: to give it the number, or to see it stop.
-    assert 'href="/sessions/starting/early-token" data-new-work-chat' in response.text
-    assert [(started, flag) for started, _why, flag in stopped] == [(early, maybe)]
-
 
 
 def test_an_issue_the_shim_filed_starts_only_on_its_labels_read_back_from_github(
@@ -742,39 +429,6 @@ def test_an_issue_the_shim_filed_starts_only_on_its_labels_read_back_from_github
     # A repository the Work router does not run costs no GitHub read.
     assert post("eerovil/other#5")["starting"] is False
     assert ("eerovil/other", 5) not in read
-
-
-
-def test_a_wait_on_an_undeclared_repositorys_pull_request_asks_whose_work_it_is(
-    tmp_path, monkeypatch
-):
-    """#5315: the merge and commit waits the release settles go by ``runs_pull``."""
-    from agentdeck import app as app_module
-    from agentdeck.models import PullRequestRef
-
-    app, _gh = _app(tmp_path, monkeypatch)
-    app.state.work_router = SimpleNamespace(
-        enabled=True, runs_pull=lambda repository, number: number == 4
-    )
-    monkeypatch.setattr(
-        app_module, "work_issue_owner_of_pull", lambda *_: ("chat-a", "eerovil/agentdeck#7")
-    )
-    monkeypatch.setattr(
-        app.state.issues,
-        "cached_pulls",
-        lambda refs: {ref: {"state": "OPEN", "headRefOid": "a" * 40} for ref in refs},
-    )
-    waits = app.state.wake_on
-    for number, held in ((4, True), (3, False)):
-        app.state.app_state.session_pull_requests["chat-a"] = (
-            PullRequestRef("eerovil/other", number),
-        )
-        wait = SimpleNamespace(
-            repository="eerovil/other", number=number, chat_id="chat-a",
-            session_key="chat-a", sha="a" * 40,
-        )  # fmt: skip
-        assert waits._owns_pull(wait) is held
-        assert waits._ready_head(wait) is held
 
 
 def test_an_agents_ready_press_rereads_only_its_registered_open_pull_requests(
@@ -1252,31 +906,9 @@ def test_the_front_page_offers_a_closed_new_work_form(tmp_path, monkeypatch):
     assert "the issue lists only their links and paths. Don't attach secrets." in page.text
     # #4181: no Work here is started by the deck, so there is nothing to pick.
     assert "new-work-advanced" not in page.text
-    # Account, model and effort, collapsed; only accounts its Work may run on, and only for
-    # a repository whose Work the deck starts (not Northwind/store, a Poller's).
+    # Nor once chats may start: no Work is started from this deck while it is rewritten (#5829).
     _startable(app, monkeypatch)
-    page = _client(app).get("/")
-    assert (
-        '<details class="advanced-settings new-work-advanced" data-new-work-advanced'
-        ' data-repositories="eerovil/agentdeck" data-auto-provider="claude_code">' in page.text
-    )
-    assert '<option value="">Auto (most usage left)</option>' in page.text
-    assert (
-        '<option value="claude_code:test" data-provider="claude_code"'
-        ' data-repositories="eerovil/agentdeck">' in page.text
-    )
-    assert (
-        '<option value="codex:cx" data-provider="codex" data-repositories="eerovil/agentdeck">'
-        in page.text
-    )
-    # Each provider's models and efforts; the script keeps the chosen account's, and Auto
-    # is Claude, so Codex's start hidden.
-    assert '<option value="opus" data-provider="claude_code">Opus</option>' in page.text
-    assert '<option value="high" data-provider="claude_code">High</option>' in page.text
-    assert (
-        '<option value="gpt-6-sol" data-provider="codex" hidden disabled>GPT-6 Sol</option>'
-        in page.text
-    )
+    assert "new-work-advanced" not in _client(app).get("/").text
     # It guesses its project from what is typed (#3367); a chat's own form does not.
     assert "data-guess-project" in page.text
     assert "data-guess-project" not in _client(app).get("/sessions/claude_code:test:sid1").text
@@ -1758,3 +1390,322 @@ async def test_the_chat_page_control_is_one_chip_until_opened(tmp_path, monkeypa
             "Webhook tailer re-reads the whole stream after restart"
         )
         await browser.close()
+
+
+# --- the agent starts beside the create (#5868) ---------------------------------------------
+
+
+def _early(app, monkeypatch, tmp_path, outcome=None):
+    """The Work Controller runs eerovil/agentdeck with dispatch on; the early start is a fake
+    that records what it got and answers ``outcome``."""
+    from agentdeck.config import WorkControllerConfig, WorkControllerRepository
+    from agentdeck.web import new_work_start
+
+    repo = WorkControllerRepository(
+        repository="eerovil/agentdeck", checkout=str(tmp_path / "co"), account="claude_code:test"
+    )
+    object.__setattr__(
+        app.state.config,
+        "work_controller",
+        WorkControllerConfig(enabled=True, dispatch=True, repositories=[repo]),
+    )
+    starts: list[tuple] = []
+
+    async def start_agent(request, repo, into, press, body):
+        starts.append((press, body))
+        return dict(outcome or {"early": "started"})
+
+    monkeypatch.setattr(new_work_start, "start_agent", start_agent)
+    return starts
+
+
+def _lists(monkeypatch, *answers):
+    """``gh_cli.run`` for the retry's one lookup, answering from a script."""
+    calls: list[list[str]] = []
+
+    async def run(argv, *, timeout, repo=None, owner=None):
+        calls.append(list(argv))
+        return answers[len(calls) - 1]
+
+    monkeypatch.setattr(gh_cli, "run", run)
+    return calls
+
+
+def _start_of(app, number):
+    from agentdeck.web.routes_controller import controller_store
+    from agentdeck.work_controller import policy as p
+
+    store = controller_store(SimpleNamespace(app=app))
+    found = store.attempt(p.start_intent(f"github_issue:eerovil/agentdeck#{number}"))
+    return found[1] if found else None
+
+
+async def test_the_agent_starts_while_the_create_waits_and_becomes_the_works_start(
+    tmp_path, monkeypatch
+):
+    import httpx
+
+    from agentdeck.web import new_work_start
+
+    app, gh = _app(tmp_path, monkeypatch)
+    starts = _early(app, monkeypatch, tmp_path)
+    gh.gate = asyncio.Event()
+    data = {"message": "Chart labels overlap", "repository": "eerovil/agentdeck",
+            "client_action_id": "press-0001"}
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        pressed = asyncio.create_task(client.post("/works/new", data=data))
+        for _ in range(50):
+            await asyncio.sleep(0)
+            if starts:
+                break
+        # The agent started while GitHub has not answered the create.
+        assert not pressed.done() and len(_creates(gh)) == 1
+        ((press, body),) = starts
+        assert press == "press-0001" and "<!-- agentdeck-new-work press-0001 -->" in body
+        gh.gate.set()
+        response = await pressed
+        await asyncio.gather(*list(new_work_start._STARTS))
+        replay = await client.post("/works/new", data=data)
+
+    assert response.status_code == 200 and "its agent is starting" in response.text
+    assert response.headers["X-AgentDeck-New-Work"] == "filed"
+    assert 'href="/sessions/starting/wc-new:press-0001"' in response.text
+    # The browser opens the agent's chat at once (#5891).
+    assert response.headers["X-AgentDeck-Open-Chat"] == "/sessions/starting/wc-new:press-0001"
+    assert "data-new-work-retry" not in response.text
+    # The issue's Work starts with this agent: sent, under its token, branch and checkout.
+    start = _start_of(app, 77)
+    folder = new_work_start.folder_of("press-0001")
+    assert (start.outcome, start.phase) == (None, "sent")
+    assert start.result["token"] == "wc-new:press-0001"
+    assert start.result["branch"] == f"agent/{folder}"
+    assert start.result["cwd"] == str(tmp_path / "co" / ".worktrees" / folder)
+    assert "Already filed" in replay.text and "issues/77" in replay.text
+    assert len(_creates(gh)) == 1
+
+
+def test_a_failed_create_keeps_the_agent_and_a_retry_files_it_once(tmp_path, monkeypatch):
+    app, gh = _app(
+        tmp_path, monkeypatch, gh=_Gh((1, b"", b"could not add label: 'x' not found\n"))
+    )
+    _early(app, monkeypatch, tmp_path)
+    client = _client(app)
+
+    response = _file(client)
+
+    assert response.status_code == 202 and "the issue was not filed" in response.text
+    # The words are with the agent: the form is cleared, the chat linked, a retry offered.
+    assert response.headers["X-AgentDeck-New-Work"] == "filed"
+    # The receipt stays, so its retry is not lost to an automatic open (#5891).
+    assert "X-AgentDeck-Open-Chat" not in response.headers
+    assert 'href="/sessions/starting/wc-new:press-0001"' in response.text
+    assert 'name="press" value="press-0001"' in response.text
+    assert _start_of(app, 77) is None
+    # A replay of the press offers the retry again rather than a dead end.
+    assert 'value="press-0001"' in _file(client).text
+    lookups = _lists(monkeypatch, (0, b"[]"))
+
+    retried = client.post("/works/new/retry", data={"press": "press-0001"})
+
+    assert retried.status_code == 200 and "its agent is told" in retried.text
+    assert len(lookups) == 1 and "per_page=50" in lookups[0][2]
+    (_first, again) = _creates(gh)
+    assert json.loads(again[1])["labels"] == ["agent", "spec-only"]
+    assert "<!-- agentdeck-new-work press-0001 -->" in json.loads(again[1])["body"]
+    assert _start_of(app, 77).result["token"] == "wc-new:press-0001"
+    # Pressed again, it is filed already: nothing is read or created.
+    assert "Already filed" in client.post("/works/new/retry", data={"press": "press-0001"}).text
+    assert "Already filed" in _file(client).text and "issues/77" in _file(client).text
+    assert len(lookups) == 1 and len(_creates(gh)) == 2
+
+
+def test_a_retry_finds_the_issue_by_its_marker_and_creates_nothing(tmp_path, monkeypatch):
+    from agentdeck.web import new_work_start
+    from agentdeck.web.routes_controller import controller_store
+
+    app, gh = _app(tmp_path, monkeypatch, gh=_Gh(TimeoutError()))
+    _early(app, monkeypatch, tmp_path)
+    client = _client(app)
+
+    response = _file(client)
+
+    assert response.status_code == 202 and "may not have been filed" in response.text
+    assert 'name="press" value="press-0001"' in response.text
+    # GitHub cannot be read: nothing is created.
+    _lists(monkeypatch, (1, b""))
+    unread = client.post("/works/new/retry", data={"press": "press-0001"})
+    assert unread.status_code == 409 and "could not be read" in unread.text
+    assert 'value="press-0001"' in unread.text
+    # A filing of it under way holds the retry.
+    store = controller_store(SimpleNamespace(app=app))
+    assert store.claim("nw-file:press-0001", "other", new_work_start.FILING_CLAIM_S, time.time())
+    held = client.post("/works/new/retry", data={"press": "press-0001"})
+    assert held.status_code == 202 and "under way" in held.text
+    store.drop("nw-file:press-0001", "other")
+    listing = [
+        {"html_url": "https://github.com/eerovil/agentdeck/pull/80",
+         "pull_request": {}, "body": new_work.marker("press-0001")},
+        {"html_url": "https://github.com/eerovil/agentdeck/issues/79", "body": "other"},
+        {"html_url": "https://github.com/eerovil/agentdeck/issues/78",
+         "body": "x\n\n" + new_work.marker("press-0001")},
+    ]
+    _lists(monkeypatch, (0, json.dumps(listing).encode()))
+    # The create had landed: the Controller heard of #78 and sent its own start meanwhile.
+    from agentdeck.work_controller import policy as p
+
+    work = "github_issue:eerovil/agentdeck#78"
+    assert store.reserve(p.start_intent(work), work, "wc_start", {})
+    assert store.mark_sent(p.start_intent(work))
+
+    found = client.post("/works/new/retry", data={"press": "press-0001"})
+
+    assert found.status_code == 200 and "Found it filed: eerovil/agentdeck#78" in found.text
+    # Not "its agent is told": the person learns two agents may run.
+    assert "it may run beside another agent (the Work Controller had already" in found.text
+    assert "its agent is told" not in found.text
+    assert len(_creates(gh)) == 1  # only the first, unanswered one
+    assert "new_work" not in _start_of(app, 78).result
+    assert client.post("/works/new/retry", data={"press": "press-0009"}).status_code == 409
+
+
+@pytest.mark.browser
+@pytest.mark.asyncio
+async def test_a_press_whose_agent_started_opens_its_chat_on_a_phone(tmp_path, monkeypatch):
+    """New work from a chat, where the agent starts beside the create: the person lands in
+    that agent's chat, and the form's words are not kept as a draft (#5891)."""
+    import os
+
+    from conftest import async_playwright
+    from test_web import _live_server
+
+    from agentdeck.web import new_work_start
+
+    app, _gh = _app(tmp_path, monkeypatch)
+    _early(app, monkeypatch, tmp_path)
+    started = "claude_code:test:sid1"
+    key = "claude_code:test:sid2"
+    state = app.state.app_state
+    state.update_session(dataclasses.replace(state.sessions[started], key=key, session_id="sid2"))
+    state.add_issue(key, IssueRef("eerovil/agentdeck", 2400))
+    start_agent = new_work_start.start_agent
+
+    async def bind_later(request, repo, into, press, body):
+        answer = await start_agent(request, repo, into, press, body)
+        await asyncio.sleep(0.5)  # the provider names the chat after the receipt is drawn
+        state.bind_session_token(new_work_start.token_of(press), started)
+        return answer
+
+    monkeypatch.setattr(new_work_start, "start_agent", bind_later)
+    shots = os.environ.get("AGENTDECK_SCREENSHOT_DIR")
+    async with _live_server(app) as base, async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        page = await browser.new_page(viewport={"width": 390, "height": 844},
+                                      service_workers="block")
+        await page.goto(base + f"/sessions/{key}")
+        box = page.locator("details#session-new-work")
+        await box.locator("summary").click()
+        form = box.locator("form")
+        await form.locator('textarea[name="message"]').fill("Chart labels overlap")
+        await form.locator('button[type="submit"]').click()
+        chat = state.chat_path_for_session(started)
+        await page.wait_for_url(base + chat)
+        if shots:
+            await page.screenshot(path=os.path.join(shots, "new-work-opened-chat.png"))
+        drafts = await page.evaluate(
+            "() => Object.keys(sessionStorage).filter(k => k.includes('/works/new'))"
+        )
+        assert drafts == []
+        await browser.close()
+
+
+async def test_the_chat_link_pressed_before_the_bind_lands_in_the_chat(tmp_path, monkeypatch):
+    """The receipt's link, and the automatic open, used to land on the chat list when pressed
+    in the two seconds before the provider named the chat (#5891). It waits for the bind."""
+    import httpx
+
+    from agentdeck.web import new_work_start, routes_works
+
+    monkeypatch.setattr(routes_works, "WORK_CHAT_POLL_S", 0.01)
+    app, _gh = _app(tmp_path, monkeypatch)
+    _early(app, monkeypatch, tmp_path)
+    assert _file(_client(app)).status_code == 200
+    await asyncio.gather(*list(new_work_start._STARTS))
+    state = app.state.app_state
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        pressed = asyncio.create_task(client.get("/sessions/starting/wc-new:press-0001"))
+        for _ in range(5):
+            await asyncio.sleep(0.02)
+        assert not pressed.done()
+        state.bind_session_token("wc-new:press-0001", "claude_code:test:sid1")
+        response = await pressed
+
+    assert response.status_code == 303
+    assert response.headers["location"] == state.chat_path_for_session("claude_code:test:sid1")
+
+
+def test_a_chat_link_whose_early_start_did_not_start_opens_the_works_chat(tmp_path, monkeypatch):
+    app, _gh = _app(tmp_path, monkeypatch)
+    _early(app, monkeypatch, tmp_path, {"early": "none", "reason": "checkout: no disk"})
+    client = _client(app)
+    assert _file(client).status_code == 200
+
+    response = client.get("/sessions/starting/wc-new:press-0001", follow_redirects=False)
+
+    # Not the chat list: the Work's chat, which is the Controller's own agent once it starts.
+    assert response.status_code == 303
+    assert response.headers["location"] == "/works/github_issue:eerovil%2Fagentdeck%2377/chat"
+
+
+def test_an_early_start_that_did_not_start_leaves_the_start_to_the_controller(
+    tmp_path, monkeypatch
+):
+    app, _gh = _app(tmp_path, monkeypatch)
+    _early(app, monkeypatch, tmp_path, {"early": "none", "reason": "checkout: no disk"})
+
+    response = _file(_client(app))
+
+    assert response.status_code == 200
+    # Linked first, then found refused: the Controller's own start is ready to send.
+    start = _start_of(app, 77)
+    assert (start.outcome, start.phase, start.result) == (None, "new", {"phase": "new"})
+
+
+def test_the_early_agent_starts_on_its_own_branch_with_what_was_asked(tmp_path, monkeypatch):
+    from agentdeck.config import WorkControllerRepository
+    from agentdeck.web import new_work_start
+
+    app, _gh = _app(tmp_path, monkeypatch)
+    repo = WorkControllerRepository(
+        repository="eerovil/agentdeck", checkout=str(tmp_path / "co"), account="claude_code:test"
+    )
+    prepared, sent = [], []
+
+    async def prepare(repo, number, *, name="", branch=""):
+        prepared.append((number, name, branch))
+        return tmp_path / "co" / ".worktrees" / name
+
+    async def start_new(account, provider, cwd, text, **kwargs):
+        sent.append((account.key, cwd, text, kwargs))
+        return SimpleNamespace(accepted=True, reason="", write_uncertain=False)
+
+    monkeypatch.setattr(new_work_start, "prepare_worktree", prepare)
+    app.state.injector = SimpleNamespace(start_new=start_new)
+    request = SimpleNamespace(app=app)
+
+    answer = asyncio.run(new_work_start.start_agent(request, repo, None, "press-0001", "Fix it"))
+
+    folder = new_work_start.folder_of("press-0001")
+    assert answer == {"early": "started"}
+    assert prepared == [(0, folder, f"agent/{folder}")]
+    ((account, cwd, text, kwargs),) = sent
+    assert account == "claude_code:test" and cwd.name == folder
+    assert "Its GitHub issue is being filed right now" in text and "\n\nFix it\n\n" in text
+    assert f"on branch agent/{folder}" in text and "<the issue the deck names>" in text
+    assert kwargs["session_token"] == kwargs["client_action_id"] == "wc-new:press-0001"
+    assert kwargs["role"] == "work"
+    # No such account on this deck: nothing starts, and the Controller starts it later.
+    other = repo.model_copy(update={"account": "codex:none"})
+    none = asyncio.run(new_work_start.start_agent(request, other, None, "p", "x"))
+    assert none["early"] == "none"

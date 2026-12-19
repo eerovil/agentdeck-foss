@@ -1299,8 +1299,12 @@ class ScheduledMessageService:
         answers = answer.answers_for(live)
         # The same per-question admission as an answer sent from the box (#4980): of a
         # held answer and one sent as the runtime returns, only one reaches the agent.
+        decision = answer.decision or ""
+        dismissed = (
+            decision.removeprefix("dismiss:") if decision.startswith("dismiss:") else None
+        )
         claims = (
-            step_questions.answer_claims(live, answers)
+            step_questions.answer_claims(live, answers, answer.session_key, dismissed)
             if hasattr(self._store, "claim_answers")
             else {}
         )
@@ -1316,7 +1320,13 @@ class ScheduledMessageService:
             if (
                 not answer.still_open_in(current)
                 or answer.answers_for(current) != answers
-                or (claims and step_questions.answer_claims(current, answers) != claims)
+                or (
+                    claims
+                    and step_questions.answer_claims(
+                        current, answers, answer.session_key, dismissed
+                    )
+                    != claims
+                )
             ):
                 gate.release()
                 return False

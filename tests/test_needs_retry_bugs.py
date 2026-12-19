@@ -358,6 +358,8 @@ def test_the_topic_list_says_last_known_issue_and_what_still_waits(tmp_path):
 def test_the_needs_retry_header_says_what_the_group_means(tmp_path, monkeypatch):
     from test_work_actions import _client, _retry_app
 
+    # The list, however slow this host builds it (#5773).
+    monkeypatch.setattr("agentdeck.web.routes_pages.FRESH_WAIT_S", 30.0)
     app, _gh, _card = _retry_app(tmp_path, monkeypatch)
     page = _client(app).get("/").text
 

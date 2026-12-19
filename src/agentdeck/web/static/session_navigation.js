@@ -227,8 +227,51 @@
     if (!work || mobile.matches) return null;
     var url = new URL(work.dataset.openChat, location.href);
     if (url.origin !== location.origin) return null;
-    return {key: work.dataset.openChatKey, path: url.pathname};
+    // The query names this Work for a chat several Works share (#2567).
+    return {key: work.dataset.openChatKey, path: url.pathname + url.search};
   }
+
+  // The navigation that left the third column as the deck chose it: its own chat, or none.
+  // Opening anything else is a newer navigation, and using the chat clears this.
+  var deckChose = -1;
+
+  // A page drawn from the last front-page pass names a chat as old as that pass (#5785). The
+  // fresh build says once which chat it is now, and that one opens instead, unless the
+  // reader has opened or used a chat since. Later changes never move the chat.
+  function settleWorkChat(event) {
+    var slot = event.target;
+    var fresh = slot && slot.id === 'work-chat-choice' && slot.firstElementChild;
+    var work = fresh && slot.closest('.work-main');
+    if (!work || work.dataset.chatSettled) return;
+    work.dataset.chatSettled = '1';
+    var before = work.dataset.openChatKey;
+    if (!fresh.dataset.key) {
+      var old = workChat(work.closest('.front-columns > .work-column'));
+      delete work.dataset.openChatKey;
+      delete work.dataset.openChat;
+      if (!old || deckChose !== requestGeneration) return;
+      // The Work has no chat now: the one the deck chose leaves, or never arrives.
+      deckChose = ++requestGeneration;
+      dropEarlyChat();
+      dropChat();
+      switchStream(listLayer().stream);
+      dispatchNavigation();
+      return;
+    }
+    work.dataset.openChatKey = fresh.dataset.key;
+    work.dataset.openChat = fresh.dataset.href;
+    if (fresh.dataset.key === before || deckChose !== requestGeneration) return;
+    var chat = workChat(work.closest('.front-columns > .work-column'));
+    if (chat) openSession(null, chat.path, false, {beside: true});
+  }
+
+  ['pointerdown', 'keydown', 'wheel', 'input'].forEach(function (name) {
+    document.addEventListener(name, function (event) {
+      if (event.isTrusted && event.target.closest && event.target.closest('.session-detail')) {
+        deckChose = -1;
+      }
+    }, {capture: true, passive: true});
+  });
 
   function shownChatKey() {
     var detail = document.querySelector('.session-layout > .session-detail');
@@ -240,12 +283,64 @@
   // and clicking faster than the Work loads never opened it. A repeat joins the load instead.
   var workLoad = null;
 
-  function openWork(path, updateHistory) {
+  // The chat a pressed row names, asked for at the same moment as its Work (#5785), so the
+  // two load side by side and not one after the other. Only one is ever on its way: the
+  // next press stops it. The Work page still says which chat opens; a row that named
+  // another one, or a read that failed, leaves the chat to load the usual way.
+  var earlyChat = null;
+
+  function dropEarlyChat() {
+    if (earlyChat) earlyChat.abort.abort();
+    earlyChat = null;
+  }
+
+  function chatHeaders() {
+    return {'Accept': 'text/html', 'X-AgentDeck-Session-Navigation': 'detail'};
+  }
+
+  function startEarlyChat(href) {
+    dropEarlyChat();
+    if (!href || mobile.matches) return;
+    var url = new URL(href, location.href);
+    if (url.origin !== location.origin || !/^\/(sessions|chats)\/[^/?#]+$/.test(url.pathname)) return;
+    var abort = new AbortController();
+    // A chat several Works share names its Work in the query (#2567), so that is kept.
+    var path = url.pathname + url.search;
+    earlyChat = {
+      path: path,
+      abort: abort,
+      read: fetch(path, {headers: chatHeaders(), signal: abort.signal})
+        .then(readChat)
+        .catch(function () { return null; })
+    };
+  }
+
+  // A chat's answer read to its end: one cut off on the way, or with no chat in it, fails.
+  async function readChat(response) {
+    if (!response.ok) throw new Error('session request failed: ' + response.status);
+    var page = new DOMParser().parseFromString(await response.text(), 'text/html');
+    var detail = page.querySelector('.session-detail');
+    if (!detail) throw new Error('session detail missing from response');
+    return {response: response, page: page, detail: detail};
+  }
+
+  // The answer already on its way for this chat, handed over once; null when there is none.
+  function takeEarlyChat(path) {
+    var early = earlyChat;
+    if (!early || early.path !== path) {
+      dropEarlyChat();
+      return null;
+    }
+    earlyChat = null;
+    return early.read;
+  }
+
+  function openWork(path, updateHistory, chatHref) {
     if (workLoad && workLoad.path === path && workLoad.generation === requestGeneration) {
       return workLoad.done;
     }
     var load = {path: path, generation: requestGeneration + 1};
-    load.done = loadWork(path, updateHistory).finally(function () {
+    load.done = loadWork(path, updateHistory, chatHref).finally(function () {
       if (workLoad === load) workLoad = null;
     });
     workLoad = load;
@@ -292,8 +387,10 @@
     return true;
   }
 
-  async function loadWork(path, updateHistory) {
+  async function loadWork(path, updateHistory, chatHref) {
+    var chosen = deckChose === requestGeneration;
     var generation = ++requestGeneration;
+    dropEarlyChat();
     var loading = null;
     var pushed = false;
     var from = location.pathname;
@@ -303,6 +400,7 @@
       var column = layout && layout.querySelector(':scope > .work-column');
       if (!column || column.dataset.workPath !== path) {
         var response = fetch(path, {headers: {'Accept': 'text/html'}});
+        startEarlyChat(chatHref);
         if (showWorkLoading(path, updateHistory)) {
           loading = document.querySelector('.front-columns > .work-column[data-work-loading]');
           pushed = updateHistory;
@@ -356,6 +454,8 @@
       if (!keep) switchStream(listLayer().stream);
       dispatchNavigation();
       if (chat && !keep) openSession(null, chat.path, false, {beside: true});
+      else dropEarlyChat();  // not needed, and stale by the time another press asks for it
+      if (!chat || (keep && chosen)) deckChose = generation;
     } catch (_) {
       if (generation !== requestGeneration) return settleLoading(loading);
       // The loading column already put the Work's address on the history.
@@ -432,6 +532,7 @@
       dispatchNavigation();
       var chat = workChat(column);
       if (chat) openSession(null, chat.path, false, {beside: true});
+      else deckChose = generation;
     } catch (_) {
       // The Work page alone is still the whole Work.
     }
@@ -653,19 +754,20 @@
   async function openSession(link, path, updateHistory, options) {
     var beside = Boolean(options && options.beside);
     var generation = ++requestGeneration;
+    if (beside) deckChose = generation;
+    var early = takeEarlyChat(path);
     try {
-      var headers = {'Accept': 'text/html', 'X-AgentDeck-Session-Navigation': 'detail'};
+      var headers = chatHeaders();
       if (window.AgentDeckActionTiming && link) {
         Object.assign(headers, AgentDeckActionTiming.navigationHeaders(link));
       }
-      var response = await fetch(path, {
-        headers: headers
-      });
-      if (!response.ok) throw new Error('session request failed: ' + response.status);
-      var parsed = new DOMParser().parseFromString(await response.text(), 'text/html');
-      var incoming = parsed.querySelector('.session-detail');
-      if (!incoming) throw new Error('session detail missing from response');
+      var read = await early;
       if (generation !== requestGeneration) return;
+      if (!read) read = await readChat(await fetch(path, {headers: headers}));
+      if (generation !== requestGeneration) return;
+      var response = read.response;
+      var parsed = read.page;
+      var incoming = read.detail;
 
       var layout = ensureLayout();
       var current = layout.querySelector('.session-detail');
@@ -713,7 +815,7 @@
   // its Work.
   function rowChat(event) {
     if (!mobile.matches) return null;
-    var link = event.target.closest('.fr a.fr-body[data-chat-href]');
+    var link = event.target.closest('.fr a[data-chat-href]');
     if (!link || !isPlainClick(event, link) || !link.closest('main')) return null;
     var url = new URL(link.dataset.chatHref, location.href);
     if (url.origin !== location.origin || !/^\/(sessions|chats)\/[^/?#]+$/.test(url.pathname)) {
@@ -738,7 +840,7 @@
       var workUrl = new URL(workLink.href, location.href);
       if (workUrl.origin === location.origin && !workUrl.search && isWorkPath(workUrl.pathname)) {
         event.preventDefault();
-        openWork(workUrl.pathname, true);
+        openWork(workUrl.pathname, true, workLink.dataset.chatHref);
         return;
       }
     }
@@ -748,6 +850,14 @@
     if (card && !event.target.closest('.session-actions [role="button"]') &&
         isPlainClick(event, card)) {
       event.preventDefault();
+      // A Work's Answer, with its chat already open beside it: the reader is put in the
+      // chat's message box, and what is open there stays as it is (#5785).
+      var box = document.getElementById('inject-message');
+      if (box && !mobile.matches && card.matches('.work-column a.fr-action') &&
+          shownChatKey() === card.dataset.sessionKey) {
+        box.focus();
+        return;
+      }
       var cardUrl = new URL(card.href, location.href);
       openSession(card, cardUrl.pathname + cardUrl.search, true);
       return;
@@ -849,6 +959,7 @@
   // The SSE extension wraps its direct DOM swap in its own lifecycle rather than
   // emitting htmx:afterSwap.
   document.body.addEventListener('htmx:sseMessage', resyncSelection);
+  document.body.addEventListener('htmx:sseMessage', settleWorkChat);
 
   // A direct mobile deep link still needs a same-document list entry beneath
   // the chat so Back closes it to the front page without loading the dashboard (#2878).

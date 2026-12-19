@@ -1,0 +1,218 @@
+"""What the screens show of a Work the Work Controller runs (#5826).
+
+The Controller decides; the screens only read its last decision. The web asks the services
+process once per overview pass (``views``) for every listed Work in a managed repository,
+keeps the answers here, and ``gather_facts`` puts each on its Work's facts, so the front
+page, Needs you, the Work page and the agent's Work read all show the same one.
+
+A Work the services process has no decision for yet (it just started) or cannot be asked
+about reads as unknown: never stopped, finished or waiting for the owner, and it offers no
+control that needs a decision.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from .policy import NEEDS_PRESS, TRY_LIVE
+
+log = logging.getLogger(__name__)
+
+#: The parties a blocker names (``policy.Blocker.party``).
+OWNER = "owner"
+
+
+@dataclass(frozen=True)
+class Blocker:
+    cause: str
+    subject: str
+    party: str
+    next_step: str
+
+
+@dataclass(frozen=True)
+class Pull:
+    """One pull request linked to the Work; ``state`` and the rest are "" while unread."""
+
+    ref: str
+    state: str = ""
+    draft: bool = False
+    head: str = ""
+    base: str = ""
+
+    @property
+    def url(self) -> str:
+        repo, _, number = self.ref.partition("#")
+        return f"https://github.com/{repo}/pull/{number}" if number else ""
+
+
+@dataclass(frozen=True)
+class ControllerView:
+    """The Controller's last decision for a Work, as the screens show it.
+
+    ``known`` is False when no decision could be read: ``why`` says so and nothing else is
+    set. The time it was decided at is left out, so a pass that decided the same again
+    changes no screen.
+    """
+
+    known: bool
+    status: str = ""
+    blockers: tuple[Blocker, ...] = ()
+    pulls: tuple[Pull, ...] = ()
+    ready_seq: int | None = None
+    why: str = ""
+
+    @property
+    def owner_blockers(self) -> tuple[Blocker, ...]:
+        # A refused close is shown on the Work page and blocks nothing (spec 5, #5827).
+        return tuple(b for b in self.blockers if b.party == OWNER and b.cause != "close refused")
+
+    def has(self, cause: str, party: str = OWNER) -> bool:
+        return any(b.cause == cause and b.party == party for b in self.blockers)
+
+    @property
+    def not_run(self) -> bool:
+        """The Controller never acted for this Work (#5883), so no scan of a closed one decides
+        it: such a Work reads as it did before the Controller."""
+        return not self.known and self.why == NOT_RUN
+
+    @property
+    def press_offered(self) -> bool:
+        """Merge is offered: the Controller waits for the owner's press of this Ready."""
+        return self.known and self.ready_seq is not None and self.has(NEEDS_PRESS)
+
+    @property
+    def try_offered(self) -> bool:
+        """Tried it is offered: the agent asked the owner to try the change live."""
+        return self.known and self.has(TRY_LIVE)
+
+    @property
+    def pull_refs(self) -> frozenset[str]:
+        return frozenset(pull.ref for pull in self.pulls)
+
+
+def unknown(why: str) -> ControllerView:
+    return ControllerView(known=False, why=why)
+
+
+#: The read is memory-only on the Controller's side: a page waits at most this long for it.
+READ_WAIT_S = 5.0
+#: Works asked about per call; the Controller answers at most ``VIEWS_LIMIT`` at once.
+CHUNK = 500
+
+COLD = "the Work Controller has not decided this Work since it started"
+UNREACHABLE = "the Work Controller could not be asked"
+#: The Controller never acted for this Work (#5883): its scan decides it once its issue is
+#: open and labelled, and never while it is closed.
+NOT_RUN = "the Work Controller has not run this Work"
+
+
+def parse(raw: Any) -> ControllerView:
+    """One answer of ``Controller.view``; anything unreadable is unknown."""
+    if not isinstance(raw, Mapping):
+        return unknown(COLD)
+    if raw.get("not_run"):
+        return unknown(NOT_RUN)
+    try:
+        blockers = tuple(
+            Blocker(
+                str(b.get("cause") or ""),
+                str(b.get("subject") or ""),
+                str(b.get("party") or ""),
+                str(b.get("next_step") or ""),
+            )
+            for b in raw.get("blockers") or ()
+        )
+        facts = raw.get("pulls") or {}
+        pulls = []
+        for ref in raw.get("links") or ():
+            fact = facts.get(ref) if isinstance(facts, Mapping) else None
+            fact = fact if isinstance(fact, Mapping) else {}
+            pulls.append(
+                Pull(
+                    str(ref),
+                    str(fact.get("state") or ""),
+                    bool(fact.get("draft")),
+                    str(fact.get("head") or ""),
+                    str(fact.get("base") or ""),
+                )
+            )
+        seq = raw.get("ready_seq")
+        return ControllerView(
+            known=True,
+            status=str(raw.get("status") or ""),
+            blockers=blockers,
+            pulls=tuple(pulls),
+            ready_seq=int(seq) if isinstance(seq, int) and not isinstance(seq, bool) else None,
+        )
+    except (AttributeError, TypeError, ValueError):
+        log.warning("unreadable Work Controller view: %r", raw, exc_info=True)
+        return unknown(COLD)
+
+
+def managed(config: Any, repository: str) -> bool:
+    """Whether the Work Controller runs the Works of this repository."""
+    settings = getattr(config, "work_controller", None)
+    if settings is None or not settings.enabled:
+        return False
+    wanted = repository.casefold()
+    return any(item.repository.casefold() == wanted for item in settings.repositories)
+
+
+async def read_views(app: Any, work_ids: Iterable[str]) -> None:
+    """Ask the services process for these Works' decisions and keep them on ``app.state``.
+
+    Only Works of managed repositories are asked about; a failed read marks every one of
+    them unknown rather than keeping an older answer as if it were current.
+    """
+    from .policy import issue_of
+
+    config = app.state.config
+    wanted = sorted({w for w in work_ids if managed(config, issue_of(w).partition("#")[0])})
+    if not wanted:
+        return
+    found: dict[str, ControllerView] = {}
+    answer: dict | None = {}
+    try:
+        for start in range(0, len(wanted), CHUNK):
+            part = await asyncio.wait_for(_call(app, wanted[start : start + CHUNK]), READ_WAIT_S)
+            if not isinstance(part, Mapping):
+                raise TypeError(f"not a mapping: {type(part).__name__}")
+            answer.update(part)
+    except Exception as exc:  # noqa: BLE001 - shown as unknown, never as stopped
+        log.warning("Work Controller views could not be read: %s", exc)
+        answer = None
+    for work_id in wanted:
+        if not isinstance(answer, Mapping):
+            found[work_id] = unknown(UNREACHABLE)
+        else:
+            found[work_id] = parse(answer.get(work_id))
+    store = getattr(app.state, "controller_views", None)
+    if store is None:
+        store = app.state.controller_views = {}
+    store.update(found)
+
+
+async def _call(app: Any, work_ids: list[str]) -> Any:
+    from ..services_link import SocketTransport, services_socket_path
+
+    link = getattr(app.state, "controller_link", None)
+    if link is None:
+        config = app.state.config
+        link = app.state.controller_link = SocketTransport(lambda: services_socket_path(config))
+    return await link.call("controller", "views", (), {"work_ids": work_ids})
+
+
+def view_of(app: Any, work_id: str) -> ControllerView | None:
+    """The kept view of a Work in a managed repository; None for any other Work, and for one
+    this web process never asked about (an older row read from the inventory)."""
+    from .policy import issue_of
+
+    if not managed(app.state.config, issue_of(work_id).partition("#")[0]):
+        return None
+    store = getattr(app.state, "controller_views", None) or {}
+    return store.get(work_id)

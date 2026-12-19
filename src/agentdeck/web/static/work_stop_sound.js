@@ -33,7 +33,7 @@
   var LOCK_NAME = 'agentdeck-stop-sound';
   // Only a front page takes part: a click on a chat or on /settings must not take the chime
   // away from the front page that can play it.
-  var front = !!document.getElementById('works-stopped');
+  var front = !!document.querySelector('#works-stopped, #works-chats');
   var locks = front && navigator.locks && navigator.locks.request ? navigator.locks : null;
   var leader = false;
   var waiting = null;  // the AbortController of this tab's place in line, if it has one
@@ -143,10 +143,11 @@
   function rows() {
     var list = document.getElementById('works-stopped');
     var found = list ? Array.prototype.slice.call(list.querySelectorAll('[data-work-id]')) : [];
-    var starred = document.getElementById('works-starred');
-    if (!starred) return found;
+    // Or the chats front page's one list (#5763), which holds every stopped Work.
+    var mixed = document.getElementById('works-starred') || document.getElementById('works-chats');
+    if (!mixed) return found;
     return found.concat(Array.prototype.filter.call(
-      starred.querySelectorAll('[data-work-id][data-work-stopped]'),
+      mixed.querySelectorAll('[data-work-id][data-work-stopped]'),
       function (row) {
         var category = row.getAttribute('data-op-category');
         return category !== 'issue_closed' && category !== 'unstarted';
@@ -177,7 +178,7 @@
 
   document.addEventListener('agentdeck:works-reconciled', function (event) {
     var id = event.target && event.target.id;
-    if (id === 'works-stopped' || id === 'works-starred') {
+    if (id === 'works-stopped' || id === 'works-starred' || id === 'works-chats') {
       reconcile();
     } else if (event.target.querySelectorAll) {
       Array.prototype.forEach.call(event.target.querySelectorAll('[data-work-id][data-work-stopped]'), function (row) {

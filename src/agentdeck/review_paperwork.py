@@ -141,6 +141,29 @@ class Paperwork:
     author: str = ""
 
 
+#: The ``Refs`` line where the issue is not known: a bare number is an issue of the pull
+#: request's own repository, so one elsewhere needs its full name (#5762).
+REFS_GENERAL = (
+    "`Refs #<issue>` (`Refs <owner>/<repo>#<issue>` when the issue is in another repository)"
+)
+
+
+def issue_label(pull_repository: str, repository: str, issue: int) -> str:
+    """How a pull request of ``pull_repository`` names the issue: ``#n`` in the same
+    repository, else ``owner/repo#n`` (#5762)."""
+    same = repository.lower() == pull_repository.lower()
+    return f"#{issue}" if same else f"{repository}#{issue}"
+
+
+def refs_line(pull: str, issue: str) -> str:
+    """The quoted ``Refs`` line pull request ``pull`` needs for ``issue`` (both
+    ``owner/repo#n``); ``REFS_GENERAL`` when the issue is not known."""
+    repository, _, number = issue.rpartition("#")
+    if not repository or not number.isdigit():
+        return REFS_GENERAL
+    return f"`Refs {issue_label(pull.rpartition('#')[0], repository, int(number))}`"
+
+
 def names_issue(body: str, pull_repository: str, repository: str, issue: int) -> bool:
     """Whether ``body`` says ``Refs``/``Closes``/… the Work's issue."""
     for match in _REFERENCE_RE.finditer(body or ""):
@@ -356,7 +379,7 @@ def gaps(
     """Each piece of paperwork missing, as a sentence the agent can act on; ``[]`` if none.
     ``helpers`` asks for the ``Helper checks:`` comment: before the first review (#4437)."""
     found: list[str] = []
-    ref = f"#{issue}" if repository.lower() == pull_repository.lower() else f"{repository}#{issue}"
+    ref = issue_label(pull_repository, repository, issue)
     if not names_issue(paper.body, pull_repository, repository, issue):
         found.append(
             f"the pull request body does not say `Refs {ref}` (`Closes` only if the issue asks)"

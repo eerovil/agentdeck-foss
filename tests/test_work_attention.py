@@ -1,8 +1,8 @@
 """The operator's category for a Work, and its pull requests' size (#2236).
 
 Every case is a Work shape the front page can put in Needs you, and the one operator category
-and action list it gets, or no category at all: a chat's own wait, a Work the deck runs itself
-(its derived status), an issue that closed and a merge that waits on a check that never ran.
+and action list it gets, or no category at all: a chat's own wait, the Work Controller's owner
+blocker, an issue that closed and a merge that waits on a check that never ran.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from agentdeck import work_actions
+from agentdeck.web.work_view import _with_controller
 from agentdeck.webhook_status_cache import WebhookStatusCacheService
 from agentdeck.work import WorkRef
 from agentdeck.work_attention import (
@@ -26,7 +27,7 @@ from agentdeck.work_attention import (
     WORK_ERROR,
     operator_attention,
 )
-from agentdeck.work_derived import DerivedStatus
+from agentdeck.work_controller import view as cv
 from agentdeck.work_facts import (
     DiffStat,
     OutputFact,
@@ -72,10 +73,21 @@ _FILES = (
 )
 
 
-def _work(*, rows=None, attention=(), verifications=(), derived=None, record=None):
-    """A Work whose one pull request its chat registered, read as the deck reads it."""
+def _work(*, rows=None, attention=(), verifications=(), record=None, blockers=(), ready=None):
+    """A Work whose one pull request its chat registered, read as the deck reads it; with
+    ``blockers``, one the Work Controller holds on them (#5826)."""
     rows = {PR.lower(): _row()} if rows is None else rows
     facts = work_facts(WORK, record=record, rows=rows, registered=(Registration(PR, True),))
+    if blockers:
+        state = "merged" if any(row.get("mergedAt") for row in rows.values()) else "open"
+        view = cv.ControllerView(
+            known=True,
+            status="blocked",
+            blockers=tuple(cv.Blocker(*blocker) for blocker in blockers),
+            pulls=(cv.Pull(f"{WORK.repository}#7", state),) if rows else (),
+            ready_seq=ready,
+        )
+        facts = _with_controller(facts, view)
     work = build_work_card(
         WORK,
         issue=None,
@@ -84,11 +96,12 @@ def _work(*, rows=None, attention=(), verifications=(), derived=None, record=Non
         attention=attention,
         verifications=verifications,
     )
-    return replace(work, derived=derived) if derived is not None else work
+    return work
 
 
-def _derived(kind: str, summary: str = "", **fields) -> DerivedStatus:
-    return DerivedStatus(kind, summary, summary=summary, **fields)
+#: An owner blocker the Work Controller holds a Work on, and its Merge press (#5826).
+HELD = ("Held for a person", WORK.work_id, "owner", "decide on it")
+PRESS = ("needs Merge press", WORK.work_id, "owner", "press Merge on the Work page")
 
 
 def _ask(interaction: str = "", *, asks: bool = True) -> WorkAttention:
@@ -104,9 +117,8 @@ def _ask(interaction: str = "", *, asks: bool = True) -> WorkAttention:
 
 
 STOPPED_CHAT = WorkAttention("claude_code:main:m", "Manual", "stalled", "/chats/m")
-REVIEW_ACTIONS = ("agent_review", "chatgpt_review", "review")
 
-# (id, work kwargs, category, actions). ``hide`` ends every list and is added below.
+# (id, work kwargs, category, actions).
 CASES = [
     # Needs answer: a question in the chat's text, a form, an approval, a browser step.
     ("text-question", {"attention": (_ask(),)}, NEEDS_ANSWER, ("answer",)),
@@ -114,31 +126,6 @@ CASES = [
     ("approval", {"attention": (_ask("permission", asks=False),)}, NEEDS_ANSWER, ("open",)),
     ("browser-step", {"attention": (_ask("mcp_url", asks=False),)}, NEEDS_ANSWER, ("open",)),
     ("chat-stopped", {"attention": (STOPPED_CHAT,)}, NEEDS_RETRY, ("inspect",)),
-    # A Work the deck runs itself: its derived status alone (#2944).
-    (
-        "derived-question",
-        {"derived": _derived("question", "Asked: which branch?")},
-        NEEDS_ANSWER,
-        ("open",),
-    ),
-    (
-        "derived-ready",
-        {"derived": _derived("ready", "Reviewed and tested")},
-        READY_FOR_MERGE,
-        ("merge", "open"),
-    ),
-    (
-        "derived-held",
-        {"derived": _derived("pr_held", "Held for a person")},
-        RELEASE_BLOCKED,
-        ("open", "inspect"),
-    ),
-    (
-        "derived-review-stuck",
-        {"derived": _derived("review_stuck", "No reviewer runs")},
-        NEEDS_RETRY,
-        ("open", *REVIEW_ACTIONS),
-    ),
 ]
 
 
@@ -154,7 +141,7 @@ def test_every_needs_you_shape_gets_exactly_one_operator_category(extra, categor
 
     assert row.section == NEEDS_YOU
     assert row.attention == detail  # the front page and the Work page read the same one
-    assert (detail.category, detail.actions) == (category, (*_offered(actions), "hide"))
+    assert (detail.category, detail.actions) == (category, _offered(actions))
     assert detail.label == LABELS[category]
 
 
@@ -178,35 +165,33 @@ def test_a_closed_issue_waits_for_its_finish():
     assert (found.category, found.reason, found.actions) == (
         ISSUE_CLOSED,
         "Merged",
-        ("finish", "answer", "hide"),
+        ("finish", "answer"),
     )
 
 
 MERGED = {PR.lower(): _row("merged")}
 
 
-@pytest.mark.parametrize("kind", ["asked_in_chat", "unfinished", "died", "live_failed", "not_live"])
-def test_a_merged_work_that_needs_you_offers_close_issue(kind):
+def test_a_merged_work_that_needs_you_offers_close_issue():
     """Its issue is still open (#4631): one press ends it, and Finish would be refused."""
-    work = _work(rows=MERGED, derived=_derived(kind, "waits"))
+    work = _work(rows=MERGED, attention=(_ask(),))
     story = work_status(work)
     detail = operator_attention(work, story)
 
-    assert detail.actions[-2:] == ("close", "hide") and "finish" not in detail.actions
+    assert detail.actions[-1] == "close" and "finish" not in detail.actions
     assert "finish the Work" not in story.you
     (close,) = [item for item in work_actions.buttons(work, detail) if item.action == "close"]
     assert (close.label, close.confirm) == ("Close issue", "")
     # The You line links the chat, so a row with a message button leaves Open out on the page.
-    page = work_actions.buttons(work, detail, "/chats/a", page=True)
+    page = work_actions.buttons(work, detail, "/chats/a", page=True, chat=("k", "/chats/a"))
     first = "answer" if "answer" in detail.actions else "open"
-    assert [item.action for item in page] == [first, "close", "hide"]
-    assert ("close the issue" in story.you) == (kind in {"live_failed", "not_live"})
+    assert [item.action for item in page] == [first, "close"]
     held = work_status(replace(work, scheduled=True))
     assert "close the issue" not in held.you
 
 
 def test_close_issue_needs_every_pull_request_landed():
-    asked = _work(rows=MERGED, derived=_derived("asked_in_chat"))
+    asked = _work(rows=MERGED, attention=(_ask(),))
     (merged,) = asked.outputs
     second = replace(merged, repository="acme/other", number=9)
 
@@ -226,7 +211,7 @@ def test_close_issue_is_offered_without_any_pull_request():
     def work(record, state="open", registered=()):
         facts = work_facts(WORK, record=record, rows={}, registered=registered)
         card = build_work_card(WORK, issue=None, title="W", issue_state=state, facts=facts)
-        return replace(card, derived=_derived("asked_in_chat"))
+        return replace(card, attention=(_ask(),))
 
     def offered(card):
         detail = operator_attention(card, work_status(card))
@@ -246,18 +231,16 @@ def test_close_issue_is_offered_without_any_pull_request():
     ):
         facts = work_facts(WORK, record=issue, rows={PR.lower(): row}, registered=shared)
         card = build_work_card(WORK, issue=None, title="W", issue_state="open", facts=facts)
-        assert offered(replace(card, derived=_derived("asked_in_chat"))) is expected
+        assert offered(replace(card, attention=(_ask(),))) is expected
     # Unread beside a merged one too.
     other = Registration("https://github.com/eerovil/agentdeck/pull/8", True)
     facts = work_facts(WORK, record=issue, rows=MERGED, registered=(Registration(PR, True), other))
     merged = build_work_card(WORK, issue=None, title="W", issue_state="open", facts=facts)
-    assert not offered(replace(merged, derived=_derived("asked_in_chat")))
+    assert not offered(replace(merged, attention=(_ask(),)))
     assert not offered(work({**issue, "is_pr": True}))
     assert not offered(work(issue, state="")) and not offered(work(None))
-    for kind in ("question", "spec_wait", "waiting", "working", "parked"):
-        assert not offered(replace(work(issue), derived=_derived(kind)))
+    assert not offered(replace(work(issue), attention=(_ask("mcp_form"),)))
     assert not offered(replace(work(issue), working_count=1))
-    assert not offered(replace(work(issue), derived=_derived("asked_in_chat", self_waking=True)))
 
 
 @pytest.mark.parametrize(
@@ -265,26 +248,20 @@ def test_close_issue_is_offered_without_any_pull_request():
     [
         {"scheduled": True}, {"has_sub_issues": True},
         {"labels": ("wayfinder:map",)}, {"awaiting_finish": True}, {"work_state": "done"},
-        {"derived": _derived("question")}, {"derived": _derived("stalled")},
-        {"derived": _derived("spec_wait")}, {"derived": _derived("review_escalated")},
         {"attention": (_ask("mcp_form"),)},
-        {"derived": _derived("asked_in_chat", self_waking=True)},
-        {"working_count": 1},  # another of its chats is mid-turn under the asked_in_chat one
-        {"derived": _derived("working")}, {"derived": _derived("unfinished", live_checking=True)},
-        {"derived": _derived("closed")}, {"derived": _derived("waiting")},
-        {"derived": None, "working_count": 1}, {"derived": None, "attention": (_ask("mcp_form"),)},
+        {"working_count": 1},  # another of its chats is mid-turn under the asking one
     ],
     ids=str,
 )
 def test_close_issue_is_not_offered_on_a_merged_work(extra):
-    work = replace(_work(rows=MERGED, derived=_derived("asked_in_chat")), **extra)
+    work = replace(_work(rows=MERGED, attention=(_ask(),)), **extra)
     detail = operator_attention(work, work_status(work))
 
     assert detail is None or "close" not in detail.actions
 
 
 def test_close_issue_waits_for_every_chat_of_the_work():
-    """The derived status speaks for the chat that asked; a second one may be mid-turn."""
+    """The question speaks for the chat that asked; a second one may be mid-turn."""
 
     def offered(*, working):
         chats = [
@@ -295,8 +272,9 @@ def test_close_issue_waits_for_every_chat_of_the_work():
             WORK, issue=None, title="Work", chats=chats,
             facts=work_facts(WORK, rows=MERGED, registered=(Registration(PR, True),)),
         )
-        work = replace(card, derived=_derived("asked_in_chat"))
-        return "close" in operator_attention(work, work_status(work)).actions
+        work = replace(card, attention=(replace(_ask(), session_key="asker"),))
+        detail = operator_attention(work, work_status(work))
+        return detail is not None and "close" in detail.actions
 
     assert offered(working=False) and not offered(working=True)
 
@@ -314,7 +292,7 @@ def test_a_merge_waiting_on_a_check_that_never_ran_is_blocked():
 
     found = operator_attention(work, work_status(work))
 
-    assert (found.category, found.actions) == (RELEASE_BLOCKED, ("review", "inspect", "hide"))
+    assert (found.category, found.actions) == (RELEASE_BLOCKED, ("review", "inspect"))
     assert work_status(work).summary == "Waits for ci / tests, which never ran."
 
 
@@ -381,7 +359,7 @@ def test_a_shape_nothing_explains_is_a_work_error():
     assert (found.category, found.reason, found.actions) == (
         WORK_ERROR,
         "Something odd",
-        ("inspect", "hide"),
+        ("inspect",),
     )
 
 
@@ -393,11 +371,6 @@ def test_with_no_reviewer_only_a_persons_review_is_offered(monkeypatch):
     assert review_refs.reviewer_available()
     monkeypatch.setattr(chat_review, "PUBLIC_STUB", True, raising=False)  # the stand-in's mark
     assert not review_refs.reviewer_available()
-    work = _work(derived=_derived("review_stuck", "No reviewer runs"))
-
-    found = operator_attention(work, work_status(work))
-
-    assert found is not None and found.actions == ("open", "review", "hide")
 
 
 SIDE_CHAT = ("Side chat", "/chats/side")
@@ -480,7 +453,7 @@ def test_a_merge_is_refused_while_a_chat_on_the_work_is_working():
 def test_needs_you_is_grouped_by_category_in_the_front_pages_order():
     from agentdeck.work_story import front_sections
 
-    ready = _work(derived=_derived("ready", "Reviewed and tested"))
+    ready = _work(blockers=(PRESS,), ready=3)
     answer = _work(attention=(_ask(),))
     retry = _work(attention=(STOPPED_CHAT,))
     closed = replace(
@@ -508,48 +481,6 @@ def test_needs_you_is_grouped_by_category_in_the_front_pages_order():
         "answer": 1,
         "cleanup": 1,
     }
-
-
-def test_a_work_waiting_for_a_try_has_its_own_group_outside_needs_you():
-    """#4210: no Needs you count, its own Works, close and Doesn't work on the row."""
-    from agentdeck.work_story import front_sections
-
-    tried = _work(
-        rows={PR.lower(): _row("merged")},
-        derived=_derived("try_wait", "open the cart"),
-    )
-    answer = _work(attention=(_ask(),))
-
-    front = front_sections([front_row(work, current=True) for work in (tried, answer)])
-
-    (row,) = front.trying
-    assert row.card is tried and row in front.rows
-    assert row not in front.needs_you and row not in front.active
-    assert [b.action for b in row.tried] == ["tried_ok", "tried_bad"]
-    from types import SimpleNamespace
-
-    from agentdeck.web.work_view import population_rows
-
-    # #5225 review: the population lists the row's own buttons as its actions.
-    listed = population_rows(SimpleNamespace(front=front, cards=(tried, answer)))
-    trying = [found["actions"] for found in listed if found["section"] == "trying"]
-    assert trying == [["tried_ok", "tried_bad"]]
-    assert dict((key, count) for key, count, _ in front.summary) == {"answer": 1}
-    # The row's buttons take no column: an unseen copy keeps their place at the line's end.
-    from pathlib import Path
-
-    from jinja2 import Environment, FileSystemLoader
-
-    import agentdeck.web
-
-    templates = Path(agentdeck.web.__file__).parent / "templates"
-    page = Environment(loader=FileSystemLoader(templates)).get_template(
-        "partials/work_front.html"
-    ).make_module({"work_overview": {}, "part": ""})
-    room = str(page.room(row.tried, True))
-    assert room.startswith('<span class="fr-room fr-tried" aria-hidden="true">')
-    assert "Works, close" in room and "Doesn't work" in room and "data-front-action" not in room
-    assert str(page.room([], True)) == ""
 
 
 def test_a_closed_issue_is_not_listed_as_recently_stopped():
@@ -725,7 +656,7 @@ def test_a_work_with_only_tests_and_docs_says_so(tmp_path):
     from agentdeck.work_story import front_sections
 
     rows = {PR.lower(): _row(changedFiles=2, files=list(_FILES[2:]))}
-    work = _work(rows=rows, derived=_derived("ready", "Reviewed and tested"))
+    work = _work(rows=rows, blockers=(PRESS,), ready=3)
     overview = WorkOverview(front=front_sections([front_row(work, current=True)]))
 
     assert work.diffstat == DiffStat(0, 0, 0, 0, 0)
@@ -764,13 +695,13 @@ def test_a_row_says_whether_its_changes_are_merged_with_or_without_a_size(tmp_pa
 
     def html(rows, *, draft=False):
         rows = {PR.lower(): {**row, "isDraft": draft} for row in rows}
-        work = _work(rows=rows, derived=_derived("pr_held", "Held for a person"))
+        work = _work(rows=rows, blockers=(HELD,))
         overview = WorkOverview(front=front_sections([front_row(work, current=True)]))
         return render_work_front(templates, overview, "release")
 
     tag = '<span class="fr-merge fr-merge-{0}" data-work-merge="{0}">{0}</span>'
     size = '<span class="fr-size" data-work-diffstat>'
-    reason = '<span class="fr-reason">Held for a person</span>'
+    reason = '<span class="fr-reason">Held for a person: decide on it</span>'
     # It leads the size, and a draft has changes to merge just the same.
     assert f"{reason} · {tag.format('unmerged')} {size}+40" in html([_row()])
     assert tag.format("unmerged") in html([_row()], draft=True)
@@ -780,7 +711,7 @@ def test_a_row_says_whether_its_changes_are_merged_with_or_without_a_size(tmp_pa
     assert "data-work-diffstat" not in done and "data-work-diff=" not in done
     # An Inbox card (#5349) puts it before the reason, so a long reason's ellipsis never cuts
     # it, and the open card, which hides the reason, keeps it.
-    work = _work(rows={PR.lower(): _row()}, derived=_derived("pr_held", "Held for a person"))
+    work = _work(rows={PR.lower(): _row()}, blockers=(HELD,))
     overview = WorkOverview(front=front_sections([front_row(work, current=True)]))
     card = render_work_front(templates, overview, "inbox")
     assert f"</span> · {tag.format('unmerged')} {size}+40" in card
@@ -794,7 +725,7 @@ def test_a_row_says_whether_its_changes_are_merged_with_or_without_a_size(tmp_pa
     assert front_row(work, current=True).revision != front_row(merged, current=True).revision
 
     # With no pull request the row says nothing, and leaves no stray separator.
-    bare = _work(rows={}, derived=_derived("pr_held", "Held for a person"))
+    bare = _work(rows={}, blockers=(HELD,))
     overview = WorkOverview(front=front_sections([front_row(bare, current=True)]))
     empty = render_work_front(templates, overview, "release")
     assert "data-work-merge" not in empty and f"{reason}</span>" in empty
@@ -969,16 +900,16 @@ def test_the_needs_you_row_names_the_category_its_reason_and_the_size(tmp_path):
     from agentdeck.work_story import front_sections
 
     rows = {PR.lower(): _row(baseRefName="release")}
-    work = _work(rows=rows, derived=_derived("pr_held", "Held for a person"))
+    work = _work(rows=rows, blockers=(HELD,))
     overview = WorkOverview(front=front_sections([front_row(work, current=True)]))
 
     html = render_work_front(_templates(tmp_path), overview, "release")
 
     assert 'data-op-category="release_blocked"' in html
-    assert 'data-op-actions="open inspect hide"' in html
+    assert 'data-op-actions="open"' in html
     # The category heads its group; the row gives the reason (#2254).
     assert 'data-front-group="release_blocked"' in html and ">Release blocked<" in html
-    assert '<span class="fr-reason">Held for a person</span>' in html
+    assert '<span class="fr-reason">Held for a person: decide on it</span>' in html
     assert "+40/&minus;3 · 2 files (1 new)" in html and "into release" in html
     # GitHub's diff square leads the title: 33 lines in an edited file is a green [•] (#3617).
     assert re.search(
@@ -996,13 +927,14 @@ def test_a_ready_row_opens_the_work_and_master_is_not_named(tmp_path):
     from agentdeck.web.work_view import WorkOverview, render_work_front
     from agentdeck.work_story import front_sections
 
-    work = _work(derived=_derived("ready", "Reviewed and tested"))
+    work = _work(blockers=(PRESS,), ready=3)
     overview = WorkOverview(front=front_sections([front_row(work, current=True)]))
 
     html = render_work_front(_templates(tmp_path), overview, "release")
 
     assert 'data-front-group="ready_for_merge"' in html and ">Ready for merge<" in html
-    assert "data-front-action" not in html and f'href="{PR}"' not in html
+    # Its one control is the Controller's Merge for the Ready it shows (#5826).
+    assert 'data-front-action="merge"' in html and f'href="{PR}"' not in html
     assert "data-work-diffstat" in html and "data-work-target" not in html
     assert "data-work-staging" not in html
 
@@ -1022,13 +954,13 @@ def test_the_work_page_shows_the_same_category_above_the_technical_story(tmp_pat
     from agentdeck.web.work_view import WorkDetail, render_work_sections
 
     work = _work(attention=(_ask(),))
-    detail = WorkDetail(card=work, workspace=None, chats=(), verifications=())
+    detail = WorkDetail(card=work, workspace=None, chats=())
 
     sections = dict(render_work_sections(_templates(tmp_path), detail))
 
     status = sections["status"]
     assert 'data-op-category="needs_answer"' in status
-    assert 'data-op-actions="answer hide"' in status
+    assert 'data-op-actions="answer"' in status
     assert status.index("Needs answer") < status.index("wd-status-head")
     # The technical story is still there, word for word.
     assert detail.status.headline in status
@@ -1039,7 +971,7 @@ def test_the_work_page_shows_the_same_category_above_the_technical_story(tmp_pat
 
     links = (("Store", "https://s1.example/"), ("Admin", "https://admin-s1.example/"))
     staged = replace(work, staging=StagingCopy("s1", links))
-    detail = WorkDetail(card=staged, workspace=None, chats=(), verifications=())
+    detail = WorkDetail(card=staged, workspace=None, chats=())
     result = dict(render_work_sections(_templates(tmp_path), detail))["result"]
     assert 'data-wd-staging="s1">Ready to test on staging: <a href="https://s1.example/"' in result
     assert '>Store</a> · <a href="https://admin-s1.example/"' in result
@@ -1057,7 +989,6 @@ def test_the_work_page_shows_the_same_category_above_the_technical_story(tmp_pat
             card=replace(work, outputs=outputs),
             workspace=None,
             chats=(),
-            verifications=(),
             resolution=resolution,
         )
         html = dict(render_work_sections(_templates(tmp_path), detail))["resolution"]

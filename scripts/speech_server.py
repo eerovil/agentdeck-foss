@@ -65,6 +65,10 @@ after a break can take long, and a phrase Whisper hears does not wait for it.
     POST /say          {"text", "language", "voice", "speed"} -> audio/wav
                        voice: a Piper voice name, ``[speech] voice_en|fi`` (#3455)
                        speed: how much faster than the voice's own pace (#3543)
+    POST /listen       Upgrade: agentdeck-listen-stream -> 101, then two-way (#5767): records
+                       of 16 kHz 16-bit audio in (``A``, a 4-byte big-endian length, the
+                       audio), for each one line ``{"p": [...]}`` out, the chance of speech
+                       in every 32 ms frame it filled
     POST /warm                                  -> 202, the model loading behind it
     GET  /status                                -> {"engine", "loaded", "gpu_mib", ...}
 
@@ -74,6 +78,7 @@ Run by hand with ``--socket PATH``; under systemd the socket arrives as fd 3.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import glob
 import io
@@ -350,6 +355,63 @@ def speech_only(samples):
     if not chunks:
         return None
     return np.concatenate([samples[chunk["start"] : chunk["end"]] for chunk in chunks])
+
+
+LISTEN_UPGRADE = "agentdeck-listen-stream"
+LISTEN_FRAME = 512  # samples: 32 ms, what Silero reads at a time
+LISTEN_PAST = 64  # and the samples before them it wants to see again
+LISTEN_RECORD = 64 * 1024  # a record's longest audio, 2 s
+
+
+def listen_net():
+    """The Silero session ``speech_spans`` uses, which faster-whisper loads once. A stream
+    shares it: each keeps its own state, and one ``run`` never touches another's."""
+    from faster_whisper.vad import get_vad_model
+
+    return get_vad_model().session
+
+
+class Listener:
+    """The chance of speech in each 32 ms of one stream (#5767)."""
+
+    def __init__(self) -> None:
+        import numpy as np
+
+        self.net = listen_net()
+        self.h = self.c = np.zeros((1, 1, 128), np.float32)
+        self.past = np.zeros(LISTEN_PAST, np.float32)
+        self.rest = b""
+
+    def feed(self, audio: bytes) -> list[float]:
+        import numpy as np
+
+        audio, size = self.rest + audio, LISTEN_FRAME * 2
+        whole = len(audio) // size * size
+        self.rest, chances = audio[whole:], []
+        for at in range(0, whole, size):
+            frame = np.frombuffer(audio[at : at + size], "<i2").astype(np.float32) / 32768
+            sound = np.concatenate([self.past, frame])
+            self.past = frame[-LISTEN_PAST:]
+            p, self.h, self.c = self.net.run(None, {"input": sound[None], "h": self.h, "c": self.c})
+            chances.append(round(float(p.reshape(-1)[0]), 3))
+        return chances
+
+
+def serve_listen(listener, rfile, wfile, touch=lambda: None) -> None:
+    """Records from the deck until it closes the stream; one JSON line per record."""
+    while True:
+        head = rfile.read(5)
+        if len(head) < 5:
+            return
+        length = int.from_bytes(head[1:], "big")
+        if head[:1] != b"A" or length > LISTEN_RECORD:
+            raise ValueError("expected an audio record")
+        body = rfile.read(length)
+        if len(body) < length:
+            return
+        touch()
+        wfile.write(json.dumps({"p": listener.feed(body)}).encode() + b"\n")
+        wfile.flush()
 
 
 def speech_spans(samples) -> list[dict]:
@@ -1446,6 +1508,8 @@ class Handler(BaseHTTPRequestHandler):
                     float(request.get("speed") or 1.0),
                 )
                 self._reply(200, wav, "audio/wav")
+            elif path == "/listen":
+                self._listen()
             else:
                 self._json(404, {"error": "not found"})
         except (ValueError, wave.Error, EOFError) as exc:
@@ -1457,6 +1521,25 @@ class Handler(BaseHTTPRequestHandler):
             if path in VOICE_PATHS:
                 self.server.voice_done()
             self.server.touch()
+
+    def _listen(self) -> None:
+        """A live microphone (#5767), open for as long as its conversation. It is no
+        request being answered: a deploy's restart and the memory give-back do not wait
+        for it, and the deck opens it again."""
+        if self.headers.get("Upgrade", "").lower() != LISTEN_UPGRADE:
+            raise ValueError(f"expected Upgrade: {LISTEN_UPGRADE}")
+        listener = Listener()
+        self.close_connection = True
+        with self.server.not_in_flight():
+            try:
+                self.send_response(101)
+                self.send_header("Upgrade", LISTEN_UPGRADE)
+                self.send_header("Connection", "Upgrade")
+                self.end_headers()
+                self.wfile.flush()
+                serve_listen(listener, self.rfile, self.wfile, self.server.touch)
+            except Exception as exc:  # noqa: BLE001 - after the 101 there is no reply to give
+                log.info("listen stream ended: %s", exc)
 
 
 class SpeechServer(socketserver.ThreadingMixIn, HTTPServer):
@@ -1491,6 +1574,17 @@ class SpeechServer(socketserver.ThreadingMixIn, HTTPServer):
             with self.in_flight_lock:
                 self.in_flight -= 1
             self.touch()
+
+    @contextlib.contextmanager
+    def not_in_flight(self):
+        """The request around this is not counted as being answered (#5767)."""
+        with self.in_flight_lock:
+            self.in_flight -= 1
+        try:
+            yield
+        finally:
+            with self.in_flight_lock:
+                self.in_flight += 1
 
     def give_back_when_quiet(self, now: float) -> bool:
         """Hand back what the requests and keep-warm runs since the last time freed,

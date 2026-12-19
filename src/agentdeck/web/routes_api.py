@@ -59,7 +59,7 @@ from ..wake_on import (
     KIND_COMMIT,
     KIND_DEPLOYMENT,
     KIND_REVIEW,
-    KIND_WATCH,
+    WATCH_UNAVAILABLE,
     WakeRequest,
     WakeRequestError,
     parse_request,
@@ -465,12 +465,25 @@ def _joined_works(request: Request, session_key: str) -> tuple[str, ...]:
         if not works:
             works = tuple(WorkRef.from_issue(ref) for ref in state.issues_for(session_key))
     except Exception:  # noqa: BLE001 - a lookup that fails names no Work
+        works, chat_id = (), ""
+    started = _controller_works(request, session_key, chat_id)
+    return tuple(dict.fromkeys([*started, *(work.work_id for work in works)]))
+
+
+def _controller_works(request: Request, session_key: str, chat_id: str) -> tuple[str, ...]:
+    """The Work the Work Controller started in this chat, on any leg of it (#5823)."""
+    from .routes_controller import controller_store
+
+    try:
+        started = controller_store(request).work_of_session(session_key, chat_id)
+    except Exception:  # noqa: BLE001 - a lookup that fails names no Work
         return ()
-    return tuple(dict.fromkeys(work.work_id for work in works))
+    return (started,) if started else ()
 
 
-@router.get("/sessions/by-token/{token}")
+@router.get("/sessions/by-token/{token:path}")
 async def session_for_token(request: Request, token: str) -> dict:
+    # A path: a Work Controller start's token is ``wc-start:github_issue:owner/repo#n`` (#5868).
     session_key = get_state(request).session_key_for_token(token)
     if session_key is None:
         raise HTTPException(status_code=404, detail="unknown session token")
@@ -699,7 +712,7 @@ class CloseCheckRequest(BaseModel):
 @router.post("/works/close-check")
 async def close_check(request: Request, body: CloseCheckRequest) -> dict:
     """Advisory only. Never authorize a write based on a caller-supplied identity."""
-    from ..work_router import owner_of_issue
+    from ..chat_owners import owner_of_issue
 
     state = request.app.state.app_state
     ref = _issue_ref(body.issue)
@@ -1348,7 +1361,6 @@ async def get_live_check(request: Request, session_key: str) -> dict:
 @router.put("/sessions/{session_key}/live-check")
 async def put_live_check(request: Request, session_key: str, body: LiveCheckRequest) -> dict:
     from ..work_resolution import ResolutionError, normalize_live_check
-    from .services_hooks import live_recorded
 
     _account, session, _provider = resolve_current_leg(request, session_key)
     binding = _session_run(request, session_key, session.key, work_id=body.work_id)
@@ -1361,7 +1373,9 @@ async def put_live_check(request: Request, session_key: str, body: LiveCheckRequ
     )
     if stored is None:
         raise HTTPException(status_code=503, detail="the live check could not be stored")
-    live_recorded(request.app, binding.work_id)
+    from .routes_controller import wake_controller
+
+    await wake_controller(request, binding.work_id)
     await _refresh_works(request)
     return _live_check_payload(binding.work_id, stored)
 
@@ -1658,22 +1672,6 @@ def _wake_on_payload(request: Request, session_key: str, service) -> dict:
     }
 
 
-def _only_work(request: Request, session_key: str) -> str:
-    """The one Work this chat is directly in, for a watch that names none (#4466)."""
-    from .work_view import _direct_works
-
-    state = get_state(request)
-    chat_id = state.chat_identity_key(session_key)
-    works = _direct_works(state.work_projection(), {chat_id}).get(chat_id, ())
-    if len(works) != 1:
-        raise HTTPException(
-            status_code=422,
-            detail="a watch reopens one Work's issue: name it with work_id (owner/repo#n)"
-            f" — this chat is directly in {len(works)} Works",
-        )
-    return works[0]
-
-
 @router.get("/sessions/{session_key}/wake-on")
 async def get_session_wake_on(request: Request, session_key: str) -> dict:
     session_key, _session = resolve_chat_key(request, session_key)
@@ -1687,14 +1685,13 @@ async def post_session_wake_on(
     """Wake this chat once when the named GitHub event lands, its wait times out, or the
     time a time wait names comes."""
     session_key, _session = resolve_chat_key(request, session_key)
+    if body.watch is not None:
+        raise HTTPException(status_code=503, detail=WATCH_UNAVAILABLE)
     service = _wake_on_service(request)
     try:
         fields = parse_request(**body.model_dump())
     except WakeRequestError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    if fields.get("kind") == KIND_WATCH and not fields.get("work_id"):
-        # A watch reopens one Work's issue (#4466): the chat's only Work, unless it names one.
-        fields["work_id"] = _only_work(request, session_key)
     router_service = getattr(request.app.state, "work_router", None)
     if fields.get("kind") == KIND_REVIEW and getattr(router_service, "reviewer_off", False):
         # No verdict can ever come (#3849): the wait would only run out its timeout.
@@ -1787,421 +1784,21 @@ async def delete_session_wake_on(
 
 
 #: The longest reason for asking again: it is quoted in the review request, not a document.
-MAX_REVIEW_NOTE = 2000
-
-
-class ReviewRequestBody(BaseModel):
-    pull_request: str
-    note: str | None = None
-    timeout_minutes: int | None = None
-    no_verdict: bool = False
-
-
 @router.post("/sessions/{session_key}/review-request")
-async def post_session_review_request(
-    request: Request, session_key: str, body: ReviewRequestBody
-) -> dict:
-    """Review this chat's pull request at its current head again, and wait on the verdict."""
-    from ..work_router import AgainBusy, AgainRefused
+async def post_session_review_request(request: Request, session_key: str) -> dict:
+    """Ask the Work Controller for one more review of the Work's pull requests (#5822)."""
+    from .routes_controller import review_request
 
-    session_key, _session = resolve_chat_key(request, session_key)
-    ref = _pull_request_ref(body.pull_request)
-    state = get_state(request)
-    if ref.identity not in {held.identity for held in state.pull_requests_for(session_key)}:
-        raise HTTPException(
-            status_code=409,
-            detail=f"this chat has not registered {ref.repository}#{ref.number};"
-            " register it first (POST …/pull-requests)",
-        )
-    router_service = getattr(request.app.state, "work_router", None)
-    if router_service is None or not router_service.enabled:
-        raise HTTPException(
-            status_code=409, detail="this deck does not route Work events, so it starts no review"
-        )
-    if getattr(router_service, "reviewer_off", False):
-        # Before the note and the wait (#3849): no review can be asked for at all.
-        from ..review_refs import REVIEWER_OFF_TEXT
-
-        raise HTTPException(status_code=409, detail=REVIEWER_OFF_TEXT)
-    service = _wake_on_service(request)
-    note = (body.note or "").strip()
-    if not note:
-        # The note is the only thing that tells the reviewer why it is asked again (#3344);
-        # refused before any wait is registered.
-        raise HTTPException(
-            status_code=422,
-            detail="say in the note what changed since the last review (a person's decision,"
-            f" a posted walkthrough); at most {MAX_REVIEW_NOTE} characters",
-        )
-    if len(note) > MAX_REVIEW_NOTE:
-        raise HTTPException(status_code=422, detail=f"note is at most {MAX_REVIEW_NOTE} characters")
-    try:
-        wait = parse_request(
-            review=f"{ref.repository}#{ref.number}", timeout_minutes=body.timeout_minutes
-        )
-    except WakeRequestError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    # The wait first: a verdict that lands before it exists would find nothing to end, and the
-    # wait would then sit until its timeout. A refused request takes back a wait it added.
-    chat_id = state.chat_identity_key(session_key)
-    held = {item.id: item for item in service.registry.for_chat(chat_id)}
-    try:
-        # Stamped with the ask, so a review chat opened before it that closes on its own
-        # summary does not end the wait on the review asked for here (#3453).
-        registered = service.register(session_key, chat_id, asked=True, **wait)
-    except WakeRequestError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-    def live_wait() -> dict:
-        # A start that stopped on a carried pass meanwhile ended this wait, before the request
-        # was known to it (#4658): the review asked for now has one again.
-        if any(item.id == registered.id for item in service.registry.for_chat(chat_id)):
-            return registered.payload()
-        return service.register(session_key, chat_id, asked=True, **wait).payload()
-
-    try:
-        asked = await router_service.ask_again(
-            ref.repository, ref.number, note, no_verdict=body.no_verdict
-        )
-    except AgainBusy as exc:
-        # The review already asked for is the one this wait is for: kept, and the chat is
-        # told to keep waiting rather than to ask a person (#3453 review). Its detail names
-        # what kept the start of that head back and the deck's next try, when known (#5532).
-        return {
-            "session_key": session_key,
-            "pull_request": f"{ref.repository}#{ref.number}",
-            "outcome": "already asked",
-            "detail": str(exc),
-            **_hold_fields(getattr(exc, "hold", None)),
-            "registered": live_wait(),
-        }
-    except AgainRefused as exc:
-        if registered.id not in held:
-            service.registry.remove([registered.id])
-        else:
-            # The wait it renewed goes back as it was: nothing was asked for (#3453).
-            service.registry.update(held[registered.id])
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return {"session_key": session_key, **asked, "registered": live_wait()}
-
-
-def _hold_fields(hold: dict | None) -> dict:
-    """``held`` and ``retry_at`` (ISO) of the asked head's kept-back start (#5532)."""
-    if not hold:
-        return {}
-    fields = {"held": hold["held"]}
-    if hold.get("retry_at"):
-        fields["retry_at"] = datetime.fromtimestamp(hold["retry_at"], UTC).isoformat()
-    return fields
-
-
-class ReviewAcceptedBody(BaseModel):
-    pull_request: str
-    note: str
-
-
-async def _final_task(request, session_key, body):
-    session_key, _ = resolve_chat_key(request, session_key)
-    ref = _pull_request_ref(body.get("pull", ""))
-    pull = f"{ref.repository}#{ref.number}".lower()
-    state = get_state(request)
-    if ref.identity not in {p.identity for p in state.pull_requests_for(session_key)}:
-        raise HTTPException(409, "This chat did not register the pull request")
-    for work in _joined_works(request, session_key):
-        result = await request.app.state.work_release.final_action(work, pull, body)
-        if "error" not in result:
-            return result
-        if result["error"] != "No such active pull":
-            raise HTTPException(409, result["error"])
-    raise HTTPException(409, "No such active pull")
-
-
-@router.get("/sessions/{session_key}/final-review")
-async def read_final_task(request: Request, session_key: str, pull: str, generation: str) -> dict:
-    return await _final_task(
-        request, session_key, dict(pull=pull, generation=generation, action="read")
-    )
-
-
-@router.post("/sessions/{session_key}/final-review")
-async def post_final_task(request: Request, session_key: str, body: dict) -> dict:
-    return await _final_task(request, session_key, body)
-
-
-@router.post("/sessions/{session_key}/review-accepted")
-async def post_session_review_accepted(
-    request: Request, session_key: str, body: ReviewAcceptedBody
-) -> dict:
-    """The owner accepted the review's findings at the current head with no code change
-    (#3828): that review counts as a pass there, and no new review runs."""
-    from ..work_router import AgainRefused
-
-    session_key, _session = resolve_chat_key(request, session_key)
-    ref = _pull_request_ref(body.pull_request)
-    state = get_state(request)
-    held = {item.identity: item for item in state.pull_requests_for(session_key)}
-    if ref.identity not in held:
-        raise HTTPException(
-            status_code=409,
-            detail=f"this chat has not registered {ref.repository}#{ref.number};"
-            " register it first (POST …/pull-requests)",
-        )
-    note = body.note.strip()
-    if not note or len(note) > MAX_REVIEW_NOTE:
-        raise HTTPException(
-            status_code=422,
-            detail="quote the owner's decision in the note, as posted on the issue;"
-            f" at most {MAX_REVIEW_NOTE} characters",
-        )
-    declined = await _decline_shipped_fix(request, session_key, state, held[ref.identity])
-    if declined:
-        return {"session_key": session_key, **declined}
-    router_service = getattr(request.app.state, "work_router", None)
-    if router_service is None or not router_service.enabled:
-        raise HTTPException(
-            status_code=409, detail="this deck does not route Work events, so it keeps no pass"
-        )
-    try:
-        accepted = await router_service.accept(ref.repository, ref.number, note)
-    except AgainRefused as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return {"session_key": session_key, **accepted}
-
-
-async def _decline_shipped_fix(
-    request: Request, session_key: str, state, ref: PullRequestRef
-) -> dict | None:
-    """When ``ref`` shipped with Ship now for its Work and has merged, the owner's acceptance
-    of its findings means no fix follows (#4797): record that, so the Work's live check may
-    close its issue. ``None`` otherwise: the usual acceptance of a review applies. One still
-    open is not declined here: its findings may be at a newer head the owner accepts, which
-    needs that head's pass."""
-    from ..review_history import FIX_DECLINED
-
-    work = ref.work_id
-    if not work:
-        # Registered for no Work by name: the chat's own Work, as the router places it.
-        try:
-            work = _pull_work(request, session_key, session_key, "")
-        except HTTPException:
-            return None
-    work = work.removeprefix("github_issue:")
-    pull = f"{ref.repository}#{ref.number}".lower()
-    if not work or not any(
-        record.shipped and record.pull.lower() == pull for record in state.shipped_by_work(work)
-    ):
-        return None
-    if await _pull_state(pull) != "MERGED":
-        return None
-    if not state.note_shipped_fix(pull, work, FIX_DECLINED):
-        raise HTTPException(
-            status_code=503, detail=f"the owner's decision on {pull} could not be stored; retry"
-        )
-    return {
-        "pull_request": pull,
-        "outcome": "fix declined: its Ship now findings are left as shipped, and the issue"
-        " may close once the live check is verified",
-    }
-
-
-class ShipNowTarget(BaseModel):
-    pull_request: str
-    head: str
-
-
-class ShipNowBody(BaseModel):
-    """One pull request (``pull_request`` and ``head``), or several (``pull_requests``)."""
-
-    pull_request: str = ""
-    head: str = ""
-    pull_requests: list[ShipNowTarget] = []
-
-
-@router.post("/sessions/{session_key}/ship-now")
-async def post_session_ship_now(request: Request, session_key: str, body: ShipNowBody) -> dict:
-    """The owner picked "Ship now, fix later" in the Work's agent's question (#4212): the
-    same as the Work page's Ship now button. Each pull request merges at the head whose
-    findings the owner was shown (``head``, the full commit id) once its tests are green, and
-    its findings are left to this Work's next pull request. When a fix was pushed on top of
-    that head, the head ships in a pull request the deck opens for it (#4212 review).
-
-    Several pull requests are shipped in the order given, as the button ships all of the
-    Work's; the first refused one stops the rest, which are named in ``not_shipped``. One still
-    running when the merge service stops waiting (``state: running``, #4558) stops the rest
-    too, named in ``not_started``; ``next`` tells the agent what it may do, and a repeat with
-    the same body is always safe."""
-    from ..services_link import ServicesUnavailable, ServicesUncertain
-    from ..work_router import SHIP_RUNNING, AgainRefused
-
-    session_key, _session = resolve_chat_key(request, session_key)
-    targets = list(body.pull_requests)
-    if body.pull_request:
-        targets.insert(0, ShipNowTarget(pull_request=body.pull_request, head=body.head))
-    if not targets:
-        raise HTTPException(status_code=422, detail="name a pull_request and its head")
-    state = get_state(request)
-    held = _work_pulls_of_chat(state, session_key)
-    refs = []
-    for target in targets:
-        ref = _pull_request_ref(target.pull_request)
-        head = target.head.strip().lower()
-        if len(head) != 40 or any(c not in "0123456789abcdef" for c in head):
-            raise HTTPException(
-                status_code=422,
-                detail=f"head of {ref.repository}#{ref.number} must be the full commit id whose"
-                " findings the owner was shown",
-            )
-        if f"{ref.repository}#{ref.number}".lower() not in held:
-            raise HTTPException(
-                status_code=409,
-                detail=f"{ref.repository}#{ref.number} is not registered for a Work this chat"
-                " is in; register it first (POST …/pull-requests)",
-            )
-        refs.append((ref, head))
-    router_service = getattr(request.app.state, "work_router", None)
-    if router_service is None or not router_service.enabled:
-        raise HTTPException(
-            status_code=409, detail="this deck does not route Work events, so it ships nothing"
-        )
-    shipped: list[dict] = []
-    for index, (ref, head) in enumerate(refs):
-        try:
-            answer = await router_service.ship_now(ref.repository, ref.number, head=head)
-        except (AgainRefused, ServicesUnavailable) as exc:
-            if not shipped:
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
-            rest = [f"{r.repository}#{r.number}" for r, _ in refs[index:]]
-            return {
-                "session_key": session_key,
-                **shipped[0],
-                "shipped": shipped,
-                "not_shipped": rest,
-                "refused": str(exc),
-                "next": SHIP_REPEAT_SAFE,
-            }
-        except ServicesUncertain as exc:
-            # The merge service is stuck past the web's wait (#4558): still unknown, but a
-            # repeat joins or finishes the same press, so it is safe to make. Those already
-            # recorded in this call are still named (#4559 helper checks).
-            if not shipped:
-                raise HTTPException(status_code=504, detail=SHIP_UNCERTAIN) from exc
-            return {
-                "session_key": session_key,
-                **shipped[0],
-                "shipped": shipped,
-                "not_shipped": [f"{r.repository}#{r.number}" for r, _ in refs[index:]],
-                "uncertain": f"{ref.repository}#{ref.number}",
-                "next": SHIP_UNCERTAIN,
-            }
-        shipped.append(answer)
-        if isinstance(answer, dict) and answer.get("state") == SHIP_RUNNING:
-            # The rest wait (#4558): this press may still be refused, which stops them.
-            rest = [f"{r.repository}#{r.number}" for r, _ in refs[index + 1 :]]
-            return {
-                "session_key": session_key,
-                **answer,
-                "shipped": shipped,
-                "not_started": rest,
-                "next": SHIP_RUNNING_NEXT + (SHIP_REST_NEXT if rest else ""),
-            }
-    return {
-        "session_key": session_key,
-        **shipped[0],
-        "shipped": shipped,
-        "next": SHIP_RECORDED_NEXT,
-    }
-
-
-#: What a ship-now reply tells the agent it may do next (#4558).
-SHIP_REPEAT_SAFE = (
-    "Calling ship-now again with the same pull request and head is safe: a press still"
-    " running is joined, one cut off is finished, and one already recorded answers"
-    " `recorded`. Nothing ships twice."
-)
-SHIP_RECORDED_NEXT = (
-    "`recorded`: the head is marked shipped and its findings are left to this Work. It is not"
-    " merged yet: it merges once its tests are green (and nothing else holds the Work), and"
-    " this chat hears when it merges. " + SHIP_REPEAT_SAFE
-)
-SHIP_RUNNING_NEXT = (
-    "`running`: the press is still under way in the merge service, which can take minutes."
-    " This chat gets a message when it ends: the ship message once it is recorded, or the"
-    " reason it stopped. Do not poll. " + SHIP_REPEAT_SAFE + " If no message comes within"
-    " 10 minutes (a merge-service restart drops the press), register a 10-minute time wait"
-    " and call ship-now again with the same body then."
-)
-SHIP_REST_NEXT = (
-    " The pull requests in `not_started` were not started: once this chat hears the first"
-    " one ended, call ship-now again with the same body; recorded ones answer at once and"
-    " only the rest start."
-)
-SHIP_UNCERTAIN = (
-    "Not confirmed: the merge service took the Ship now request but did not answer in time,"
-    " so it may still be running. " + SHIP_REPEAT_SAFE + " Register a 10-minute time wait"
-    " and call ship-now again with the same body then, rather than polling."
-)
-
-
-def _work_pulls_of_chat(state, session_key: str) -> set[str]:
-    """Every pull request of each Work this chat joined, whichever of the Work's chats
-    registered it (#4212 review): the set the release merges and the Work page's Ship now
-    button ships. A pull request placed in another Work is not in it. Lowercased
-    ``owner/repo#n``."""
-    from ..work_router import pulls_by_work
-
-    projection = state.work_projection()
-    works = projection.works_chat_joined(state.chat_identity_key(session_key))
-    if not works:
-        return set()
-    placed = pulls_by_work(state, projection)
-    keys = {f"{work.repository}#{work.number}".lower() for work in works}
-    return {pull for key in keys for pull in placed.get(key, ())}
-
-
-class PreReviewDoneBody(BaseModel):
-    pull_request: str
-    prepare: bool = False
-    action: str = ""
+    return await review_request(request, session_key)
 
 
 @router.post("/sessions/{session_key}/pre-review-done")
-async def post_session_pre_review_done(
-    request: Request, session_key: str, body: PreReviewDoneBody
-) -> dict:
-    """The Work's agent went through the pre-review checklist (#3880): its pull request's
-    ready head goes to review now, and the chat waits on the verdict."""
-    from ..work_router import AgainRefused
+async def post_session_pre_review_done(request: Request, session_key: str) -> dict:
+    """The Work agent's Ready: these heads are done and the findings so far handled
+    (#5822). The Work Controller checks it against the Work's pull requests."""
+    from .routes_controller import ready
 
-    session_key, _session = resolve_chat_key(request, session_key)
-    ref = _pull_request_ref(body.pull_request)
-    state = get_state(request)
-    if ref.identity not in {held.identity for held in state.pull_requests_for(session_key)}:
-        raise HTTPException(
-            status_code=409,
-            detail=f"this chat has not registered {ref.repository}#{ref.number};"
-            " register it first (POST …/pull-requests)",
-        )
-    router_service = getattr(request.app.state, "work_router", None)
-    if router_service is None or not router_service.enabled:
-        raise HTTPException(
-            status_code=409, detail="this deck does not route Work events, so it starts no review"
-        )
-    try:
-        if body.prepare == bool(body.action):
-            raise AgainRefused(
-                'First POST with "prepare": true, then POST the same pull_request'
-                " with the returned action. Reuse that action on retry."
-            )
-        done = await router_service.pre_review_done(
-            ref.repository,
-            ref.number,
-            caller=state.chat_identity_key(session_key),
-            prepare=body.prepare,
-            action=body.action,
-        )
-    except AgainRefused as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return {"session_key": session_key, **done}
+    return await ready(request, session_key)
 
 
 class DeckBugBody(BaseModel):
@@ -2297,117 +1894,6 @@ async def get_session_deck_bug(request: Request, session_key: str) -> dict:
 
     session_key, _session = resolve_chat_key(request, session_key)
     found = await asyncio.to_thread(deck_bug.topics, _deck_bug_board(request))
-    return {"session_key": session_key, **found}
-
-
-@router.post("/sessions/{session_key}/design-review")
-async def post_session_design_review(request: Request, session_key: str) -> dict:
-    """Review the design of this chat's Work before its code (#4332): a reviewer (ChatGPT
-    when it reviews the code, #4722; else a deck reviewer) reads the frozen
-    design once per Work and its verdict comes to this chat. Legacy overrides are refused."""
-    from .. import issue_post
-    from ..services_link import ServicesUncertain
-
-    try:
-        body = await request.json()
-    except ValueError:
-        body = {}
-    owner = str(body.get("owner") or "") if isinstance(body, dict) else ""
-
-    session_key, session = resolve_chat_key(request, session_key)
-    work = issue_post.issue_post_target(get_state(request), session_key)
-    if work is None:
-        raise HTTPException(status_code=409, detail="this chat is in no Work, or in several")
-    router_service = getattr(request.app.state, "work_router", None)
-    if router_service is None or not router_service.enabled:
-        raise HTTPException(status_code=409, detail="this deck does not route Work events")
-    checkout = str(session.cwd) if session is not None and session.cwd else ""
-    try:
-        issue = f"{work.repository}#{work.number}"
-        # Only when sent: a services process from before #4765 takes no such argument.
-        asks = {"owner": owner} if owner else {}
-        answer = await router_service.design_review(issue, checkout, **asks)
-    except ServicesUncertain as exc:
-        # The services process may still start it: say how to find out, not "the Work page",
-        # which an agent cannot read (#4337).
-        raise HTTPException(status_code=504, detail=DESIGN_UNCERTAIN_TEXT) from exc
-    if "refused" in answer:
-        raise HTTPException(status_code=int(answer.get("status") or 409), detail=answer["refused"])
-    return {"session_key": session_key, **answer}
-
-
-DESIGN_UNCERTAIN_TEXT = (
-    "Not confirmed: the merge service took the design-review request but did not answer in"
-    " time, and may still start the reviewer. Read `GET` on this same path: its `state` says"
-    " whether a reviewer is on your design or still starting (`reviewing`), whether it waits for a"
-    " reviewer place (`queued`: it starts by itself, so end the turn and wait for the"
-    " verdict, which comes to this chat as a message), or neither (`unreviewed`). On"
-    " `closed: true` the issue is closed: do what its `next` says. Otherwise, only on"
-    " `unreviewed` ask again; asking again is safe anyway: while a reviewer is starting or"
-    " running on the same design comment, or the request waits for a place, it starts no second."
-)
-
-
-@router.get("/sessions/{session_key}/design-review")
-async def get_session_design_review(request: Request, session_key: str) -> dict:
-    """Where this chat's Work's design review stands (#4337): ``state`` is ``none``,
-    ``unreviewed``, ``queued`` (waiting for a reviewer place, #4342), ``reviewing``,
-    ``pass``, ``gap`` or ``notes`` (passed with notes, #4463), with the design comment, its
-    reviewer and what to do ``next``; ``closed: true`` when the issue is closed and no
-    reviewer runs (#4675). Read here, never asked of the merge service, so it answers even
-    while a request to it hangs."""
-    import time
-
-    from .. import agent_review, design_review, issue_post, managed_design, work_router
-    from ..work_services import work_reviewer
-
-    session_key, _session = resolve_chat_key(request, session_key)
-    state = get_state(request)
-    work = issue_post.issue_post_target(state, session_key)
-    if work is None:
-        raise HTTPException(status_code=409, detail="this chat is in no Work, or in several")
-    config = get_config(request)
-    if work_reviewer(config) == agent_review.OFF:
-        raise HTTPException(status_code=409, detail="reviews are off on this deck")
-    issue = f"{work.repository}#{work.number}"
-    ledger = config.review.ledger_path
-
-    def alive(token: str) -> bool | None:
-        key = state.session_key_for_token(token)
-        found = state.sessions.get(key) if key else None
-        if found is None:
-            return None
-        return bool(state.session_presentation().display(found).thinking)
-
-    def reviewer(comment: str) -> dict | None:
-        line = agent_review.design_reviewer(ledger, issue, comment)
-        if line is None:
-            return None
-        started = float(line.get("started") or 0)
-        return {
-            "running": agent_review.running(line, time.time(), alive),
-            "starting": bool(line.get("starting")),
-            "session_key": state.session_key_for_token(str(line.get("token") or "")) or "",
-            "started_at": datetime.fromtimestamp(started, UTC).isoformat() if started else "",
-        }
-
-    verdicts = design_review.Verdicts.beside(ledger)
-    # Waiting in the merge service's retry list for a reviewer place (#4342), read from its file.
-    database = managed_design.path(request.app)
-    try:
-        path = work_router.pending_path(config.github_webhook.path)
-        queued = work_router.design_queue(path, issue, strict=database is not None)
-        found = await design_review.status(
-            issue,
-            verdicts,
-            reviewer,
-            design_review.read_comments,
-            queued,
-            design_review.read_closed,
-            database=database,
-        )
-    except design_review.Refused as exc:
-        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
     return {"session_key": session_key, **found}
 
 

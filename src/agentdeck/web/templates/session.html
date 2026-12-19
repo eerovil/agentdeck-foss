@@ -300,16 +300,6 @@
 <div id="pending-interaction-slot" sse-swap="interaction" hx-swap="innerHTML"
      data-refresh-url="/partials/sessions/{{ session.key }}/interaction">{{ session_fragments["interaction"] | safe }}</div>
 <div id="step-questions-slot" sse-swap="step-questions" hx-swap="innerHTML">{{ session_fragments["step-questions"] | safe }}</div>
-{#- The Work's final review (#5683), from the Work page's own template. Last before the message
-    box, so a tall question above it never pushes a ready choice off the screen. Live, with the
-    answer to a press outside the swapped part. With neither, it is not drawn. #}
-{%- if work_id %}
-<div class="session-final-review" data-session-final-review>
-  <div id="session-final-review" sse-swap="final-review" hx-swap="innerHTML"
-       data-skip-unchanged data-hold-in-use>{{ (final_review_html or "") | safe }}</div>
-  <div class="work-action-result" aria-live="polite"></div>
-</div>
-{%- endif %}
 
 {% if session.deep_link %}
 <div class="chat-bar">

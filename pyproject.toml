@@ -94,6 +94,7 @@ markers = [
     # `scripts/select_suite.py` decides when that is allowed; do not hand-pick it.
     "serviceworker: drives a real service-worker claim (implies browser; see scripts/select_suite.py)",
     "issue_refresh: lets the issue-list refresher actually run (see conftest)",
+    "chats_front: `/` is the chats page, as for a browser that chose nothing (see conftest)",
 ]
 
 [tool.ruff]

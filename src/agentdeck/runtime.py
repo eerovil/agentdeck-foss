@@ -2794,10 +2794,7 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
                     body.work_id, submitted_workspace or {}, body.cwd, body.command, script=script
                 )
                 if existing:
-                    from . import final_review
-
-                    if not final_review.needs_fresh(budget_db, body.work_id, repository, existing):
-                        return existing
+                    return existing
             job = queue.submit(
                 helper_binding=vars(binding) if binding else None,
                 command=body.command,

@@ -180,21 +180,18 @@ def chat_time(value: datetime | None) -> str:
     return local.strftime("%b %d, %Y %H:%M")
 
 
-def back_time(value: datetime | None) -> str:
-    """When a put-off Work comes back (#5341), in local time: ``08:00``, ``tomorrow 08:00``,
-    ``Mon 08:00`` within the week, else ``Dec 14, 08:00``."""
+def list_time(value: datetime | None) -> str:
+    """A chat list's time (#5763), in local time: ``14:20``, ``Yesterday``, ``Wed`` within the
+    week, else ``Dec 3``. ``chats_front.js`` says the same in the page, as the day changes."""
     if value is None:
         return ""
     local = _aware(value).astimezone()
-    days = (local.date() - _now().astimezone().date()).days
-    clock = local.strftime("%H:%M")
+    days = (_now().astimezone().date() - local.date()).days
     if days <= 0:
-        return clock
+        return local.strftime("%H:%M")
     if days == 1:
-        return f"tomorrow {clock}"
-    if days < 7:
-        return f"{local.strftime('%a')} {clock}"
-    return f"{local.strftime('%b %d')}, {clock}"
+        return "Yesterday"
+    return local.strftime("%a") if days < 7 else f"{local.strftime('%b')} {local.day}"
 
 
 def chat_time_title(value: datetime | None) -> str:
@@ -242,7 +239,7 @@ def register_filters(templates: Jinja2Templates) -> None:
     templates.env.filters["issue_href"] = issue_latest_comment.issue_href
     templates.env.filters["reltime_ago"] = reltime_ago
     templates.env.filters["chat_time"] = chat_time
-    templates.env.filters["back_time"] = back_time
+    templates.env.filters["list_time"] = list_time
     templates.env.filters["chat_time_title"] = chat_time_title
     templates.env.filters["ktok"] = ktok
     templates.env.filters["ctx_level"] = ctx_level

@@ -508,9 +508,11 @@ async def test_the_deck_chat_marks_several_envelope_items_or_all_of_them(tmp_pat
     control = app.state.control_db
 
     def row(n):
-        card = SimpleNamespace(work_id=f"github_issue:o/r#{n}", title=f"Work {n}")
+        card = SimpleNamespace(
+            work_id=f"github_issue:o/r#{n}", title=f"Work {n}", said_at=None
+        )
         return SimpleNamespace(
-            card=card, actor=card, lead=None, unseen=True, attention=None, own=None,
+            card=card, actor=card, opens=card, lead=None, unseen=True, attention=None, own=None,
             children=(), stopped_at=NOW - timedelta(minutes=n),
         )
 
@@ -546,106 +548,6 @@ async def test_the_deck_chat_marks_several_envelope_items_or_all_of_them(tmp_pat
             "marked": ["o/r#1", "o/r#2"], "not_in_envelope": [], "failed": [], "left": 0,
         }
         assert await refs() == []
-
-
-def test_the_envelope_lists_a_folded_parents_waiting_child_as_its_own_row():
-    """#4928: a parent row folded over its children on the front page is unfolded in the
-    envelope, as in the top bar: the waiting child is its own row, under its own id, and
-    marking it read marks only it."""
-    from agentdeck.web.work_view import envelope_rows, epic_asks, needs_you_rows
-    from agentdeck.work_story import NEEDS_YOU
-
-    def row(n, section, attention=None, stopped=NOW):
-        card = SimpleNamespace(work_id=f"github_issue:o/r#{n}", title=f"Work {n}")
-        return SimpleNamespace(
-            card=card, actor=card, lead=None, own=None, children=(), held=frozenset(),
-            section=section, unseen=True, stopped_at=stopped, attention=attention,
-        )
-
-    asks = SimpleNamespace(category="needs_answer", label="Needs answer", reason="Which?")
-    parent, child = row(1, "active", stopped=None), row(2, NEEDS_YOU, asks)
-    folded = SimpleNamespace(
-        **{**vars(child), "card": parent.card, "own": parent, "children": (child,)}
-    )
-    overview = SimpleNamespace(front=FrontSections(needs_you=(folded,)))
-    (item,) = envelope_rows(overview)
-    assert item == {
-        "ref": "o/r#2", "title": "Work 2", "waits_for": "Needs answer", "question": "Which?",
-        "arrived_at": NOW.isoformat(), "work_id": "github_issue:o/r#2", "stopped": NOW,
-    }
-    # Opened after it stopped it is no longer in the envelope; the parent's mark is not its.
-    assert envelope_rows(overview, {"github_issue:o/r#2": NOW}) == []
-    assert envelope_rows(overview, {"github_issue:o/r#1": NOW + timedelta(minutes=1)})
-
-    # #5110: once the parent is an open epic whose owning chat takes messages, the child's
-    # question reaches the person through that chat only: the envelope, the deck chat's
-    # Needs you list and a needs-you wake-on leave it out. Its chat's reply ending on a
-    # question asks.
-    child.card.chat_key, child.card.attention = "part", ()
-    vars(child.card).update(source_label="o/r#2", source_url="", href="", question="")
-    child.card.derived = SimpleNamespace(
-        kind="asked_in_chat", at=NOW, summary='answer in the chat: "Which one?"'
-    )
-    parents = {"github_issue:o/r#2": "github_issue:o/r#1"}
-    epic = SimpleNamespace(front=overview.front, open_parents=parents)
-    owners = {"github_issue:o/r#1": "epic"}
-    live = {"epic", "part"}
-    names = {"epic-leg": "epic"}
-
-    def asked(owned=owners, can=live, parents=parents, kind="asked_in_chat"):
-        child.card.derived.kind = kind
-        epic.open_parents = parents
-        return epic_asks(epic, owned.get, can.__contains__, lambda key: names.get(key, key))
-
-    epic.epic_asked = asked()
-    assert epic.epic_asked == {"github_issue:o/r#2"}
-    assert envelope_rows(epic) == [] and needs_you_rows(epic) == ([], 0)
-    assert needs_you_rows(overview)[0][0]["ref"] == "o/r#2"
-    # Kept when the epic has no owning chat, when that chat takes no message now (ended, or
-    # an inherited chat the relay does not tell), when it is the child's own chat (also
-    # under another leg of the same chat), when the parent is closed (not in
-    # ``open_parents``), and when the child asks nothing (a Mac approval).
-    for owned, can, kept_parents, kind, leg in (
-        ({}, live, parents, "asked_in_chat", "part"),
-        (owners, {"part"}, parents, "asked_in_chat", "part"),
-        (owners, live, parents, "asked_in_chat", "epic"),
-        (owners, live, parents, "asked_in_chat", "epic-leg"),
-        (owners, live, {}, "asked_in_chat", "part"),
-        (owners, live, parents, "live_failed", "part"),
-    ):
-        child.card.chat_key = leg
-        assert asked(owned, can, kept_parents, kind) == frozenset()
-    # Nor while its stop has no recorded time: the relay tells only a dated stop.
-    child.card.chat_key, child.stopped_at = "part", None
-    assert asked() == frozenset()
-    child.stopped_at = NOW
-    # Nor a question with no name yet (#5535 review 18): its epic is not told it yet.
-    child.card.derived.at = None
-    assert asked() == frozenset()
-    child.card.derived.at = NOW
-    child.card.chat_key = "part"
-    epic.open_parents = parents
-    child.card.derived.kind = "asked_in_chat"
-    # A needs-you wake-on is not told of it, yet still sees it listed; the epic's own chat
-    # is still told (#5028).
-    from agentdeck.web.work_view import WorkOverviewService
-
-    woken, relayed = [], []
-    epic.degraded, epic.projection, epic.cards = (), None, ()
-
-    def needs_you(stops, **kwargs):
-        woken.append(([stop.work_id for stop in stops], set(kwargs["quiet"])))
-
-    service = SimpleNamespace(
-        _app=SimpleNamespace(state=SimpleNamespace(
-            wake_on=SimpleNamespace(needs_you=needs_you),
-            app_state=SimpleNamespace(chat_identity_key=lambda key: key),
-        )),
-        _tell_keepers=lambda stops, _overview: relayed.extend(stops),
-    )
-    WorkOverviewService._wake_needs_you(service, epic)
-    assert woken == [(["github_issue:o/r#2"], {"github_issue:o/r#2"})]
-    assert [stop.work_id for stop in relayed] == ["github_issue:o/r#2"]
 
 
 @pytest.mark.asyncio
@@ -1274,6 +1176,7 @@ async def test_a_dashboard_connecting_arms_the_deadline_an_unwatched_pass_skippe
 
     from agentdeck.events import EventBus
     from agentdeck.web import work_view
+    from agentdeck.web.routes_sse import CHAT_PAGE_TOPICS
 
     bus = EventBus()
     app = SimpleNamespace(state=SimpleNamespace(app_state=SimpleNamespace(bus=bus)))
@@ -1304,7 +1207,16 @@ async def test_a_dashboard_connecting_arms_the_deadline_an_unwatched_pass_skippe
                 if len(builds) == 2:
                     break
                 await asyncio.sleep(0.01)
-        assert len(builds) == 2
+            assert len(builds) == 2
+            # #5753: and a chat's change rebuilds at once: a chat page open on the epic where
+            # the person just answered a step's question shows that list too.
+            assert "needs_you" in CHAT_PAGE_TOPICS
+            bus.publish("sessions")
+            for _ in range(300):
+                if len(builds) == 3:
+                    break
+                await asyncio.sleep(0.01)
+        assert len(builds) == 3
     finally:
         await service.stop()
 

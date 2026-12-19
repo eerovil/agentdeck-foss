@@ -88,14 +88,11 @@ def root_of(
     work_id: str,
     parents: Mapping[str, str],
     present: Collection[str],
-    stop: Collection[str] = frozenset(),
 ) -> str:
     """The top-most ancestor among ``present``, or the Work itself when none is.
 
-    The walk ends at an ancestor in ``stop`` (a parent the owner hid): its descendants fold
-    into it and are hidden with it. Issues that name each other as parents have no top:
-    every one of them takes the smallest id among them, so one of them is still the row the
-    others fold into."""
+    Issues that name each other as parents have no top: every one of them takes the smallest
+    id among them, so one of them is still the row the others fold into."""
     chain, cyclic = _walk(work_id, parents)
     if cyclic:
         return min(item for item in (work_id, *chain) if item == work_id or item in present)
@@ -103,8 +100,6 @@ def root_of(
     for ancestor in chain:
         if ancestor in present:
             root = ancestor
-            if ancestor in stop:
-                break
     return root
 
 
@@ -154,7 +149,6 @@ def map_progress(
     own: FrontRow,
     children: Sequence[FrontRow],
     counts: tuple[int, int] | None,
-    elsewhere: int = 0,
     held: Collection[str] = frozenset(),
 ) -> wayfinder_map.Progress | None:
     """A wayfinder map's progress from its row and its tickets' rows (#3696), or None when
@@ -163,9 +157,7 @@ def map_progress(
     Asking counts only real questions, the map's own included. Blocked counts the listed
     tickets in ``held`` — no agent started them and they wait on another (``_held_tickets``)
     — and every open ticket the front page lists no Work for: a map files a blocked ticket
-    with no agent, and the deck adds one when its last blocker closes (#3764).
-    ``elsewhere`` are its open tickets the front page lists as rows of their own (one the
-    owner hid, for the Hidden list): listed, so not blocked."""
+    with no agent, and the deck adds one when its last blocker closes (#3764)."""
     if not wayfinder_map.is_map(own.card.labels):
         return None
     asking = sorted(
@@ -177,7 +169,7 @@ def map_progress(
         row for row in children if row.section != FINISHED and not row.card.awaiting_finish
     ]
     blocked = [row for row in open_rows if row.card.work_id in held]
-    unlisted = max(0, counts[1] - counts[0] - len(open_rows) - elsewhere) if counts else 0
+    unlisted = max(0, counts[1] - counts[0] - len(open_rows)) if counts else 0
     working = sum(1 for row in open_rows if working_now(row))
     return wayfinder_map.Progress(
         work_id=own.card.work_id,
@@ -282,8 +274,6 @@ def _folded(
     counts: tuple[int, int] | None,
     *,
     tree_only: bool,
-    hidden: bool = False,
-    elsewhere: int = 0,
 ) -> FrontRow:
     own = _demoted(own, tree_only=tree_only, open_work=_open_work(counts, children))
     held = _held_tickets(own, children)
@@ -297,10 +287,6 @@ def _folded(
     if waiting:
         # ``min`` keeps the first of equals, so the parent's own question leads a tie.
         lead = min(waiting, key=_needs_order)
-    elif hidden:
-        # Hidden only by its own hide: only a question goes past it (a working child does
-        # not bring a hidden parent back).
-        lead = own
     else:
         # D5's order; the parent first among equals, then the newest child. A finished child
         # never leads (#5247): a parent is finished only by its own Work.
@@ -329,7 +315,7 @@ def _folded(
         for_person_count=count,
         last_activity=max(activity) if activity else None,
     )
-    found = map_progress(own, children, counts, elsewhere, held)
+    found = map_progress(own, children, counts, held)
     status = lead.status
     if (
         lead.section != NEEDS_YOU
@@ -357,30 +343,24 @@ def fold(
     *,
     parents: Mapping[str, str],
     counts: Mapping[str, tuple[int, int]] | None = None,
-    hidden: Collection[str] = frozenset(),
     tree_only: Collection[str] = frozenset(),
 ) -> list[FrontRow]:
     """The rows with every sub-issue's Work folded into its top-most listed ancestor's row.
 
     ``parents`` maps a Work id to its direct parent's (``parents_of``), ``counts`` a parent's
-    Work id to its ``sub_issue_counts``. A child the owner hid out of Needs you or Recently
-    finished is left out of its parent's row and kept as its own, for the Hidden list, and so
-    is one that only asks Finish (#5247).
+    Work id to its ``sub_issue_counts``. A child that only asks Finish (#5247) is left out of
+    its parent's row and kept as its own.
     ``tree_only`` are parents listed only because a child is: one left with no child to show
     is dropped. A row with no listed ancestor and no child is returned as it was.
     """
     counts = counts or {}
-    hidden = frozenset(hidden)
     tree_only = frozenset(tree_only)
     present = {row.card.work_id for row in rows}
-    # A Work the owner hid keeps its own row, for the Hidden list to bring back, and what
-    # hangs under it folds into it and is hidden with it.
-    put = {row.card.work_id for row in rows if _put_away(row, hidden)}
-    # So does a part that only asks Finish (#5247): an epic row never says "finish it?" for a
-    # part, and the part stays in the Issue closed group for Finish all. What hangs under it
-    # still folds into the epic. A closed part that is itself a parent with work still to do
-    # (``_open_work``: its count, else its listed descendants) asks nothing yet: it folds in,
-    # quiet (``_folded``).
+    # A part that only asks Finish keeps its own row (#5247): an epic row never says "finish
+    # it?" for a part, and the part stays in the Issue closed group for Finish all. What hangs
+    # under it still folds into the epic. A closed part that is itself a parent with work still
+    # to do (``_open_work``: its count, else its listed descendants) asks nothing yet: it folds
+    # in, quiet (``_folded``).
     under: dict[str, list[FrontRow]] = {}
     for row in rows:
         for ancestor in ancestors(row.card.work_id, parents):
@@ -395,8 +375,8 @@ def fold(
     roots = {
         row.card.work_id: (
             row.card.work_id
-            if row.card.work_id in put | alone
-            else root_of(row.card.work_id, parents, present, stop=put)
+            if row.card.work_id in alone
+            else root_of(row.card.work_id, parents, present)
         )
         for row in rows
     }
@@ -405,16 +385,6 @@ def fold(
         root = roots[row.card.work_id]
         if root != row.card.work_id:
             children.setdefault(root, []).append(row)
-    # The open rows under a parent that a hide keeps out of its row (#3696): a map counts
-    # them as listed, never as blocked tickets with no Work.
-    apart: dict[str, int] = {}
-    for row in rows:
-        work_id = row.card.work_id
-        under = root_of(work_id, parents, present)
-        if under in (work_id, roots[work_id]) or row.section == FINISHED:
-            continue
-        if not row.card.awaiting_finish:
-            apart[under] = apart.get(under, 0) + 1
     found = []
     for row in rows:
         work_id = row.card.work_id
@@ -429,10 +399,10 @@ def fold(
                 found.append(row)
                 continue
             # GitHub's own count stands even when no sub-issue's Work is listed (D6): an old
-            # never-started one, one in another repository, or an archived one. While any is
+            # never-started one, or one in another repository. While any is
             # open, they are the work, so no agent on the parent is not a Needs you (D3).
             own = _demoted(row, tree_only=False, open_work=_open_work(count, ()))
-            plan = map_progress(own, (), count, apart.get(work_id, 0))
+            plan = map_progress(own, (), count)
             line = plan.line if plan is not None else progress(count, ())
             found.append(replace(own, progress=line, map=plan))
             continue
@@ -442,39 +412,9 @@ def fold(
                 kids,
                 counts.get(work_id),
                 tree_only=work_id in tree_only,
-                hidden=work_id in put,
-                elsewhere=apart.get(work_id, 0),
             )
         )
     return found
-
-
-def _put_away(row: FrontRow, hidden: Collection[str]) -> bool:
-    """A child the owner hid, in a section a hide takes it out of (``front_sections``)."""
-    return row.card.work_id in hidden and row.section in {NEEDS_YOU, FINISHED}
-
-
-def hides_ended(
-    rows: Sequence[FrontRow],
-    *,
-    parents: Mapping[str, str],
-    hidden_at: Mapping[str, Any],
-) -> frozenset[str]:
-    """The hidden parents a child newly needs the owner in: their hides end (#3622).
-
-    ``hidden_at`` maps each hidden Work id to when it was hidden. A child counts when its row
-    is Needs you and it stopped there after a listed ancestor of it was hidden, at any
-    level, so a question is never buried under a hidden parent or grandparent."""
-    present = {row.card.work_id for row in rows}
-    ended = set()
-    for row in rows:
-        if row.card.work_id in hidden_at or row.section != NEEDS_YOU or row.stopped_at is None:
-            continue
-        for ancestor in ancestors(row.card.work_id, parents):
-            when = hidden_at.get(ancestor)
-            if ancestor in present and when is not None and row.stopped_at > when:
-                ended.add(ancestor)
-    return frozenset(ended)
 
 
 # --- the Work page's tree -------------------------------------------------------------------

@@ -1041,7 +1041,7 @@ def _resolve_session_token(token: str) -> dict:
     base = os.environ.get("AGENTDECK_URL", "").strip()
     if not base:
         raise JobClientError("--session-token needs AGENTDECK_URL to resolve it")
-    url = urljoin(base + "/", f"api/sessions/by-token/{token}")
+    url = urljoin(base + "/", f"api/sessions/by-token/{quote(token, safe='')}")
     try:
         response = httpx.get(url, timeout=10.0)
         response.raise_for_status()

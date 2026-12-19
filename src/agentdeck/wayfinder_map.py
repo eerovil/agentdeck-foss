@@ -579,7 +579,7 @@ class Question:
 class Progress:
     """How far a map is, from its front-page row: what every page around a ticket's question
     shows of the map (#3696). ``questions`` are in Needs you's own order, so the first is the
-    one the front-page row leads with."""
+    one the progress line opens; the front-page row says its leading Work's (``FrontRow.asked``)."""
 
     work_id: str
     title: str  # the map issue's own title
@@ -623,8 +623,6 @@ def question(row) -> Question | None:
 
     Only a chat that really asks counts (``WorkAttention.asks``): a closed ticket waiting for
     Finish or a stopped chat is not a question (#3656)."""
-    from .work_derived import QUESTION as DERIVED_QUESTION
-    from .work_story import NEEDS_YOU as NEEDS
     from .work_story import waiting_attention
 
     card = row.card
@@ -636,19 +634,6 @@ def question(row) -> Question | None:
                 header=item.header,
                 prompt=item.question,
                 href=f"{item.href}{FORM_ANCHOR}",
-                asked_at=row.stopped_at,
-            )
-    # A deck-run Work reads its question from its own chat, with or without a Deckhand
-    # card (#3503): #902 waited on an answer while its map said nobody asked (#3736).
-    derived = card.derived
-    if row.section == NEEDS and derived is not None and derived.kind == DERIVED_QUESTION:
-        if derived.summary:
-            return Question(
-                work_id=card.work_id,
-                title=card.issue_title or card.title,
-                header="",
-                prompt=derived.summary,
-                href=f"{derived.chat_href}{FORM_ANCHOR}" if derived.chat_href else card.href,
                 asked_at=row.stopped_at,
             )
     return None

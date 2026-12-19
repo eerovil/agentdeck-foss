@@ -33,6 +33,8 @@ DECK_KINDS = frozenset(
         "batch",
         # A Work's notice waking the deck chat (#5333).
         "work-notice-wake",
+        # A sub-issue's question the person answered themself, told to its epic (#5753).
+        "epic-answer",
     }
 )
 
@@ -194,6 +196,8 @@ def label(text: str, kind: str) -> str:
         return "Work started"
     if kind == "work-ending":
         return "Turn ended without a next step"
+    if kind == "epic-answer":
+        return "A step's question was answered"
     if kind == "work-handover":
         return "Work handed over to the deck"
     if kind == "keep-warm":

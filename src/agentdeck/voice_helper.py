@@ -747,6 +747,22 @@ async def heard(
         return answer
 
 
+def talk_on(key: str, run: str) -> None:
+    """The voice conversation is on in chat ``key`` (#5767): the deck's own messages to it
+    ask for a spoken answer, as in voice mode. It has its own talker, so no fast agent
+    starts; ``talk_off`` takes it off."""
+    _voice_on.setdefault(key, set()).add(run)
+
+
+def talk_off(key: str, run: str) -> None:
+    """That conversation ended. Voice mode on another tab of the chat, or the one this page
+    changes to, keeps its fast agent, which ``end`` would take."""
+    spells = _voice_on.get(key, set())
+    spells.discard(run)
+    if not spells:
+        _voice_on.pop(key, None)
+
+
 async def warm(app, key: str, run: str = "") -> None:
     """Voice mode is listening in chat ``key``: start its fast agent now, so a phrase
     does not wait for a process to start (#3507). A web restart closes it and forgets

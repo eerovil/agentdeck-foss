@@ -260,7 +260,15 @@ def max_text_chars(configured: int | None) -> int:
     return min(configured, GITHUB_TEXT_MAX_CHARS)
 
 
-def compose_body(text: str, *, kept: Iterable[Kept] = (), chat_url: str = "") -> str:
+def marker(press: str) -> str:
+    """The hidden line every New work issue carries, so a retry finds an issue an earlier
+    create made without saying so (#5868)."""
+    return f"<!-- agentdeck-new-work {press} -->"
+
+
+def compose_body(
+    text: str, *, kept: Iterable[Kept] = (), chat_url: str = "", press: str = ""
+) -> str:
     parts = [text.strip()]
     if chat_url:
         parts.append(f"Started from [this chat]({chat_url})")
@@ -276,6 +284,8 @@ def compose_body(text: str, *, kept: Iterable[Kept] = (), chat_url: str = "") ->
             "Kept on the deck, not on GitHub. Read them from these paths on the deck's host:\n\n"
             + "\n".join(lines)
         )
+    if press:
+        parts.append(marker(press))
     return "\n\n".join(parts) + "\n"
 
 
@@ -288,10 +298,16 @@ def labels_for(target: Target, spec_only: bool) -> list[str]:
 
 
 async def _create(
-    target: Target, title: str, body: str, spec_only: bool, assignee: str = ""
+    target: Target,
+    title: str,
+    body: str,
+    spec_only: bool,
+    assignee: str = "",
+    labels: list[str] | None = None,
 ) -> Outcome:
     argv = [_gh(), "api", "-X", "POST", f"repos/{target.repository}/issues", "--input", "-"]
-    payload: dict = {"title": title, "body": body, "labels": labels_for(target, spec_only)}
+    labels = labels if labels is not None else labels_for(target, spec_only)
+    payload: dict = {"title": title, "body": body, "labels": labels}
     if assignee:
         # Filed already this deck's, where another deck takes unassigned issues (#3731).
         payload["assignees"] = [assignee]
@@ -335,7 +351,8 @@ async def file(
     on_body: Callable[[str], object] | None = None,
     assignee: str = "",
 ) -> Outcome:
-    """Keep the attachments, then create the issue. Called once per reserved press.
+    """Keep the attachments, then create the issue. Called once per reserved press; its body
+    carries the press's ``marker`` (``folder`` is the press id).
 
     ``on_body`` gets the issue's body just before the create is sent, nothing on a failed
     save: the caller starts the Work's agent then rather than after GitHub answers.
@@ -348,11 +365,57 @@ async def file(
             kept = await asyncio.to_thread(_keep, target, folder, attachments)
         except _NotKept as exc:
             return Outcome("failed", str(exc))
-    body = compose_body(text, kept=kept, chat_url=chat_url)
+    body = compose_body(text, kept=kept, chat_url=chat_url, press=folder)
     if on_body is not None:
         on_body(body)
     outcome = await _create(target, title, body, spec_only, assignee)
-    if kept and outcome.state == "failed":
-        # Nothing was filed. An uncertain create keeps its files: the issue may exist.
+    if kept and outcome.state == "failed" and on_body is None:
+        # Nothing was filed. An uncertain create keeps its files: the issue may exist. So
+        # does a press whose agent started on this body (#5868): it reads them, and a retry
+        # files the same body.
         await asyncio.to_thread(shutil.rmtree, _folder(target, folder), True)
     return outcome
+
+
+async def create(
+    repository: str, *, title: str, body: str, labels: list[str], assignee: str = ""
+) -> Outcome:
+    """Create the issue as an earlier press composed it: a retry of New work's create
+    (#5868). Called only after ``find_by_marker`` found no issue of that press."""
+    target = Target(repository=repository, project="", ownership_label="")
+    return await _create(target, title, body, False, assignee, labels)
+
+
+# How many of the repository's newest issues a retry reads for the marker: a retry comes
+# minutes after its press, not after a hundred other issues.
+LOOKUP_ISSUES = 50
+
+
+async def find_by_marker(repository: str, press: str) -> str | None:
+    """The issue an earlier create of this press made, read once before a retry (#5868):
+    its URL, ``""`` when none of the newest issues carries the marker, None when GitHub could
+    not be read (so nothing is created). The listing, not search: search lags behind a create."""
+    argv = [
+        _gh(),
+        "api",
+        f"repos/{repository}/issues?state=all&sort=created&direction=desc&per_page={LOOKUP_ISSUES}",
+    ]
+    try:
+        code, stdout = await gh_cli.run(argv, timeout=CREATE_TIMEOUT_S, repo=repository)
+    except (OSError, TimeoutError):
+        return None
+    if code != 0:
+        return None
+    try:
+        found = json.loads(stdout or b"[]")
+    except ValueError:
+        return None
+    if not isinstance(found, list):
+        return None
+    line = marker(press)
+    for item in found:
+        if isinstance(item, dict) and "pull_request" not in item and line in str(item.get("body")):
+            url = str(item.get("html_url") or "")
+            if re.fullmatch(r"https://github\.com/[^/]+/[^/]+/issues/\d+", url):
+                return url
+    return ""

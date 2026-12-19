@@ -9,7 +9,7 @@ Nothing is stored and nothing schedules on it. Whether a Work needs a person at 
 ``work_story``'s answer (``_needs_you``); this only sorts the Works it already put there, so
 anything the deck moves on by itself stays out by construction (#2235). The category is picked
 from facts, never from a label: ``WorkStatus.kind`` for the kind of human attention, and the
-derived status of a Work the deck runs itself.
+Work Controller's view of a Work it runs.
 
 Actions are data here. Each category lists the action ids it allows, in order; the Work
 action endpoint (``work_actions``, #2237) is what may perform the ones that write, and only
@@ -20,12 +20,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-from . import review_refs
 from .work_overview import WorkCard
 from .work_story import (
     CHAT_ACTION,
     CHAT_QUESTION,
     CHAT_STOPPED,
+    CONTROLLER_OWNER,
     DONE,
     MERGE_BLOCKED,
     NOT_STARTED,
@@ -47,6 +47,10 @@ WORK_ERROR = "work_error"
 ISSUE_CLOSED = "issue_closed"
 # An open issue no agent works on (#3558): a person starts one, or handles it themselves.
 UNSTARTED = "unstarted"
+# The Work Controller waits for the owner to try the merged change live (#5826).
+TRY_LIVE = "try_live"
+# ``work_actions.TRIED_OK``, which imports this module: the press that says it works.
+TRIED_OK = "tried_ok"
 
 LABELS = {
     READY_FOR_MERGE: "Ready for merge",
@@ -57,6 +61,7 @@ LABELS = {
     WORK_ERROR: "Work error",
     ISSUE_CLOSED: "Issue closed — finish it?",
     UNSTARTED: "Not started",
+    TRY_LIVE: "Try it live",
 }
 
 # Action ids. The link ones only open a page; the rest write, and none of them is performed
@@ -71,7 +76,6 @@ RELEASE = "release"
 CLOSE = "close"
 AGENT_REVIEW = "agent_review"
 CHATGPT_REVIEW = "chatgpt_review"
-HIDE = "hide"
 FINISH = "finish"
 # Approve spec (#5383): a posted spec waiting for its approval, approved from the deck.
 APPROVE_SPEC = "approve_spec"
@@ -86,6 +90,7 @@ LINKS = {ANSWER: "Answer", OPEN: "Open", INSPECT: "Inspect", REVIEW: "Review"}
 FRONT_ORDER = (
     NEEDS_ANSWER,
     READY_FOR_MERGE,
+    TRY_LIVE,
     NEEDS_REVIEW,
     RELEASE_BLOCKED,
     NEEDS_RETRY,
@@ -103,6 +108,7 @@ FRONT_PLACES = {
     NEEDS_REVIEW: "release",
     RELEASE_BLOCKED: "release",
     READY_FOR_MERGE: "release",
+    TRY_LIVE: "release",
     ISSUE_CLOSED: "cleanup",
     UNSTARTED: "cleanup",
 }
@@ -134,6 +140,7 @@ GLYPHS = {
     WORK_ERROR: "!",
     ISSUE_CLOSED: "☐",
     UNSTARTED: "○",
+    TRY_LIVE: "◇",
 }
 # A short line beside a group's header, where the label alone does not say why a Work is there.
 NOTES = {
@@ -144,12 +151,6 @@ NOTES = {
 # Why a Work in Needs retry is there because AgentDeck broke, not because the work did (#2888).
 # A failed test run, a conflict and asked-for changes are ordinary outcomes and carry none.
 BUG_CHAT_STOPPED = "chat_stopped"
-# A deck-run Work's agent ended a turn without a next step even after the deck asked (#2960).
-BUG_ENDED_WITHOUT_NEXT_STEP = "ended_without_next_step"
-# A ready pull request's review chat went quiet with no reviewer running (#2943, #2960).
-BUG_REVIEW_STUCK = "review_stuck"
-# A ready pull request's head waited hours with no review started at all (#4579).
-BUG_REVIEW_NEVER_STARTED = "review_never_started"
 # The Deckhand causes that mean a chat's turn died or failed, rather than ended quietly.
 _CHAT_ERRORS = frozenset({"died_mid_turn", "turn_failed"})
 
@@ -159,7 +160,7 @@ class OperatorAttention:
     """The one decision a Work waits on, and what the operator may do about it.
 
     ``reason`` is one factual line, "" when the category says it all. ``actions`` are the
-    allowed action ids, strongest first, always ending in ``hide``. ``target`` names the
+    allowed action ids, strongest first. ``target`` names the
     branch its pull requests merge into, only when that is not ``master``, and
     ``review_url`` is the pull request the ``review`` action opens.
     """
@@ -182,21 +183,6 @@ def _open_outputs(card: WorkCard) -> list:
     return [output for output in card.outputs if not output.settled]
 
 
-def _review_actions(card: WorkCard) -> tuple[str, ...]:
-    """The review actions a Work with an open pull request supports.
-
-    Agent review is a separate Claude reviewer on the Work's review chat (#2736), as
-    independent of the worker as the ChatGPT reviewer, so it is offered wherever that one is.
-    """
-    if not _open_outputs(card):
-        return ()
-    if not review_refs.reviewer_available():
-        # An edition with no reviewer (the public copy, #3623): a person reviews and presses
-        # Merge, so the two review buttons, which would only refuse, are not offered.
-        return (REVIEW,)
-    return (AGENT_REVIEW, CHATGPT_REVIEW, REVIEW)
-
-
 def _review_url(card: WorkCard) -> str:
     return next((output.url for output in _open_outputs(card)), "")
 
@@ -208,18 +194,14 @@ def operator_attention(card: WorkCard, story: WorkStatus) -> OperatorAttention |
     refused while the issue is open.
     """
     attention = _attention(card, story)
-    if attention is not None and getattr(card, "epic_release", False):
-        # One button (#5269): an epic's Merge is its Release.
-        shown = tuple(RELEASE if action == MERGE else action for action in attention.actions)
-        attention = replace(attention, actions=shown)
     if attention is not None and getattr(card, "finish_held", ""):
         # A part is finished after its epic's release and its live check (#5269).
         kept = tuple(action for action in attention.actions if action != FINISH)
         attention = replace(attention, actions=kept)
     if attention is None or CLOSE in attention.actions or not close_offered(card):
         return attention
-    kept = tuple(action for action in attention.actions if action not in {FINISH, HIDE})
-    return replace(attention, actions=(*kept, CLOSE, HIDE))
+    kept = tuple(action for action in attention.actions if action != FINISH)
+    return replace(attention, actions=(*kept, CLOSE))
 
 
 def _attention(card: WorkCard, story: WorkStatus) -> OperatorAttention | None:
@@ -236,13 +218,15 @@ def _attention(card: WorkCard, story: WorkStatus) -> OperatorAttention | None:
     url = _review_url(card)
 
     def made(category: str, reason: str, *actions: str) -> OperatorAttention:
-        return OperatorAttention(category, reason, (*actions, HIDE), target, url)
+        return OperatorAttention(category, reason, tuple(actions), target, url)
 
     if story.kind == NOT_STARTED:
         # Close issue for one a person handled themselves or does not want done (#3562).
-        return made(UNSTARTED, row_reason, START, OPEN, CLOSE)
-    if card.derived is not None:
-        return _derived(card, row_reason, made)
+        # Not Start (#5826): the Work Controller's intake starts every labelled issue, and the
+        # retired Start press only refuses (#5829).
+        return made(UNSTARTED, row_reason, OPEN, CLOSE)
+    if getattr(card, "controller", None) is not None and story.kind == CONTROLLER_OWNER:
+        return _controller(card, row_reason, made)
     if (
         story.tone == DONE
         and card.awaiting_finish
@@ -253,7 +237,14 @@ def _attention(card: WorkCard, story: WorkStatus) -> OperatorAttention | None:
         return made(ISSUE_CLOSED, "Merged" if _merged_any(card) else "", FINISH, ANSWER)
 
     waiting = waiting_attention(card)
+    controlled = _controller_extra(card)
     # A chat's wait keeps the row's own reason, which never names the chat (#2224).
+    if story.kind == CHAT_QUESTION and controlled:
+        first = next(item for item in waiting if item.asks)
+        answer = ANSWER if first.answered_by_message else OPEN
+        return made(NEEDS_ANSWER, row_reason, *controlled, answer)
+    if story.kind == CHAT_ACTION and controlled:
+        return made(NEEDS_ANSWER, row_reason, *controlled, OPEN)
     if story.kind == CHAT_QUESTION:
         first = next(item for item in waiting if item.asks)
         return made(NEEDS_ANSWER, row_reason, ANSWER if first.answered_by_message else OPEN)
@@ -268,100 +259,29 @@ def _attention(card: WorkCard, story: WorkStatus) -> OperatorAttention | None:
     return made(WORK_ERROR, story.summary.rstrip("."), INSPECT)
 
 
-def _derived(card: WorkCard, row_reason: str, made) -> OperatorAttention:
-    """The category of a Work the deck runs itself, from its derived status alone (#2944).
+def _controller_extra(card: WorkCard) -> tuple[str, ...]:
+    """The owner's Controller control kept beside a chat's open question (#5826): the
+    question keeps its own path, and Merge or It works stays offered while it is asked."""
+    view = getattr(card, "controller", None)
+    if view is None:
+        return ()
+    if view.press_offered:
+        return (MERGE,)
+    if view.try_offered:
+        return (TRIED_OK,)
+    return ()
 
-    A question waits on an answer; a died or stalled turn on a person to start it again, a
-    merged or closed issue on a person to finish it; a reviewed and tested pull request on a
-    person's Merge. A turn that ended without a next step after the deck asked for one, and a
-    review no reviewer ran, are AgentDeck bugs (#2960): the deck asks for a next step and starts
-    every review by itself.
-    """
-    kind = card.derived.kind
-    if kind in {"question", "asked_in_chat"} and card.derived.ready_pr is not None:
-        # Its pull request is Ready for merge too (#4294): the question keeps the headline,
-        # and Merge stays offered beside it rather than hidden until the answer.
-        answer = (ANSWER, OPEN) if kind == "asked_in_chat" else (OPEN,)
-        return OperatorAttention(
-            NEEDS_ANSWER, row_reason, (*answer, MERGE, HIDE), ", ".join(card.targets),
-            _review_url(card),
-        )
-    if kind == "reviews_not_passed":
-        if card.derived.final_reviews:
-            return made(NEEDS_ANSWER, row_reason, OPEN)
-        return made(NEEDS_ANSWER, "Reviews not passed · " + row_reason, OPEN)
-    if kind == "spec_wait" and card.derived.spec_rev:
-        # A posted spec waiting for approval (#3247) is approved from the deck (#5383).
-        return made(NEEDS_ANSWER, row_reason, APPROVE_SPEC, OPEN)
-    if kind in {"question", "review_escalated", "spec_wait"}:
-        # The reviewer's escalation is a question for the owner too (#3216).
-        return made(NEEDS_ANSWER, row_reason, OPEN)
-    if kind == "asked_in_chat":
-        # The agent's reply asks the person something (#3887): a message answers it.
-        return made(NEEDS_ANSWER, row_reason, ANSWER, OPEN)
-    if kind == "ready":
-        # The release checked the review and the tests at these heads itself (#2960).
-        return OperatorAttention(
-            READY_FOR_MERGE, row_reason, (MERGE, OPEN, HIDE), ", ".join(card.targets),
-            _review_url(card),
-        )
-    if kind == "unfinished":
-        cause = BUG_ENDED_WITHOUT_NEXT_STEP if card.derived.bug else ""
-        return _bug(made(NEEDS_RETRY, row_reason, ANSWER, OPEN), cause)
-    if kind == "died":
-        return _bug(made(NEEDS_RETRY, row_reason, ANSWER, OPEN), BUG_CHAT_STOPPED)
-    if kind == "login_expired":
-        # The account's sign-in expired (#3354): a person signs in again, not AgentDeck's bug.
-        return made(NEEDS_RETRY, row_reason, ANSWER, OPEN)
-    if kind == "model_refused":
-        # The account cannot use the chat's model (#5358): every turn fails the same way, so
-        # a person starts it again on another model. The model was a person's pick, not the
-        # deck's defect. No Answer: a message to this chat fails the same way.
-        return made(NEEDS_RETRY, row_reason, OPEN)
-    if kind == "retry_cancelled":
-        # A person cancelled the retry at the reset (#4074): nothing starts it again, so it
-        # stays theirs, but the deck knows why it stopped and did nothing wrong.
-        return made(NEEDS_RETRY, row_reason, ANSWER, OPEN)
-    if kind == "memory_stopped":
-        # Its memory cap stopped it and the deck's wakes are used up (#5204): the work was
-        # too heavy, not AgentDeck's defect.
-        return made(NEEDS_RETRY, row_reason, ANSWER, OPEN)
-    if kind == "cut_off":
-        # Its process died mid-turn and no revival is coming (#3008): a person starts it
-        # again. Not filed as a bug: a restart or a memory kill is not the deck's defect.
-        return made(NEEDS_RETRY, row_reason, ANSWER, OPEN)
-    if kind == "stalled":
-        return made(NEEDS_RETRY, row_reason, OPEN)
-    if kind == "closed":
-        # With what the agent's live check found, which the status line carries (#3141): its
-        # result words only, and no pull request names (#3720). The Work page has the note.
-        live = card.derived.summary.partition(" · ")[2].partition(": ")[0]
-        said = " · ".join(part for part in ("Merged" if _merged_any(card) else "", live) if part)
-        return made(ISSUE_CLOSED, said, FINISH, ANSWER)
-    if kind == "live_failed":
-        # The merged change failed its live check (#3141): its agent reopens the issue, and
-        # until it does a person reads why, and may still finish it.
-        return made(NEEDS_ANSWER, row_reason, OPEN, FINISH)
-    if kind == "not_live":
-        # Merged, but part of it is not running yet (#3220): someone deploys it, then the
-        # agent checks again. Or the owner closes it unproven (#4126): the row says what is
-        # unproven, and only a person's Finish lets it go.
-        return made(NEEDS_ANSWER, row_reason, OPEN, FINISH)
-    if kind == "pr_held":
-        # The spec-only label (#3097): nothing in the deck merges it, a person decides.
-        return made(RELEASE_BLOCKED, row_reason, OPEN, INSPECT)
-    if kind == "pr_stuck":
-        # A pull request whose hold nothing moved for hours (#3097): a lost pass, findings that
-        # never arrived, tests nobody ran. A slow lane is not the deck's, but a ready head no
-        # review ever started on is (#4579): every ready head is reviewed by itself.
-        cause = BUG_REVIEW_NEVER_STARTED if card.derived.bug else ""
-        return _bug(made(NEEDS_RETRY, row_reason, OPEN, INSPECT), cause)
-    if kind == "review_stuck":
-        # Every ready head is reviewed by itself, so a review nobody ran is the deck's (#2960).
-        return _bug(
-            made(NEEDS_RETRY, row_reason, OPEN, *_review_actions(card)), BUG_REVIEW_STUCK
-        )
-    return made(WORK_ERROR, row_reason, INSPECT)
+
+def _controller(card: WorkCard, row_reason: str, made) -> OperatorAttention:
+    """The category of a Work the Work Controller waits on the owner for (#5826). Merge only
+    for its Merge press of the Ready the page shows, Tried it only for a live try; any other
+    owner blocker opens the Work, where its blockers are listed."""
+    view = card.controller
+    if view.press_offered:
+        return made(READY_FOR_MERGE, row_reason, MERGE, OPEN)
+    if view.try_offered:
+        return made(TRY_LIVE, row_reason, TRIED_OK, OPEN)
+    return made(RELEASE_BLOCKED, row_reason, OPEN)
 
 
 def _bug(attention: OperatorAttention, cause: str) -> OperatorAttention:

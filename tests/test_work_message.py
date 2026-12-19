@@ -6,7 +6,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from agentdeck.db import Db
@@ -20,6 +20,7 @@ from agentdeck.voice_mode import (
     UNHEARD_LINE,
     VOICE_LINE,
     VOICE_LINE_FI,
+    talk_line,
 )
 from agentdeck.web import deps, routes_works
 from agentdeck.work import WorkChatFacts, WorkRef, build_work_projection
@@ -189,318 +190,6 @@ def test_a_message_that_cannot_reach_a_running_work_is_refused(client, path, bod
     assert client.app.state.scheduled_messages.rows == {}
 
 
-def test_an_answer_goes_to_the_chat_that_asked_and_only_while_it_asks(client, monkeypatch):
-    """#5535 review 12: two chats of a sub-issue ask. Each relay to the epic names its own
-    question: the check reads that one, and its answer reaches the chat that asked it."""
-    from datetime import UTC, datetime
-
-    from agentdeck.models import (
-        OPEN_QUESTIONS_PREFIX,
-        Capability,
-        InteractionQuestion,
-        PendingInteraction,
-    )
-    from agentdeck.web.work_view import needs_you_stops
-    from agentdeck.work import WorkRef
-    from agentdeck.work_derived import DerivedStatus
-    from agentdeck.work_keeper import each_question, epic_needs_messages, relay_digest
-    from agentdeck.work_overview import WorkAttention, build_work_card
-    from agentdeck.work_story import FrontSections, front_row
-
-    now = datetime(2026, 12, 1, tzinfo=UTC)
-    state, rows = client.app.state.app_state, client.app.state.scheduled_messages.rows
-
-    work = WorkRef("acme/games", 102)
-    own = DerivedStatus(
-        "asked_in_chat", 'Needs you — answer in the chat: "A or B?"',
-        summary='answer in the chat: "A or B?"', at=now, owner="chat-102",
-    )
-    second = WorkAttention("leg-2", "Second", "waiting", "/c", asks=True, question="C or D?",
-                           question_key="chat:leg-2:trailing:3")
-    boxed = WorkAttention("leg-3", "Third", "waiting", "/c", asks=True, question="E or F?",
-                          question_key="box-1", interaction="question")
-
-    class Overview:
-        overview = None
-
-        async def current(self):
-            return self.overview
-
-        def show(self, *attention, degraded=(), derived=own):
-            card = build_work_card(work, issue=None, title="T", attention=attention)
-            card = replace(card, derived=derived)
-            row = replace(front_row(card, current=True), stopped_at=now)
-            front = FrontSections(needs_you=(row,))
-            self.overview = SimpleNamespace(cards=(card,), front=front, degraded=degraded)
-
-    live = {}  # each chat's box now, by leg; none can be read at first
-    reading = {"capabilities": {Capability.INTERACT}, "down": False}
-
-    def current(request, key):
-        if key not in live:
-            raise HTTPException(status_code=404, detail="unknown session")
-        provider = SimpleNamespace(
-            pending_interaction=lambda account, session: (
-                live[key].pop(0) if isinstance(live[key], list) else live[key]
-            ),
-            runtime_unreachable=lambda account, session: reading["down"],
-        )
-        session = SimpleNamespace(
-            key=key, display_title="", capabilities=reading["capabilities"]
-        )
-        return None, session, provider
-
-    monkeypatch.setattr(routes_works, "resolve_current_leg", current)
-    monkeypatch.setattr(routes_works, "_question_advice", lambda *args: {})
-    service = client.app.state.work_overview = Overview()
-    service.show(second, boxed)
-    told = {
-        message.text.split(': "')[1][0]: message
-        for message in epic_needs_messages(
-            needs_you_stops(service.overview, state.chat_identity_key),
-            {work.work_id: "github_issue:acme/games#99"}, lambda parent: "chat-99",
-        )
-    }
-    refs = {first: message.id.rpartition(":")[2] for first, message in told.items()}
-    assert set(refs) == {"A", "C", "E"} and len(set(refs.values())) == 3
-    assert all(refs[first] in message.text for first, message in told.items())
-
-    url = "/api/works/acme/games/102"
-
-    def asking():
-        return {e["ref"]: e["chat_id"] for e in client.get(f"{url}/question").json()["asking"]}
-
-    def answer(first, **more):
-        body = {"text": "The second.", "from": "leg-99", "question": refs[first], **more}
-        return client.post(f"{url}/message", json=body)
-
-    assert asking() == {refs["A"]: "chat-102", refs["C"]: "leg-2", refs["E"]: "leg-3"}
-    # Review 19: a second pass could erase the very asker named by the ref.
-    state.person_words = {"deck": _said()}
-    reads = []
-
-    async def changing():
-        if reads:
-            service.show()
-        reads.append(service.overview)
-        return service.overview
-
-    with monkeypatch.context() as patch:
-        patch.setattr(service, "current", changing)
-        refused = answer("C", **_answer())
-        assert refused.status_code == 409 and len(reads) == 1 and not rows
-    # Even without a second read, the owner can change since the pass. The derived
-    # question has no waiting attention entry, but its ref still names the former owner.
-    service.show()
-    with monkeypatch.context() as patch:
-        patch.setattr("agentdeck.work_router.owner_of_issue", lambda *args: ("new", "games#102"))
-        assert answer("A", **_answer()).status_code == 409 and not rows
-        assert client.post(f"{url}/message", json=_answer()).status_code == 409 and not rows
-    assert answer("A", **_answer()).json()["chat"] == "chat-102"
-    assert len(rows) == 1
-    rows.clear()
-    service.show(second, boxed)
-    # The same caller id on another question is another answer; on the same one it is a retry.
-    for first, chat in (("C", "leg-2"), ("A", "chat-102")):
-        sent = answer(first, id="a-1").json()
-        assert (sent["chat"], sent["already_sent"]) == (chat, False)
-        assert rows[sent["message_id"]].chat_id == chat
-        # The chat may ask something else by then, so the message says what it answers.
-        assert f'your question "{first} or ' in rows[sent["message_id"]].text
-        assert answer(first, id="a-1").json()["already_sent"] is True
-    # Review 17: no other message's id is an answer's, however the two are put together.
-    for plain_id in (f"a-1\n{refs['C']}", f"{refs['C']}\na-1"):
-        body = {"text": "Also this.", "from": "leg-99", "id": plain_id}
-        sent = client.post(f"{url}/message", json=body).json()
-        assert (sent["chat"], sent["already_sent"]) == ("chat-102", False)
-        assert "Also this." in rows.pop(sent["message_id"]).text
-    assert len(rows) == 2
-    # A message leaves a box open, so it is refused with where to answer.
-    boxed_answer = answer("E")
-    assert boxed_answer.status_code == 409 and "question box" in boxed_answer.json()["detail"]
-    # Review 13: its box is the entry with its ref. The chat's next box, read before the next
-    # pass, is never its target, and the question it replaced no longer asks. A set of open
-    # questions is matched by the questions it holds, not by the set's id.
-    def box(key, *ids):
-        asked = tuple(InteractionQuestion(id=qid, header="", prompt="E or F?") for qid in ids)
-        return PendingInteraction(id=key, kind="question", thread_id="", turn_id=None,
-                                  title="", questions=asked)
-
-    def boxes():
-        found = client.get(f"{url}/question").json()
-        at = {e["interaction"]["id"]: e["ref"] for e in found["questions"] if e["interaction"]}
-        return at, refs["E"] in {e["ref"] for e in found["asking"]}
-
-    assert boxes() == ({}, True)  # unread is not answered
-    live["leg-3"] = box("box-1", "q1")
-    assert boxes() == ({"box-1": refs["E"]}, True)
-    live["leg-3"] = box("box-2", "q1")
-    assert boxes() == ({"box-2": ""}, False)
-    # Review 14: answered before the next pass, its chat shows no box, so it no longer asks.
-    # No box from a chat the deck cannot read now proves nothing.
-    live["leg-3"] = None
-    assert boxes() == ({}, False)
-    for unread in ({"down": True}, {"capabilities": set()}):
-        with monkeypatch.context() as patch:
-            for name, value in unread.items():
-                patch.setitem(reading, name, value)
-            assert boxes() == ({}, True)
-    # Review 16: the box offered is the one whose ids are checked, whatever a later read shows.
-    live["leg-3"] = [box("box-2", "q1"), box("box-1", "q1")]
-    assert boxes() == ({"box-2": ""}, False)
-    live["leg-3"] = [box("box-1", "q1"), box("box-2", "q1")]
-    assert boxes() == ({"box-1": refs["E"]}, True)
-    live["leg-3"] = [None, box("box-1", "q1")]  # shown only to the second read: no target
-    assert boxes() == ({}, True)
-    several = replace(boxed, question_key=f"{OPEN_QUESTIONS_PREFIX}1",
-                      question_ids=("leg-3:q1", "leg-3:q2"))
-    service.show(second, several)
-    [several_ref] = [
-        relay_digest(stop) for stop in each_question(needs_you_stops(service.overview))
-        if stop.asks == "box"
-    ]
-    for ids, ref in ((("q1", "q2"), several_ref), (("q2",), ""), (("q1", "q3"), "")):
-        live["leg-3"] = box(f"{OPEN_QUESTIONS_PREFIX}9", *ids)
-        assert boxes()[0] == {f"{OPEN_QUESTIONS_PREFIX}9": ref}
-    # Review 18: the Work's own question with no name yet is no relay's, so it is not listed.
-    plain = DerivedStatus("question", "Needs you — E or F?", summary="E or F?", at=now,
-                          owner="chat-102")
-    live.clear()
-    service.show(second, derived=plain)
-    assert needs_you_stops(service.overview)[0].asks == "box"
-    assert asking() == {refs["C"]: "leg-2"}
-    service.show(second, boxed)
-    # A pass that missed a read may hold a question that was answered: nothing is sent.
-    service.show(second, boxed, degraded=("interactions",))
-    for first in ("A", "C", "E"):
-        assert answer(first).status_code == 503
-    assert len(rows) == 2
-    # Review 14: the chat's provider would drop its own question quoted back ("Stuck?"), so the
-    # answer quotes it in lower case: a ref names nothing once it closed (review 15). An answer
-    # may be as long as any message, whatever it quotes.
-    from agentdeck import work_message
-
-    state.sessions = {"leg-2": SimpleNamespace(provider_id="claude_code")}
-    service.show(replace(second, question="Stuck? C or D?"), boxed)
-    for text in ("The second.", "y" * work_message.MAX_TEXT):
-        sent = answer("C", text=text)
-        told = rows[sent.json()["message_id"]]
-        assert (sent.status_code, told.chat_id) == (202, "leg-2")
-        assert f'your question "stuck? c or d?":\n\n{text}' in told.text
-        assert "Stuck?" not in told.text and refs["C"] not in told.text
-    service.show(second, boxed)
-    sent = answer("C", text="y" * work_message.MAX_TEXT)
-    assert sent.status_code == 202 and 'your question "C or' in rows[sent.json()["message_id"]].text
-    for text in ("y" * (work_message.MAX_TEXT + 1), "Stuck? No.", "  "):
-        assert answer("C", text=text).status_code == 422
-    assert len(rows) == 5
-    # The second chat's question is answered, the Work still asks the first: only that one is
-    # gone, and a late answer to it reaches nobody. A pass that could not read says so.
-    service.show()
-    assert asking() == {refs["A"]: "chat-102"}
-    assert answer("C").status_code == 409 and answer("E").status_code == 409
-    service.show(degraded=("interactions",))
-    assert answer("C").status_code == 503
-    assert len(rows) == 5
-    assert relay_digest(needs_you_stops(service.overview)[0]) == refs["A"]
-
-
-def test_the_owners_answer_goes_to_the_works_own_chat_while_no_other_asks(client, monkeypatch):
-    """#5535 review 18 (the owner's pick, Simplify): with a second chat of the Work asking,
-    nothing proves which one the owner answered, whatever the deck chat's reply mentions."""
-    from agentdeck.work_overview import WorkAttention, build_work_card
-
-    state, rows = client.app.state.app_state, client.app.state.scheduled_messages.rows
-    work, url = WorkRef("acme/games", 102), "/api/works/acme/games/102/message"
-    overview = client.app.state.work_overview.overview
-
-    def ask(leg, **more):
-        return WorkAttention(leg, "T", "waiting", "/c", asks=True, question="Ship it?", **more)
-
-    def show(*attention, number=102):
-        card = build_work_card(
-            WorkRef("acme/games", number), issue=None, title="T", attention=attention
-        )
-        overview.cards, overview.degraded = (card,), ()
-
-    reply = "games#102: “Ship it?” is still pending. Which branch?"
-
-    def passed(words="main", send_id="send-1", reply=reply, **more):
-        state.person_words = {"deck": _said(words=words, send_id=send_id, reply=reply)}
-        return client.post(url, json=_answer(words, answered_reply=reply, **more))
-
-    named, unnamed = ask("leg-2", question_key="chat:leg-2:trailing:3"), ask("leg-2")
-    box = ask("leg-2", question_key="box-1", interaction="question")
-    for attention in ((named,), (unnamed,), (box,), (ask("leg-102"), named)):
-        show(*attention)
-        refused = passed()
-        assert refused.status_code == 409 and "another chat of this Work" in refused.text
-    show(named)
-    overview.degraded = ("interactions",)  # that chat's question may be the one not read
-    assert passed().status_code == 503
-    assert rows == {}
-    # Its own chat alone asks, by any leg, or another Work's chat does, or none.
-    for n, attention in enumerate(((ask("leg-102"),), (ask("chat-102"),), ())):
-        show(*attention)
-        assert passed(send_id=f"own-{n}").json()["chat"] == "chat-102"
-    show(named, number=103)
-    assert passed(send_id="own-3").json()["chat"] == "chat-102"
-    assert len(rows) == 4
-    # A retry after a second chat started asking still says it was sent, and sends nothing.
-    show(named)
-    assert passed(send_id="own-3").json()["already_sent"] is True
-    assert len(rows) == 4
-    # A retry names the stored recipient even after an ownership change, including
-    # when another request stores the original just before this request writes.
-    show()
-    with monkeypatch.context() as patch:
-        patch.setattr("agentdeck.work_router.owner_of_issue", lambda *args: ("new", "games#102"))
-        retry = passed(send_id="own-3").json()
-        assert retry["already_sent"] and retry["chat"] == "chat-102"
-        original = rows.pop(retry["message_id"])
-
-        def competing(message):
-            assert message.id == original.id and message.chat_id == "new"
-            rows[original.id] = original
-            return None
-
-        patch.setattr(client.app.state.scheduled_messages, "schedule", competing)
-        assert passed(send_id="own-3").json() == retry
-        assert len(rows) == 4
-    # Review 16: the quoted reply may hold a question its provider would drop the message
-    # for; it goes in lower case. The owner's own words are never reworded.
-    show()
-    stuck = "games#102 asks: Stuck? C or D?"
-    sent = passed("The Second.", "own-4", stuck)
-    told = rows[sent.json()["message_id"]].text
-    assert "The Second." in told and "asks: stuck? c or d?" in told and "Stuck?" not in told
-    assert passed("Stuck? No.", "own-5", stuck).status_code == 422
-    assert len(rows) == 5
-    assert all(row.chat_id == "chat-102" for row in rows.values())
-    assert work.work_id == overview.cards[0].work_id
-
-    # A receipt is about the original send. A new owner may reject the same words,
-    # become the sender itself, or leave the Work without a chat.
-    state.sessions["chat-102"].provider_id = "codex"
-    state.sessions["new"] = SimpleNamespace(provider_id="claude_code")
-    words = "Stuck? No."
-    original = passed(words, "own-6").json()
-    ordinary = {"from": "leg-99", "text": words, "id": "repeat"}
-    plain = client.post(url, json=ordinary).json()
-    assert words in rows[original["message_id"]].text
-    assert len(rows) == 7
-    before = rows.copy()
-    for owner in (("new", "games#102"), None, ("deck", "games#102")):
-        monkeypatch.setattr("agentdeck.work_router.owner_of_issue", lambda *args, who=owner: who)
-        assert passed(words, "own-6").json() == {**original, "already_sent": True}
-        assert client.post(url, json=ordinary).json() == {**plain, "already_sent": True}
-        # A known id must not bypass the token or owner-word checks.
-        assert client.post(url, json=_answer(words, **{"from": "tok-99"})).status_code == 403
-        assert client.post(url, json=_answer("other")).status_code == 409
-        assert passed(words, "fresh").status_code == (422 if owner and owner[0] == "new" else 409)
-        assert rows == before
-
-
 async def test_a_message_is_delivered_to_the_other_chat_and_leaves_its_owner_question(tmp_path):
     """Through the real store and dispatcher: Work B's chat gets the text, and since another
     agent is not the owner, B's open question to the owner and its report stay (#3909 review).
@@ -653,6 +342,22 @@ def test_the_deck_chat_passes_on_the_owners_own_answer(client):
     assert not yes["already_sent"] and yes["message_id"].startswith("owner-answer:")
     assert len(rows) == 3
     state.person_words = {"deck": _said(words=words)}
+    # Heard read aloud (#5767), the question is all the Work is quoted; the deck chat may
+    # pass its reply whole. They heard which Work it is, and neither text names another.
+    for question, rest, taken in (
+        ("🔊 Approve games#102?", "The spec is ready.", True),
+        ("🔊 Approve it?", REPLY, False),
+        ("🔊 Approve games#102?", "Or games#103 first.", False),
+    ):
+        heard = _said(words="Joo", send_id="send-3", reply=question)
+        state.person_words = {"deck": heard._replace(whole_reply=f"{question}\n\n{rest}")}
+        spoken = client.post(url, json=_answer("Joo", answered_reply=f"{question} {rest}"))
+        assert spoken.status_code == (202 if taken else 409), spoken.text
+        if taken:
+            row_text = rows.pop(spoken.json()["message_id"]).text
+            assert f"It answered the deck chat's reply:\n> {question}\n" in row_text
+        assert len(rows) == 3
+    state.person_words = {"deck": _said(words=words)}
     # A notice back still finds the deck chat from this header.
     notice = {"reply_to": row.id, "update": "answered", "text": "Building.", "from": "leg-102"}
     assert client.post("/api/sessions/deck-leg/notes", json=notice).status_code == 202
@@ -673,6 +378,7 @@ def test_the_deck_chat_passes_on_the_owners_own_answer(client):
         SHORT_ANSWER_LINE,
         UNHEARD_LINE.format(heard="nothing yet"),
         f"{UNHEARD_LINE.format(heard='Done.')}\n\n{SHORT_ANSWER_LINE}",
+        talk_line("The helper read it as: do not approve (games#103)"),
     ],
 )
 @pytest.mark.parametrize("copy", ["own", "own and caution", "whole"])

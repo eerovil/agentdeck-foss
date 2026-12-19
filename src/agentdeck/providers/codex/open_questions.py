@@ -242,5 +242,6 @@ def answer_message(entries: list[dict[str, Any]], answers: dict[str, list[str]])
     head = "My answer to your question:" if len(entries) == 1 else "My answers to your questions:"
     parts = [head]
     for entry in entries:
-        parts.append(f"> {entry['title']}\n\n" + "\n".join(answers[entry["id"]]))
+        quoted = entry["title"].replace("\n", "\n> ")
+        parts.append(f"> {quoted}\n\n" + "\n".join(answers[entry["id"]]))
     return "\n\n".join(parts)

@@ -331,11 +331,34 @@ def _ownership_label(
     try:
         from .. import github_accounts, poller_ops
 
-        targets = poller_ops.issue_label_targets(github_accounts.poller_root())
+        targets = _start_label_targets(poller_ops, github_accounts)
         return ownership_label_to_add(argv, target_repo(argv, remote=remote), targets)
     except Exception as exc:  # noqa: BLE001 — the label is a default, never a gate
         _note(f"could not read the poller manifests ({exc}); filing without an ownership label")
         return None
+
+
+def _start_label_targets(poller_ops, github_accounts) -> tuple:
+    """Each managed repository's start labels: the Work Controller's own for a repository it
+    runs, the poller's for the rest (#5827). The Controller's are read first, so a poller
+    manifest that cannot be read never hides them; a repository it runs with no labels gets
+    no start label at all. A host config that cannot be read leaves the poller's."""
+    try:
+        from ..config import load_config
+
+        controller = load_config().work_controller
+        run = controller.repositories if controller.enabled else []
+    except Exception:  # noqa: BLE001 — the labels are a default and a warning, never a gate
+        run = []
+    own = tuple(poller_ops.LabelTarget(r.repository, tuple(r.labels)) for r in run if r.labels)
+    try:
+        targets = poller_ops.issue_label_targets(github_accounts.poller_root())
+    except Exception:
+        if own:
+            return own
+        raise
+    names = {r.repository.lower() for r in run}
+    return tuple(t for t in targets if t.repository.lower() not in names) + own
 
 
 def _warn_misplaced_label(argv: list[str], remote: str | None) -> None:
@@ -352,7 +375,7 @@ def _warn_misplaced_label(argv: list[str], remote: str | None) -> None:
 
         repository = target_repo(argv, remote=remote)
         found = misplaced_start_label(
-            argv, repository, poller_ops.issue_label_targets(github_accounts.poller_root())
+            argv, repository, _start_label_targets(poller_ops, github_accounts)
         )
     except Exception:  # noqa: BLE001 — a warning, never a reason to fail the write
         return
@@ -360,9 +383,9 @@ def _warn_misplaced_label(argv: list[str], remote: str | None) -> None:
         wrong, right = found
         _note(
             f"warning: '{wrong}' does not start a Work in {repository}, so no agent will "
-            f"pick this issue up. Its start label is '{right}'. Start it with POST "
-            f"$AGENTDECK_URL/api/works/<owner>/<repo>/<issue number>/start, which picks the "
-            "label itself"
+            f"pick this issue up. Its start label is '{right}'. Add it with `gh issue edit "
+            f"<n> --repo <owner>/<repo> --add-label {right}`; its Work page then says what "
+            "still holds the start."
         )
 
 
@@ -477,11 +500,20 @@ def _tell_deck_filed(stdout: str, environment: dict[str, str]) -> None:
 
 EXIT_COMPLETION_CHECK = 3
 
+COMPLETION_CHECK = (
+    "Look back past the latest subtask. What was the person trying to make work in real use?"
+    " Does the evidence you just collected still show that problem? If so, use the data you"
+    " have now to run a safe, reversible offline experiment on a possible improvement before"
+    " closing, within your authority. Compare against the current result. Completing a"
+    " diagnostic tool or posting measurements can leave the original problem open."
+    " Respect later decisions, explicit limits, research-only requests and stops."
+    " Do not ship or change scope without permission. If blocked, finish independent work"
+    " and recommend a choice and ask for the specific missing decision."
+)
+
 
 def _check_completion(issue: str, env: dict[str, str]) -> bool:
     """Return True only for a preflight. The real gh has not been called yet."""
-    from ..work_endings import COMPLETION_CHECK
-
     base = env.get("AGENTDECK_URL", "").strip().rstrip("/")
     key = env.get("AGENTDECK_SESSION_KEY", "").strip()
     sid = env.get("CODEX_THREAD_ID") or env.get("CLAUDE_CODE_SESSION_ID")

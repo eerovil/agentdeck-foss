@@ -23,6 +23,21 @@ from conftest import (
 )
 from public_copy import shipped
 
+#: `be_slow.py` for the inner test files below. Now and then the kernel counts nearly a whole
+#: sleep as waiting for a CPU, which the cap takes off (#5801: 13 of 19,200 sleeps of 0.07 s),
+#: so one plain sleep past the cap can look fast. This goes on until the cap's own clock has
+#: charged the time. It stops after 5 s, so a cap that charges no sleep cannot hang the run.
+BE_SLOW = """
+import time
+
+from conftest_under_test import _clock, since, unloaded_s
+
+def be_slow(seconds):
+    start = _clock()
+    while unloaded_s(*since(start)) < seconds and time.perf_counter() - start[0] < 5:
+        time.sleep(seconds / 5)
+"""
+
 
 def test_a_test_over_the_cap_twice_fails_naming_itself_and_its_times() -> None:
     assert over_time_cap("tests/t.py::fast", [(1.0, 0.0)], 1.0) is None
@@ -76,14 +91,18 @@ def test_a_sleeping_test_beside_busy_processes_is_charged_its_sleep() -> None:
     try:
         for _ in range(2):
             hogs.append(subprocess.Popen([sys.executable, "-c", "while True: pass"]))
-        start = conftest._clock()
-        time.sleep(0.2)
-        wall, waited = conftest.since(start)
+        # The kernel itself can count a sleep as a wait now and then (see `BE_SLOW`), so one
+        # sleep in three charged in full is enough. A cap that let sleeps off fails them all.
+        charged: list[float] = []
+        while len(charged) < 3 and max(charged, default=0.0) < 0.19:
+            start = conftest._clock()
+            time.sleep(0.2)
+            charged.append(conftest.unloaded_s(*conftest.since(start)))
     finally:
         for hog in hogs:
             hog.kill()
             hog.wait()
-    assert wall - waited >= 0.19
+    assert max(charged) >= 0.19, charged
 
 
 def test_tests_over_the_warning_are_named_slowest_first() -> None:
@@ -206,13 +225,14 @@ def test_a_capsys_test_slow_twice_fails_on_time_not_on_its_output(
     )
     pytester.makepyfile(
         """
-        import time
+        from be_slow import be_slow
 
         def test_prints(capsys):
             print("hello")
-            time.sleep(0.03)
+            be_slow(0.03)
             assert capsys.readouterr().out == "hello\\n"
-        """
+        """,
+        be_slow=BE_SLOW,
     )
     monkeypatch.setenv(TIME_CAP_ENV, "0.01")
     result = pytester.runpytest_inprocess("-p", "no:xdist", "-p", "no:cacheprovider")
@@ -238,14 +258,13 @@ def test_a_deploy_is_counted_and_listed_but_not_timed(
     )
     pytester.makepyfile(
         """
-        import time
-
         import pytest
+        from be_slow import be_slow
         from conftest_under_test import deploy_off_the_clock
 
         def deploy(seconds=0.0):
             with deploy_off_the_clock():
-                time.sleep(seconds)
+                be_slow(seconds)
 
         @pytest.fixture
         def deployed_often():
@@ -257,7 +276,7 @@ def test_a_deploy_is_counted_and_listed_but_not_timed(
 
         def test_slow_beside_a_deploy():
             deploy(0.01)
-            time.sleep(0.07)
+            be_slow(0.07)
 
         def test_five(deployed_often):
             for _ in range(5):
@@ -266,7 +285,8 @@ def test_a_deploy_is_counted_and_listed_but_not_timed(
         def test_six():
             for _ in range(6):
                 deploy()
-        """
+        """,
+        be_slow=BE_SLOW,
     )
     args = ("-p", "no:xdist", "-p", "no:cacheprovider")
     monkeypatch.setenv(TIME_CAP_ENV, "0.05")
@@ -301,9 +321,8 @@ def test_a_sixth_deploy_fails_the_test_however_its_error_is_lost(
     )
     pytester.makepyfile(
         """
-        import time
-
         import pytest
+        from be_slow import be_slow
         from conftest_under_test import deploy_off_the_clock
 
         @pytest.fixture
@@ -317,7 +336,7 @@ def test_a_sixth_deploy_fails_the_test_however_its_error_is_lost(
 
         def slow_then(runs, second):
             runs.append(1)
-            time.sleep(0.02)
+            be_slow(0.02)
             deploy(5 if len(runs) == 1 else second)
 
         def test_second_run(runs):
@@ -363,7 +382,8 @@ def test_a_sixth_deploy_fails_the_test_however_its_error_is_lost(
         def test_second_run_five_then_an_error(runs):
             slow_then(runs, 5)
             assert len(runs) == 1
-        """
+        """,
+        be_slow=BE_SLOW,
     )
     args = ("-p", "no:xdist", "-p", "no:cacheprovider")
     monkeypatch.setenv(TIME_CAP_ENV, "0.01")

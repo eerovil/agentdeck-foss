@@ -1301,7 +1301,6 @@ def test_an_accepted_async_question_is_the_turns_last_question(tmp_path):
     """#4177: Codex 0.166's ``request_user_input_async`` returns at once, so the turn
     ends with no question box. Its question becomes the reply's last paragraph, so the
     Work waits for the answer in the chat, until a message follows it."""
-    from agentdeck.work_derived import asked_in_last_paragraph
 
     def ask(call_id, title, accepted=True):
         arguments = json.dumps({"questions": [{"title": title, "options": ["A", "B"]}]})
@@ -1322,7 +1321,6 @@ def test_an_accepted_async_question_is_the_turns_last_question(tmp_path):
     closing = _message("assistant", said)
     last = write([*ask("c1", "Choose  graphics scope"), closing])
     assert last == f"{said}\n\nChoose graphics scope?"
-    assert asked_in_last_paragraph(last)
 
     # A turn that only called the tool, with no words of its own after the prompt.
     meta_lines = [_message("user", "Plan the graphics"), *ask("c1", "Scope?")]
@@ -1357,7 +1355,6 @@ def test_an_accepted_async_question_is_the_turns_last_question(tmp_path):
     call[0]["payload"]["arguments"] = two
     last = write([*call, closing])
     assert last == f"{said}\n\nHow much should the deck do automatically? (and 1 more in the chat)"
-    assert asked_in_last_paragraph(last) == "How much should the deck do automatically?"
     # The chat shows the call as the agent's message, not a collapsed tool row.
     events = transcripts.read_events(path).events
     asked = next(event for event in events if event.text and "Questions for you" in event.text)
@@ -1366,9 +1363,40 @@ def test_an_accepted_async_question_is_the_turns_last_question(tmp_path):
         "Questions for you:\n\n"
         "**1. How much should the deck do automatically? I recommend one project. "
         "Sizes are estimates.**\n- Try one project\n- Add an option\n\n"
-        "**2. Which decisions cost you the most time? An example would help.**\n"
+        "**2. Which  decisions cost you the most time? An example would help.**\n"
         "- Scope — before coding\n- None of these"
     )
+    # #5755: a question's own context keeps its paragraphs; the Work quotes the question.
+    told = ask("c9", "\n Fix it now?\r\n \n\nLogs show 9 errors.\r\n  - not why\n")
+    assert write([*told, closing]) == f"{said}\n\nFix it now?"
+    path.write_text("".join(json.dumps(line) + "\n" for line in [*told, closing]))
+    assert transcripts.read_events(path).events[0].text == (
+        "A question for you:\n\n**Fix it now?**\n\nLogs show 9 errors.\n  - not why\n\n- A\n- B"
+    )
+    # A code block with a blank line stays whole, under a question that is bold alone.
+    code = "Fix it now?\n```\na\n\n  b   c\n```\n\nNine errors?"
+    told = ask("c11", code)
+    assert write([*told, closing]) == f"{said}\n\nFix it now?"
+    path.write_text("".join(json.dumps(line) + "\n" for line in [*told, closing]))
+    assert transcripts.read_events(path).events[0].text == (
+        "A question for you:\n\n" + code.replace("Fix it now?", "**Fix it now?**") + "\n\n- A\n- B"
+    )
+    # A code block, heading, list or table keeps its own line start, under the question's number.
+    starts = ask("c12", "x")
+    opened = (
+        "```\n  a\n\nb\n```\n\nWhy.",
+        "# Fix it?",
+        "  - One?\n  - Two?",
+        "| A |\n|---|",
+        "    a  b\n    c",
+    )
+    starts[0]["payload"]["arguments"] = json.dumps({"questions": [{"title": t} for t in opened]})
+    path.write_text("".join(json.dumps(line) + "\n" for line in [*starts, closing]))
+    assert transcripts.read_events(path).events[0].text == "Questions for you:\n\n" + "\n\n".join(
+        (*(f"**{n}.**\n{t}" for n, t in enumerate(opened[:4], 1)), "**5. a  b**\n    c")
+    )
+    untitled = ask("c10", "Late reply\n\nWhy? Logs show 9 errors.")
+    assert write([*untitled, closing]) == f"{said}\n\nLate reply?"
     assert write([*ask("c5", "Pick the scope."), closing]) == f"{said}\n\nPick the scope?"
     assert write([*ask("c7", "**Which one?** Say."), closing]) == f"{said}\n\n**Which one?**"
     # Helper finds: a choice with only a description shows it alone; nothing is cut.

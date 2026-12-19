@@ -173,6 +173,35 @@ def test_the_oldest_database_on_the_host_gains_the_columns_once_inferred(tmp_pat
         db.close()
 
 
+def test_an_old_question_claim_survives_and_names_no_question(tmp_path):
+    """#5753: a claim from before holds its answer, and no epic is told of it."""
+    from agentdeck.question_answer_store import NewClaim
+
+    path = tmp_path / "claims.db"
+    connection = sqlite3.connect(path)
+    connection.executescript(
+        """
+        CREATE TABLE question_answer_claims (
+            chat_id TEXT NOT NULL, question_key TEXT NOT NULL, answer_digest TEXT NOT NULL,
+            answer TEXT NOT NULL, claimed_at TEXT NOT NULL, PRIMARY KEY (chat_id, question_key)
+        );
+        """
+    )
+    connection.execute(
+        "INSERT INTO question_answer_claims VALUES ('c', 'old', 'd', 'yes', ?)",
+        (datetime.now(UTC).isoformat(),),
+    )
+    connection.commit()
+    connection.close()
+    db = Db(path)
+    try:
+        assert db.claim_answers("c", {"old": NewClaim("other", "no")})[0].answer == "yes"
+        assert db.claim_answers("c", {"new": NewClaim("d", "no", "Which?", "box-1")})[0] is None
+        assert db.claimed_answers("c", ["", "box-1"]) == [("box-1", "Which?", "no")]
+    finally:
+        db.close()
+
+
 def test_open_db_applies_every_migration(tmp_path):
     db = open_db(str(tmp_path / "control.db"), 30)
     try:

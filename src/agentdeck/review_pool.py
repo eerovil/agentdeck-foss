@@ -13,21 +13,22 @@ import uuid
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import quote
 
 from . import (
-    final_review,
     review_authority,
     review_history,
     review_limit,
     work_actions,
-    work_review,
 )
 from .review_refs import ReviewBusy
 
 log = logging.getLogger(__name__)
 
 POLICY = "sol-astra-low-v1"
+#: Starts the request id of an ask after no verdict; other ids are hex (#3453).
+NO_VERDICT = "nv"
+#: How many times one head may be reviewed again because its review ended with no verdict.
+MAX_NO_VERDICT = 2
 #: How long a package run's row is kept (#5553): long enough to compare weeks of reviews.
 RUN_DAYS = 90
 #: A package run's unit may outlive the run's own limit by this much, then systemd ends it.
@@ -36,6 +37,13 @@ RUN_SLACK_S = 60
 RUN_GRACE_S = 120
 SOL = "gpt-6.2-sol"
 ASTRA = "gpt-6.3-astra"
+#: A run's unit may start its call only this long before recovery could give it up: a later
+#: one ends without a call, for another attempt may already run (#5749).
+RUN_START_MARGIN_S = 30
+#: A Claude pool (#5749): code reviews are the prepared call the owner chose by measurement,
+#: a design review is a chat on the larger model at its own default effort.
+CLAUDE_POLICY = "sonnet-high-opus-v1"
+CLAUDE_DESIGN = "claude-opus-5-5"
 DRAIN = "Review handoff pending. New reviews are queued."
 
 SCHEMA = """
@@ -90,6 +98,22 @@ END;
 )
 
 
+def missing_event(pull, head, note, request="", generation="", why=""):
+    """The owner alert after ``MAX_NO_VERDICT + 1`` reviews of one head gave no verdict."""
+    text = (
+        f"The review of {pull} at {head} ended {MAX_NO_VERDICT + 1} times with no verdict"
+        " the deck could take in."
+        + (f" Reason: {why}." if why else "")
+        + " Its last closing line:\n\n"
+        + (note.strip() or "(none given)")
+    )
+    # The managed owner alert has its own receipt. It never tells the Work agent.
+    data = {"told": False, "text": review_history.clip_findings(text), "closed": True}
+    if request:
+        data.update(request=request, again=generation)
+    return review_history.missing_verdict_key(pull, head, request, generation), data
+
+
 def alert(c, scope, reason):
     row = c.execute(
         "SELECT id FROM review_alert WHERE scope=? AND reason=?", (scope, reason)
@@ -112,6 +136,27 @@ def outstanding_start(c, token):
     return False
 
 
+def provider_of(account):
+    """The provider whose accounts and models a pool named ``account`` uses."""
+    return str(account).partition(":")[0]
+
+
+def on_claude(account):
+    return provider_of(account) == "claude_code"
+
+
+def policy_of(account):
+    return CLAUDE_POLICY if on_claude(account) else POLICY
+
+
+def paired(review, reviewer=None):
+    """Whether ``[review] reviewer`` and ``pool_account`` name the same provider."""
+    from .agent_review import PROVIDERS
+
+    provider, _, label = str(review.pool_account).partition(":")
+    return bool(label.strip()) and provider == PROVIDERS.get(reviewer or review.reviewer)
+
+
 class Admission:
     """Final Work checks shared by the managed pool and direct reviewer."""
 
@@ -125,6 +170,19 @@ class Admission:
         with closing(sqlite3.connect(self.path, timeout=2)) as c, c:
             c.row_factory = sqlite3.Row
             c.execute("BEGIN IMMEDIATE")
+            yield c
+
+    @contextmanager
+    def read(self):
+        """One moment of the store, for a look that changes nothing.
+
+        Under WAL it waits on nobody and nobody waits on it. ``write`` holds the whole deck
+        database's one write lock: the look at every review after a restart held it for 5 to
+        10 s, and the web pages froze with it (#5629)."""
+        with closing(sqlite3.connect(self.path, timeout=2)) as c:
+            c.row_factory = sqlite3.Row
+            c.execute("PRAGMA query_only = ON")
+            c.execute("BEGIN")
             yield c
 
     work_pulls = None
@@ -142,42 +200,17 @@ class Admission:
             return True
         if work and self.work_pulls and pull not in refs:
             return True
-        if work and self.work_pulls:
-            actual, stamp = work_review.membership(c, work)
-            if isinstance(expected, work_review.Members) and stamp != expected.revision:
-                return True
-            if not stamp or set(actual) != refs:
-                return True
-            if work_review.state(c, work):
-                return starting
-            if len(refs) > 1 and starting:
-                return True
         since = review_limit.since(c, work) if work else 0
         target = review_limit.history(c, pull)
         own = review_limit.decision(target, since)
-        task = final_review.current(target, own)
-        if (own.granted and task) or generation.startswith("grant-"):
-            if (
-                not starting
-                or not own.can_repeat
-                or not task.get("head")
-                or head != task["head"]
-                or generation != "grant-" + task["generation"]
-                or not final_review.active(c, work, pull, task["generation"])
-            ):
-                return True
+        # A final review's grant went with the old Work review (#5829): none starts now.
+        if own.granted or generation.startswith("grant-"):
+            return True
         landed = review_limit.landed(c, refs - {pull})
         for ref in (refs | {pull}) - landed:
             events = review_limit.history(c, ref)
             limit = review_limit.decision(events, since)
-            if starting and ref != pull and limit.stopped:
-                sibling = final_review.current(events, limit)
-                if (own.can_repeat and task and task.get("head")) or (
-                    sibling.get("report")
-                    and final_review.active(c, work, ref, sibling["generation"])
-                ):
-                    continue
-            if not starting and limit.granted and final_review.current(events, limit):
+            if not starting and limit.granted:
                 return True
             if (not starting or ref != pull) and limit.holds_merge:
                 return True
@@ -196,66 +229,12 @@ class Admission:
                     return True
         return False
 
-    def claim_final(self, c, work, expected, authorized, pull, head, base):
-        refs, stamp = work_review.membership(c, work)
-        if (
-            pull not in refs
-            or not isinstance(expected, work_review.Members)
-            or stamp != expected.revision
-            or set(self.work_pulls(work)) != set(refs)
-            or c.execute("SELECT 1 FROM review_merge WHERE pull=?", (pull,)).fetchone()
-        ):
-            return ""
-        action = final_review.claim(c, work, authorized, refs, pull, head, base)
-        if not action:
-            return ""
-        return work_review.reserve_merge(c, work, pull, head, base, action=action)
-
-    def claim_merge(self, pull, head, base, authorized, light, work, expected):
-        with self.write() as c:
-            if isinstance(authorized, final_review.Approval):
-                return self.claim_final(c, work, expected, authorized, pull, head, base)
-            if self.blocked(c, pull, work, expected) or (
-                work
-                and self.work_pulls
-                and work != "github_issue:" + pull
-                and not work_review.allows_merge(c, work, pull, head, authorized, light, expected)
-            ):
-                return False
-            events = review_limit.history(c, pull)
-            if not any(e.kind == "dispatch" for e in events) and (
-                light
-                or review_history.standing_verdict(review_history.at_head(events, head))
-                == authorized
-                and review_history.passed(authorized)
-            ):
-                return work_review.reserve_merge(c, work, pull, head, base)
-            return ""
-
     def merged(self, pull):
         # Merge ends dispatch. Authenticated answers still have to reach their original Work.
         with self.write() as c:
             c.execute("DELETE FROM review_merge WHERE pull=?", (pull,))
 
-    def merge_failed(self, pull, action, blob):
-        if not isinstance(action, str) or not any(
-            f"HTTP {status}" in blob for status in (400, 401, 403, 404, 405, 409, 422)
-        ):
-            return
-        with self.write() as c:
-            held = c.execute(
-                "DELETE FROM review_merge WHERE pull=? AND action=?", (pull, action)
-            ).rowcount
-            # Without its reservation the merge is confirmed: a late refusal undoes nothing.
-            if held and action.startswith("final:"):
-                c.execute(
-                    "UPDATE final_claim SET action=? WHERE pull=? AND action=?",
-                    (final_review.APPROVED, pull, action),
-                )
-
     def reserve_direct(self, work, pull, head, again, now):
-        from .work_router import NO_VERDICT
-
         with self.write() as c:
             retry = again.startswith(NO_VERDICT)
             if c.execute("SELECT 1 FROM review_merge WHERE pull=?", (pull,)).fetchone():
@@ -305,7 +284,7 @@ class Pool(Admission):
             c.execute(
                 "INSERT OR IGNORE INTO review_pool(id,account,phase,since,policy) "
                 "VALUES(1,?,'draining',?,?)",
-                (account, time.time(), POLICY),
+                (account, time.time(), policy_of(account)),
             )
 
     def rows(self, sql, args=()):
@@ -325,29 +304,6 @@ class Pool(Admission):
                 (pull, revision),
             )
 
-    def claim_merge(self, pull, head, base, authorized, light, work="", expected=None):
-        with self.write() as c:
-            if isinstance(authorized, final_review.Approval):
-                return self.claim_final(c, work, expected, authorized, pull, head, base)
-            if self.blocked(c, pull, work, expected) or (
-                work
-                and self.work_pulls
-                and work != "github_issue:" + pull
-                and not work_review.allows_merge(c, work, pull, head, authorized, light, expected)
-            ):
-                return ""
-            history = review_authority.history(c, pull)
-            if any(e.kind == "dispatch" for e in history):
-                return ""
-            events = [e for e in history if e.head == head]
-            if (
-                review_history.standing_verdict(events) != authorized
-                or not (light or review_history.passed(authorized))
-                or any(e.kind == "diff_changed" for e in events)
-            ):
-                return ""
-            return work_review.reserve_merge(c, work, pull, head, base)
-
     def get(self, token):
         return self.rows("SELECT * FROM review_attempt WHERE token=?", (token,))[0]
 
@@ -355,9 +311,29 @@ class Pool(Admission):
         return bool(
             c.execute(
                 "SELECT 1 FROM review_pool WHERE phase='active' AND account=? AND policy=?",
-                (self.account, POLICY),
+                (self.account, policy_of(self.account)),
             ).fetchone()
         )
+
+    def ready(self):
+        with closing(sqlite3.connect(self.path)) as c:
+            return self.active(c)
+
+    def adopt(self):
+        """Take the configured account and rules into the pool's row, whatever its phase, once
+        no review is starting or running under the old ones (#5749). Whether the row has them."""
+        mine = (self.account, policy_of(self.account))
+        with self.write() as c:
+            row = c.execute("SELECT account,policy FROM review_pool").fetchone()
+            if tuple(row) == mine:
+                return True
+            if c.execute(
+                "SELECT 1 FROM review_attempt WHERE status IN ('prepared','dispatching','running')"
+            ).fetchone():
+                return False
+            c.execute("UPDATE review_pool SET account=?,policy=?", mine)
+            log.info("review pool moved from %s to %s", row["account"], self.account)
+            return True
 
     def activate(self):
         """Under the cutover fence, including replay after a failed file rename."""
@@ -365,7 +341,7 @@ class Pool(Admission):
             c.execute(
                 "UPDATE review_pool SET phase='active'"
                 " WHERE phase='draining' AND account=? AND policy=?",
-                (self.account, POLICY),
+                (self.account, policy_of(self.account)),
             )
             if not self.active(c):
                 raise ValueError("Pool identity or phase changed")
@@ -486,17 +462,9 @@ class Pool(Admission):
               ORDER BY (generation=?) DESC,rowid DESC LIMIT 1""",
                 (target, head, generation, generation),
             ).fetchone()
-            if scope := context.get("checklist_scope"):
-                if scope != work_review.checklist_scope(c, target, context["work"]):
-                    raise ReviewBusy("Registration changed before review")
-                if row and row["status"] == "waiting" and not row["generation"]:
-                    prior = json.loads(row["context"])
-                    if not prior.get("asked") and (
-                        prior.get("work") != context["work"]
-                        or prior.get("checklist_scope", scope) != scope
-                    ):
-                        self.retire(c, target, head, "")
-                        row = None
+            if context.get("checklist_scope"):
+                # The pre-review checklist went with the old Work review (#5829).
+                raise ReviewBusy("Registration changed before review")
             if (
                 row
                 and row["status"] == "waiting"
@@ -512,8 +480,6 @@ class Pool(Admission):
             if row:
                 return row
             if not target.startswith("design:"):
-                from .work_router import NO_VERDICT
-
                 claim = c.execute(
                     "SELECT generation FROM review_retry WHERE target=? AND head=?", (target, head)
                 ).fetchone()
@@ -522,28 +488,6 @@ class Pool(Admission):
                 ):
                     raise ReviewBusy("This generation does not own the review retry")
             return self._waiting(c, target, head, generation, context)
-
-    def bind_checklist(self, token, work, scope):
-        """Freeze the checked input before package preparation, also on a resumed wait."""
-        with self.write() as c:
-            row = c.execute(
-                "SELECT * FROM review_attempt WHERE token=? AND status='waiting'", (token,)
-            ).fetchone()
-            if not row:
-                return False
-            pull = row["target"]
-            ctx = json.loads(row["context"])
-            seq = work_review.checklist_seq(c, work, pull, row["head"])
-            if (
-                not seq
-                or ctx.get("work") != work
-                or ctx.get("checklist_scope", scope) != scope
-                or work_review.checklist_scope(c, pull, work) != scope
-            ):
-                return False
-            ctx.update(checklist_scope=scope, checklist_seq=seq)
-            c.execute("UPDATE review_attempt SET context=? WHERE token=?", (json.dumps(ctx), token))
-            return True
 
     @staticmethod
     def _waiting(c, target, head, generation, context):
@@ -579,6 +523,20 @@ class Pool(Admission):
                 "UPDATE review_attempt SET context=? WHERE token=?", (json.dumps(ctx), row["token"])
             )
             return True
+
+    def waiting(self, *key):
+        """The code reviews waiting to start, with the retries not yet made an attempt; only the
+        one at ``key`` (target, head, generation) when given."""
+        return self.rows(
+            """SELECT * FROM (SELECT target,head,generation,token,context FROM review_attempt
+            WHERE status='waiting' AND target NOT LIKE 'design:%'
+            UNION ALL SELECT target,head,generation,NULL,json_object('asked',1,'note',note)
+            FROM review_retry r WHERE NOT EXISTS (SELECT 1 FROM review_attempt a
+            WHERE a.target=r.target AND a.head=r.head AND a.status IN
+            ('waiting','prepared','dispatching')))"""
+            + (" WHERE target=? AND head=? AND generation=?" if key else ""),
+            key,
+        )
 
     @staticmethod
     def projection(row):
@@ -678,8 +636,6 @@ class Pool(Admission):
             if not row:
                 return False
             pull, head, again = row["target"], row["head"], row["generation"]
-            from .work_router import NO_VERDICT
-
             pending = (
                 self.unresolved_answer if again.startswith(NO_VERDICT) else self.pending_answer
             )
@@ -868,7 +824,7 @@ class Pool(Admission):
     @staticmethod
     def saved_verdict(c, token, pull, head):
         from .poller_engine.intake import CommandKind, parse_verdicts
-        from .work_release import _match_in, same_commit
+        from .review_text import _match_in, same_commit
 
         repository = pull.partition("#")[0].lower()
         for (command,) in c.execute(
@@ -889,8 +845,6 @@ class Pool(Admission):
 
     @staticmethod
     def retry_state(c, pull, head, *, ignore_close=None):
-        from .work_router import MAX_NO_VERDICT
-
         events = [
             e
             for e in Pool.events(c, pull, head)
@@ -929,7 +883,6 @@ class Pool(Admission):
 
     def claim_retry(self, pull, head, note, *, parent=None, legacy=False, stop=None):
         """Decide the stopped request and its follow-up in the same write as answer intake."""
-        from .work_router import NO_VERDICT, missing_event
 
         with self.write() as c:
             last, exhausted = self.retry_state(c, pull, head)
@@ -958,6 +911,9 @@ class Pool(Admission):
                 parent = row["token"]
                 if stop:
                     current, closing = stop
+                    why = failure(c, parent)
+                    if why:
+                        note = f"The previous review gave no verdict the deck could use: {why}."
                     if current != head:
                         data = dict(last.data, ended_without_verdict=True)
                         if current:
@@ -968,11 +924,13 @@ class Pool(Admission):
                         )
                     if exhausted:
                         generation = row["generation"]
-                        key, data = missing_event(pull, head, closing, parent, generation)
+                        key, data = missing_event(pull, head, closing, parent, generation, why)
                         data["owner_alert"] = alert(
                             c,
                             parent,
-                            f"{pull} at {head} stopped without a verdict. Retries exhausted.",
+                            f"{pull} at {head} stopped without a verdict. "
+                            + (f"Reason: {why}. " if why else "")
+                            + "Retries exhausted.",
                         )
                         c.execute(
                             "INSERT INTO review_events(pull,head,at,kind,key,data) "
@@ -1033,8 +991,6 @@ class Pool(Admission):
     def dispatch(self, token, choice, unit=""):
         """Move a prepared attempt on. With ``unit`` (a package run, #5553) the same write
         also asks, runs and records the run row, so no `dispatching` row waits for a chat."""
-        from .work_router import NO_VERDICT
-
         with self.write() as c:
             now = time.time()
             row = c.execute(
@@ -1076,15 +1032,8 @@ class Pool(Admission):
                         (repo, number),
                     ).fetchone():
                         return False
-                if "checklist_scope" in ctx and not ctx.get("asked"):
-                    if not ctx.get("checklist_seq") or ctx[
-                        "checklist_seq"
-                    ] != work_review.checklist_seq(c, ctx["work"], pull, head):
-                        return False
-                if (
-                    choice.get("membership")
-                    and choice["membership"] != work_review.membership(c, ctx["work"])[1]
-                ):
+                # A checklist or a Work's membership went with the old Work review (#5829).
+                if ("checklist_scope" in ctx and not ctx.get("asked")) or choice.get("membership"):
                     return False
                 if not group and self.blocked(
                     c,
@@ -1146,13 +1095,8 @@ class Pool(Admission):
                         ).fetchone()
                     ):
                         return False
-                if group and (
-                    not unit
-                    or group["work"] != ctx.get("work")
-                    or not self.recipient
-                    or not work_review.dispatch(c, group, token, pull, now, self.recipient)
-                ):
-                    return False
+                if group:
+                    return False  # A joint Work review went with the old Work review (#5829).
                 c.execute(
                     """INSERT INTO review_events(pull,head,at,kind,key,data)
                   VALUES (?,?,?,'dispatch',?,?)""",
@@ -1185,8 +1129,6 @@ class Pool(Admission):
 
     @staticmethod
     def asked(c, row):
-        from .work_router import NO_VERDICT
-
         pull, head, again = row["target"], row["head"], row["generation"]
         if pull.startswith("design:"):
             return
@@ -1275,10 +1217,6 @@ class Pool(Admission):
             ).rowcount:
                 return False
             if state == "failed":
-                c.execute(
-                    "UPDATE work_review SET phase='waiting' WHERE token=? AND phase='running'",
-                    (token,),
-                )
                 self._stop(c, token)
             return True
 
@@ -1412,34 +1350,58 @@ class Pool(Admission):
             raise ReviewBusy(DRAIN)
         choice = choose(config, target)
         if not choice:
-            raise ReviewBusy(f"{target} is waiting for an eligible {model_for(target)} account")
+            model = model_for(target, config.review.pool_account)
+            why = without_account(config, target)
+            raise ReviewBusy(f"{target} is waiting for an eligible {model} account: {why}")
         ctx = json.loads(row["context"])
         if ctx.get("revision"):
             choice = dict(choice, revision=ctx["revision"])
         return row["token"], dict(choice, preparation=uuid.uuid4().hex)
 
 
-def model_for(target):
-    return ASTRA if target.startswith("design:") else SOL
+def model_for(target, account=""):
+    """The model that reviews ``target`` in the pool ``account`` names."""
+    from .review_package import CLAUDE_MODEL
+
+    design = target.startswith("design:")
+    if on_claude(account):
+        return CLAUDE_DESIGN if design else CLAUDE_MODEL
+    return ASTRA if design else SOL
+
+
+def _asked_of(config, target):
+    """The repository whose accounts may review ``target``, and the account for one no project
+    gives an account: a code review runs on the pool's own (#5601); a design review there
+    still waits, for it is a chat."""
+    design = target.startswith("design:")
+    repo = target.removeprefix("design:").partition("#")[0]
+    return repo, "" if design else config.review.pool_account
 
 
 def choose(config, target):
     from .agent_review import astra_choice
+    from .review_package import CLAUDE_EFFORT
 
-    repo = target.removeprefix("design:").partition("#")[0]
-    # A code review of a repository no project gives an account runs on the pool's own
-    # (#5601); a design review there still waits, for it is a chat.
-    undeclared = "" if target.startswith("design:") else config.review.pool_account
-    choice = astra_choice(config, repo, undeclared)
+    pool = config.review.pool_account
+    choice = astra_choice(config, *_asked_of(config, target))
     if choice:
+        if on_claude(pool):
+            choice = dict(choice, effort=None if target.startswith("design:") else CLAUDE_EFFORT)
         return dict(
             choice,
-            model=model_for(target),
+            model=model_for(target, pool),
             managed=target,
-            pool=config.review.pool_account,
-            policy=POLICY,
+            pool=pool,
+            policy=policy_of(pool),
         )
     return None
+
+
+def without_account(config, target):
+    """Why ``choose`` finds ``target`` no account, for the person."""
+    from .agent_review import no_account_reason
+
+    return no_account_reason(config, *_asked_of(config, target))
 
 
 def matches(config, choice):
@@ -1465,30 +1427,12 @@ _PACKAGE_KEYS = (
 
 
 async def current(config, row):
-    from . import agent_review, design_review, review_refs, work_review_inputs
+    from . import agent_review, review_refs
 
     target = row["target"]
     repo, _, number = target.removeprefix("design:").partition("#")
-    if target.startswith("design:"):
-        issue = target.removeprefix("design:")
-        if await review_refs.target_closed(repo, int(number)) is not False:
-            return False
-        comments = await design_review.read_comments(issue)
-        design = design_review.newest_design(comments or [])
-        comment = row["head"].removeprefix("comment-")
-        verdicts = design_review.Verdicts.beside(config.review.ledger_path)
-        recorded = verdicts.history(issue)
-        row = verdicts.request(issue)
-        return bool(
-            design
-            and design_review.comment_id(row.get("url", "")) == comment
-            and not design_review.reviewed(recorded)
-            and comment not in recorded
-            and not row.get("reply")
-        )
-    group = json.loads(row["choice"] or "{}").get("group")
-    if group:
-        return await work_review_inputs.live(group)
+    if target.startswith("design:") or json.loads(row["choice"] or "{}").get("group"):
+        return False  # Design and joint Work reviews went with the old Work review (#5829).
     facts = await agent_review.read_pull(repo, int(number)) or {}
     if (
         facts.get("state") != "OPEN"
@@ -1500,54 +1444,17 @@ async def current(config, row):
     return bool(digest and digest == json.loads(row["context"]).get("digest"))
 
 
-def group_recipient(owner_of_issue, registry, group):
-    """The chat a Work's shared review answers, and that chat's review waits it settles.
-
-    ``None`` while either is unknown: a review whose result has no reader is not started."""
-    repo, _, n = group["work"].removeprefix("github_issue:").partition("#")
-    owner = owner_of_issue(repo, int(n))
-    if not owner:
-        return None
-    chat = owner[0]
-    try:
-        requests = registry.read_requests()
-    except (OSError, ValueError):
-        log.warning("review of %s waits: its wake-ons cannot be read", group["work"], exc_info=True)
-        return None
-    ids = [
-        item.id
-        for item in requests
-        if item.chat_id == chat
-        and item.kind == "review"
-        and f"{item.repository}#{item.number}".lower() in group["checklists"]
-    ]
-    return chat, ids
-
-
 async def launch(app, cwd, text, token, choice, start):
     """Only this web process can cross the dispatch boundary."""
     config = app.state.config
     account = config.review.pool_account
-    if not account or config.review.reviewer != "codex" or choice.get("pool") != account:
+    if not account or not paired(config.review) or choice.get("pool") != account:
         return False, "Review policy mismatch"
     from .review_cutover import active
 
     if not active(config.chat_board):
         return False, DRAIN
     pool = Pool(app.state.control_db.path, account, initialize=False)
-    if hasattr(app.state, "app_state"):
-        from .work_services import _review_pulls
-
-        pool.work_pulls = lambda work: _review_pulls(
-            app.state.app_state, app.state.control_db, work
-        )
-    router = getattr(app.state, "work_router", None)
-    wake_on = getattr(app.state, "wake_on", None)
-    if router is not None and wake_on is not None:
-        # Only here: no other process starts a review (#5694). Unset refuses a shared one.
-        pool.recipient = lambda group: group_recipient(
-            router.owner_of_issue, wake_on.registry, group
-        )
     status = pool.reserve(token, choice, cwd, text)
     if status != "prepared":
         return status in ("running", "dispatching", "stopped", "done"), status
@@ -1587,12 +1494,13 @@ async def launch(app, cwd, text, token, choice, start):
             # no-verdict path retries as a package (#5553 design 7708820886 item 3).
             pool.run_ended(token, "failed", "the package was not built: " + choice["failed"])
             return True, "package review failed before it ran"
-        elif not await asyncio.to_thread(start_package, config, row, choice):
+        latest = pool.run(token)["started"] + RUN_GRACE_S - RUN_START_MARGIN_S
+        if not await asyncio.to_thread(start_package, config, row, choice, latest):
             pool.run_ended(token, "failed", "the package run's unit did not start")
         return True, "package review started"
 
     try:
-        accepted, why = await start("codex", Path(cwd), text, token, astra=choice)
+        accepted, why = await start(config.review.reviewer, Path(cwd), text, token, astra=choice)
     except ReviewBusy as exc:
         return False, str(exc)
     pool.settle(token, accepted, why)
@@ -1609,9 +1517,10 @@ def package_files(config, token):
     return folder / f"{token}.txt", folder / f"{token}.json"
 
 
-def start_package(config, row, choice):
+def start_package(config, row, choice, latest=None):
     """Run ``agentdeck review-package`` on the built package in its own user unit, so a web
-    restart or deploy never ends it; its hard limit sits just above the run's own."""
+    restart or deploy never ends it; its hard limit sits just above the run's own. Started
+    after ``latest`` it makes no call."""
     import sys
 
     from .review_package import TIMEOUT_S
@@ -1634,21 +1543,24 @@ def start_package(config, row, choice):
         str(text),
         "--result-file",
         str(result),
-        "--codex-home",
+        "--claude-home" if on_claude(choice["account"]) else "--codex-home",
         str(account.root),
         "--model",
         choice.get("model") or SOL,
         "--effort",
         choice.get("effort") or "low",
         *(["--issue", issue] if owned else []),
+        *(["--not-after", str(latest)] if latest else []),
     ]
-    # The user manager's own PATH may not hold `codex`; the deck's does.
+    # The user manager's own PATH may not hold `codex` or `claude`; the deck's does.
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
     return launch_detached(
         argv, package_unit(row["token"]), env=env, limit_s=TIMEOUT_S + RUN_SLACK_S
     )
 
 
+#: How much of a failed run's reason a message repeats.
+REASON_CHARS = 300
 _OWNING = {
     "waiting": "queued",
     "prepared": "starting",
@@ -1659,255 +1571,15 @@ _OWNING = {
 _CHECK = " Check the Work’s pull request once and report unresolved delivery to the person."
 
 
-def _queue_hold(c, pull, head, waiting, retry, ask):
-    """Resolve the idle attempt and its retry against the same snapshot as dispatch."""
-    from .work_router import NO_VERDICT
-
-    unknown = "progress unknown. Cannot match the queued review to its Work." + _CHECK
-    works = {
-        row[0]
-        for row in c.execute(
-            work_review.PLACEMENT + " SELECT DISTINCT coalesce(nullif(named,''),work)"
-            " FROM placed WHERE pull=?",
-            (pull,),
-        )
-    }
-    if not works:
-        works.add("github_issue:" + pull)
-    if len(works) != 1 or None in works:
-        return unknown
-    work = works.pop()
-    if waiting:
-        context = json.loads(waiting["context"])
-        if context.get("work") and context["work"] != work:
-            return unknown
-        if retry and retry["generation"] != waiting["generation"]:
-            return unknown
-    if retry and retry["generation"].startswith(NO_VERDICT):
-        if not ask or retry["parent_seq"] != ask.seq:
-            return unknown
-        parent = retry["generation"].removeprefix(NO_VERDICT)
-        if parent != f"legacy-{ask.seq}":
-            prior = c.execute(
-                "SELECT context FROM review_attempt WHERE target=? AND head=? AND token=?"
-                " AND generation=?",
-                (pull, head, parent, ask.data.get("again", "")),
-            ).fetchone()
-            if not prior or json.loads(prior[0]).get("work") != work:
-                return unknown
-    if work == "github_issue:" + pull:
-        return None
-    if retry and not retry["generation"].startswith(NO_VERDICT):
-        if (
-            not retry["generation"].startswith(f"diff-{retry['parent_seq']}-")
-            or not c.execute(
-                "SELECT 1 FROM review_events WHERE pull=? AND head=? AND key=?"
-                " AND kind='diff_changed'",
-                (pull, head, retry["generation"]),
-            ).fetchone()
-        ):
-            return unknown
-    refs, stamp = work_review.membership(c, work)
-    if pull not in refs:
-        return unknown
-    row = final_review.stop_of(c, work)
-    if row:
-        heads = work_review.granted_for(row)
-        if row["membership"] != stamp or heads.get(pull) != ["OPEN", head]:
-            return unknown
-        limit = work_review.decision(row)
-    else:
-        limit = work_review.legacy_limit(c, pull, review_limit.since(c, work))
-        if limit.needs_grant and limit.head != head:
-            return unknown
-    if waiting:
-        choice = json.loads(waiting["choice"] or "{}")
-        group = choice.get("group")
-        generation = waiting["generation"]
-        if (
-            not context.get("work")
-            or Pool.stale(c, pull, context)
-            or (choice and choice.get("revision") != context.get("revision"))
-            or choice.get("membership", stamp) != stamp
-            or (waiting["status"] == "prepared" and not group and (row or not choice))
-            or (group and (group["work"] != work or not work_review.matches(c, group)))
-        ):
-            return unknown
-        if not retry:
-            if generation.startswith((NO_VERDICT, "diff-")):
-                return unknown
-            if generation.startswith("grant-"):
-                task = final_review.active(c, work, pull, generation.removeprefix("grant-"))
-                if not limit.can_repeat or task.get("head") != head:
-                    return unknown
-            elif not group and (generation or ((ask or choice) and limit.needs_grant)):
-                return unknown
-    if limit.needs_grant:
-        return "Review is blocked. Open the Work for the final review decision."
-    return None
-
-
 def valid_head(head):
     return isinstance(head, str) and bool(re.fullmatch("[0-9a-f]{40}", head))
 
 
-def timeout_progress(path, pull, facts, starts=None):
-    """Report one live PR read and one consistent snapshot of local review evidence.
-
-    ``starts`` is the router's pending file: why the waiting attempt has not started (#5727).
-    Returns the text and that attempt's own hold, ``None`` when nothing readable says why."""
-    from .poller_engine.intake import parse_verdicts
-
-    if not facts or facts.get("number") != int(pull.partition("#")[2]):
-        return f"Review progress unknown. Could not verify {pull} on GitHub." + _CHECK, None
-    state = facts.get("state")
-    if state in ("MERGED", "CLOSED"):
-        return f"GitHub reports {pull} is {state.lower()}." + _CHECK, None
-    if state == "OPEN" and facts.get("isDraft") is True:
-        return f"GitHub reports {pull} is a draft." + _CHECK, None
-    head = facts.get("headRefOid")
-    if state != "OPEN" or not valid_head(head):
-        return "Review progress unknown. Invalid GitHub pull request." + _CHECK, None
-    prefix = f"Review of {pull} at {head[:12]}: "
-    if facts.get("isDraft") is not False:
-        return prefix + "progress unknown. Draft status unreadable." + _CHECK, None
-    try:
-        with closing(
-            sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
-        ) as c:
-            c.row_factory = sqlite3.Row
-            c.execute("BEGIN")
-            history = review_authority.history(c, pull)
-            origin = review_history.waiting_on(history, head)
-            if origin:
-                head = review_history.full_head(history, origin)
-                if len(head) != 40:
-                    return prefix + "progress unknown. Linked review unresolved." + _CHECK, None
-                prefix += f"waiting on {head[:12]}. "
-            events = review_history.at_head(history, head)
-            verdict = review_history.standing_verdict(events)
-            ask = review_authority.latest(events, head, (review_history.ASKED,))
-            rows = c.execute(
-                """SELECT a.status, s.session_key, a.generation, a.token, a.context, a.choice
-                   FROM review_attempt a
-                   LEFT JOIN session_tokens s USING(token)
-                   WHERE target=? AND head=? ORDER BY a.rowid DESC""",
-                (pull, head),
-            ).fetchall()
-            owners = [row for row in rows if row[0] in _OWNING]
-            retry = c.execute(
-                "SELECT * FROM review_retry WHERE target=? AND head=?", (pull, head)
-            ).fetchone()
-            # A findings receipt alone leaves the review waiting. Use the same
-            # definition of a finished answer here and when formatting the message.
-            terminal = verdict and verdict.kind in (
-                review_history.PASS,
-                review_history.CHANGES,
-                review_history.NO_CODE,
-            )
-            if len(owners) > 1 or (not rows and (not retry or terminal)):
-                return prefix + "progress unknown. No unambiguous matching attempt." + _CHECK, None
-            waiting = owners[0] if owners else None
-            if rows:
-                status, key, generation, token = (waiting or rows[0])[:4]
-                saved_verdict = Pool.saved_verdict(c, token, pull, head)
-            else:
-                status, key, generation, token = "waiting", None, retry["generation"], ""
-                saved_verdict = False
-            pending = {
-                "verdict awaiting Work delivery"
-                if processed == 3 and parse_verdicts(command)
-                else "findings awaiting Work delivery"
-                if processed == 3
-                else "verdict processing"
-                if parse_verdicts(command)
-                else "findings processing"
-                for processed, command in Pool.pending_answers(c, pull, head)
-            }
-            if status in ("running", "dispatching", "stopped"):
-                retry = None
-            elif not (pending or saved_verdict or terminal) and (waiting or retry):
-                if hold := _queue_hold(c, pull, head, waiting, retry, ask):
-                    return prefix + hold, None
-    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, AttributeError):
-        return prefix + "progress unknown. Local review database unreadable." + _CHECK, None
-    if status not in _OWNING and status not in (
-        "exhausted",
-        "refused",
-        "cancelled",
-        "done",
-        "retried",
-    ):
-        return prefix + "progress unknown. Unrecognized attempt state." + _CHECK, None
-    matches = review_limit.answer_request(events, head, token=token) is not None
-    result = _OWNING.get(status, status)
-    renew = False
-    if pending:
-        result = "answer pending"
-    elif terminal:
-        if matches and verdict.data.get("request") == token:
-            result = f"{verdict.kind} verdict recorded. Work delivery unconfirmed"
-        else:
-            result = "progress unknown. Verdict belongs to another request"
-    elif saved_verdict:
-        result = "verdict saved. Work delivery unconfirmed"
-    elif retry:
-        result = "a retry is queued"
-        renew = True
-    elif status in _OWNING:
-        renew = True
-    elif status == "exhausted":
-        if (
-            matches
-            and ask
-            and ask.data.get("request") == token
-            and ask.data.get("again", "") == generation
-            and verdict
-            and verdict.seq > ask.seq
-            and verdict.data.get("request") == token
-            and verdict.data.get("again") == generation
-            and verdict.data.get("closed") is True
-            and verdict.kind == review_history.ESCALATED
-            and verdict.key == review_history.missing_verdict_key(pull, head, token, generation)
-        ):
-            result = "recovery exhausted without a verdict"
-        else:
-            result = "progress unknown. Attempt marked exhausted without confirmation"
-    text = prefix + result + "."
-    if key:
-        url = f"$AGENTDECK_URL/sessions/{quote(key, safe=':')}/transcript.json"
-        text += f" Check this attempt once at `{url}`."
-    else:
-        text += " Reviewer transcript unavailable."
-    if pending:
-        text += " Across attempts for this commit: " + ", ".join(sorted(pending)) + "."
-    if not renew:
-        return text + _CHECK, None
-    if retry or status == "waiting":
-        hold, words = _start_hold(starts or {}, pull, head, generation, token)
-        return text + words + _renew(pull), hold
-    return text + _renew(pull), None
-
-
-def _start_hold(starts, pull, head, generation, token):
-    """Why this very attempt has not started and when it is tried next, as the hold and its
-    words (#5727); none when nothing readable says so."""
-    from .work_router import hold_words, review_hold
-
-    key = f"review:{pull}@{head}" + (f"+{generation}" if generation else "")
-    entry = starts.get(key) or {}
-    if (entry.get("intent") or "") != token:
-        return None, ""
-    try:
-        hold = review_hold({key: entry}, pull, head, now=time.time())
-        return hold, " " + hold_words(hold) if hold else ""
-    except (TypeError, ValueError, OverflowError, OSError):
-        return None, ""
-
-
-def _renew(pull):
-    return (
-        f' Renew the review wake-on once with {{"review":"{pull}"}}. The deck handles retries.'
-        " If unchanged since the previous timeout with no fresh evidence, report the stall"
-        " to the person instead."
-    )
+def failure(c, token):
+    """Why the package run of ``token`` gave no usable verdict, on one short line for the next
+    reviewer, the waiting chat and the owner (#5768); "" when nothing recorded says."""
+    row = c.execute(
+        "SELECT reason FROM review_run WHERE token=? AND state='failed'", (token,)
+    ).fetchone()
+    why = " ".join(((row[0] if row else "") or "").split()).rstrip(".")
+    return why if len(why) <= REASON_CHARS else why[: REASON_CHARS - 1] + "…"

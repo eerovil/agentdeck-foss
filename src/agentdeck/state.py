@@ -12,6 +12,7 @@ import hashlib
 import json
 import logging
 import re
+from collections import deque
 from collections.abc import Callable, Container, Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -19,7 +20,7 @@ from functools import lru_cache
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
-from . import job_view, review_history, work_counter, work_published
+from . import job_view, review_history, work_counter
 from .chat_identity import (
     ChatIdentity,
     ChatLinkConflict,
@@ -247,6 +248,17 @@ class OperatorPresence:
     idle_for_s: float | None
 
 
+class HeardReply(NamedTuple):
+    """A reply read aloud to its end: its whole text, what was said of it, and which of the
+    chat's replies it is."""
+
+    reply: str
+    spoken: str
+    leg: str
+    seq: int
+    at: str
+
+
 class PersonWords(NamedTuple):
     """A person's message from a page: when it first arrived, its send id, its words (#4643)."""
 
@@ -257,6 +269,8 @@ class PersonWords(NamedTuple):
     # message naming no Work ("yhdistä se") points at.
     reply: str = ""
     reply_at: datetime | None = None
+    # That reply whole, when ``reply`` is only the part of it they had heard (#5767).
+    whole_reply: str = ""
 
 
 class LetGoSessionChanged(ValueError):
@@ -388,6 +402,14 @@ class AppState:
         # what needs them asks the person again.
         self.person_words: dict[str, PersonWords] = {}
         self._person_arrivals: dict[str, PersonWords] = {}
+        # What the person had heard when they said a message the voice conversation is
+        # sending (#5767), by its send id; None: no reply read to its end.
+        self._heard_replies: dict[
+            str, tuple[HeardReply | None, Callable[[], bool], Callable[[], bool]]
+        ] = {}
+        #: Each chat's last few messages from a page as (when, send id, words), so every
+        #: reply given while a question asked can be quoted (#5753). Memory only.
+        self.person_replies: dict[str, deque[tuple[datetime, str, str]]] = {}
         # Sends that could not be stored: none of them ever grants.
         self._person_sends_unstored: set[tuple[str, str]] = set()
         for chat_id, at in (loaded() if loaded is not None else {}).items():
@@ -1646,10 +1668,6 @@ class AppState:
         """What ``pull``'s history kept when it merged or closed (#5049)."""
         return self.db.kept_review_events(pull) if self.db is not None and pull else []
 
-    def review_event_marks(self, pulls: list[str]) -> tuple[int, int]:
-        """A mark any new review row of ``pulls``, live or kept, moves (#5049)."""
-        return self.db.review_event_marks(pulls) if self.db is not None else (0, 0)
-
     def all_review_events(self) -> dict[str, list[review_history.ReviewEvent]]:
         """Every open pull request's review history, by ``owner/repo#n`` (#3956)."""
         return self.db.all_review_events() if self.db is not None else {}
@@ -1712,8 +1730,6 @@ class AppState:
             (p.identity, p.work_id) for p in self.pull_requests_for(session_key)
         ]:
             self._republish_chat(session_key)
-        # Each Work whose registered set moved gets its published label synced (#4794).
-        work_published.request(work_published.changed_works(before, current))
         return current
 
     def reload_pull_requests(self) -> list[PullRequestRef]:
@@ -2899,7 +2915,36 @@ class AppState:
             self._person_sends_unstored.add((chat_id, send_id))
         elif first:
             reply, reply_at = self._last_reply(session_key)
-            self._person_arrivals[chat_id] = PersonWords(at, send_id, "", reply, reply_at)
+            whole = ""
+            if send_id in self._heard_replies:
+                # Never from the scan, which may lag behind the chat.
+                heard, unchanged, _ = self._heard_replies.pop(send_id)
+                reply, reply_at = "", None
+                if heard is not None and heard.at and unchanged():
+                    reply, whole = heard.spoken, heard.reply
+                    reply_at = datetime.fromisoformat(heard.at)
+            self._person_arrivals[chat_id] = PersonWords(at, send_id, "", reply, reply_at, whole)
+
+    def voice_send_begins(
+        self,
+        send_id: str,
+        heard: HeardReply | None,
+        unchanged: Callable[[], bool],
+        mine: Callable[[], bool],
+    ) -> None:
+        """The voice conversation is about to send ``send_id`` (#5767): the person answered
+        ``heard``, the chat's newest reply for as long as ``unchanged`` says so, not whatever
+        reply is newest when the message arrives. ``mine`` says whether that conversation
+        still holds the chat."""
+        self._heard_replies[send_id] = (heard, unchanged, mine)
+
+    def voice_send_stands(self, send_id: str | None) -> bool:
+        """False for a send whose conversation another page has taken over since."""
+        kept = self._heard_replies.get(send_id or "")
+        return kept is None or kept[2]()
+
+    def voice_send_ended(self, send_id: str) -> None:
+        self._heard_replies.pop(send_id, None)
 
     def _last_reply(self, session_key: str) -> tuple[str, datetime | None]:
         """The chat's newest reply as last scanned, when its newest message is that reply."""
@@ -2913,6 +2958,9 @@ class AppState:
     def person_message_accepted(self, session_key: str, send_id: str | None, text: str) -> None:
         """The message was accepted: its words stand, if nothing arrived after it (#4643)."""
         chat_id = self.chat_identity_key(session_key)
+        said = self.person_replies.setdefault(chat_id, deque(maxlen=20))
+        if not send_id or all(send_id != kept for _, kept, _ in said):
+            said.append((datetime.now(UTC), send_id or "", text[:500]))
         arrival = self._person_arrivals.get(chat_id)
         if arrival is None or arrival.send_id != send_id:
             return

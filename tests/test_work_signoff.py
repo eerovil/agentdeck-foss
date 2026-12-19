@@ -169,13 +169,16 @@ async def test_a_closed_work_waits_in_needs_you_until_a_person_finishes_it(tmp_p
     opened = OutputFact(
         "https://github.com/o/store/pull/3593", "o/Store", 3593, "registered", state="open"
     )
-    real = routes_works.load_work_detail
 
-    async def with_open_pr(*args, **kwargs):
-        detail = await real(*args, **kwargs)
-        return replace(detail, card=replace(detail.card, outputs=(opened,)))
+    def with_open_pr(real):
+        async def load(*args, **kwargs):
+            detail = await real(*args, **kwargs)
+            return detail and replace(detail, card=replace(detail.card, outputs=(opened,)))
 
-    monkeypatch.setattr(routes_works, "load_work_detail", with_open_pr)
+        return load
+
+    for name in ("load_held_detail", "load_work_detail"):
+        monkeypatch.setattr(routes_works, name, with_open_pr(getattr(routes_works, name)))
     page = client.get(work_href(WORK.work_id)).text
     form = re.search(r"data-work-finish>(<form.*?</form>)", page, re.S).group(1)
     assert 'hx-confirm="Store#3593 is still open. Finish anyway?"' in form
@@ -232,35 +235,11 @@ async def test_a_closed_work_waits_in_needs_you_until_a_person_finishes_it(tmp_p
     merged = replace(built, outputs=(OutputFact(url, "", 9, "issue", state="merged"),))
     assert _finishes_by_itself(merged, maps)
     old_map["labels"] = ["agent"]  # a parent that is no map finishes nothing
+    await app.state.work_overview.refresh()
     assert 'value="finish"' in client.get(work_href(OTHER.work_id)).text
     child["parent"] = None  # under no map, the same closed issue waits for its own Finish
     await app.state.work_overview.refresh()
     assert _ids(app.state.work_overview.overview.front.needs_you) == [OTHER.work_id]
-
-
-@pytest.mark.asyncio
-async def test_a_closed_work_left_unproven_is_finished_from_its_row(tmp_path, monkeypatch):
-    """A not_live check with no wait left has only a person's Finish to move it on (#4126)."""
-    from test_work_ui import WORK
-
-    app, _record = _deck(
-        tmp_path, monkeypatch, closed_at=NOW - timedelta(minutes=5), cutoff=NOW - timedelta(days=1)
-    )
-    client = _client(app)
-    app.state.work_router = SimpleNamespace(switched=lambda repository: True)  # deck-run
-    note = "no new case came up since the deploy"
-    app.state.control_db.set_work_live_check(WORK.work_id, "not_live", note, "s")
-    await app.state.work_overview.refresh()
-
-    (row,) = app.state.work_overview.overview.front.needs_you
-    assert row.attention.category == "needs_answer" and FINISH in row.attention.actions
-    front = client.get("/", params={"chats": "0"}).text
-    assert f"not live yet: {note}" in front and 'value="finish"' in front
-    assert "or finish the Work" in row.status.you
-
-    assert _visibility(client, "finish").status_code == 200
-    after = app.state.work_overview.overview
-    assert _ids(after.front.needs_you) == [] and _ids(after.front.finished) == [WORK.work_id]
 
 
 @pytest.mark.asyncio
@@ -312,7 +291,8 @@ async def test_a_waiting_work_stays_however_long_it_is_quiet(tmp_path, monkeypat
 
 
 @pytest.mark.asyncio
-async def test_finish_clears_a_hide_so_the_work_lands_in_recently_finished(tmp_path, monkeypatch):
+async def test_finish_clears_a_date_so_the_work_lands_in_recently_finished(tmp_path, monkeypatch):
+    from test_work_hidden import _later
     from test_work_ui import WORK
 
     app, _record = _deck(
@@ -321,16 +301,15 @@ async def test_finish_clears_a_hide_so_the_work_lands_in_recently_finished(tmp_p
     client = _client(app)
     released = _releases(monkeypatch)
     await app.state.work_overview.current()
-    hidden = _visibility(client, "hide")
-    assert hidden.status_code == 200 and "Hidden from Needs you" in hidden.text
-    assert _ids(app.state.work_overview.overview.front.hidden) == [WORK.work_id]
+    assert _later(client).status_code == 200
+    assert _ids(app.state.work_overview.overview.front.parked) == [WORK.work_id]
 
     assert _visibility(client, "finish").status_code == 200
 
     after = app.state.work_overview.overview
     assert _ids(after.front.finished) == [WORK.work_id]
-    assert app.state.control_db.hidden_works() == {}
-    assert released == [WORK.work_id], "a hide gives nothing back; the Finish does"
+    assert app.state.control_db.work_dates() == {}
+    assert released == [WORK.work_id], "a date gives nothing back; the Finish does"
 
 
 def test_closing_the_issue_from_the_deck_is_the_sign_off(tmp_path, monkeypatch):
@@ -369,33 +348,6 @@ def _closed_works(tmp_path, monkeypatch, count):
     records = {(work.repository, work.number): dict(record) for work in works}
     app.state.issues.cached_issues = lambda refs: records
     return app, records, works
-
-
-@pytest.mark.asyncio
-async def test_a_part_waiting_for_its_epics_release_is_not_finished(tmp_path, monkeypatch):
-    """#5269: no Finish is offered, and a press from a page drawn earlier is refused."""
-    from types import SimpleNamespace
-
-    app, _records, (work,) = _closed_works(tmp_path, monkeypatch, 1)
-    wait = {"epic_wait": {"at": 1.0, "pulls": {"o/r#9": {"branch": "epic/7"}}}}
-    entries = {work.work_id: wait}
-    app.state.work_release = SimpleNamespace(
-        handles=lambda work_id: True,
-        approval=lambda *a, **k: "",
-        store=SimpleNamespace(works=entries, get=lambda work_id: entries.get(work_id) or {}),
-    )
-    await app.state.work_overview.refresh()
-    client = _client(app)
-    page = client.get(work_href(work.work_id)).text
-    assert 'value="finish"' not in page
-    refused = _visibility(client, "finish")
-    assert refused.status_code == 409 and "waits for the release of epic/7" in refused.text
-    assert client.post("/works/finish-all", data={"work": [work.work_id]}).status_code in (200, 409)
-    assert all(at is None for _, at in app.state.control_db.work_signoffs().values())
-    entries.clear()
-    await app.state.work_overview.refresh()
-    assert 'value="finish"' in client.get(work_href(work.work_id)).text
-    assert _visibility(client, "finish").status_code == 200
 
 
 @pytest.mark.asyncio
@@ -472,6 +424,20 @@ async def test_finish_all_leaves_a_starred_work_and_hides_at_one_row(tmp_path, m
     assert response.status_code == 200, response.text
     assert f"#{starred.number} no longer waits for Finish" in response.text
     assert {wid for wid, (_, at) in db.work_signoffs().items() if at} == {one.work_id}
+
+    # A swipe on the chats front page names its row (#5763): it may finish a starred Work, and
+    # reads it as far as the row went. A Work it leaves alone is not marked read either.
+    read = db.works_opened()
+    said = max(read.values(), default=NOW) + timedelta(milliseconds=1)
+    response = client.post("/works/finish-all", data={
+        "work": [one.work_id, starred.work_id], "row": [one.work_id, starred.work_id],
+        "up_to": [said.isoformat(), said.isoformat()],
+    })
+    assert json.loads(
+        re.search(r"data-finished-works='([^']*)'", response.text).group(1)
+    ) == [starred.work_id]
+    assert f"#{one.number} no longer waits for Finish" in response.text
+    assert db.works_opened() == {**read, starred.work_id: said}
 
 
 def test_finish_all_refuses_what_it_cannot_check(tmp_path, monkeypatch):

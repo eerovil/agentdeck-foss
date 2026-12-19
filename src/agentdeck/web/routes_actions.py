@@ -27,6 +27,7 @@ from .. import issue_post as issue_posts
 from .. import live_chats, meta_chat, shutdown, step_questions
 from ..attachments import ATTACHMENT_HEADER, ATTACHMENT_MARKER, display_message
 from ..chat_cwd import cannot_resume, continued_chat_cwd, cwd_exists
+from ..chat_owners import continued_role
 from ..composer_phrases import (
     ComposerPhrase,
     ComposerPhraseError,
@@ -60,7 +61,6 @@ from ..session_secrets import (
 )
 from ..titles import MAX_TITLE_CHARS, normalize_agent_title, title_evidence_signature
 from ..voice_mode import answer_line, free_answer
-from ..work_keeper import continued_role
 from . import start_spares
 from .account_settings import (
     account_settings_context,
@@ -340,8 +340,11 @@ def _from_page(request: Request) -> bool:
 
 def _person_message_arrived(request: Request, session_key: str) -> None:
     """Before anything is awaited: a page's message takes back the words that stood (#4643)."""
+    state, send_id = get_state(request), supplied_action_id(request)
+    if not state.voice_send_stands(send_id):  # before it takes back anybody's words
+        raise HTTPException(status_code=409, detail="another page took the conversation over")
     if _from_page(request):
-        get_state(request).person_message_arrived(session_key, supplied_action_id(request))
+        state.person_message_arrived(session_key, send_id)
 
 
 def _person_words_accepted(request: Request, session_key: str, text: str) -> None:
@@ -1688,10 +1691,6 @@ def _hold_answer(
     provider.forget_held_interaction(account, session, closes)
 
 
-#: How the note on an answer given for the owner starts (#5050).
-FOR_OWNER_NOTE = "\n\n(Answered for the owner by the chat of "
-
-
 def _repeats_held_answer(
     request: Request,
     session,
@@ -1755,7 +1754,8 @@ def _is_same_answer(
 
     def same(question: str, said: list[str], given: list[str]) -> bool:
         # An answer given for the owner is held with its note (#5050), after any voice line.
-        kept = [value.partition(FOR_OWNER_NOTE)[0].removesuffix(tail) for value in given]
+        note = step_questions.FOR_OWNER_NOTE
+        kept = [value.partition(note)[0].removesuffix(tail) for value in given]
         if len(said) != len(kept):
             return False
         return all(
@@ -1784,7 +1784,7 @@ async def _answering_for_owner(
     way."""
     if interaction.kind != "question" or any(q.secret for q in interaction.questions):
         raise HTTPException(status_code=403, detail="only a question box is answered for the owner")
-    from ..work_router import owner_of_issue
+    from ..chat_owners import owner_of_issue
     from ..work_workspace import parse_work_id
 
     service = getattr(request.app.state, "work_overview", None)
@@ -1816,7 +1816,7 @@ async def _answering_for_owner(
             ownerless = ownerless or name
         elif identity(owner[0]) == answerer:
             return (
-                f"{FOR_OWNER_NOTE.lstrip()}{name}, which the owner told to"
+                f"{step_questions.FOR_OWNER_NOTE.lstrip()}{name}, which the owner told to"
                 " answer it. Record it as the owner's pick with this note, on the issue too.)"
             )
         else:
@@ -2012,7 +2012,11 @@ async def _answer_interaction(
     # replay takes, so of two answers only one is sent and a refusal releases only its own.
     claimed_by = get_state(request).chat_identity_key(session.key)
     gate = await step_questions.admit(
-        get_control_db(request), claimed_by, step_questions.answer_claims(interaction, answers)
+        get_control_db(request),
+        claimed_by,
+        step_questions.answer_claims(
+            interaction, answers, session.key, dismissed, given_for
+        ),
     )
     try:
         if epic:

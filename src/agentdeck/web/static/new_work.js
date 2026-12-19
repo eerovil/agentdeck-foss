@@ -1,7 +1,8 @@
 // The New work form (#2415): which repository it starts on, whether it offers Spec only, and
-// clearing it once a filing is known to have landed. Everything else — the draft kept across
-// reloads, file chips, paste-a-screenshot, the press's action id — is the deck's own composer
-// code, which applies because the form has the composer's shape.
+// clearing it once a filing is known to have landed, then opening its agent's chat when one
+// started. Everything else — the draft kept across reloads, file chips, paste-a-screenshot,
+// the press's action id — is the deck's own composer code, which applies because the form
+// has the composer's shape.
 (function () {
   'use strict';
 
@@ -338,6 +339,10 @@
         files.value = '';
         files.dispatchEvent(new Event('change', { bubbles: true }));
       }
+      // Its agent started: the person goes straight to its chat (#5891). The link waits on
+      // the server for a chat still starting, so it never lands on the chat list early.
+      var chat = xhr.getResponseHeader('X-AgentDeck-Open-Chat');
+      if (chat && chat.charAt(0) === '/' && chat.charAt(1) !== '/') window.location.assign(chat);
       return;
     }
     // No answer at all — the connection dropped, the phone slept, the deck restarted. The

@@ -1,0 +1,86 @@
+{% extends "base.html" %}
+
+{% block body_class %}session-list-page front-page{% endblock %}
+{# The front page as chats (#5763): every Work once in one list, newest first, like a
+   messenger. The older page of status groups is `dashboard.html`, one tap away ("Old page");
+   `front_choice.py` keeps the pick. The two share the pinned line (search, project tabs), the
+   opening of a row, Show older and what no Work owns, so a change to those is a change to
+   both. Styles are the `.ch-` rules: a desktop Work page mounts this list beside itself, so
+   nothing here may rest on the page's own body. #}
+{% block body_sse %}sse-connect="/events?view=works-chats"{% endblock %}
+{% block topbar_nav %}<a class="back" href="/" aria-label="back to all sessions">←</a>{% endblock %}
+{% block limit_bars %}{% include "partials/limit_bars.html" %}{% endblock %}
+
+{% block content %}
+{% include "partials/session_sidebar_head.html" %}
+<section class="front-sec ch-stars" id="chats-starred" aria-label="Starred">
+  <div class="ch-strip" id="works-chats-starred" sse-swap="works-chats-starred" hx-swap="keyed-works">
+    {{- chat_stars }}
+  </div>
+</section>
+{# The pinned line: the search (#4624), what to show, then the project tabs `front_filters.js`
+   builds (#3226). It all scrolls sideways as one line; All clears the project too. #}
+<div class="front-bar ch-bar" id="front-bar" data-front-older hx-vals='{"look": "chats"}'>
+  <button type="button" class="front-find-open" data-find-open aria-label="Search Works" title="Search Works"
+          aria-expanded="false" aria-controls="front-find">&#x2315;</button>
+  <form class="front-find" id="front-find" role="search" hidden>
+    <input type="hidden" name="search" value="1">
+    <input type="search" name="q" id="front-find-input" placeholder="Title or #number" aria-label="Search Works"
+           autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="search"
+           hx-get="/works/finished" hx-include="closest form" hx-target="#front-older-rows" hx-swap="innerHTML"
+           hx-trigger="input changed delay:400ms, search" hx-sync="#front-bar:replace">
+    <button type="button" class="front-find-close" data-find-close aria-label="Close the search">&times;</button>
+  </form>
+  <div class="front-tabs ch-chips">
+    {#- The last five are shown only while a link to that group holds the list (#5349). #}
+    {%- for key, label in (("all", "All"), ("ask", "Asks you"), ("unread", "Unread"), ("run", "Working"), ("try", "To try"),
+      ("wait", "Waiting"), ("test", "In testing"), ("live", "Live checking"), ("park", "Parked"), ("done", "Finished")) %}
+    <button type="button" class="ch-chip" data-ch-pick="{{ key }}" aria-pressed="{{ 'true' if key == 'all' else 'false' }}"{% if key in ("wait", "test", "live", "park", "done") %} hidden{% endif %}>{{ label }}{% if key != "all" %} <span data-ch-count></span>{% endif %}</button>
+    {%- endfor %}
+    <nav class="ch-projects" id="front-tabs" aria-label="Show only a project" hidden></nav>
+    <a class="ch-chip ch-old" href="/?front=classic">Old page</a>
+  </div>
+</div>
+<p class="front-find-note" id="front-find-note" aria-live="polite" hidden></p>
+<section class="front-sec ch-list" id="front-chats" aria-label="Works">
+  {#- Under the Unread chip only, for the rows it lists (`chats_front.js`). #}
+  <p class="ch-read" id="chats-read" hidden><button type="button" class="ch-chip" data-ch-read>Mark all read</button></p>
+  <div class="front-rows" id="works-chats" sse-swap="works-chats" hx-swap="keyed-works">
+    {{- chat_list }}
+  </div>
+  {#- The search's current Works past the list's limit (#5885), from `/works/finished`. #}
+  <div class="front-rows front-found-rows" id="front-found-rows"></div>
+  <p class="ch-none" id="chats-none" hidden>Nothing here right now.</p>
+  {#- Show older (#4289) as on the old page: finished Works that left it, in this look. #}
+  <div class="front-older" data-front-older hx-vals='{"look": "chats"}' hx-sync="#front-bar:replace">
+    <div class="front-rows front-older-rows" id="front-older-rows"></div>
+    <div class="front-older-bar">
+      <button type="button" class="front-older-more" id="front-older-more" hx-get="/works/finished"
+              hx-target="#front-older-rows" hx-swap="beforeend" data-front-older-more>Show older</button>
+    </div>
+  </div>
+</section>
+<div id="works-chats-more" sse-swap="works-chats-more" hx-swap="innerHTML" data-skip-unchanged>
+  {#- No list yet, just after a start (#5629): its stream brings one and replaces this. #}
+  {%- if work_overview is none %}<p class="ch-none" role="status" data-ch-loading>Loading Works…</p>{% endif %}
+  {{- chat_more }}
+</div>
+<p class="ch-side" aria-hidden="true">Open a Work to see it here.</p>
+<div class="work-action-result" id="work-action-result" aria-live="polite"></div>
+<section class="work-other" id="work-other" sse-swap="work-other" hx-swap="innerHTML"
+         data-skip-unchanged>
+  {%- if work_overview is not none %}{% include "partials/work_other.html" %}{% endif %}
+</section>
+<section class="work-other work-other-decks" id="work-other-decks" sse-swap="work-other-decks"
+         hx-swap="innerHTML" data-skip-unchanged>
+  {%- if work_overview is not none %}{% include "partials/work_other_decks.html" %}{% endif %}
+</section>
+{%- with report = containers, now = containers_now, notice = "" %}{% include "partials/containers_front.html" %}{% endwith %}
+<script src="/static/chats_front.js?v={{ asset_ver }}"></script>
+<script>if (window.AgentDeckFront) AgentDeckFront.apply();</script>
+{% include "partials/new_chat.html" %}
+{% include "partials/new_work.html" %}
+<footer class="front-board" id="front-board" sse-swap="works-board" hx-swap="innerHTML">
+  {%- set part = "board" %}{% include "partials/work_front.html" %}
+</footer>
+{% endblock %}

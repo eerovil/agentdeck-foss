@@ -20,6 +20,7 @@ Mixed into ``db.Db``: every method runs under the store's one lock and connectio
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Any, NamedTuple
 
@@ -31,6 +32,10 @@ CREATE TABLE IF NOT EXISTS question_answer_claims (
     answer_digest TEXT NOT NULL,
     answer TEXT NOT NULL,
     claimed_at TEXT NOT NULL,
+    -- The question's words, and the id an epic is told it by (``work_hidden.box_question_ids``):
+    -- "" on a row from before #5753 and for a box with a secret, which no epic hears of.
+    question TEXT NOT NULL DEFAULT '',
+    question_id TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (chat_id, question_key)
 );
 -- An epic chat's pick for a step's question, shown in that question's box (#4980).
@@ -51,6 +56,15 @@ KEEP = timedelta(days=14)
 class Claim(NamedTuple):
     answer: str
     claimed_at: datetime
+
+
+class NewClaim(NamedTuple):
+    """One question's answer as ``claim_answers`` writes it."""
+
+    digest: str
+    answer: str
+    question: str = ""
+    question_id: str = ""
 
 
 class Advice(NamedTuple):
@@ -74,9 +88,9 @@ class QuestionAnswerStore:
         raise NotImplementedError
 
     def claim_answers(
-        self, chat_id: str, answers: dict[str, tuple[str, str]], now: datetime | None = None
-    ) -> tuple[Claim | None, dict[str, tuple[str, str]]]:
-        """Claim every question in ``answers`` (question key → (digest, answer)) at once.
+        self, chat_id: str, answers: dict[str, NewClaim], now: datetime | None = None
+    ) -> tuple[Claim | None, dict[str, NewClaim]]:
+        """Claim every question in ``answers`` (by question key) at once.
 
         ``(None, written)`` when all are claimed: ``written`` are the new rows, never a row
         an earlier same answer holds, so releasing them cannot drop that answer's claim.
@@ -91,7 +105,8 @@ class QuestionAnswerStore:
                 ((now - KEEP).isoformat(),),
             )
             written = {}
-            for key, (digest, answer) in answers.items():
+            for key, claim in answers.items():
+                digest = claim.digest
                 if key.startswith("v2:"):
                     legacy = self._conn.execute(
                         "SELECT answer, claimed_at FROM question_answer_claims"
@@ -108,25 +123,43 @@ class QuestionAnswerStore:
                 if row is not None and row[0] != digest:
                     return Claim(str(row[1]), _when(row[2])), {}
                 if row is None:
-                    written[key] = (digest, answer)
+                    written[key] = claim
             self._conn.executemany(
                 "INSERT OR IGNORE INTO question_answer_claims"
-                " (chat_id, question_key, answer_digest, answer, claimed_at)"
-                " VALUES (?, ?, ?, ?, ?)",
+                " (chat_id, question_key, answer_digest, answer, claimed_at, question, question_id)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
                 [
-                    (chat_id, key, digest, answer, now.isoformat())
-                    for key, (digest, answer) in written.items()
+                    (chat_id, key, c.digest, c.answer, now.isoformat(), c.question, c.question_id)
+                    for key, c in written.items()
                 ],
             )
         return None, written
 
-    def release_answers(self, chat_id: str, answers: dict[str, tuple[str, str]]) -> None:
+    def claimed_answers(
+        self, chat_id: str, question_ids: Iterable[str]
+    ) -> list[tuple[str, str, str]]:
+        """(id, question, answer) of each question claimed under ``question_ids``, oldest
+        first (#5753); of two claims on one question, only the newest. A box of several
+        questions answered at once has one id for them all.
+
+        Raises when the store cannot be read: no rows means nobody answered."""
+        ids = tuple(filter(None, question_ids))
+        marks = ",".join("?" for _ in ids)
+        rows = self._query_or_raise(
+            "SELECT question_id, question, answer FROM question_answer_claims"
+            f" WHERE chat_id = ? AND question_id IN ({marks}) ORDER BY claimed_at, rowid",
+            (chat_id, *ids),
+        )
+        newest = {(str(name), str(question)): str(answer) for name, question, answer in rows}
+        return [(*question, answer) for question, answer in newest.items()]
+
+    def release_answers(self, chat_id: str, answers: dict[str, NewClaim]) -> None:
         """Drop the claims ``claim_answers`` made for an answer the agent refused outright."""
         with self._lock, self._conn:
             self._conn.executemany(
                 "DELETE FROM question_answer_claims"
                 " WHERE chat_id = ? AND question_key = ? AND answer_digest = ?",
-                [(chat_id, key, digest) for key, (digest, _answer) in answers.items()],
+                [(chat_id, key, claim.digest) for key, claim in answers.items()],
             )
 
     def put_question_advice(

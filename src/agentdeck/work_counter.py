@@ -40,8 +40,6 @@ WORK_PAGE_BUILD = "work_page_build"
 POLLER_ROWS = "poller_rows"
 # One Work page section rendered (#3228): only the sections whose inputs moved.
 WORK_SECTION = "work_section"
-# One Run or workspace fragment rendered for a Work page section (#3228).
-WORK_FRAGMENT = "work_fragment"
 
 # One walk of every registered pull request to place each in its Work (``pulls_by_work``):
 # the deck-wide walk the release once ran per Work, freezing pages for a minute (#3993, #4016).

@@ -82,6 +82,29 @@ Tell the person, in a few lines:
 - that the agent opens a pull request, and they press **Merge** on the Work page when they
   are happy with it.
 
+## Optional: automatic code reviews
+
+Off until the person asks for them: each review spends the account's usage. Then every pull
+request of a Work is reviewed before it can merge, all of the Work's pull requests together, in
+one call to the model with no tools. It needs Linux with systemd; on a Mac leave it off.
+
+Add this to `~/.config/agentdeck/config.toml`, with the `label` of the Claude account in its
+`[[accounts]]` (a deck with only Codex uses `"codex"` and `"codex:<label>"`):
+
+```toml
+[review]
+reviewer = "claude"
+pool_account = "claude_code:<label>"
+```
+
+Restart the dashboard and the Work services (`systemctl --user restart agentdeck.service
+agentdeck-services.service`). The reviews turn on by themselves within minutes; while something
+holds them, the Work services' log says what
+(`journalctl --user-unit agentdeck-services.service`). When the account has no room, a review waits for it.
+
+Reviews that run as a chat (the review of a design, or code reviews with `chat_reviews = true`)
+also need the review skill `rate-my-pr`: run `scripts/install-skills.sh` in `~/agentdeck` once.
+
 ## Updating an existing Mac deck
 
 A Mac deck set up before the Work services had a launchd job of their own (#4454) has no

@@ -367,15 +367,3 @@ async def test_one_work_change_renders_its_row_once_for_every_tab(tmp_path):
         await stream.aclose()
 
 
-async def test_a_pass_asks_the_router_once_per_repository(tmp_path):
-    """#3228: whether the deck runs a repository's Works re-reads every poller manifest's
-    stat, and a pass asked it once or twice per Work. It is asked once per repository."""
-    from types import SimpleNamespace
-
-    app = _app(tmp_path, board=_board())
-    _add(app, "claude_code:test:mine", WORK)
-    _add(app, "claude_code:test:theirs", OTHER)
-    asked: list[str] = []
-    app.state.work_router = SimpleNamespace(switched=lambda repository: asked.append(repository))
-    await _overview(app)
-    assert asked == [WORK.repository]  # both Works are in one repository

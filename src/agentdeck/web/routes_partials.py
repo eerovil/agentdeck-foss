@@ -115,7 +115,7 @@ async def worktree_diff(request: Request, session_key: str) -> HTMLResponse:
     # A pull request in a repository none of those checkouts is, as when the issue is on
     # one repository and the code in another, is looked for from a local clone, as the
     # Work page does (#3129, #3295).
-    from ..work_start import pull_request_clones
+    from ..chat_start import pull_request_clones
 
     clones = await pull_request_clones(
         request.app, pulls, (diff.repository for diff in diffs if diff.repository)

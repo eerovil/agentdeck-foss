@@ -27,8 +27,8 @@ import re
 import subprocess
 import time
 import tomllib
-from collections.abc import Callable
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -73,7 +73,7 @@ class InstanceView:
 
     instance: str
     exists: bool = False
-    health: object | None = None            # engine_health.HealthVerdict
+    health: object | None = None  # engine_health.HealthVerdict
     paused: bool = False
     pause_note: str = ""
     last_cycle_at: str = ""
@@ -100,9 +100,7 @@ class InstanceView:
 
     @property
     def reasons(self) -> tuple[str, ...]:
-        return tuple(
-            reason.value for reason in getattr(self.health, "reasons", ()) or ()
-        )
+        return tuple(reason.value for reason in getattr(self.health, "reasons", ()) or ())
 
     @property
     def freshness(self) -> str:
@@ -157,14 +155,19 @@ def timer_view(instance: str, *, runner=None) -> TimerView:
     """Ask systemd about the timer. An unanswerable question is 'unknown', not 'off'."""
     unit = f"agentdeck-poller@{instance}.timer"
     code, out = _systemctl(
-        "show", unit, "-p", "ActiveState", "-p", "NextElapseUSecRealtime", "-p", "Result",
+        "show",
+        unit,
+        "-p",
+        "ActiveState",
+        "-p",
+        "NextElapseUSecRealtime",
+        "-p",
+        "Result",
         runner=runner,
     )
     if code != 0 or not out:
         return TimerView(known=False)
-    values = dict(
-        line.split("=", 1) for line in out.splitlines() if "=" in line
-    )
+    values = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
     return TimerView(
         known=True,
         active=values.get("ActiveState") == "active",
@@ -520,7 +523,7 @@ class _ManifestFacts:
     # project several decks share, lowercased; empty when one deck alone watches it.
     main_deck: str = ""
     # ``[policy] review_strictness`` (#5344): how strict the project's reviews are; ``strict``
-    # when unnamed or not one of ``work_release.REVIEW_STRICTNESS``.
+    # when unnamed or not one of ``review_text.REVIEW_STRICTNESS``.
     review_strictness: str = "strict"
     readable: bool = True
 
@@ -580,9 +583,7 @@ def _manifest_facts(raw: dict) -> _ManifestFacts:
         spec_only_label=spec_only.strip() if isinstance(spec_only, str) else "",
         issue_repos=issue_repos,
         releases_itself=bool(capabilities.get(AUTO_RELEASE)),
-        merge_method=(
-            merge_method if merge_method in {"merge", "squash", "rebase"} else "merge"
-        ),
+        merge_method=(merge_method if merge_method in {"merge", "squash", "rebase"} else "merge"),
         review_strictness=_review_strictness(policy),
         authorization=_authorization(authorization),
         **_staging(raw.get("staging")),
@@ -934,9 +935,7 @@ def work_epic_layout(root: str | Path, *, strict: bool = False):
         named = _overlay_checkouts(base_root / instance)
         targets = tuple(
             dict.fromkeys(
-                _qualified(facts.org, repo)
-                for repo in facts.code_repos
-                if repo.lower() in named
+                _qualified(facts.org, repo) for repo in facts.code_repos if repo.lower() in named
             )
         )
         for repo in issues_only:
@@ -1084,7 +1083,7 @@ def work_models(root: str | Path, today: date | None = None) -> dict[str, str]:
 
 def _review_strictness(policy: object) -> str:
     """``[policy] review_strictness`` (#5344), ``strict`` unless it names a known level."""
-    from .work_release import DEFAULT_REVIEW_STRICTNESS, REVIEW_STRICTNESS
+    from .review_text import DEFAULT_REVIEW_STRICTNESS, REVIEW_STRICTNESS
 
     value = policy.get("review_strictness") if isinstance(policy, dict) else None
     value = value.strip().lower() if isinstance(value, str) else ""
@@ -1139,10 +1138,112 @@ def _authorization(raw: object) -> Any:
     return parse_policy(raw if isinstance(raw, dict) else {})
 
 
+#: The light path's command where a repository names none (#4399).
+LIGHT_SCRIPT = ("bin/test.sh",)
+
+
+@dataclass(frozen=True)
+class Policy:
+    """What a project's manifest says about merging (``release_policies``)."""
+
+    auto_release: bool = False
+    merge_method: str = "merge"
+    review_only: frozenset[str] = frozenset()  # lowercased owner/repo
+    github_checks: frozenset[str] = frozenset()
+    #: Verification-job repositories whose GitHub checks must also be present and green
+    #: (``github_checks_required``, #3919): no reported check is not a pass there.
+    checks_required: frozenset[str] = frozenset()
+    #: The manifest's ``[authorization]`` slot (``authorization.parse_policy``): who holds
+    #: Release, by allowlist or by GitHub permission at the tier's role bar. ``None`` admits no
+    #: login, only the deck's own reviewer.
+    authorization: object | None = None
+    #: The manifest's ``spec_only_label``: a Work carrying it is a spec, never merged (D12).
+    spec_only_label: str = ""
+    #: The repositories whose merges deploy by themselves (``auto_deploys``), lowercased
+    #: ``owner/repo``: the message after a merge says how to wait for that deploy (#3141).
+    deploys: frozenset[str] = frozenset()
+    #: The production deploy's name in each of ``deploys`` that gives one (``[[repos]]
+    #: deploy_name``, #4445), by lowercased ``owner/repo``: the deck's deploy wait on a merge
+    #: there is named by it, so it reads commit statuses and counts a later deploy containing
+    #: the merge.
+    deploy_names: tuple[tuple[str, str], ...] = ()
+    #: The manifest's ``[staging]`` (#3180): its branch copies (``StagingSite``), and the
+    #: repositories, lowercased ``owner/repo``, that deploy into them.
+    staging: object | None = None
+    staging_repos: frozenset[str] = frozenset()
+    #: The manifest's ``[testing] marker`` (#5109): the newest ``<!-- <marker>=<email> -->`` the
+    #: deck's own account posted on a Work's issue hands it to that person for testing, and an
+    #: empty value takes it back. ``""`` when the project hands nothing over.
+    testing_marker: str = ""
+    #: The repositories that merge on their own (``[[repos]] auto_release = true``, #4172),
+    #: lowercased ``owner/repo``, in a project whose own ``auto_release`` is off: a pass there
+    #: merges with nobody pressing Merge, while the project's other repositories still wait.
+    auto_release_repos: frozenset[str] = frozenset()
+    #: The repositories whose pre-review-done also checks the tests (``[[repos]] check_tests
+    #: = true``, #4326), lowercased ``owner/repo``: read by the router, not the release.
+    tests_checked: frozenset[str] = frozenset()
+    #: The label kept on a Work's issue while every pull request registered for it has
+    #: merged (``[[repos]] published_label``, #4794), by lowercased ``owner/repo`` of the
+    #: issue: read by the router's ``work_published``, not the release.
+    published_labels: tuple[tuple[str, str], ...] = ()
+    #: The repositories with lighter review outside their guarded code (#4399): ``(lowercased
+    #: owner/repo, guarded list's path, review point limit, checkout on this host or "")``.
+    light_review: tuple[tuple[str, str, int, str], ...] = ()
+    #: The repositories that name their pull-request test command (``[[repos]]
+    #: test_command``, #5068): ``(lowercased owner/repo, command)``. After a base update the
+    #: deck runs it itself, and a light pull request merges on it in place of ``bin/test.sh``.
+    test_commands: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    #: The manifest's ``[policy] review_strictness`` (#5344): one of ``REVIEW_STRICTNESS``.
+    review_strictness: str = "strict"
+
+    def test_command(self, repository: str) -> tuple[str, ...]:
+        """The command ``repository`` names for its pull requests, ``()`` when none (#5068)."""
+        return dict(self.test_commands).get(repository.lower(), ())
+
+    def light_command(self, repository: str) -> tuple[str, ...]:
+        """The command a light pull request in ``repository`` merges on (#4399, #5068)."""
+        return self.test_command(repository) or LIGHT_SCRIPT
+
+    def light_commands(self, repository: str) -> tuple[tuple[str, ...], ...]:
+        """Every command whose run counts for a light head there: the named one and plain
+        ``bin/test.sh``, the stronger run (#5068 design). The deck's own rerun of a bare
+        ``pytest`` goes through ``uv run`` in its fresh checkout, so that form counts too."""
+        from .jobs import _fresh_checkout_command
+
+        named = self.light_command(repository)
+        fresh = tuple(_fresh_checkout_command(list(named)) or named)
+        return tuple(dict.fromkeys((named, fresh, LIGHT_SCRIPT)))
+
+    def light(self, repository: str) -> tuple[str, int, str] | None:
+        """``(guarded path, limit, checkout)`` where lighter review is on, else ``None``."""
+        wanted = repository.lower()
+        for repo, path, limit, checkout in self.light_review:
+            if repo == wanted:
+                return path, limit, checkout
+        return None
+
+    def merges_itself(self, pulls: Iterable[str]) -> bool:
+        """Do these pull requests (``owner/repo#n``) merge with nobody pressing Merge (#4172)?
+
+        Yes on a project that merges on its own; otherwise only when there is at least one and
+        every one is in a repository that does. A press is per Work, so one pull request that
+        needs it holds the Work's others too.
+        """
+        if self.auto_release:
+            return True
+        repositories = {str(pull).partition("#")[0].lower() for pull in pulls}
+        return bool(repositories) and repositories <= self.auto_release_repos
+
+    def for_pulls(self, pulls: Iterable[str]) -> Policy:
+        """This policy with ``auto_release`` as it holds for these pull requests (#4172)."""
+        merges = self.merges_itself(pulls)
+        return self if merges == self.auto_release else replace(self, auto_release=merges)
+
+
 def release_policies(root: str | Path) -> dict[str, object]:
     """Each project repository's merge policy, by lowercased ``owner/repo`` (#2895).
 
-    What the deck's own release (``work_release``) reads in place of the engine's loaded
+    What the deck's merge release read in place of the engine's loaded
     manifest: ``auto_release`` (the project's, and each repository's own, #4172), the merge
     method, and which of the project's repositories are proven by their review alone or by
     their GitHub checks. Manifest-only, as
@@ -1152,8 +1253,6 @@ def release_policies(root: str | Path) -> dict[str, object]:
     by a verification job alone, with green checks required where any project proves it by
     CI or requires them.
     """
-
-    from .work_release import Policy
 
     base_root = Path(root).expanduser() / "instances"
     found: dict[str, object] = {}
@@ -1170,17 +1269,13 @@ def release_policies(root: str | Path) -> dict[str, object]:
             review_only=frozenset(
                 _qualified(facts.org, repo).lower() for repo in facts.review_only_repos
             ),
-            github_checks=frozenset(
-                _qualified(facts.org, repo).lower() for repo in facts.ci_repos
-            ),
+            github_checks=frozenset(_qualified(facts.org, repo).lower() for repo in facts.ci_repos),
             checks_required=frozenset(
                 _qualified(facts.org, repo).lower() for repo in facts.checks_required_repos
             ),
             authorization=facts.authorization,
             spec_only_label=facts.spec_only_label,
-            deploys=frozenset(
-                _qualified(facts.org, repo).lower() for repo in facts.deploy_repos
-            ),
+            deploys=frozenset(_qualified(facts.org, repo).lower() for repo in facts.deploy_repos),
             deploy_names=tuple(
                 (_qualified(facts.org, repo).lower(), name) for repo, name in facts.deploy_names
             ),
@@ -1236,7 +1331,7 @@ def _strictest_shared(policies: dict, levels: dict[str, set[str]]) -> dict:
     two ``review:`` labels do; its declaring projects' other repositories keep their own."""
     from dataclasses import replace
 
-    from .work_release import REVIEW_STRICTNESS
+    from .review_text import REVIEW_STRICTNESS
 
     for name, seen in levels.items():
         if len(seen) > 1 and name in policies:
@@ -1317,9 +1412,7 @@ def _read_board(root: str | Path) -> BoardView:
     return BoardView(scopes=tuple(scopes), complete=complete)
 
 
-def _read_board_instance_memo(
-    root: str | Path, instance: str
-) -> tuple[BoardScope, bool]:
+def _read_board_instance_memo(root: str | Path, instance: str) -> tuple[BoardScope, bool]:
     """``_read_board_instance``, reused while that instance's own files are untouched.
 
     The fingerprint is taken before the decode, as in ``_durable_memo``.
@@ -1334,24 +1427,17 @@ def _read_board_instance_memo(
     return value
 
 
-def _read_board_instance(
-    root: str | Path, instance: str
-) -> tuple[BoardScope, bool]:
+def _read_board_instance(root: str | Path, instance: str) -> tuple[BoardScope, bool]:
     """One instance's scope, and whether its manifest and state were readable."""
     base = Path(root).expanduser() / "instances" / instance
     facts = _manifest(base / "poller.toml")
     repositories = (
-        tuple(
-            f"{facts.org}/{repo}" if "/" not in repo else repo
-            for repo in facts.issue_repos
-        )
+        tuple(f"{facts.org}/{repo}" if "/" not in repo else repo for repo in facts.issue_repos)
         if facts.org
         else ()
     )
     artifact_repositories = (
-        tuple(_qualified(facts.org, repo) for repo in facts.artifact_repos)
-        if facts.org
-        else ()
+        tuple(_qualified(facts.org, repo) for repo in facts.artifact_repos) if facts.org else ()
     )
     borrowed_workspaces = (
         tuple(
@@ -1362,18 +1448,16 @@ def _read_board_instance(
         else ()
     )
     if not facts.readable or not facts.org:
-        scope = (
-            BoardScope(
-                instance=instance,
-                org=facts.org,
-                boardless=facts.boardless,
-                project_number=facts.project_number,
-                ownership_label=facts.ownership_label,
-                ownership_labels=facts.ownership_labels,
-                spec_only_label=facts.spec_only_label,
-                issue_repositories=repositories,
-                readable=facts.readable,
-            )
+        scope = BoardScope(
+            instance=instance,
+            org=facts.org,
+            boardless=facts.boardless,
+            project_number=facts.project_number,
+            ownership_label=facts.ownership_label,
+            ownership_labels=facts.ownership_labels,
+            spec_only_label=facts.spec_only_label,
+            issue_repositories=repositories,
+            readable=facts.readable,
         )
         return scope, False
     # `StateStore.read` falls back to a default when both the state file and
@@ -1390,22 +1474,7 @@ def _read_board_instance(
         if not store.last_load.found:
             raise _StateUnreadable(state_path)
     except Exception:
-        scope = (
-            BoardScope(
-                instance=instance,
-                org=facts.org,
-                boardless=facts.boardless,
-                project_number=facts.project_number,
-                ownership_label=facts.ownership_label,
-                ownership_labels=facts.ownership_labels,
-                spec_only_label=facts.spec_only_label,
-                issue_repositories=repositories,
-                state_readable=False,
-            )
-        )
-        return scope, False
-    scope = (
-        BoardScope(
+        scope = BoardScope(
             instance=instance,
             org=facts.org,
             boardless=facts.boardless,
@@ -1414,15 +1483,27 @@ def _read_board_instance(
             ownership_labels=facts.ownership_labels,
             spec_only_label=facts.spec_only_label,
             issue_repositories=repositories,
-            artifact_repositories=artifact_repositories,
-            borrowed_workspaces=borrowed_workspaces,
-            state_path=str(state_path),
+            state_readable=False,
         )
+        return scope, False
+    scope = BoardScope(
+        instance=instance,
+        org=facts.org,
+        boardless=facts.boardless,
+        project_number=facts.project_number,
+        ownership_label=facts.ownership_label,
+        ownership_labels=facts.ownership_labels,
+        spec_only_label=facts.spec_only_label,
+        issue_repositories=repositories,
+        artifact_repositories=artifact_repositories,
+        borrowed_workspaces=borrowed_workspaces,
+        state_path=str(state_path),
     )
     return scope, True
 
 
 # --- controls ---
+
 
 def set_paused(root: str | Path, instance: str, paused: bool, *, by: str = "") -> None:
     """Pause or resume an instance by editing its state; the next wake honours it."""

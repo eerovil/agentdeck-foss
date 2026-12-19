@@ -7,7 +7,7 @@ import json
 import pytest
 
 from agentdeck import review_paperwork
-from agentdeck.review_paperwork import Paperwork, gaps, names_issue
+from agentdeck.review_paperwork import REFS_GENERAL, Paperwork, gaps, names_issue, refs_line
 
 WALK = "Use-case walkthrough: 3 steps, no gaps\n1. ..."
 DIAGRAM = "# Flow\n```mermaid\n```\n<!-- agentdeck-diagram -->"
@@ -38,6 +38,19 @@ def test_an_issue_in_another_repository_needs_its_full_name():
     assert names_issue("Refs eerovil/other#5", "eerovil/agentdeck", "eerovil/other", 5)
     paper = Paperwork("", (), (WALK,))
     assert "`Refs eerovil/other#5`" in gaps(paper, "eerovil/agentdeck", "eerovil/other", 5)[0]
+
+
+@pytest.mark.parametrize(
+    ("issue", "line"),
+    [
+        ("EEROVIL/agentdeck#5", "`Refs #5`"),
+        ("eerovil/other#5", "`Refs eerovil/other#5`"),
+        ("", REFS_GENERAL),
+        ("eerovil/other#", REFS_GENERAL),
+    ],
+)
+def test_the_refs_line_is_the_form_the_pull_request_needs(issue, line):
+    assert refs_line("eerovil/agentdeck#9", issue) == line
 
 
 def test_each_gap_is_named_and_complete_paperwork_has_none():
@@ -633,45 +646,3 @@ def test_a_failure_its_follow_ups_forgive_is_not_red():
     # Another Work's follow-up is not this one's.
     other = dict(rerun, work_id="github_issue:o/robot#8")
     assert gap([_red(), other], W, HEAD).startswith("verification job j2 failed")
-
-
-async def test_the_work_jobs_read_raises_when_unread_and_merges_the_queue():
-    """#4327 review: an unread Runtime is an error, not an empty job list, so the check
-    holds nothing back; a read merges the evidence with this Work's queue rows."""
-    import httpx
-
-    from agentdeck.web.work_view import runtime_work_jobs
-
-    answers: dict = {
-        "/job-evidence": {"evidence": [_job("j1", "done", OTHER)]},
-        "/jobs": {"jobs": [_job("j1", "running", HEAD), _job("j9", "queued", "", work="x")]},
-    }
-
-    def handle(request):
-        reply = answers[request.url.path]
-        if reply is None:
-            return httpx.Response(503)
-        assert request.url.params["work_id"] == W
-        assert request.url.params["strict"] == "true"
-        return httpx.Response(200, json={"strict_proof": True, **reply})
-
-    class App:
-        class state:  # noqa: N801
-            runtime_http = httpx.AsyncClient(
-                transport=httpx.MockTransport(handle), base_url="http://rt"
-            )
-
-    rows = await runtime_work_jobs(App, W)
-    # The queue's copy wins; another Work's unfinished job is read but never counts.
-    assert [(row["id"], row["state"]) for row in rows] == [("j1", "running"), ("j9", "queued")]
-    assert review_paperwork.verification_gap(rows, W, HEAD) == ""
-    assert review_paperwork.verification_gap(rows[1:], W, HEAD)
-    answers["/jobs"] = None
-    with pytest.raises(httpx.HTTPError):
-        await runtime_work_jobs(App, W)
-    answers["/jobs"] = {"no": "list"}
-    with pytest.raises(ValueError):
-        await runtime_work_jobs(App, W)
-    App.state.runtime_http = None
-    with pytest.raises(RuntimeError):
-        await runtime_work_jobs(App, W)

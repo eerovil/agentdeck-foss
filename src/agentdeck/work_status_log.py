@@ -2,7 +2,7 @@
 
 The overview pass reclassifies every Work every few seconds and keeps only the newest
 answer, so a Work that flashed into Needs you and straight back out left no trace. This
-module turns each pass into the rows that *changed*: a Work's section (Needs you, Hidden,
+module turns each pass into the rows that *changed*: a Work's section (Needs you,
 Active, Finished, Quiet, or gone from the overview), its Needs you category, or its
 status kind or tone. Each row carries the facts that decided it (``why``) and the sources
 that failed during that pass (``degraded``), so a wrong or flapping status can be traced to
@@ -34,7 +34,6 @@ PRUNE_BATCH_WAIT_S = 1.0
 PRUNE_IDLE_WAIT_S = 3600.0
 # A Work that left the overview altogether: no longer built, so no section.
 GONE = "gone"
-HIDDEN = "hidden"
 NEEDS_YOU = "needs_you"
 # The chats listed in one row's ``why``; a Work rarely has more.
 MAX_CHATS = 8
@@ -125,20 +124,16 @@ def point(
     row: Any,
     *,
     at: datetime,
-    hidden: bool = False,
     degraded: Sequence[str] = (),
     pid: int | None = None,
     revision: str | None = None,
 ) -> StatusPoint:
     """A front-page row (``work_story.FrontRow``) as the status it shows."""
-    section = row.section
-    if section == NEEDS_YOU and hidden:
-        section = HIDDEN  # out of Needs you on the front page, on its Hidden list
     attention = row.attention
     return StatusPoint(
         work_id=row.card.work_id,
         at=at,
-        section=section,
+        section=row.section,
         category=attention.category if attention is not None else "",
         kind=row.status.kind,
         tone=row.status.tone,
@@ -156,7 +151,6 @@ def changes(
     rows: Iterable[Any],
     *,
     now: datetime,
-    hidden: frozenset[str] = frozenset(),
     degraded: Sequence[str] = (),
     pid: int | None = None,
     revision: str | None = None,
@@ -171,7 +165,6 @@ def changes(
         present = point(
             row,
             at=now,
-            hidden=work_id in hidden,
             degraded=degraded,
             pid=pid,
             revision=revision,

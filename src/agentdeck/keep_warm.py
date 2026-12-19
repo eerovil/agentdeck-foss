@@ -278,8 +278,8 @@ def tend_waiting_chats(
     if degraded:
         # Not judged, and not forgotten: a window may open before the next pass comes.
         return now + LOOK_AGAIN if service.owed else None
+    from .chat_owners import owner_of_issue
     from .work import WorkRef
-    from .work_router import owner_of_issue
 
     state = app.state.app_state
     projection = state.work_projection()

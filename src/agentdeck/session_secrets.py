@@ -102,10 +102,17 @@ def validate_secret(name: str, value: str) -> None:
         raise SecretCommandError("The secret value is not supported")
 
 
+_NOTICE_OPENS = "A temporary secret named "
+
+
+def is_secret_notice(text: str) -> bool:
+    return text.startswith(_NOTICE_OPENS)
+
+
 def secret_notice(name: str, ticket: str) -> str:
     """Provider-visible instructions containing a name and ticket, never a value."""
     return (
-        f"A temporary secret named {name} is available for this session. "
+        f"{_NOTICE_OPENS}{name} is available for this session. "
         "Its value was not included in this message. To give it to one command, run "
         f"`agentdeck secret-run {ticket} -- <command>`. The runner sets {name} only "
         "for that command and removes exact copies of the value from stdout and stderr. "

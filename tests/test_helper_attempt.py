@@ -1,5 +1,6 @@
 """Codex helpers, from job admission through a receipt for the original head."""
 
+import itertools
 import json
 import sqlite3
 from dataclasses import asdict
@@ -12,7 +13,7 @@ from agentdeck import pre_review_helpers as h
 from agentdeck.db import Db
 from agentdeck.helper_binding import Binding
 from agentdeck.jobs import Job
-from agentdeck.models import PullRequestRef
+from agentdeck.models import IssueRef, PullRequestRef
 from agentdeck.work import WorkRef
 
 HEAD = "a" * 40
@@ -207,6 +208,124 @@ def helper_job(session, token):
     )
 
 
+@pytest.mark.parametrize(
+    ("body", "registered", "issue", "says", "silent"),
+    [
+        # The reported case: a bare number is an issue of the pull request's own repository.
+        (
+            "Refs #2",
+            "o/issues#2",
+            "o/issues#2",
+            ["body names o/repo#2, but --issue is o/issues#2", "write `Refs o/issues#2`"],
+            "registered for",
+        ),
+        # Its first call: a bare --issue is read as the body's, so the registration differs.
+        (
+            "Refs #2",
+            "o/issues#2",
+            "2",
+            ["registered for o/issues#2, not o/repo#2", "--issue o/issues#2`", "`Refs o/issues#2`"],
+            "body names",
+        ),
+        (
+            "Refs o/issues#2\nCloses o/issues#3",
+            "o/issues#2",
+            "o/issues#2",
+            ["body names o/issues#3, but", "name no other issue"],
+            "registered for",
+        ),
+        ("Refs #2", "o/repo#3", "o/repo#2", ["registered for o/repo#3", "`Refs #3`"], "body names"),
+        # Body and registration agree on another Work: both have to change, so both are said.
+        (
+            "Refs o/issues#3",
+            "o/issues#3",
+            "o/issues#2",
+            [
+                "registered for o/issues#3, not",
+                "write `Refs o/issues#2` in its body and name no other",
+            ],
+            "body names",
+        ),
+        # Registered for both, and the body names the wrong one.
+        (
+            "Refs o/issues#3",
+            "o/issues#2 o/issues#3",
+            "o/issues#2",
+            ["body names o/issues#3, but", "write `Refs o/issues#2`", "remove the wrong"],
+            "names no issue",
+        ),
+        ("", "", "o/issues#2", ["not registered for a Work", "`Refs o/issues#2`"], "--issue"),
+        (
+            "Refs o/issues#4",
+            "o/issues#3",
+            "o/issues#2",
+            ["body names o/issues#4, but", "registered for o/issues#3, not"],
+            "names no issue",
+        ),
+        ("Refs #2", "o/issues#2", "", ["more than one Work (o/issues#2, o/repo#2)"], "--issue"),
+        ("", "", "", ["not registered", "`Refs <owner>/<repo>#<issue>`"], "--issue"),
+    ],
+)
+def test_a_refused_owner_names_what_it_found_and_the_line_to_write(
+    tmp_path, body, registered, issue, says, silent
+):
+    """#5762: the refusal said only "missing, ambiguous or contradicts --issue"."""
+    db = Db(tmp_path / "db")
+    for number, one in enumerate(registered.split()):
+        work = WorkRef.from_issue(IssueRef.parse(one))
+        session = f"{KEY}-{number}"
+        db.bind_session_work(session, work.work_id, "side_chat")
+        db.record_session_pull_request(session, PullRequestRef("o/repo", 1))
+    pull = h.Pull("o/repo", 1, "", body, "main", "", HEAD)
+    with pytest.raises(ValueError) as refused:
+        helper_binding.owner(db, pull, issue)
+    text = str(refused.value)
+    assert [part for part in says if part not in text] == [], text
+    assert silent not in text
+
+
+def test_following_a_refusal_once_is_enough():
+    """Every mix of right, wrong and missing in the body and the registration: an agent that does
+    only what the text says is accepted, and registered for that Work alone, on the next try."""
+    right, *wrong = works = ["o/issues#2", "o/issues#3", "o/repo#2"]
+    mixes = [set(c) for n in range(4) for c in itertools.combinations(works, n)]
+
+    def ask(body, registered):
+        pull = h.Pull("o/repo", 1, "", "\n".join(f"Refs {one}" for one in body), "main", "", HEAD)
+        rows = [PullRequestRef("o/repo", 1, work_id=f"github_issue:{one}") for one in registered]
+        db = SimpleNamespace(load_session_pull_requests_or_raise=lambda: {KEY: rows})
+        return helper_binding.owner(db, pull, right)
+
+    refused = 0
+    for body, registered in itertools.product(mixes, mixes):
+        if body | registered == {right}:
+            assert ask(body, registered)
+            continue
+        with pytest.raises(ValueError) as caught:
+            ask(body, registered)
+        refused += 1
+        text = str(caught.value)
+        after, rows = set(body), set(registered)
+        if "name no other issue" in text:
+            after -= set(wrong)
+        if f"write `Refs {right}`" in text:
+            after.add(right)
+        if "remove that registration" in text or "remove the wrong registration" in text:
+            rows -= set(wrong)
+        if "register it" in text or "register the pull request" in text:
+            rows.add(right)
+        assert rows == {right}, (body, registered, text)
+        assert ask(after, rows).source_key == right, (body, registered, text)
+    assert refused == 61
+
+
+def test_a_registration_for_an_unreadable_work_is_not_called_missing(tmp_path):
+    db = Db(tmp_path / "db")
+    db.record_session_pull_request(KEY, PullRequestRef("o/repo", 1, work_id="other:thing"))
+    with pytest.raises(ValueError, match="cannot establish the pull request's owning Work"):
+        helper_binding.owner(db, h.Pull("o/repo", 1, "", "", "main", "", HEAD), "")
+
+
 async def test_a_moved_leg_continues_the_run_and_posts_the_receipt_once(bound, monkeypatch):
     """A usage move continues the chat as a new leg with its own token (#5502)."""
     db, config = bound
@@ -320,7 +439,7 @@ async def test_a_moved_pull_request_keeps_its_finished_report(
     job.command[-1] = "o/issues#3"
     if not same_chat:
         # Registered to both Works: nobody can say whose it is.
-        with pytest.raises(ValueError, match="ambiguous"):
+        with pytest.raises(ValueError, match="one Work owns it"):
             helper_binding.admission(db, config, job)
         db.delete_session_pull_requests(KEY)
     moved = helper_binding.admission(db, config, job)
@@ -585,11 +704,12 @@ def test_wrong_legacy_issue_never_selects_the_payer(bound, monkeypatch, tmp_path
         session_key="",
         helper_token="",
     )
-    with pytest.raises(ValueError, match="contradicts"):
+    why = "body names o/issues#2" if evidence == "body" else "registered for"
+    with pytest.raises(ValueError, match=why):
         helper_binding.admission(db, settings, request)
     args = h.argument_parser().parse_args(argv)
     args.check_policy = True
-    with pytest.raises(ValueError, match="contradicts"):
+    with pytest.raises(ValueError, match=why):
         h.run_helpers(args)
     settings.history.db_path = str(tmp_path / "missing-db")
     with pytest.raises(ValueError, match="ownership database"):

@@ -6,8 +6,7 @@ from . import issue_latest_comment as latest
 from . import issue_marks
 from .chat_notes import stored_comments
 from .github_cache import GitHubMetadata, Offer
-from .spec_comments import is_spec, repeat
-from .work_signals import SPEC_MARKER
+from .spec_comments import SPEC_MARKER, is_spec, repeat
 
 
 def _records(path: Path, slug: str, stopped=lambda: False):
@@ -62,7 +61,7 @@ def _restore(cache, ref, position, reports, spec, version):
 
 
 def rebuild(tailer, cache, stopped=lambda: False) -> bool:
-    from .work_router import configured_own_logins
+    from .chat_owners import configured_own_logins
 
     own = configured_own_logins()
     changed = False

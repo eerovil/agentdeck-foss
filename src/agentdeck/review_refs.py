@@ -10,13 +10,13 @@ them.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import re
 from functools import lru_cache
 
 from . import code_lines, gh_cli
+from .review_history import head_digest
 
 log = logging.getLogger(__name__)
 
@@ -111,8 +111,9 @@ class ReviewOff(ReviewError):
 #: here, held with this reason, and only ``[review] chat_reviews = true`` lets a chat through.
 NO_REVIEW_CHATS = (
     "no code review was started: this deck has no review pool, so it would have been a chat."
-    ' Set [review] reviewer = "codex" and pool_account in config.toml to run code reviews as'
-    " one prepared call, or chat_reviews = true to allow review chats"
+    " To run code reviews as one prepared call, set [review] pool_account in config.toml to"
+    ' an account of this deck: reviewer = "claude" with "claude_code:<label>", or reviewer ='
+    ' "codex" with "codex:<label>". chat_reviews = true allows review chats instead'
 )
 
 REVIEWER_OFF_TEXT = (
@@ -290,21 +291,6 @@ async def target_digest(
     if capture is not None:
         capture.append(text)
     return digest, ""
-
-
-def head_digest(repository: str, number: int, head: str) -> str:
-    """The review digest of a pull request whose diff GitHub will not serve (#3804).
-
-    Over 20,000 lines GitHub refuses the diff for good, so no digest of its content can exist,
-    and a clean review used to dead-end: no verdict could be posted or checked, and a Merge
-    press was refused too. A head names the diff exactly (its base's later commits are not
-    ancestors of it, so the merge base stays put), so this pins the verdict to that one commit
-    instead. Unlike a content digest it carries over to no other head: a push, or a base
-    merged in, needs a new review. Retargeting the pull request to another base branch keeps
-    the head and changes the diff; that rare case is not caught.
-    """
-    ref = f"{repository}#{number}".lower()
-    return hashlib.sha256(f"head-v1\n{ref}\n{head.lower()}".encode()).hexdigest()
 
 
 async def _read_json(argv: list[str], what: str, *, owner: str | None = None) -> dict | None:

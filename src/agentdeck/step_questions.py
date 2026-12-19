@@ -19,11 +19,12 @@ import hashlib
 import json
 import logging
 import sqlite3
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 from .models import InteractionQuestion, PendingInteraction
-from .question_answer_store import Advice, Claim
+from .question_answer_store import Advice, Claim, NewClaim
+from .work_hidden import box_question_ids
 
 log = logging.getLogger(__name__)
 
@@ -43,23 +44,56 @@ def answer_digest(values: list[str]) -> str:
     return hashlib.sha256(json.dumps(sorted(values)).encode()).hexdigest()[:24]
 
 
+#: How the note on an answer given for the owner starts (#5050).
+FOR_OWNER_NOTE = "\n\n(Answered for the owner by the chat of "
+#: What a dismissed question's claim says in place of an answer (#5753).
+DISMISSED = "dismissed without an answer"
+
+
+def _claim_text(values: list[str]) -> str:
+    """The answer cut to 500 characters, its for-owner note kept whole: the note is how the
+    epic that gave the answer is not told of it (#5753)."""
+    said, note, rest = "; ".join(values).partition(FOR_OWNER_NOTE)
+    return said[:500] + note + rest
+
+
 def answer_claims(
-    interaction: PendingInteraction, answers: dict[str, list[str]]
-) -> dict[str, tuple[str, str]]:
-    """The claims an answer to a question box makes: question key → (digest, answer text).
+    interaction: PendingInteraction,
+    answers: dict[str, list[str]],
+    session_key: str = "",
+    dismissed: str | None = None,
+    given_for: str | None = None,
+) -> dict[str, NewClaim]:
+    """The claims an answer to a question box makes, by question key.
+
+    A ``dismissed`` question is claimed as one too (#5753), so a dismissal and an answer at
+    once cannot both reach the agent. Each carries the question's words and the id the epic
+    of ``session_key``'s Work was told it by, but not for a box with a secret in it.
+    ``given_for`` is the for-owner note of a dismissal; an answer carries its own.
 
     Never a secret's: its value is never written down (#2847), and only the step's own
     chat answers it, so no second place can race it.
     """
     if interaction.kind != "question":
         return {}
+    given, note = answers, ""
+    if dismissed is not None and interaction.dismissible:
+        given, note = {dismissed: [DISMISSED]}, f"\n\n{given_for}" if given_for else ""
+    names = {}
+    if session_key and not any(q.secret for q in interaction.questions):
+        names = {
+            q.id: ",".join(box_question_ids(session_key, replace(interaction, questions=(q,))))
+            for q in interaction.questions
+        }
     return {
-        question_key(interaction, question): (
-            answer_digest(answers[question.id]),
-            "; ".join(answers[question.id])[:500],
+        question_key(interaction, question): NewClaim(
+            answer_digest(given[question.id]),
+            _claim_text(given[question.id]) + note,
+            question.prompt[:500],
+            names.get(question.id, ""),
         )
         for question in interaction.questions
-        if question.id in answers and not question.secret
+        if question.id in given and not question.secret
     }
 
 
@@ -78,7 +112,7 @@ class Gate:
     chat_id: str
     keys: tuple[tuple[str, str], ...]
     first: Claim | None = None
-    written: dict[str, tuple[str, str]] = field(default_factory=dict)
+    written: dict[str, NewClaim] = field(default_factory=dict)
     failed: bool = False
 
     def release(self) -> None:
@@ -102,7 +136,7 @@ class Gate:
                 del _locks[key]
 
 
-async def admit(db: Any, chat_id: str, claims: dict[str, tuple[str, str]]) -> Gate:
+async def admit(db: Any, chat_id: str, claims: dict[str, NewClaim]) -> Gate:
     """Wait for these questions' locks, then claim them; call ``done()`` after the send."""
     gate = Gate(db, chat_id, tuple((chat_id, key) for key in sorted(claims)))
     taken: list[tuple[str, str]] = []
@@ -162,11 +196,12 @@ class StepQuestion:
 
 
 def eligible(app, target, box):
-    from .work_keeper import _ref, current_leg, issue_open, open_parent, owner_chat
+    from .chat_owners import current_leg, issue_open, open_parent, owner_chat
+    from .work import WorkRef
 
     parent, keeper, child, chat, session = target
     state, issues = app.state.app_state, app.state.issues
-    step, epic = _ref(child), _ref(parent)
+    step, epic = WorkRef.from_work_id(child), WorkRef.from_work_id(parent)
     return bool(
         step
         and epic
@@ -224,7 +259,8 @@ def _waiting_prompt(interaction: Any) -> str:
 def for_keeper(app: Any, session: Any, watch=None) -> tuple[StepQuestion, ...]:
     """The open questions of the open parts of every open epic this chat owns (#4980,
     #5092), for the chat's panel. An epic is any Work with sub-issues."""
-    from .work_keeper import _ref, issue_open, owner_chat
+    from .chat_owners import issue_open, owner_chat
+    from .work import WorkRef
 
     state = getattr(app.state, "app_state", None)
     db = getattr(app.state, "db", None)
@@ -236,7 +272,7 @@ def for_keeper(app: Any, session: Any, watch=None) -> tuple[StepQuestion, ...]:
     out: list[StepQuestion] = []
     issues = getattr(app.state, "issues", None)
     for work_id in projection.direct_works_for_chat(chat_id):
-        ref = _ref(work_id)
+        ref = WorkRef.from_work_id(work_id)
         if ref is None or owner_chat(state, ref, projection) != chat_id:
             continue
         # Only an open epic: a closed or unread one has no parts to pick for.
@@ -249,10 +285,9 @@ def for_keeper(app: Any, session: Any, watch=None) -> tuple[StepQuestion, ...]:
 def _open_questions(
     app: Any, state: Any, db: Any, accounts: Any, ref: Any, watch
 ) -> list[StepQuestion]:
+    from .chat_owners import held_steps, issue_open, open_parent, owner_chat, owner_of_issue
     from .providers import chat_target_for
     from .work import WorkRef
-    from .work_keeper import held_steps, issue_open, open_parent, owner_chat
-    from .work_router import owner_of_issue
 
     out: list[StepQuestion] = []
     for sub in held_steps(app, ref):

@@ -1,0 +1,1161 @@
+"""The Work Controller's rules (#5822): one Work's facts in, what to do and why out.
+
+Pure: no database, GitHub or clock. The same answer feeds the Controller's dispatch, the
+Work's status read and the command checks, so a blocker shown to a person and the action
+held back are never two separate judgements.
+
+An *intent* names one outside action the Work needs done once, and is its ``work_actions``
+row's id: unsettled with phase ``new`` (nothing sent yet, so sending is safe), unsettled with
+phase ``sent`` (it may have landed), or settled ``done`` / ``failed``. Something done again
+gets a new name, never a numbered retry: a merge carries the Ready it was released under, so
+a new Ready retries a refused merge (#5842).
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+
+from ..config import WorkControllerRepository
+
+#: The provider the deck's reviewer runs on; a Work agent runs on its project's account.
+SUPPORTED_PROVIDER = "claude_code"
+#: The owner's blockers that have their own control on the Work page (``view``, #5826).
+NEEDS_PRESS = "needs Merge press"
+TRY_LIVE = "try it live"
+#: Verdicts that need the agent's attention before a release.
+ACTIONABLE = frozenset({"changes-needed", "minor"})
+VERDICTS = frozenset({"pass", *ACTIONABLE})
+#: Conclusions a required check passes with; GitHub's branch protection counts the same.
+CHECK_PASSING = frozenset({"success", "neutral", "skipped"})
+
+
+def work_id_of(issue: str) -> str:
+    return f"github_issue:{issue.lower()}"
+
+
+def issue_of(work_id: str) -> str:
+    return work_id.removeprefix("github_issue:")
+
+
+def start_intent(work_id: str) -> str:
+    return f"wc-start:{work_id}"
+
+
+def first_review_intent(work_id: str, pull: str) -> str:
+    return f"wc-review:{work_id}:first:{pull}"
+
+
+def ask_prefix(work_id: str) -> str:
+    return f"wc-review:{work_id}:ask:"
+
+
+def ask_review_intent(work_id: str, command_id: str, pull: str) -> str:
+    # One intent per pull request: an ask naming two gets two reviews, never a shared one.
+    return f"{ask_prefix(work_id)}{command_id}:{pull}"
+
+
+def test_prefix(work_id: str, pull: str, test: str, head: str) -> str:
+    return f"wc-test:{work_id}:{pull}:{test}:{head}:"
+
+
+def test_intent(work_id: str, pull: str, test: str, head: str, ready_seq: int) -> str:
+    """One run of a configured test on one head; a new Ready reruns a failed one (#5824)."""
+    return f"{test_prefix(work_id, pull, test, head)}r{ready_seq}"
+
+
+def merge_prefix(pull: str) -> str:
+    return f"wc-merge:{pull}@"
+
+
+def merge_intent(pull: str, head: str, target: str, ready_seq: int) -> str:
+    # The Ready's sequence is in the name: a new Ready retries a refused merge (#5842).
+    return f"{merge_prefix(pull)}{head}>{target}:r{ready_seq}"
+
+
+def update_intent(work_id: str, pull: str, head: str, ready_seq: int) -> str:
+    """The deck's one base update of ``head`` under one Ready (#5825): its evidence counts
+    only for that Ready, pull request and head, never for another release."""
+    return f"wc-update:{work_id}:{pull}:{head}:r{ready_seq}"
+
+
+def slot_name(pull: str, target: str) -> str:
+    """The release slot of a repository and target branch: one release at a time (#5825)."""
+    return f"release:{pull.partition('#')[0].lower()}:{target}"
+
+
+#: How long an accepted update may take to show its new head before the slot is freed:
+#: ``work_release``'s update grace, counted from the send on ordinary passes (#5825).
+UPDATE_GRACE_S = 600.0
+#: GitHub's compare of the target with the head: up to date, or missing target commits.
+UP_TO_DATE = frozenset({"identical", "ahead"})
+OUT_OF_DATE = frozenset({"behind", "diverged"})
+
+
+def close_intent(work_id: str, completed_seq: int) -> str:
+    return f"wc-close:{work_id}:{completed_seq}"
+
+
+def delivery_intent(work_id: str, kind: str, source: str) -> str:
+    return f"wc-msg:{work_id}:{kind}:{source}"
+
+
+def work_name(issue: str, repo: WorkControllerRepository | None = None) -> str:
+    """The Work's folder name, ``issue-<n>``; an issue-only repository's adds its own name,
+    ``issue-<n>-<name>``, as the poller did (#1087, #5827)."""
+    name = f"issue-{issue.partition('#')[2]}"
+    if repo is not None and repo.workspace:
+        name += "-" + repo.repository.rpartition("/")[2].lower()
+    return name
+
+
+def work_branch(issue: str, repo: WorkControllerRepository | None = None) -> str:
+    """The Work's own branch, named from its issue before anything is created (#5838)."""
+    return "agent/" + work_name(issue, repo)
+
+
+def attempt_of_token(token: str) -> str:
+    """The intent a session token belongs to: a review's token is ``<intent>.<32 hex>``
+    (#5838), a start's is its intent."""
+    head, dot, tail = token.rpartition(".")
+    if dot and len(tail) == 32 and all(c in "0123456789abcdef" for c in tail):
+        return head
+    return token
+
+
+def press_intent(work_id: str, ready_seq: int) -> str:
+    """The owner's Merge press, for the Ready it was made under: new code needs a new press."""
+    return f"wc-press:{work_id}:r{ready_seq}"
+
+
+def live_check_prefix(work_id: str) -> str:
+    return delivery_intent(work_id, "live-check", "")
+
+
+def live_check_intent(work_id: str, merges: Mapping[str, str]) -> str:
+    """The live-check request for one set of merges: a later merge asks again (#5825)."""
+    key = ",".join(f"{pull}={sha}" for pull, sha in sorted(merges.items()))
+    return live_check_prefix(work_id) + hashlib.sha256(key.encode()).hexdigest()[:12]
+
+
+def reopen_intent(work_id: str, completed_seq: int) -> str:
+    return f"wc-msg:{work_id}:reopened:{completed_seq}"
+
+
+def unsupported(repo: WorkControllerRepository) -> str:
+    """The first setting A cannot meet: such a Work is blocked, never released as if met."""
+    if repo.merge_method not in ("merge", "squash", "rebase"):
+        return f"merge method {repo.merge_method!r} is not one A knows"
+    return "" if repo.checkout else "no checkout is configured for this repository"
+
+
+#: Live-check results that let the Work complete; ``work_resolution.LIVE_RESULTS`` names all.
+LIVE_PASSED = frozenset({"verified", "nothing_to_check"})
+#: Blockers with their own message to the agent, so ``_tell_agent`` sends nothing more.
+TOLD_DIRECTLY = frozenset({"live check pending", "live check failed"})
+
+
+# --- facts -------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Attempt:
+    action_id: str
+    outcome: str | None  # None while unsettled, else "done" or "failed"
+    phase: str = "new"  # unsettled only: "new" (nothing sent) or "sent" (may have landed)
+    result: Mapping = field(default_factory=dict)
+
+    @property
+    def reason(self) -> str:
+        return str(self.result.get("reason") or "")
+
+
+@dataclass(frozen=True)
+class PullFact:
+    """GitHub's answer for one pull request; ``state`` is ``OPEN``, ``CLOSED`` or ``MERGED``."""
+
+    pull: str
+    state: str
+    draft: bool
+    head: str
+    base: str
+    merge_sha: str = ""
+
+
+@dataclass(frozen=True)
+class Link:
+    """An active association of a pull request with the Work, and the target it was made for."""
+
+    pull: str
+    target: str
+
+
+@dataclass(frozen=True)
+class Ready:
+    seq: int
+    session_key: str
+    #: ``pull -> (head, target)`` as verified when the Ready was stored.
+    pulls: Mapping[str, tuple[str, str]]
+    membership_seq: int
+    considered: frozenset[str]
+
+
+@dataclass(frozen=True)
+class ReviewResult:
+    """A reviewer's verdict, kept on its review's own row (#5842). A review with no verdict
+    is asked for again by the agent (its brief says when); nothing in code watches it."""
+
+    attempt_id: str
+    pull: str
+    head: str
+    verdict: str
+    body: str = ""
+
+
+@dataclass(frozen=True)
+class LifecycleEvent:
+    seq: int
+    event: str  # started | completed | reopened
+    detail: Mapping = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    work_id: str
+    #: The repository's settings; ``None`` when the Controller does not manage it.
+    repo: WorkControllerRepository | None
+    #: ``open``/``closed``; ``None`` when it could not be read.
+    issue_state: str | None = None
+    issue_labels: frozenset[str] | None = None
+    #: The issue's first assignee (``""`` for nobody) and whether that makes it this deck's
+    #: under today's rule (``work_claims``); ``None`` when it could not be read.
+    issue_assignee: str = ""
+    issue_ours: bool | None = True
+    #: Every managed repository by lower-case name: a Work's pull requests may be in any (§5).
+    repos: Mapping[str, WorkControllerRepository] = field(default_factory=dict)
+    #: ``(issue, state)`` of each issue this one is blocked by; ``None`` when unreadable.
+    dependencies: tuple[tuple[str, str], ...] | None = ()
+    lifecycle: tuple[LifecycleEvent, ...] = ()
+    links: tuple[Link, ...] = ()
+    membership_seq: int = 0
+    #: ``None`` for a pull request GitHub could not be read for.
+    pulls: Mapping[str, PullFact | None] = field(default_factory=dict)
+    #: ``pull -> {check name: conclusion}`` for the pull request's current head; ``None``
+    #: when unreadable. A conclusion is GitHub's, lower-cased; a running check is ``pending``.
+    checks: Mapping[str, Mapping[str, str] | None] = field(default_factory=dict)
+    ready: Ready | None = None
+    #: ``intent -> attempt`` in the order they were reserved.
+    attempts: Mapping[str, Attempt] = field(default_factory=dict)
+    #: ``intent -> session key`` for every start or review whose token is bound.
+    bound: Mapping[str, str] = field(default_factory=dict)
+    #: ``job id -> {"final", "proven", "state", "note"}`` for each test run not settled yet
+    #: (#5824); a job absent here could not be read and is waited on.
+    jobs: Mapping[str, Mapping] = field(default_factory=dict)
+    #: ``(request intent, result, note)``: the agent's live check recorded after the newest
+    #: live-check request was delivered; ``None`` when none is (#5825).
+    live_check: tuple[str, str, str] | None = None
+    #: The pass's clock, for the update grace (#5825).
+    now: float = 0.0
+    #: ``slot name -> holding Work`` for each unexpired release slot this Work may use or
+    #: holds; a free slot is absent.
+    slots: Mapping[str, str] = field(default_factory=dict)
+    #: ``pull -> (GitHub's compare status, the target commit it compared)`` for the pull
+    #: request being released; ``None`` when unreadable, absent when not read.
+    compare: Mapping[str, tuple[str, str] | None] = field(default_factory=dict)
+    #: ``commit -> its parents`` for a head that moved after the deck's update; ``None``
+    #: when unreadable.
+    parents: Mapping[str, tuple[str, ...] | None] = field(default_factory=dict)
+
+    @property
+    def issue(self) -> str:
+        return issue_of(self.work_id)
+
+    @property
+    def state(self) -> str:
+        """``new``, ``started`` or ``completed``: the newest lifecycle event. A reopened Work
+        runs as a started one, in the same chat (§2)."""
+        if not self.lifecycle:
+            return "new"
+        event = self.lifecycle[-1].event
+        return "started" if event == "reopened" else event
+
+    def repo_of(self, pull: str) -> WorkControllerRepository | None:
+        """The managed repository a pull request of the Work is in; ``None`` when unmanaged."""
+        repository = pull.partition("#")[0].lower()
+        if self.repo is not None and repository == self.repo.repository.lower():
+            return self.repo
+        return self.repos.get(repository)
+
+    @property
+    def main_session(self) -> str:
+        started = next((e for e in self.lifecycle if e.event == "started"), None)
+        return str(started.detail.get("session_key") or "") if started else ""
+
+    @property
+    def results(self) -> tuple[ReviewResult, ...]:
+        return tuple(
+            ReviewResult(
+                a.action_id,
+                str(a.result.get("pull") or ""),
+                str(a.result.get("head") or ""),
+                str(a.result["verdict"]),
+                str(a.result.get("findings") or ""),
+            )
+            for a in self.attempts.values()
+            if a.result.get("verdict")
+        )
+
+
+# --- the answer --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Blocker:
+    cause: str
+    subject: str
+    party: str  # who acts next: agent, owner or deck
+    next_step: str
+
+
+@dataclass(frozen=True)
+class StartAgent:
+    attempt_id: str
+
+
+@dataclass(frozen=True)
+class Settle:
+    """Record what an attempt evidently did (the issue reads closed)."""
+
+    attempt_id: str
+    outcome: str
+    result: Mapping = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class RecordStarted:
+    attempt_id: str
+    session_key: str
+
+
+@dataclass(frozen=True)
+class RequestReview:
+    attempt_id: str
+    pull: str
+    head: str
+    note: str = ""
+
+
+@dataclass(frozen=True)
+class RunTest:
+    """Submit one configured test of a pull request's head to the job queue (#5824)."""
+
+    attempt_id: str
+    pull: str
+    head: str
+    test: str
+    #: A head the deck's own update made: tested in a clean checkout of it, never in the
+    #: agent's (#5825).
+    retest: bool = False
+
+
+@dataclass(frozen=True)
+class Deliver:
+    attempt_id: str
+    text: str
+
+
+@dataclass(frozen=True)
+class MergePR:
+    attempt_id: str
+    pull: str
+    head: str
+    target: str
+    #: The release slot the send must still hold (#5825).
+    slot: str = ""
+
+
+@dataclass(frozen=True)
+class HoldSlot:
+    """Take or renew a release slot for this pass (#5825)."""
+
+    name: str
+
+
+@dataclass(frozen=True)
+class FreeSlot:
+    name: str
+
+
+@dataclass(frozen=True)
+class UpdateBranch:
+    """Update the pull request with its target, pinned to ``head`` (#5825)."""
+
+    attempt_id: str
+    pull: str
+    head: str
+    target: str
+    target_sha: str
+    slot: str
+
+
+@dataclass(frozen=True)
+class CarryReady:
+    """The update's new head is proven: carry the Ready and its press over to it (#5825)."""
+
+    attempt_id: str
+    pull: str
+    head: str
+    new_head: str
+    ready_seq: int
+
+
+@dataclass(frozen=True)
+class Complete:
+    membership_seq: int
+    merges: Mapping[str, str]  # pull -> merge SHA
+
+
+@dataclass(frozen=True)
+class CloseIssue:
+    attempt_id: str
+    issue: str
+
+
+@dataclass(frozen=True)
+class Reopen:
+    """The issue reads open after the deck closed it: the Work continues (§2)."""
+
+    completed_seq: int
+    membership_seq: int
+
+
+@dataclass(frozen=True)
+class Decision:
+    status: str
+    actions: tuple = ()
+    blockers: tuple[Blocker, ...] = ()
+
+
+# --- deciding ----------------------------------------------------------------------------
+
+
+@dataclass
+class _Answer:
+    actions: list = field(default_factory=list)
+    blockers: list[Blocker] = field(default_factory=list)
+
+    def block(self, cause: str, subject: str, party: str, next_step: str) -> None:
+        self.blockers.append(Blocker(cause, subject, party, next_step))
+
+
+def decide(s: Snapshot) -> Decision:
+    """What the Work needs now. Independent actions are all returned; only the merge waits
+    for every gate."""
+    if s.repo is None:
+        return Decision("not managed")
+    answer = _Answer()
+    why = unsupported(s.repo)
+    if why:
+        answer.block("unsupported policy", s.repo.repository, "owner", why)
+        return _done(answer, "blocked")
+    if s.state == "completed":
+        _warn_merged_outside(s, answer)
+        _slots(s, answer, None)
+        return _completed(s, answer)
+    if s.state == "new":
+        _start(s, answer)
+        return _done(answer, "starting" if answer.actions else "waiting to start")
+    _deliveries(s, answer)
+    _warn_merged_outside(s, answer)
+    _reviews(s, answer)
+    status = _release(s, answer)
+    _tell_agent(s, answer)
+    return _done(answer, status)
+
+
+def _done(answer: _Answer, status: str) -> Decision:
+    if answer.blockers and status != "completed" and not answer.actions:
+        status = "blocked"
+    return Decision(status, tuple(answer.actions), tuple(answer.blockers))
+
+
+def eligibility(s: Snapshot) -> list[Blocker]:
+    """Why the Work may not start now; empty when it may. Unknown blocks."""
+    out: list[Blocker] = []
+    labels = set(s.repo.labels) if s.repo else set()
+    label = s.repo.label if s.repo else ""
+    if s.issue_state is None or s.issue_labels is None:
+        out.append(Blocker("issue unreadable", s.issue, "deck", "read again on the next scan"))
+    elif s.issue_state != "open":
+        out.append(Blocker("issue closed", s.issue, "owner", "reopen the issue"))
+    elif not labels & set(s.issue_labels):
+        out.append(Blocker("not labelled", s.issue, "owner", f"add the {label!r} label"))
+    elif s.issue_ours is None:
+        # Helps the agent: today's assignee rule (#3731) decides the start; unknown waits.
+        out.append(Blocker("assignee unreadable", s.issue, "deck", "read again later"))
+    elif not s.issue_ours:
+        # Read only: the deck never assigns or claims an issue (owner, 2026-12-19).
+        why = f"assigned to {s.issue_assignee or 'nobody'}, not this deck's person; reassign it"
+        out.append(Blocker("assigned elsewhere", s.issue, "owner", why))
+    # Dependencies gate the start only (owner, 2026-12-18).
+    if s.dependencies is None:
+        out.append(Blocker("dependencies unreadable", s.work_id, "deck", "read again later"))
+    else:
+        for dependency, state in s.dependencies:
+            if state != "closed":
+                out.append(Blocker("blocked by", dependency, "owner", f"finish {dependency} first"))
+    return out
+
+
+def _start(s: Snapshot, answer: _Answer) -> None:
+    intent = start_intent(s.work_id)
+    found = s.attempts.get(intent)
+    bound = s.bound.get(intent)
+    if bound:
+        answer.actions.append(RecordStarted(intent, bound))
+    elif found is None or (found.outcome is None and found.phase == "new"):
+        # Nothing was sent, so sending is safe; one refused before the send says why.
+        blockers = eligibility(s)
+        answer.blockers.extend(blockers)
+        if found is not None and found.reason:
+            answer.block("start refused", s.work_id, "owner", f"{found.reason}; tried each pass")
+        if not blockers:
+            answer.actions.append(StartAgent(intent))
+    elif found.outcome == "failed":
+        why = f"{found.reason or 'the runtime refused it'}; start the agent by hand"
+        answer.block("start refused", s.work_id, "owner", why)
+    else:
+        # Sent and not bound: the runtime may have it. Never sent again; a person checks.
+        answer.block(
+            "start outcome unknown",
+            intent,
+            "owner",
+            "the agent may be starting; if no chat appears, check the runtime by hand",
+        )
+
+
+def _outstanding(s: Snapshot) -> list[Link]:
+    """Active links whose pull request is not merged."""
+    return [
+        link
+        for link in s.links
+        if (fact := s.pulls.get(link.pull)) is None or fact.state != "MERGED"
+    ]
+
+
+def ready_covers(s: Snapshot, unknown: frozenset[str] = frozenset()) -> tuple[bool, str]:
+    """Whether the latest Ready still counts, and why not. Only the latest ever counts.
+    Pull requests in ``unknown`` (unread, or an update not proven yet) are left out, so a
+    mismatch is reported only from facts actually read (#5825, amendment 1 point 6)."""
+    ready = s.ready
+    if ready is None:
+        return False, "no Ready yet"
+    if ready.membership_seq != s.membership_seq:
+        return False, "the Work's pull requests changed after the last Ready"
+    wanted = {}
+    for link in _outstanding(s):
+        if link.pull in unknown:
+            continue
+        fact = s.pulls.get(link.pull)
+        if fact is None:
+            return False, f"{link.pull} could not be read"
+        wanted[link.pull] = (fact.head, fact.base)
+    covered = {pull: tuple(v) for pull, v in ready.pulls.items() if pull in wanted}
+    if covered != wanted:
+        return False, "a pull request's head or target moved after the last Ready"
+    if any(r.verdict in ACTIONABLE and r.attempt_id not in ready.considered for r in s.results):
+        return False, "review findings arrived after the last Ready"
+    return True, ""
+
+
+def _review_intents(s: Snapshot) -> list[tuple[str, str]]:
+    """``(intent, pull)`` of the review each outstanding pull request waits on now: its
+    newest. The first review starts once a Ready named the pull request; a newer ask
+    replaces it, finished or not (#5838)."""
+    if s.ready is None:
+        return []
+    asks = [a for i, a in s.attempts.items() if i.startswith(ask_prefix(s.work_id))]
+    out = []
+    for link in _outstanding(s):
+        if link.pull in s.ready.pulls:
+            intent = first_review_intent(s.work_id, link.pull)
+            for ask in asks:
+                if ask.result.get("pull") == link.pull:
+                    intent = ask.action_id
+            out.append((intent, link.pull))
+    return out
+
+
+def _reviews(s: Snapshot, answer: _Answer) -> None:
+    """Start each review not sent yet, on the head it reads now (#5842)."""
+    for intent, pull in _review_intents(s):
+        found = s.attempts.get(intent)
+        if found is not None and (found.outcome is not None or found.phase == "sent"):
+            continue  # a verdict, a refusal or a running review
+        fact = s.pulls.get(pull)
+        # A draft is not reviewed: its own blocker asks the agent to mark it ready.
+        if fact is not None and fact.state == "OPEN" and not fact.draft and fact.head:
+            note = str(found.result.get("note") or "") if found else ""
+            answer.actions.append(RequestReview(intent, pull, fact.head, note))
+
+
+#: The one message each Work imported at the cutover gets (#5827).
+CUTOVER_KIND = "cutover"
+CUTOVER_TEXT = (
+    "AgentDeck now runs {issue} with its Work Controller. Your chat and pull requests stay"
+    " in the Work ({pulls}); nothing else carries over: no earlier Ready, approval, merge"
+    " queue place or hold. When your pull requests are finished, report Ready again with the"
+    " call below; the review, tests and merge follow from there. The calls a Work agent uses"
+    " from now on (your session key is the `session_key` that"
+    " `~/agentdeck/.venv/bin/agentdeck bookkeep` prints):\n\n{brief}"
+)
+
+
+def _cutover(s: Snapshot, answer: _Answer) -> None:
+    """Stops doing something twice: a Work imported at the cutover is asked once, by a fixed
+    id, to give Ready again, since no earlier Ready moved (#5827). Not once it has."""
+    started = next((e for e in s.lifecycle if e.event == "started"), None)
+    if started is None or not started.detail.get("migrated") or s.repo is None:
+        return
+    intent = delivery_intent(s.work_id, CUTOVER_KIND, "ready")
+    if s.ready is not None and intent not in s.attempts:
+        return
+    facts = [s.pulls.get(link.pull) for link in s.links]
+    if intent not in s.attempts and (
+        None in facts or (facts and all(f.state == "MERGED" for f in facts))
+    ):
+        # Helps the agent: with every pull merged there is no Ready to give, and the
+        # live-check request says what is left; an unread pull waits for the next pass.
+        return
+    from .controller import agent_brief
+
+    # The brief without its first-start paragraph, keeping where the session key comes from.
+    brief = agent_brief(s.issue, s.repo).partition("\n\n")[2]
+    pulls = ", ".join(link.pull for link in s.links) or "none yet"
+    _send(s, answer, intent, CUTOVER_TEXT.format(issue=s.issue, pulls=pulls, brief=brief))
+
+
+def _deliveries(s: Snapshot, answer: _Answer) -> None:
+    """Findings the agent needs; blockers reach it through ``_tell_agent``."""
+    _cutover(s, answer)
+    start = s.attempts.get(start_intent(s.work_id))
+    if start is not None and start.result.get("new_work"):
+        # New work's agent started before its issue existed (#5868): told the issue once.
+        _send(
+            s,
+            answer,
+            delivery_intent(s.work_id, "issue", "new-work"),
+            f"Your Work's issue is {s.issue} now. Write `Refs {s.issue}` in your pull request's"
+            " body; the deck accepts your pull request and Ready from now on. Keep your branch"
+            f" {start.result.get('branch') or work_branch(s.issue, s.repo)}.",
+        )
+    for event in s.lifecycle:
+        if event.event == "reopened":
+            # Helps the agent: it may have ended its turn long ago, so it hears of the reopen.
+            completed = int(event.detail.get("completed_seq") or 0)
+            _send(
+                s,
+                answer,
+                reopen_intent(s.work_id, completed),
+                f"{s.issue} was reopened. Read its newest comments, do the follow-up, and open a"
+                " new pull request for it; the Work completes again once that merges.",
+            )
+    for result in s.results:
+        if result.verdict in ACTIONABLE:
+            _send(
+                s,
+                answer,
+                delivery_intent(s.work_id, "findings", result.attempt_id),
+                f"Review of {result.pull} at {result.head[:12]}: {result.verdict}. Fix or"
+                " justify each finding, push, then report Ready again and say in its"
+                f" attestation how you handled each.\n\n{result.body}",
+            )
+
+
+def _warn_merged_outside(s: Snapshot, answer: _Answer) -> None:
+    """A pull request merged on GitHub outside the deck counts as merged; the agent is told
+    once, before and after the Work completes, so completing never loses it (#5838). One the
+    old deck merged before the cutover is not outside (#5827)."""
+    started = next((e for e in s.lifecycle if e.event == "started"), None)
+    before = set(started.detail.get("merged_before") or ()) if started else set()
+    for link in s.links:
+        fact = s.pulls.get(link.pull)
+        if fact is not None and link.pull not in before and _merged_outside(s, link, fact):
+            _send(
+                s,
+                answer,
+                delivery_intent(s.work_id, "merged-outside", link.pull),
+                f"{link.pull} was merged on GitHub outside the deck. The Work completes and its"
+                " issue closes; say on the issue if that merge was a mistake.",
+            )
+
+
+def _merge_attempts(s: Snapshot, pull: str) -> list[Attempt]:
+    return [a for i, a in s.attempts.items() if i.startswith(merge_prefix(pull))]
+
+
+def _merged_outside(s: Snapshot, link: Link, fact: PullFact) -> bool:
+    """Merged into its target with no merge of the deck's done or still unanswered."""
+    if fact.state != "MERGED" or fact.base != link.target or not fact.merge_sha:
+        return False
+    return not any(
+        (a.outcome == "done" and a.result.get("sha")) or (a.outcome is None and a.phase == "sent")
+        for a in _merge_attempts(s, link.pull)
+    )
+
+
+def _send(s: Snapshot, answer: _Answer, intent: str, text: str) -> None:
+    found = s.attempts.get(intent)
+    if found is None or found.outcome is None:
+        # Message delivery dedups by its id, so an unsettled one is sent again.
+        answer.actions.append(Deliver(intent, text))
+    elif found.outcome == "failed":
+        answer.block("message not delivered", intent, "deck", found.reason)
+
+
+def _tell_agent(s: Snapshot, answer: _Answer) -> None:
+    """After its Ready, the agent hears once of each blocker that is its to fix: it may have
+    ended its turn, and the Work page alone reaches no one (#5838 item 5)."""
+    if s.ready is None or any(isinstance(a, CarryReady) for a in answer.actions):
+        return  # the Ready moves on in this pass: told once, on the carried one (#5825)
+    for b in answer.blockers:
+        if b.party != "agent" or b.cause in TOLD_DIRECTLY:
+            continue
+        # A new head, reason or Ready is a new message; the same one is sent once. A blocker
+        # of the whole Work (needs Ready) moves with every pull request's head, except a
+        # membership mismatch: that one moves only with the membership (#5825).
+        pulls = [b.subject.partition(":")[0]] if b.subject != s.work_id else sorted(s.pulls)
+        heads = ",".join(f.head for f in (s.pulls.get(x) for x in pulls) if f is not None)
+        if b.subject == s.work_id and s.ready.membership_seq != s.membership_seq:
+            heads = f"membership {s.membership_seq}"
+        key = f"{b.next_step}|{heads}|{s.ready.seq}"
+        why = hashlib.sha256(key.encode()).hexdigest()[:12]
+        text = f"The Work cannot merge yet: {b.cause} ({b.subject}). {b.next_step}."
+        _send(
+            s, answer, delivery_intent(s.work_id, "blocker", f"{b.cause}:{b.subject}:{why}"), text
+        )
+
+
+def _release(s: Snapshot, answer: _Answer) -> str:
+    """Gate the merges, then complete. Returns the display status."""
+    reopened = s.lifecycle[-1] if s.lifecycle and s.lifecycle[-1].event == "reopened" else None
+    if not s.links or (
+        reopened is not None and s.membership_seq == int(reopened.detail.get("membership_seq") or 0)
+    ):
+        if s.issue_state == "closed":
+            # A Work with no pull request completes when its issue closes, with no live
+            # check (owner, 2026-12-19); reopening the issue continues it. A reopened Work
+            # whose issue closes again with no new pull request completes the same way:
+            # nothing is merged or checked on what it merged before.
+            answer.actions.append(Complete(s.membership_seq, {}))
+            return "completing"
+        # Stops a wrong release: a reopened Work never completes again on what it merged before.
+        answer.block("no pull request", s.work_id, "agent", "open one with the create command")
+        _slots(s, answer, None)
+        return "working"
+    ready_seq = s.ready.seq if s.ready else 0
+    merges: dict[str, str] = {}
+    gate: list[Blocker] = []
+    outstanding: list[tuple[Link, PullFact]] = []
+    #: Coverage is unknown, not wrong: a pull request unread or an update not proven yet.
+    unknown: set[str] = set()
+    for link in s.links:
+        fact = s.pulls.get(link.pull)
+        if fact is None:
+            gate.append(Blocker("pull request unreadable", link.pull, "deck", "read again"))
+            unknown.add(link.pull)
+            continue
+        merge_attempts = _merge_attempts(s, link.pull)
+        unsettled = any(a.outcome is None and a.phase == "sent" for a in merge_attempts)
+        if fact.state == "MERGED":
+            confirmed = next(
+                (a for a in merge_attempts if a.outcome == "done" and a.result.get("sha")), None
+            )
+            if confirmed is not None:
+                merges[link.pull] = str(confirmed.result["sha"])
+            elif _merged_outside(s, link, fact) or (
+                unsettled and fact.base == link.target and fact.merge_sha
+            ):
+                # Observed merged counts as merged, an unanswered merge too (spec 5, #5827).
+                # Counts as merged; ``_warn_merged_outside`` tells the agent (owner, #5838).
+                merges[link.pull] = fact.merge_sha
+            else:
+                gate.append(
+                    Blocker("merged elsewhere", link.pull, "owner", "merged into another target")
+                )
+            continue
+        if unsettled:
+            # Never sent again, whatever its head or target became (owner, 2026-12-18).
+            why = "the merge was sent and no answer came; check it on GitHub by hand"
+            gate.append(Blocker("merge outcome unknown", link.pull, "owner", why))
+        elif fact.state == "CLOSED":
+            why = "reopen it or remove it from the Work"
+            gate.append(Blocker("closed unmerged", link.pull, "agent", why))
+        elif fact.base != link.target:
+            # Retargeted on GitHub after it joined: never merged into another branch.
+            why = f"it joined the Work for {link.target}; retarget it back"
+            gate.append(Blocker("target changed", link.pull, "agent", why))
+        else:
+            if fact.draft:
+                gate.append(Blocker("draft", link.pull, "agent", "mark it ready for review"))
+            if _update(s, answer, gate, link, fact):
+                unknown.add(link.pull)
+            outstanding.append((link, fact))
+    ok, why = ready_covers(s, frozenset(unknown))
+    if not ok and outstanding:
+        # Helps the agent: asked only on a real mismatch, never for a fact not read yet.
+        gate.append(Blocker("needs Ready", s.work_id, "agent", why))
+    pending_review = False
+    for intent, pull in _review_intents(s):
+        found = s.attempts.get(intent)
+        if found is not None and found.result.get("verdict"):
+            continue
+        if found is not None and found.outcome == "failed":
+            # Refused before it started: told once; a new ask moves it (#5818 section 4).
+            why = f"{found.reason or 'refused'}; ask for a new review with review-request"
+            gate.append(Blocker("review did not start", pull, "agent", why))
+        else:
+            pending_review = True
+            gate.append(Blocker("review pending", pull, "deck", "wait for the reviewer"))
+    for link, fact in outstanding:
+        # Stops a wrong release: each pull request meets its own repository's checks (§5).
+        repo = s.repo_of(link.pull)
+        repository = link.pull.partition("#")[0]
+        why = "not managed by this deck" if repo is None else unsupported(repo)
+        if why:
+            gate.append(Blocker("unsupported policy", repository, "owner", why))
+            continue
+        if not repo.required_checks and not repo.tests and not repo.review_only:
+            # Stops a wrong release: with nothing required, nothing would prove the head.
+            why = "configure the required CI or tests"
+            gate.append(Blocker("no required checks", repository, "owner", why))
+            continue
+        _tests(s, answer, gate, repo, link, fact)
+        checks = s.checks.get(link.pull)
+        if checks is None:
+            gate.append(Blocker("checks unreadable", link.pull, "deck", "read again"))
+            continue
+        for name in repo.required_checks:
+            conclusion = checks.get(name)
+            if conclusion not in CHECK_PASSING:
+                waiting = conclusion in (None, "", "pending")
+                gate.append(
+                    Blocker(
+                        f"check {conclusion or 'missing'}",
+                        f"{link.pull}:{name}",
+                        "deck" if waiting else "agent",
+                        "wait for CI" if waiting else "fix it and push, or rerun the check",
+                    )
+                )
+        found = s.attempts.get(merge_intent(link.pull, fact.head, fact.base, ready_seq))
+        if found is not None and found.outcome == "failed":
+            why = f"GitHub refused it: {found.reason}; fix it if needed and report Ready again"
+            gate.append(Blocker("merge refused", link.pull, "agent", why))
+    if outstanding and not gate and _needs_press(s, outstanding):
+        found = s.attempts.get(press_intent(s.work_id, ready_seq))
+        if found is None or found.outcome != "done":
+            # Stops wrong code: on a project that needs it, only the owner's press approves.
+            answer.block(NEEDS_PRESS, s.work_id, "owner", "press Merge on the Work page")
+            _slots(s, answer, _selected(s))
+            return "waiting for Merge"
+    answer.blockers.extend(gate)
+    held = _slots(s, answer, _selected(s), take=bool(outstanding) and not gate)
+    if gate:
+        if pending_review:
+            return "in review"
+        return "blocked" if not answer.actions else "working"
+    if outstanding:
+        if not held:
+            taking = any(isinstance(a, HoldSlot) for a in answer.actions)
+            return "taking the release slot" if taking else "waiting to release"
+        link, fact = outstanding[0]  # one merge at a time; the next after this one's outcome
+        slot = slot_name(link.pull, link.target)
+        compared = s.compare.get(link.pull)
+        if compared is None or compared[0] not in UP_TO_DATE | OUT_OF_DATE:
+            answer.block("target unreadable", link.pull, "deck", "read again")
+            return "releasing"
+        if compared[0] in OUT_OF_DATE:
+            # Stops a wrong release: the head is retested with the target before it merges.
+            intent = update_intent(s.work_id, link.pull, fact.head, ready_seq)
+            found = s.attempts.get(intent)
+            if _update_out(s, link.pull, fact.head, intent):
+                return "updating"  # an earlier Ready's update of this head may still land
+            if found is None or (found.outcome is None and found.phase == "new"):
+                answer.actions.append(
+                    UpdateBranch(intent, link.pull, fact.head, fact.base, compared[1], slot)
+                )
+            return "updating"
+        intent = merge_intent(link.pull, fact.head, fact.base, ready_seq)
+        found = s.attempts.get(intent)
+        if found is None or found.outcome is None:
+            answer.actions.append(MergePR(intent, link.pull, fact.head, fact.base, slot))
+        return "merging"  # a confirmed one: GitHub's merged state arrives on the next read
+    if not merges:
+        return "working"
+    if _live_check(s, answer, merges):
+        return "checking live"
+    answer.actions.append(Complete(s.membership_seq, merges))
+    return "completing"
+
+
+def _selected(s: Snapshot) -> str | None:
+    """The slot of the pull request released next: the first linked one not merged. ``""``
+    while it is unread (nothing moves on); ``None`` when every one is merged."""
+    for link in s.links:
+        fact = s.pulls.get(link.pull)
+        if fact is None:
+            return ""
+        if fact.state != "MERGED":
+            return slot_name(link.pull, link.target)
+    return None
+
+
+def _slots(s: Snapshot, answer: _Answer, selected: str | None, take: bool = False) -> bool:
+    """Hold the selected release slot only while the deck can go on alone; True while this
+    Work holds it and may send. Stops a wrong release: two Works never update or merge into
+    one target at once, and a Work waiting on a person or its agent holds no one up."""
+    mine = sorted(n for n, w in s.slots.items() if w == s.work_id)
+    keep = not any(b.party != "deck" for b in answer.blockers)
+    for name in mine:
+        if selected is None or (selected and name != selected):
+            answer.actions.append(FreeSlot(name))
+        elif selected == "":
+            # The next pull request is unread: nothing moves on, and the slot is kept
+            # (renewed) while the deck alone waits, freed once a person must act.
+            answer.actions.append(HoldSlot(name) if keep else FreeSlot(name))
+    if not selected:
+        return False
+    holder = s.slots.get(selected)
+    if holder == s.work_id:
+        if take or keep:
+            answer.actions.append(HoldSlot(selected))
+            return True
+        answer.actions.append(FreeSlot(selected))
+        return False
+    if not take:
+        return False
+    if holder:
+        why = f"another Work ({issue_of(holder)}) releases into this target first"
+        answer.block("release slot taken", selected, "deck", why)
+        return False
+    # Taking it is a pass of its own: the compare is read again with the slot held, so the
+    # update-or-merge choice never rests on a target read before another Work merged.
+    answer.actions.append(HoldSlot(selected))
+    return False
+
+
+def _update_out(s: Snapshot, pull: str, head: str, intent: str) -> bool:
+    """Whether another update of ``head`` was sent and may still land within its grace."""
+    prefix = f"wc-update:{s.work_id}:{pull}:{head}:"
+    return any(
+        i.startswith(prefix)
+        and i != intent
+        and a.phase == "sent"
+        and a.outcome != "failed"
+        and s.now - float(a.result.get("sent_at") or 0) < UPDATE_GRACE_S
+        for i, a in s.attempts.items()
+    )
+
+
+def _update(s: Snapshot, answer: _Answer, gate: list[Blocker], link: Link, fact: PullFact) -> bool:
+    """Judge the deck's base update of the head the Ready named, by what GitHub shows now.
+    True while coverage is unknown (an update not proven yet), so no Ready is asked for."""
+    named = s.ready.pulls.get(link.pull) if s.ready is not None else None
+    if named is None:
+        return False
+    intent = update_intent(s.work_id, link.pull, named[0], s.ready.seq)
+    found = s.attempts.get(intent)
+    if found is None or (found.outcome is None and found.phase == "new"):
+        return False  # an unsent reservation proves nothing
+    if fact.head != named[0]:
+        if found.result.get("carried_to") == fact.head:
+            return False
+        if found.outcome == "failed" or s.ready.membership_seq != s.membership_seq:
+            # Stops wrong code: after a refused update the new head is the agent's own merge,
+            # even with the same two parents; and a carry needs the Ready's own membership.
+            return False  # the ordinary Ready rule
+        parents = s.parents.get(fact.head)
+        if parents is None:
+            gate.append(Blocker("update not proven", link.pull, "deck", "read its parents again"))
+            return True
+        if parents == (named[0], str(found.result.get("target_sha") or "")):
+            # Stops wrong code: only the deck's own merge of exactly these two inherits.
+            answer.actions.append(CarryReady(intent, link.pull, named[0], fact.head, s.ready.seq))
+            gate.append(Blocker("carrying Ready", link.pull, "deck", "decide again"))
+            return True
+        return False  # another push: the ordinary Ready rule
+    target = link.target
+    if found.outcome == "failed":
+        status = int(found.result.get("status") or 0)
+        if status in (403, 404):
+            why = f"GitHub refused the deck's update: {found.reason}; let the deck update it"
+            gate.append(Blocker("base update refused", link.pull, "owner", why))
+        else:
+            why = (
+                f"GitHub could not update it with {target}: {found.reason}. Merge {target}"
+                " into the branch, fix the conflicts, push, and send Ready again"
+            )
+            gate.append(Blocker("base update conflict", link.pull, "agent", why))
+        return False
+    sent = float(found.result.get("sent_at") or 0)
+    if s.now - sent < UPDATE_GRACE_S:
+        gate.append(Blocker("updating branch", link.pull, "deck", "wait for GitHub's update"))
+        return True
+    why = (
+        f"the deck's update with {target} did not show within {UPDATE_GRACE_S / 60:.0f}"
+        f" minutes. Merge {target} into the branch, push, and send Ready again"
+    )
+    gate.append(Blocker("base update did not land", link.pull, "agent", why))
+    return False
+
+
+def _tests(
+    s: Snapshot,
+    answer: _Answer,
+    gate: list[Blocker],
+    repo: WorkControllerRepository,
+    link: Link,
+    fact: PullFact,
+) -> None:
+    """Each configured test must pass on the exact head (#5824, §4)."""
+    for test in repo.tests:
+        subject = f"{link.pull}:{test.name}"
+        prefix = test_prefix(s.work_id, link.pull, test.name, fact.head)
+        runs = [(i, a) for i, a in s.attempts.items() if i.startswith(prefix)]
+        # Stops a wrong release: only a run proven green on this very head counts.
+        if any(a.outcome == "done" for _, a in runs):
+            continue
+        running = next(((i, a) for i, a in runs if a.outcome is None and a.result.get("job")), None)
+        if running is not None:
+            intent, run = running
+            job = s.jobs.get(str(run.result["job"]))
+            if job is not None and job.get("final"):
+                # Helps the agent: the queue's verdict is kept on the run's own row.
+                proven = str(job.get("proven") or "")
+                result = dict(job)
+                if proven and proven != fact.head:
+                    result["note"] = (
+                        f"it passed on {proven[:12]}, not on the head {fact.head[:12]}: put the"
+                        " Work's checkout at the pushed head"
+                    )
+                outcome = "done" if proven == fact.head else "failed"
+                answer.actions.append(Settle(intent, outcome, result))
+            gate.append(Blocker("tests running", subject, "deck", "wait for the test run"))
+            continue
+        failed = [a for _, a in runs if a.outcome == "failed"]
+        ready_seq = s.ready.seq if s.ready else 0
+        intent = test_intent(s.work_id, link.pull, test.name, fact.head, ready_seq)
+        # Helps the agent: tests start with the first review after a Ready naming this very
+        # head, and a new Ready reruns a failed one; nothing reruns by itself.
+        named = s.ready.pulls.get(link.pull) if s.ready is not None else None
+        if named is not None and named[0] == fact.head and not fact.draft:
+            found = s.attempts.get(intent)
+            if found is None or found.outcome is None:
+                retest = any(
+                    a.result.get("carried_to") == fact.head
+                    for i, a in s.attempts.items()
+                    if i.startswith(f"wc-update:{s.work_id}:{link.pull}:")
+                )
+                answer.actions.append(RunTest(intent, link.pull, fact.head, test.name, retest))
+                gate.append(Blocker("tests running", subject, "deck", "wait for the test run"))
+                continue
+        if failed:
+            # Helps the agent: told once (``_tell_agent``) with the job to read.
+            last = failed[-1]
+            job = str(last.result.get("job") or "")
+            said = str(last.result.get("note") or last.reason or last.result.get("state") or "")
+            read = f"read it with `~/agentdeck/.venv/bin/agentdeck job logs {job}`; " if job else ""
+            why = f"{said[:300]}; {read}fix it and push, or send Ready again to rerun it"
+            gate.append(Blocker("test failed", subject, "agent", why.lstrip("; ")))
+        else:  # the agent hears "needs Ready" or "draft"; this only holds the gate
+            gate.append(Blocker("tests not started", subject, "deck", "start after the next Ready"))
+
+
+def _needs_press(s: Snapshot, outstanding: list[tuple[Link, PullFact]]) -> bool:
+    """A press is per Work: one pull request whose project needs it holds the others too."""
+    return any(
+        (r := s.repo_of(link.pull)) is not None and (r.merge_press or r.review_only)
+        for link, _ in outstanding
+    )
+
+
+LIVE_CHECK_TEXT = (
+    "AgentDeck: {merged} merged. Check that it works live now. Wait until the deployed"
+    " version contains {shas} (for this deck, a `deck_deploy` wake-on on the merge commit;"
+    " elsewhere the repository guide's deploy check), then make the changed path run once."
+    " Record the result with `PUT $AGENTDECK_URL/api/sessions/<your session key>/live-check`"
+    ' and `{{"result": "<verified|failed|not_live|nothing_to_check|needs_person>",'
+    ' "note": "<what you saw>"}}`. Record `verified` only for that version; if it is not'
+    " deployed when your wait ends, record `not_live`. The Work completes on `verified` or"
+    " `nothing_to_check`."
+)
+
+
+def _live_check(s: Snapshot, answer: _Answer, merges: Mapping[str, str]) -> bool:
+    """Ask the agent for the live check of these merges once, then wait for its result.
+    True while the Work may not complete yet (#5825). Helps the agent: the deck asks, the
+    agent's own deploy wait decides how long an older or unreadable version is waited for."""
+    if not any((r := s.repo_of(pull)) is not None and r.live_check for pull in merges):
+        return False
+    intent = live_check_intent(s.work_id, merges)
+    found = s.attempts.get(intent)
+    merged = ", ".join(f"{pull} ({sha[:12]})" for pull, sha in sorted(merges.items()))
+    _send(s, answer, intent, LIVE_CHECK_TEXT.format(merged=merged, shas=", ".join(merges.values())))
+    if found is None or found.outcome != "done":
+        return True
+    if s.live_check is None or s.live_check[0] != intent:
+        why = "the agent checks the merged version live and records the result"
+        answer.block("live check pending", s.work_id, "agent", why)
+        return True
+    _, result, note = s.live_check
+    if result in LIVE_PASSED:
+        return False
+    if result == "needs_person":
+        answer.block(TRY_LIVE, s.work_id, "owner", note or "try it in the app")
+        return True
+    # Helps the agent: it recorded the failure, and hears once what the deck does next.
+    _send(
+        s,
+        answer,
+        delivery_intent(s.work_id, "live-failed", f"{intent}:{result}"),
+        f"The live check reads {result}: {note or 'no note'}. The Work stays open. "
+        + (
+            "Wait for the deploy again and record the live check once that version is live."
+            if result == "not_live"
+            else "Fix it with a new pull request in this Work, or record the live check again"
+            " once it passes."
+        ),
+    )
+    answer.block("live check failed", s.work_id, "agent", f"{result}: {note}")
+    return True
+
+
+def _completed(s: Snapshot, answer: _Answer) -> Decision:
+    """Close the issue once. Open again after that close: the Work continues (§2)."""
+    intent = close_intent(s.work_id, s.lifecycle[-1].seq)
+    found = s.attempts.get(intent)
+    #: Completed because its issue closed with no pull request: the deck owes no close.
+    closed_first = not s.lifecycle[-1].detail.get("merges")
+    if s.issue_state == "closed":
+        if found is not None and found.outcome is None:
+            answer.actions.append(Settle(intent, "done", {"seen": "closed"}))
+    elif s.issue_state is not None and (
+        closed_first or (found is not None and found.outcome == "done")
+    ):
+        if s.issue_state == "open":
+            # Helps the agent: reopening the issue continues the same Work and chat.
+            done = s.lifecycle[-1]
+            answer.actions.append(Reopen(done.seq, int(done.detail.get("membership_seq") or 0)))
+    elif s.issue_state is None:
+        answer.block("issue unreadable", s.issue, "deck", "read again")
+    elif found is not None and found.outcome is None and found.phase == "sent":
+        # A send with no answer is never repeated (#5827): the issue still reads open, so a
+        # person closes it or decides the Work goes on.
+        why = "the deck's close got no answer and the issue still reads open; close it by hand"
+        answer.block("close unknown", s.issue, "owner", why)
+    elif found is None or found.outcome is None:
+        answer.actions.append(CloseIssue(intent, s.issue))
+    else:
+        answer.block("close refused", s.issue, "owner", found.reason)
+    return _done(answer, "completed")

@@ -195,6 +195,9 @@
   var Context = window.AudioContext || window.webkitAudioContext;
   var canRecord = !!(Context && navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
   var shared = window.AgentDeckDictation;
+  // The deck chat's voice conversation (#5767, voice_talk.js), which runs instead of this.
+  var conversation = window.AgentDeckVoiceTalk;
+  function conversing() { return !!(conversation && conversation.on()); }
   if (!shared || !canRecord) return;
   // 🎧 shows only where the deck has a speech service and the browser can record.
   document.documentElement.classList.add('voice-recordable');
@@ -2649,6 +2652,7 @@
     // Pocket mode (#4792): a reload would bring the lit page back in the pocket, with
     // voice mode on or not.
     if (document.documentElement.classList.contains('pocket-on')) return true;
+    if (conversing()) return true;
     var v = voice;
     if (!v || v.carrying) return !!v;
     if (v.mode === 'speaking' || v.speaking || v.relaying || v.replyDeadline || v.question ||
@@ -4024,8 +4028,11 @@
       speak(ownLine('secret') + ' ' + ownLine('onScreen'), function () { rest('Answer on screen'); });
       return;
     }
-    var prompt = fieldset.querySelector('.interaction-prompt');
-    var text = speakable(prompt ? prompt.textContent : fieldset.textContent);
+    // The question, then the context under it (#5755).
+    var prompts = Array.from(fieldset.querySelectorAll('.interaction-prompt'));
+    var text = speakable(prompts.length
+      ? prompts.map(function (part) { return part.textContent; }).join('\n\n')
+      : fieldset.textContent);
     var labels = optionsOf(fieldset).map(function (input) {
       var label = input.closest('label');
       var strong = label && label.querySelector('strong');
@@ -5050,6 +5057,7 @@
   // record later; with both off it ends.
   function on(form) {
     if (heldAbove()) return null;
+    if (conversing()) conversation.stop();
     var input = form && form.querySelector('textarea[name="message"]');
     var control = form && form.querySelector('.voice-control');
     if (!input || !control) return null;
@@ -5298,7 +5306,7 @@
   }
 
   function carryOn() {
-    if (heldAbove()) return;
+    if (heldAbove() || conversing()) return;
     // In the app, not before it has said whether voice may go on (#4860): once.
     if (app.inApp && app.allowed === null) {
       if (app.held.indexOf(carryOn) < 0) app.held.push(carryOn);
@@ -5396,6 +5404,12 @@
   // waits until the turn has ended and its reply was read, and `listen` makes it. Said
   // when voice mode is off here: chat_jump.js moves at once.
   window.AgentDeckVoiceJump = function (jump, go) {
+    if (conversing()) {
+      return conversation.jump(function () {
+        arriving(jump.title);
+        go();
+      });
+    }
     var v = current();
     if (!v) return false;
     clearTimeout(v.jumpTimer);
@@ -5414,10 +5428,14 @@
     if (!jump) return;
     v.jump = null;
     clearTimeout(v.jumpTimer);
-    try {
-      sessionStorage.setItem(ARRIVE_KEY, JSON.stringify({ title: jump.title, at: Date.now() }));
-    } catch (e) { /* said as "Voice mode on." */ }
+    arriving(jump.title);
     jump.go();
+  }
+
+  function arriving(title) {
+    try {
+      sessionStorage.setItem(ARRIVE_KEY, JSON.stringify({ title: String(title || ''), at: Date.now() }));
+    } catch (e) { /* said as "Voice mode on." */ }
   }
 
   function goTo(path) {
@@ -5496,7 +5514,7 @@
     var menu = menuOf(mic);
     if (!menu) return;
     var v = current();
-    var picked = !(v && v.hears) ? 'off' : v.after ? 'after' : 'jarvis';
+    var picked = conversing() ? '' : !(v && v.hears) ? 'off' : v.after ? 'after' : 'jarvis';
     // Jarvis only with 🎧 on (#4201): without it, 🎤 waits for no name.
     var jarvis = menu.querySelector('[data-voice-mic-mode="jarvis"]');
     if (jarvis) jarvis.hidden = !(v && v.reads);
@@ -5522,6 +5540,7 @@
   // that way, or switches it while it is on. After replies turns 🎧 on too, which reads
   // the replies it listens after (#5628).
   function pickListening(form, mode) {
+    if (conversing()) conversation.stop();
     var v = current();
     if (mode === 'off') {
       if (v && (v.hears || listeningMode(v))) stopHearing(v);
@@ -5586,6 +5605,7 @@
     event.stopPropagation();
     if (longPressed) { longPressed = false; return; }
     closeMenus();
+    if (conversation && conversation.tap('mic', mic)) return;
     var v = current();
     if (v) v.carrying = false;
     if (!v) v = on(mic.closest('form'));
@@ -5665,6 +5685,7 @@
     var button = event.target.closest && event.target.closest('[data-voice-button]');
     if (!button) return;
     event.preventDefault();
+    if (conversation && conversation.tap('button', button)) return;
     var v = current();
     if (v) v.carrying = false;
     if (!v) v = on(button.closest('form'));
@@ -5804,7 +5825,12 @@
   // The side chat's send (side_chat_panel.js) asks here for what its message carries
   // and is acknowledged like any send; a resend with the same action id once (#4349).
   // `misheardName` is here for the tests, which read its cut on real misspellings.
+  // `off`, `carry` and `start` are the voice conversation's (#5767): what it ends as it
+  // starts, and what goes on with 🎧 and 🎤 both on once it ends by itself.
   window.agentdeckVoiceMode = {
+    off: function () { stopDictation(); off(''); },
+    carry: bothOn,
+    start: function () { bothOn(); carryOn(); },
     misheardName: function (text) {
       var found = misheardName(text, []);
       return found && found.text;
@@ -5841,14 +5867,15 @@
     if (voice) current();
     carryOn();
   });
-  // `?voice=on`, which the Android app's "Deck chat 🎙" shortcut opens (#4978):
-  // voice mode starts here with 🎧 and 🎤 on, through the carry above (so in
-  // the app it waits for the app's first answer, and a browser that will not play
-  // without a tap pauses for one). The flag leaves the address at once, so a reload
-  // after 🎧 was turned off does not turn it back on. Not in a frame held under the
-  // deck chat's voice mode, nor on a page with no 🎧, where it would wait in the tab
-  // for the next chat opened. 🎤 listens as it last did in this tab, else for "Hey
-  // Jarvis", so a car's radio or a passenger sends nothing unasked.
+  // `?voice=on`, which the Android app's "Deck chat 🎙" shortcut opens (#4978), starts the
+  // voice conversation (#5767), as the owner chose: it hears everything from the first
+  // moment. Where that cannot run ("Conversation" off in the 🎤 menu, or a browser without
+  // what it needs) voice mode starts here with 🎧 and 🎤 on, through the carry above, and 🎤
+  // listens as it last did in this tab, else for "Hey Jarvis". Both wait for the app's first
+  // answer, and for a tap in a browser that will not play without one. The flag leaves the
+  // address at once, so a reload after 🎧 was turned off does not turn it back on. Not in a
+  // frame held under the deck chat's voice mode, nor on a page with no 🎧, where it would
+  // wait in the tab for the next chat opened.
   function askedByAddress() {
     if (heldAbove()) return;
     var query;
@@ -5861,6 +5888,9 @@
       window.history.replaceState(window.history.state, '',
         window.location.pathname + (rest ? '?' + rest : '') + window.location.hash);
     } catch (e) { /* the address keeps it */ }
+    if (!(conversation && conversation.start())) bothOn();
+  }
+  function bothOn() {
     var kept = carried();
     try {
       sessionStorage.setItem(CARRY_KEY, JSON.stringify({
@@ -5869,6 +5899,7 @@
     } catch (e) { /* not stored: nothing starts */ }
   }
   function startUp() {
+    if (!heldAbove() && conversation) conversation.takeUp();
     askedByAddress();
     carryOn();
   }

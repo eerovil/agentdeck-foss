@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from .. import work_keeper
+from .. import chat_owners
 from ..inject import InjectionService
 from ..models import Account, Capability, InjectResult, Session
 from ..providers.base import SessionProvider
@@ -56,11 +56,11 @@ def open_work_chats(app: Any, account_key: str) -> dict[str, OpenWorkChat]:
     state = app.state.app_state
     found: dict[str, OpenWorkChat] = {}
     for work in state.work_projection().works:
-        issue = work_keeper.issue_state(getattr(app.state, "issues", None), work.ref)
+        issue = chat_owners.issue_state(getattr(app.state, "issues", None), work.ref)
         if issue == "closed":
             continue
         for member in work.memberships:
-            session = work_keeper.current_leg(state, member.chat_id) if member.direct else None
+            session = chat_owners.current_leg(state, member.chat_id) if member.direct else None
             if session is None or session.owned_role != "work":
                 continue
             if session.account_key != account_key:

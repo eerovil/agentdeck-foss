@@ -5,7 +5,9 @@ from datetime import datetime
 
 from .poller_engine.bug_reports import MAX_EVIDENCE, _fence
 from .poller_engine.github import BOT_MARKER
-from .work_signals import SPEC_MARKER
+
+#: The line a spec-only Work's agent ended its spec comment with (#3247). Old issues keep it.
+SPEC_MARKER = "<!-- agentdeck-spec -->"
 
 _HEADER = "Reported again:\n\n"
 _EVIDENCE = re.compile(

@@ -21,7 +21,6 @@ from agentdeck.scheduled_messages import (
     QUESTION_GONE_REASON,
     RUNTIME_HOLD,
     SCHEDULED_BATCH_PREFIX,
-    SPEC_APPROVAL_STALE_MID_SEND_REASON,
     HeldAnswer,
     ScheduledMessage,
     ScheduledMessageService,
@@ -50,8 +49,7 @@ async def test_dispatching_message_retries_with_stable_id_after_restart(tmp_path
     )
     store.record_scheduled_message(moved)
     assert store.claim_scheduled_message(moved.id) is True
-    # A spec approval left mid-send whose Work moved on (#5383): its guard runs for a
-    # recovered row too, and it is settled as maybe sent, never sent again.
+    # A spec approval left mid-send (#5383) is old Work progression: it stays as it is (#5829).
     approval = replace(message, id="approve-spec:github_issue:o/r#1@30-ab:1", chat_id="chat-3")
     store.record_scheduled_message(approval)
     assert store.claim_scheduled_message(approval.id) is True
@@ -111,10 +109,12 @@ async def test_dispatching_message_retries_with_stable_id_after_restart(tmp_path
     await asyncio.gather(*service._chat_tasks.values())
 
     assert injector.ids == ["scheduled-action-789"]
-    assert store.scheduled_message_state(stale_prompt.id) == "failed"
-    assert store.scheduled_message_state(unsent.id) == "cancelled"
+    # Old Work approvals and notices stay as they were for migration (#5829): never
+    # claimed, settled or replayed, whatever their send state.
+    assert store.scheduled_message_state(stale_prompt.id) == "dispatching"
+    assert store.scheduled_message_state(unsent.id) == "scheduled"
     stale = store.load_scheduled_message(approval.id)
-    assert (stale.state, stale.reason) == ("failed", SPEC_APPROVAL_STALE_MID_SEND_REASON)
+    assert (stale.state, stale.reason) == ("dispatching", None)
     assert delivering == ["codex:test:sid"]
     assert delivered == [("codex:test:sid", "Wake up now")]
     assert store.load_visible_scheduled_messages("chat-1") == ()
@@ -317,6 +317,19 @@ async def test_a_held_answer_goes_to_the_box_once_the_runtime_is_back(tmp_path):
 
     other = step_questions.answer_claims(_asked(), {"q1": ["no"]})
     assert store.claim_answers("chat-1", other)[0].answer == "yes"
+    from agentdeck.models import open_questions_id
+
+    # #5753: and that claim holds what the epic is told, a held dismissal's too.
+    assert store.claimed_answers("chat-1", ["tok-1"]) == [("tok-1", "q1?", "yes")]
+    box.live = _asked(open_questions_id(["q2"]), question_ids=("q2",), dismissible=True)
+    service.schedule(
+        replace(_answer_row(now, box.live, answers={}, decision="dismiss:q2"), id="answer-2")
+    )
+    await _sweep(service, now)
+    assert _row(store, "answer-2").state == "delivered"
+    assert store.claimed_answers("chat-1", ["codex:test:sid:q2"]) == [
+        ("codex:test:sid:q2", "q2?", "dismissed without an answer")
+    ]
     store.close()
 
 
@@ -1174,7 +1187,7 @@ async def test_a_chat_change_landing_with_a_wake_still_releases_waiting_chats():
     assert service._blocked == set()
 
 
-async def test_recovered_batch_never_replays_a_stale_checklist(tmp_path):
+async def test_restart_preserves_legacy_work_outbox_without_sending_it(tmp_path):
     store = Db(tmp_path / "old-batch")
     now = datetime.now(UTC)
     leg = "codex:test:sid"
@@ -1191,9 +1204,39 @@ async def test_recovered_batch_never_replays_a_stale_checklist(tmp_path):
     for key in keys:
         store.record_scheduled_message(replace(batch, id=key, state="scheduled", hold_reason=None))
     assert store.form_scheduled_batch(batch, keys)
+    for key, state, at, message in (
+        ("approve-spec:", "scheduled", now, "approval"),
+        ("approve-spec:second", "dispatching", now, "another approval"),
+        ("work-event:pre-review:", "scheduled", now + timedelta(seconds=3), "checklist"),
+        ("wake-on:old-watch", "scheduled", now, "AgentDeck watch: reopen and check"),
+        ("ordinary", "scheduled", now, "ordinary message"),
+    ):
+        store.record_scheduled_message(
+            replace(batch, id=key, state=state, hold_reason=None, text=message, due_at=at)
+        )
+    assert store.next_scheduled_message_due(now) is None
+    protected = (*keys, batch.id, "approve-spec:", "approve-spec:second",
+                 "work-event:pre-review:", "wake-on:old-watch")
+    def snapshot():
+        return {key: store.load_scheduled_message(key) for key in protected}
+
+    before = snapshot()
+    assert all(before.values())
     injector = _HeldInjector()
-    service = ScheduledMessageService(store, injector, _held_target(reachable={"up": True}))
-    await _sweep(service, now)
-    assert not injector.calls
-    assert all(store.scheduled_message_state(k) == "failed" for k in [*keys, batch.id])
+    for _ in range(2):
+        service = ScheduledMessageService(store, injector, _held_target(reachable={"up": True}))
+        await _sweep(service, now + timedelta(seconds=5))
+    assert len(injector.calls) == 1
+    assert store.scheduled_message_state("ordinary") == "delivered"
+    assert snapshot() == before
+    # Kept rows owe nothing: not pending, and no keep-warm or handoff for them (#5822).
+    legacy = {"approve-spec:", "approve-spec:second", "work-event:pre-review:", "wake-on:old-watch"}
+    assert not legacy & store.pending_scheduled_message_ids()
+    assert batch.id not in store.pending_scheduled_message_ids()
+    store.record_scheduled_message(
+        replace(batch, id="keeper:old", chat_id="chat-2", state="scheduled", hold_reason=None)
+    )
+    assert store.chat_has_undelivered_message("chat-2") is False  # no keep-warm for it
+    later = now + timedelta(days=1)  # past the ordinary delivery: only unsent rows count
+    assert "chat-1" not in store.scheduled_message_handoffs(now + timedelta(seconds=5), later)
     store.close()

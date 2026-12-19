@@ -125,6 +125,8 @@ def shim(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTDECK_SESSION_KEY", "acct:session")
     # An empty poller root, so `gh issue create` never reads this host's real manifests.
     monkeypatch.setenv("AGENTDECK_POLLER_ROOT", str(tmp_path / "poller"))
+    # ... and no host config, so the Work Controller's start labels are the test's own.
+    monkeypatch.setenv("AGENTDECK_CONFIG", str(tmp_path / "config.toml"))
     monkeypatch.setattr(
         "agentdeck.gh_shim.classify.repo_identity", lambda **_: "git@github.com:o/r.git"
     )
@@ -1320,7 +1322,6 @@ def test_a_filed_issue_is_told_to_the_deck_so_its_work_starts_now(
     assert "could not tell the deck" in capsys.readouterr().err
 
 
-
 def test_a_ready_press_is_told_to_the_deck_so_its_row_is_read_again(
     shim, tmp_path, monkeypatch, capsys
 ):
@@ -1484,10 +1485,47 @@ def test_a_start_label_that_starts_nothing_here_is_warned_about(
     assert shim.reads == [argv]  # the write goes out as written
     err = capsys.readouterr().err
     assert "'agent' does not start a Work" in err and "start label is 'claude'" in err
-    assert "/start" in err
+    assert "--add-label claude`; its Work page then says what still holds" in err
 
     shim.code = 1
     assert main.main(argv) == 1  # a write that failed left no label to warn about
+    assert "does not start a Work" not in capsys.readouterr().err
+
+    # Where the Work Controller runs the repository, its labels decide (#5827): with both
+    # `agent` and `claude` set, `agent` is right here and a label it does not take names its
+    # own first one.
+    shim.code = 0
+    (tmp_path / "config.toml").write_text(
+        '[work_controller]\nenabled = true\n\n[[work_controller.repositories]]\n'
+        'repository = "o/r"\ncheckout = "/x"\nlabels = ["agent", "claude"]\n\n'
+        '[[work_controller.repositories]]\nrepository = "o/x"\ncheckout = "/y"\n'
+        'labels = ["bot"]\n',
+        encoding="utf-8",
+    )
+    assert main.main(argv) == 0
+    assert "does not start a Work" not in capsys.readouterr().err
+    wrong = [a if a != "agent" else "bot" for a in argv]
+    assert main.main(wrong) == 0
+    err = capsys.readouterr().err
+    assert "'bot' does not start a Work" in err and "start label is 'agent'" in err
+    # ... also when the poller manifests cannot be read: the Controller's are read first.
+    from agentdeck import poller_ops
+
+    real_targets = poller_ops.issue_label_targets
+
+    def broken(root):
+        raise OSError("unreadable manifest")
+
+    monkeypatch.setattr("agentdeck.poller_ops.issue_label_targets", broken)
+    assert main.main(wrong) == 0
+    assert "start label is 'agent'" in capsys.readouterr().err
+    monkeypatch.setattr("agentdeck.poller_ops.issue_label_targets", real_targets)
+    # A repository it runs with no labels takes none: the poller's `claude` is not offered.
+    config = (tmp_path / "config.toml").read_text(encoding="utf-8")
+    (tmp_path / "config.toml").write_text(
+        config.replace('labels = ["agent", "claude"]', "labels = []"), encoding="utf-8"
+    )
+    assert main.main(wrong) == 0
     assert "does not start a Work" not in capsys.readouterr().err
 
 
@@ -1671,99 +1709,6 @@ def test_a_failed_comments_read_prints_no_body_as_if_whole(shim, monkeypatch, ca
 
     assert main.main(["issue", "view", "814", "--comments"]) == 1
     assert capsys.readouterr().out == ""
-
-
-@pytest.mark.parametrize(
-    ("args", "repo", "expected"),
-    [
-        (["7"], "", "o/a#7"),
-        *[
-            (["7", f"--help={flag}", "-cdone"], "", "o/a#7")
-            for flag in ("0", "f", "F", "false", "False", "FALSE")
-        ],
-        (["7", "--help=true", "--help=false", "-cdone"], "", "o/a#7"),
-        (["7", "-cdone"], "www.github.com/o/right", "o/right#7"),
-        (["7", "--repo=WWW.GITHUB.COM/o/right", "-cdone"], "o/a", "o/right#7"),
-        (["7", "-Rapi.github.com/o/right", "-cdone"], "", "o/right#7"),
-        (["https://api.github.com/o/right/issues/7", "-cdone"], "", "o/right#7"),
-        (["7", "-cdone"], "git@www.github.com:o/b.git", "o/b#7"),
-        (["7", "-cdone"], "git@api.github.com:o/b.git", "o/b#7"),
-        (["https://github.com:65536/o/b/issues/%37?%ZZ", "-cdone"], "", "o/b#7"),
-        (["+7", "--duplicate-of=", "-cdone"], "", "o/a#7"),
-        (["7", "--repo=", "--comment", "done"], "o/b", "o/b#7"),
-        (["7", "-Ro/c", "--repo=", "--duplicate-of", ""], "o/b", "o/b#7"),
-        (["7", "--duplicate-of=8", "--duplicate-of="], "o/b", "o/b#7"),
-        (["https://github.com:443/o/b/issues/7", "--comment", "done"], "", "o/b#7"),
-        (["https://user@github.com/o/%62/issues/%37?x#ref", "-Rx/y", "-cdone"], "o/a", "o/b#7"),
-        (["https://www.github.com/o/b/issues/7/extra", "-cdone"], "o/a", "o/b#7"),
-        (["http://github.com/o/b/pull/7", "-cdone"], "o/a", "o/b#7"),
-        (["https://github.com/o/b/issues/7extra", "-cdone"], "o/a", "o/b#7"),
-        (["7", "-R", "https://github.com/o/%62.git", "-cdone"], "o/a", "o/b#7"),
-        (["7", "-R", "https://github.com/o/b.git/", "-cdone"], "o/a", "o/b#7"),
-        (["7", "--comment", "done"], "git@github.com:o/b.git", "o/b#7"),
-        (["7", "--repo=ssh://git@github.com/o/b.git"], "", "o/b#7"),
-        (["7", "-cdone"], "github.com/o/b.git", "o/b.git#7"),
-        (["7", "-cdone"], "https://github.com/o/b.GIT", "o/b.git#7"),
-        (["7", "-cdone"], "https://github.com:443/o/b.git#ref", "o/b#7"),
-        (["7", "-cdone"], "git://github.com/o/b.git", "o/b#7"),
-        (["7", "-cdone"], "https://user@github.com/o/b.git?foo", "o/b#7"),
-        (["7", "--reason=Completed", "--comment", "done"], "", "o/a#7"),
-        (["7", "-r", "COMPLETED", "-cdone"], "o/b", "o/b#7"),
-        (["7", "--comment", "done"], "o/b", "o/b#7"),
-        (["--repo", "o/c", "--", "7"], "o/b", "o/c#7"),
-        (["#7", "--comment", "done"], "github.com/O/B", "o/b#7"),
-        (["--comment", "https://github.com/o/x/issues/8", "7", "-R", "o/c"], "o/b", "o/c#7"),
-        (["7", "--repo=github.com/O/C", "-rcompleted"], "o/b", "o/c#7"),
-        (["7", "-Ro/c", "-cdone"], "o/b", "o/c#7"),
-        (["https://github.com/o/D/issues/7", "--repo", "o/c"], "o/b", "o/d#7"),
-    ],
-)
-def test_close_preflight_binds_both_writes_to_the_effective_issue(
-    shim, monkeypatch, capsys, tmp_path, args, repo, expected
-):
-    from agentdeck.work_endings import COMPLETION_CHECK
-
-    monkeypatch.setenv("AGENTDECK_URL", "http://deck")
-    monkeypatch.setenv("GH_REPO", repo)
-    monkeypatch.chdir(tmp_path)
-    subprocess.run(["git", "init", "-q"], check=True)
-    subprocess.run(["git", "remote", "add", "origin", "git@github.com:o/a.git"], check=True)
-    seen = []
-
-    def lookup(request, timeout):
-        assert request.full_url == "http://deck/api/works/close-check" and timeout == 3
-        seen.append(json.loads(request.data))
-        return io.BytesIO(b'{"current":true}')
-
-    monkeypatch.setattr(main.urllib.request, "urlopen", lookup)
-    command = ["issue", "close", *args]
-    pinned = command.copy()
-    repo_name, number = expected.split("#")
-    index = command.index("7") if args[0].startswith("-") else 2
-    pinned[index] = f"https://github.com/{repo_name}/issues/{number}"
-    for statement in (
-        "",
-        "o/a#8 saved | 3 files",
-        "o/a#7" if expected == "o/a#7" else "o/a#7 saved | 3 files",
-        expected + " saved | ",
-        expected + " result | evidence",
-    ):
-        monkeypatch.setenv("AGENTDECK_DONE", statement)
-        assert main.main(command) == main.EXIT_COMPLETION_CHECK
-        assert seen[-1] == {"issue": expected, "session_key": "acct:session", "session_id": ""}
-        note = capsys.readouterr().err
-        assert COMPLETION_CHECK in note and f"AGENTDECK_DONE='{expected} " in note
-    assert shim.calls == []
-    monkeypatch.setenv("AGENTDECK_DONE", expected + " saved | checked three files")
-    shim.code = 1
-    assert main.main(command) == 1
-    monkeypatch.delenv("AGENTDECK_DONE")
-    assert main.main(command) == main.EXIT_COMPLETION_CHECK
-    assert shim.calls == [pinned]
-    monkeypatch.setenv("AGENTDECK_DONE", expected + " saved | checked three files")
-    shim.code = 0
-    assert main.main(command) == 0
-    assert shim.calls == [pinned, pinned]
 
 
 @pytest.mark.parametrize(

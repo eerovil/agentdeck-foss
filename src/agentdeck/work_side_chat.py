@@ -96,21 +96,6 @@ def _config_names(path: Path, repository: str) -> bool:
     )
 
 
-def prefilled_account(chats: Sequence[Any], sessions: Any, candidates: Sequence[str]) -> str:
-    """The account of the Work's most recently active chat when it can start one, else the
-    first account that can (the new-chat form's default); "" when none can."""
-    if not candidates:
-        return ""
-    floor = datetime.min.replace(tzinfo=UTC)
-    for chat in sorted(chats, key=lambda item: item.last_activity or floor, reverse=True):
-        session = sessions.get(chat.session_key)
-        account = getattr(session, "account_key", "") if session is not None else ""
-        if account in candidates:
-            return account
-        break
-    return candidates[0]
-
-
 def work_pull_requests(workspace: WorkWorkspace | None) -> tuple[PullRequestRef, ...]:
     """Every pull request the Work's workspace lists, once each, in its order."""
     found: dict[tuple[str, int], PullRequestRef] = {}

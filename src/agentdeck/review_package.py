@@ -1,11 +1,12 @@
-"""One prepared Codex review: the deck hands over the change, no tools are used (#5553).
+"""One prepared review: the deck hands over the change, no tools are used (#5553).
 
 A chat reviewer spends most of its tokens collecting what the deck already knows: Codex's
 own tool prompt and the Work rules on every request, the diff read through a shell, the
 review skill read from a file, about thirteen requests in all. Measured on 2026-12-14 (35
 single-chat reviews), one cost about $0.73 API-equivalent. Here the deck builds the whole
 package itself (instructions, the repository's root guide, the Work's issue, the diff and
-the code around it) and asks Codex once, with every tool switched off.
+the code around it) and asks Codex once, with every tool switched off; a deck whose reviewer
+is Claude asks Claude once instead, the same way (#5749).
 
 A re-review gets only the agent's own change since the reviewed head, beside the earlier
 findings, when that earlier round is complete; anything else gets the full package.
@@ -40,7 +41,7 @@ from .issue_context import identity, issue_reference_from_url
 from .providers.codex.web_only import FEATURES_OFF
 from .review_paperwork import WALKTHROUGH
 from .review_refs import DIAGRAM_NOTE, ReviewTooBig
-from .work_release import (
+from .review_text import (
     DEFAULT_REVIEW_STRICTNESS,
     MINOR_LINES,
     MINOR_REVIEWED_TEXT,
@@ -88,6 +89,32 @@ PRICES = {
     "gpt-6.1-terra": (1.0, 0.05, 5.0),
     "gpt-6-luna": (0.10, 0.01, 0.50),
 }
+
+#: What a Claude account reviews with (#5749): the owner's choice of 17 December 2026, from
+#: the measurement on that issue.
+CLAUDE_MODEL, CLAUDE_EFFORT = "claude-sonnet-5-5", "high"
+#: Sent beside the package to Claude only. Without it, in #5749's measurement, the
+#: same model found 10 of 26 known bugs and broke the answer's form at times; with it 16 of
+#: 26, every answer readable.
+CLAUDE_SYSTEM = """\
+You review code changes. Everything you need is in the message. You have no tools.
+
+Before you write the answer, go through the diff hunk by hunk. For every changed read, write, \
+await, loop, condition, parse and outside call, ask what happens when: it fails or gives \
+nothing, or only part of it; it runs twice or at the same time as another caller; the process \
+stops halfway and starts again; what was checked has changed by the time it is used; the input \
+is old, mixed, repeated or in another form than expected; there is more than one of the thing. \
+Follow each case to what the caller, the stored data and the person see. Where the outcome is \
+wrong, that is a finding.
+
+Report every problem you find this way, not only the clearest ones. The rule about rare, cheap \
+problems needs a figure you can point to in the message; without one, report the problem. When \
+unsure whether a problem is real, report it and say what would settle it.
+
+Form: every finding names its place as `path/file.py:123`, with a line number worked out from \
+the hunk header or the file text. The last line is plain text: `VERDICT: ` and one word, with \
+no heading or bold.
+"""
 
 PACKAGE, FAILED = "package", "failed"
 VERDICTS = ("pass", "changes-needed", "minor")
@@ -181,8 +208,8 @@ class Previous:
 
 @dataclass(frozen=True)
 class Member:
-    """Another pull request's code in a Work review (#5727). ``reviewed``: it merged after a
-    reviewer passed that same patch, so it may be shortened to fit. Other ``merged`` code
+    """Another pull request's code in a Work review (#5727). ``reviewed``: its review
+    was done for the very patch that merged, so it may be shortened to fit. Other ``merged`` code
     goes in whole, and nobody can make it smaller."""
 
     ref: str
@@ -269,8 +296,8 @@ def too_big(package: Package, work: str, pulls: dict[str, tuple[str, str]]) -> R
             f"The code that goes in whole is {must:,} characters and"
             f" {max(sizes['code_room'], 0):,} fit: {listed}. "
             + (
-                "The merged code that no reviewer passed is too large by itself, and no open"
-                " pull request can make it smaller: ask the owner how to go on"
+                "The merged code whose review the deck cannot confirm is too large by itself, and"
+                " no open pull request can make it smaller: ask the owner how to go on"
                 if sizes["stuck"]
                 else "Make an open pull request smaller"
             )
@@ -387,6 +414,14 @@ def checked(record: dict) -> str:
     return f"the walkthrough {record['walkthrough']} and {record['version']} ({record['snapshot']})"
 
 
+def _records(pull: str | None, record: dict, others: dict[str, dict]) -> str:
+    """The records of ``The record this review checks``: every one ``_off_record`` asks an
+    answer to name (#5768). One alone is written as its receipt says it."""
+    if not others:
+        return checked(record)
+    return "\n".join(f"{ref}: {checked(r)}" for ref, r in {pull: record, **others}.items())
+
+
 def names_record(acceptance: str, record: dict) -> bool:
     """Whether an answer's acceptance section names the snapshot it was told to check."""
     number = record["snapshot"].rpartition("issuecomment-")[2]
@@ -416,12 +451,14 @@ def instructions(strictness: str, *, owned: bool) -> str:
     """What every packaged review is told: the review skill's lean shape in one pass, and the
     deck's own rules for verdicts, in the same words the chat reviewer gets."""
     acceptance = (
-        "Then a section `## Acceptance checked`: check the walkthrough and acceptance snapshot"
+        "Then a section `## Acceptance checked`: check every walkthrough and acceptance snapshot"
         " named under `The record this review checks`, and no other (other walkthroughs are"
-        " context); name that snapshot's version and link; each case ID with what"
+        " context); name each snapshot's version and link; each case ID with what"
         " in the diff or the code below proves or breaks it, and every unknown with its"
-        " reason. Missing, stale or conflicting records are unknown, never coverage. A newer"
-        " owner decision wins over older text.\n"
+        " reason. When that section lists several pull requests, check each one's code against"
+        " the record on its own line and say which one a case's result is for; that their"
+        " versions differ is no conflict. Missing, stale or conflicting records are unknown,"
+        " never coverage. A newer owner decision wins over older text.\n"
         if owned
         else "There is no Work issue: write `## Acceptance checked` and `Not applicable.`\n"
     )
@@ -949,18 +986,20 @@ def build(
     asked: tuple[tuple[str, str], ...] = (),
     required_comments: frozenset[str] | set[str] = frozenset(),
     members: tuple[Member, ...] = (),
+    records: dict[str, dict] | None = None,
 ) -> Package:
     """One review's whole message. ``base`` is the commit the head is compared with (the
     merge base); ``unavailable`` names required material the caller failed to read;
     ``pull`` is the reviewed pull request and ``others`` the Work's other ones;
     ``issue_error`` is why ``issue`` could not be read, named in the missing line;
     ``asked`` is what this one review was told, as titled sections (``package_asks``);
-    ``members`` is the code of the Work's other pull requests, reviewed beside this one.
+    ``members`` is the code of the Work's other pull requests, reviewed beside this one, and
+    ``records`` the record each open one of them is checked against, by pull request.
 
     The evidence is resolved first and kept on every route. Nothing falls back to a chat
     (#5553 design 7708820886): what is over ``budget`` is cut and named in ``cut`` or
-    ``condense``, and the deck's own findings then ask for a smaller change. Merged code a
-    reviewer passed gives way first. Nothing over ``budget`` is ever sent (#5727): what still
+    ``condense``, and the deck's own findings then ask for a smaller change. Merged code
+    whose review was done gives way first. Nothing over ``budget`` is ever sent (#5727): what still
     does not fit has no text, and ``too_big`` says why."""
     found = resolve(
         repo,
@@ -1039,8 +1078,9 @@ def build(
         tail += _section("Unavailable, required", "\n".join(package.missing))
         always.append(("what could not be read", len("\n".join(package.missing))))
     if package.record:
-        tail += _section("The record this review checks", checked(package.record))
-        always.append(("the record this review checks", len(checked(package.record))))
+        listed = _records(pull, package.record, records or {})
+        tail += _section("The record this review checks", listed)
+        always.append(("the record this review checks", len(listed)))
     title = (
         f"The agent's change since {previous.head}"
         if package.incremental
@@ -1074,8 +1114,8 @@ def build(
     if spare:
         note = _section(
             "Shortened, reviewed before",
-            f"{', '.join(m.ref for m in spare.values())}: merged after a reviewer passed this"
-            " code. Parts of it are cut here, each with a mark, so that the rest fits whole."
+            f"{', '.join(m.ref for m in spare.values())}: merged after its review was"
+            " done. Parts of it are cut here, each with a mark, so that the rest fits whole."
             " Read what is shown for how it works with the open change; what is cut is no"
             " finding and no reason against a pass.",
         )
@@ -1312,6 +1352,125 @@ class Run:
     reason: str = ""
     answer: str = ""
     usage: dict = field(default_factory=dict)
+    #: The provider's own figure, when it gives one.
+    cost: float | None = None
+    #: The account's used-up window, for the deck to keep: when it was seen, its reset or
+    #: None, and the provider's line.
+    refusal: dict | None = None
+
+
+def claude_command(home: Path, *, model: str, effort: str) -> tuple[list[str], dict]:
+    """``claude -p`` with no tools, MCP servers, settings, skills or saved session (#5749);
+    ``helper_env`` turns the account's claude.ai connectors off.
+    Prompt caching is off: one call never reads its cache, and writing it doubled the price."""
+    from .pre_review_helpers import helper_env
+
+    binary = shutil.which("claude")
+    if not binary or not home.is_dir():
+        raise GitError("Claude or its account folder is unavailable")
+    env = helper_env(Path("/usr/bin"), home)
+    env["DISABLE_PROMPT_CACHING"] = "1"
+    return [
+        "timeout",
+        "-k",
+        "10",
+        str(TIMEOUT_S),
+        binary,
+        "-p",
+        "--model",
+        model,
+        "--effort",
+        effort,
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--no-session-persistence",
+        "--setting-sources",
+        "",
+        "--strict-mcp-config",
+        "--disable-slash-commands",
+        "--tools",
+        "",
+        "--system-prompt",
+        CLAUDE_SYSTEM,
+    ], env
+
+
+def claude_outcome(raw: str, code: int) -> Run:
+    """One turn, one result and no tool use, or the run failed."""
+    from .providers import account_health
+    from .providers.claude_code.worker import hard_quota_refusal
+
+    events = []
+    for line in raw.splitlines():
+        if line.strip():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                event = None
+            if not isinstance(event, dict):
+                # A killed run may stop inside a line; its exit code says what happened.
+                if code:
+                    continue
+                return Run(FAILED, "Claude printed a line that is not JSON")
+            events.append(event)
+    results = [event for event in events if event.get("type") == "result"]
+    last = results[-1] if results else {}
+    run = Run(FAILED, usage=_claude_usage(last.get("usage")))
+    if type(last.get("total_cost_usd")) in (int, float):
+        run.cost = round(last["total_cost_usd"], 4)
+    tools = {
+        str(block.get("name") or block["type"])
+        for event in events
+        if event.get("type") == "assistant" and isinstance(event.get("message"), dict)
+        for block in event["message"].get("content") or ()
+        if isinstance(block, dict) and "tool_use" in str(block.get("type"))
+    }
+    evidence = hard_quota_refusal(last)
+    if evidence:
+        reset = account_health.structured_reset_at(last) or account_health.stated_reset_at(evidence)
+        run.refusal = {
+            "seen": time.time(),
+            "clears": reset.timestamp() if reset else None,
+            "evidence": evidence,
+        }
+        run.reason = f"the Claude account is used up: {evidence[:300]}"
+    elif code in (124, 137):
+        run.reason = "Claude timed out"
+    elif last.get("is_error") or (last and last.get("subtype") != "success"):
+        said = last.get("result") or last.get("errors") or last.get("subtype") or ""
+        run.reason = f"Claude reported an error: {str(said)[:300]}".rstrip(": ")
+    elif code or not results:
+        run.reason = f"Claude did not finish (exit {code})"
+    elif tools:
+        run.reason = f"Claude used a tool: {', '.join(sorted(tools))}"
+    elif len(results) != 1 or last.get("num_turns") not in (None, 1):
+        run.reason = "Claude took more than one turn"
+    elif not isinstance(last.get("result"), str):
+        run.reason = "Claude gave no answer"
+    else:
+        run.status, run.answer = PACKAGE, last["result"]
+    return run
+
+
+def _claude_usage(said: object) -> dict:
+    """Claude's token counts under the names the pool keeps; a missing count stays missing."""
+    if not isinstance(said, dict):
+        return {}
+    parts = [
+        said.get(key)
+        for key in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+    ]
+    usage = {}
+    if type(parts[0]) is int:  # Claude counts cached input apart, Codex inside the total
+        usage["input_tokens"] = sum(part for part in parts if type(part) is int)
+    for name, value in (
+        ("cached_input_tokens", parts[2]),
+        ("output_tokens", said.get("output_tokens")),
+    ):
+        if type(value) is int:
+            usage[name] = value
+    return usage
 
 
 def outcome(raw: str, code: int) -> Run:
@@ -1359,11 +1518,22 @@ def cost(usage: dict, model: str = MODEL) -> float:
     return round((fresh * fresh_price + cached * cached_price + out * out_price) / 1e6, 4)
 
 
-def run(text: str, auth: Path, *, model: str = MODEL, effort: str = EFFORT) -> Run:
+def run(
+    text: str,
+    auth: Path,
+    *,
+    model: str = MODEL,
+    effort: str = EFFORT,
+    claude_home: Path | None = None,
+) -> Run:
     with tempfile.TemporaryDirectory(prefix="review-package-") as scratch:
         home = Path(scratch)
         try:
-            argv, env = command(home, auth, model=model, effort=effort)
+            if claude_home:
+                (home / "empty").mkdir()
+                argv, env = claude_command(claude_home, model=model, effort=effort)
+            else:
+                argv, env = command(home, auth, model=model, effort=effort)
         except GitError as exc:
             return Run(FAILED, str(exc))
         done = subprocess.run(
@@ -1375,7 +1545,8 @@ def run(text: str, auth: Path, *, model: str = MODEL, effort: str = EFFORT) -> R
             text=True,
             errors="replace",
         )
-        return outcome(done.stdout, done.returncode)
+        read = claude_outcome if claude_home else outcome
+        return read(done.stdout, done.returncode)
 
 
 def read_issue(ref: str) -> tuple[dict | None, str]:
@@ -1478,13 +1649,22 @@ def main(argv: list[str]) -> int:
         "--strictness", choices=REVIEW_STRICTNESS, default=DEFAULT_REVIEW_STRICTNESS
     )
     parser.add_argument("--budget", type=int, default=BUDGET)
-    parser.add_argument("--model", default=MODEL)
-    parser.add_argument("--effort", default=EFFORT)
+    parser.add_argument("--model", help="default: the provider's review model")
+    parser.add_argument("--effort", help="default: the provider's review effort")
     parser.add_argument(
         "--codex-home",
         type=Path,
         default=Path.home() / ".codex",
         help="the account's Codex home; only its auth.json is used",
+    )
+    parser.add_argument(
+        "--claude-home", type=Path, help="review with this Claude account instead (#5749)"
+    )
+    parser.add_argument(
+        "--not-after",
+        type=float,
+        help="epoch time: started later, the run ends without a call, for the pool may have"
+        " given it up and started another",
     )
     parser.add_argument("--build-only", action="store_true", help="print the package, run nothing")
     parser.add_argument(
@@ -1496,6 +1676,11 @@ def main(argv: list[str]) -> int:
         "--result-file", type=Path, help="also write the report here, whole or not at all"
     )
     args = parser.parse_args(argv)
+    args.model = args.model or (CLAUDE_MODEL if args.claude_home else MODEL)
+    args.effort = args.effort or (CLAUDE_EFFORT if args.claude_home else EFFORT)
+    if args.not_after and time.time() > args.not_after:
+        print("review-package: started too late, no review was run", file=sys.stderr)
+        return 1
     if args.package_file:
         package = Package(PACKAGE, text=args.package_file.read_text())
         return _report(package, args)
@@ -1556,11 +1741,19 @@ def _report(package: Package, args: argparse.Namespace) -> int:
     if package.route == PACKAGE:
         started = time.monotonic()
         result = run(
-            package.text, args.codex_home / "auth.json", model=args.model, effort=args.effort
+            package.text,
+            args.codex_home / "auth.json",
+            model=args.model,
+            effort=args.effort,
+            claude_home=args.claude_home,
         )
         report["wall_s"] = round(time.monotonic() - started, 1)
         report["usage"] = result.usage
-        report["cost_usd_estimate"] = cost(result.usage, args.model)
+        report["cost_usd_estimate"] = (
+            result.cost if args.claude_home else cost(result.usage, args.model)
+        )
+        if result.refusal:
+            report["refusal"] = result.refusal
         if result.status == FAILED:
             report["route"], report["reason"] = FAILED, result.reason
         else:

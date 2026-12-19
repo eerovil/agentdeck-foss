@@ -81,7 +81,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from starlette.background import BackgroundTask
 from starlette.websockets import WebSocketDisconnect, WebSocketState
 
-from .. import meta_chat, voice_helper
+from .. import meta_chat, voice_helper, voice_mode
 from .deps import get_config, get_db, get_state, get_templates, require_access, resolve_current_leg
 from .routes_actions import _require_same_origin
 
@@ -141,9 +141,7 @@ NAME_ONLY_WORDS = ("jarvis",)
 # do: a detector wake on a word in ``[speech] wake_confirm`` counts only when the
 # words heard in its clip match (#4372).
 WAKE_SPOKEN = {
-    "jarvis": re.compile(
-        r"\b(?:hey|hei|hay|hi|hai|a)[\s,.!-]*(?:jarvis|jarvi|javis|jarves|jarvus)\b", re.I
-    ),
+    "jarvis": voice_mode.HEY_JARVIS,
     "alexa": re.compile(r"\b(?:alexa|aleksa|alexia|alexis|alekza|elexa)\b", re.I),
 }
 # The longest a wake waits for Silero's "is there speech in it" (#5001). On the kept
@@ -580,6 +578,30 @@ async def wake(request: Request) -> JSONResponse:
         raise HTTPException(status_code=503, detail="no wake word detector configured")
     phrase = _phrase_id(request.query_params.get("id"))
     started = time.monotonic()
+    window = request.query_params.get("window") == "1"
+    result, confirm = await _wake_check(request, word, audio, window)
+    if phrase:
+        _recent_audio[phrase] = audio
+        while len(_recent_audio) > RECENT_PHRASES:
+            _recent_audio.popitem(last=False)
+    keep = result["woken"] or result["score"] > NEAR_MISS
+    if window and not keep:
+        return JSONResponse(result)
+    if phrase and not _first_line(phrase):
+        # The stream answered this phrase already (#4539): the page still gets its
+        # answer, but the phrase is logged once.
+        return JSONResponse(result)
+    check = "window" if window else "detector"
+    await _log_wake(request, phrase, check, word, audio, started, result, confirm)
+    return JSONResponse(result)
+
+
+async def _wake_check(
+    request: Request | WebSocket, word: str, audio: bytes, window: bool = False
+) -> tuple[dict, dict]:
+    """The detector's answer for ``audio`` in ``/api/speech/wake``'s shape, its confirming
+    done, and what the confirming adds to the wake log's line."""
+    speech = get_config(request).speech
     reply = await _forward(
         request,
         f"/wake?threshold={speech.wake_thresholds.get(word, speech.wake_threshold)}"
@@ -594,7 +616,6 @@ async def wake(request: Request) -> JSONResponse:
         "score": float(found.get("score") or 0.0),
         "speech_after": bool(found.get("speech_after")),
     }
-    window = request.query_params.get("window") == "1"
     confirm: dict = {}
     # A confirmed word's name heard by Whisper is speech already.
     if result["woken"] and word in speech.wake_speech and word not in speech.wake_confirm:
@@ -611,20 +632,25 @@ async def wake(request: Request) -> JSONResponse:
             # The words after the name are heard already: the page sends them on
             # rather than asking for them again.
             result["heard"] = heard
-    if phrase:
-        _recent_audio[phrase] = audio
-        while len(_recent_audio) > RECENT_PHRASES:
-            _recent_audio.popitem(last=False)
+    return result, confirm
+
+
+async def _log_wake(
+    request: Request | WebSocket,
+    phrase: str,
+    check: str,
+    word: str,
+    audio: bytes,
+    started: float,
+    result: dict,
+    confirm: dict,
+) -> None:
+    """One phrase's line in the wake log; its sound is kept when it woke or nearly did."""
+    speech = get_config(request).speech
     keep = result["woken"] or result["score"] > NEAR_MISS
-    if window and not keep:
-        return JSONResponse(result)
-    if phrase and not _first_line(phrase):
-        # The stream answered this phrase already (#4539): the page still gets its
-        # answer, but the phrase is logged once.
-        return JSONResponse(result)
     line = {
         "id": phrase,
-        "check": "window" if window else "detector",
+        "check": check,
         "mode": speech.wake,
         "word": word,
         "seconds": _seconds(audio),
@@ -636,7 +662,6 @@ async def wake(request: Request) -> JSONResponse:
     await asyncio.to_thread(
         _write_wake_log, Path(speech.wake_log_dir).expanduser(), line, audio if keep else None
     )
-    return JSONResponse(result)
 
 
 def _first_line(phrase: str) -> bool:

@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from ...images import SUPPORTED_IMAGE_MEDIA_TYPES
-from ...models import TokenTotals, TranscriptEvent
+from ...models import TokenTotals, TranscriptEvent, question_parts
 from ..instructions import strip_session_guide
 from ..transcript_reader import (
     AGENT_TEXT,
@@ -925,12 +925,20 @@ def _newest_messages(path: Path) -> NewestMessages:
 ASYNC_QUESTION_TOOL = "request_user_input_async"
 
 
+def _title_lines(title: str) -> str:
+    """``title`` without the blank lines around it. Its own spaces stay: they carry the
+    indents of a list and the text of a code block (#5755)."""
+    lines = title.replace("\r\n", "\n").replace("\r", "\n").rstrip()
+    return re.sub(r"\A(?:[^\S\n]*\n)+", "", lines)
+
+
 def async_question_list(questions: object) -> tuple[tuple[str, tuple[tuple[str, str], ...]], ...]:
     """Each titled question in a ``request_user_input_async`` call's ``questions``, with its
     choices as ``(label, description)`` (#5391, #5400).
 
     A choice is a string, or an object with a string ``label`` (and an optional
     ``description``); any other shape is skipped, as is a question with no text title.
+    A title keeps its line breaks: it carries the question's context too (#5755).
     The rollout's call arguments and the app-server's ``agentMessage`` item carry the same
     list, so the chat's text and the deck's question box read it here alike.
     """
@@ -954,7 +962,7 @@ def async_question_list(questions: object) -> tuple[tuple[str, tuple[tuple[str, 
                     choices.append((label or about, about if label else ""))
             elif isinstance(option, str) and option.strip():
                 choices.append((" ".join(option.split()), ""))
-        found.append((" ".join(title.split()), tuple(choices)))
+        found.append((_title_lines(title), tuple(choices)))
     return tuple(found)
 
 
@@ -985,19 +993,33 @@ _ASKED_SPLIT = re.compile(
 
 
 def _asked_sentence(title: str) -> str:
-    """A question title's first sentence ending in ``?``, else the title as a question."""
-    for part in _ASKED_SPLIT.split(title):
+    """What a title's first paragraph asks: its first ``?`` sentence, else all of it as one.
+
+    The paragraphs after it are context, where a ``?`` is not the decision (#5755).
+    """
+    first = " ".join(question_parts(title)[0].split())
+    for part in _ASKED_SPLIT.split(first):
         if part.rstrip(_ASKED_WRAP).endswith("?"):
             return part
-    return f"{title.rstrip('.!:')}?"
+    return f"{first.rstrip('.!:')}?"
 
 
 def _async_question_message(questions: tuple[tuple[str, tuple[str, ...]], ...]) -> str:
     """The chat message an async question call reads as: every question and its choices."""
     sections = ["Questions for you:" if len(questions) > 1 else "A question for you:"]
     for number, (title, choices) in enumerate(questions, start=1):
-        head = f"**{number}. {title}**" if len(questions) > 1 else f"**{title}**"
-        sections.append("\n".join([head, *(f"- {choice}" for choice in choices)]))
+        asked, context = question_parts(title)
+        first, _, rest = asked.partition("\n")
+        count = f"{number}. " if len(questions) > 1 else ""
+        # Bold holds on one line only. Code, a heading, a list or a table starts its own line.
+        if "```" in first or re.match(r"\s*(?:(?:#{1,6}|[-*+])\s|\|)", first):
+            head = f"**{count.strip()}**\n{first}" if count else first
+        else:
+            head = f"**{count}{first.strip()}**"
+        listed = "\n".join(f"- {choice}" for choice in choices)
+        told = "\n\n".join(filter(None, (f"{head}\n{rest}" if rest else head, context)))
+        # A blank line before the choices, so they are not read as part of the context.
+        sections.append(told + ("\n\n" if "\n" in told else "\n") * bool(listed) + listed)
     # Uncut, as any Codex message is: a cut could drop a question the Work counts.
     return "\n\n".join(sections)
 

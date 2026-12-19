@@ -5,11 +5,7 @@ from agentdeck import mac_runner, meta_chat, rare_fault
 from agentdeck.command_artifacts import SESSION_TOKEN_ENV
 from agentdeck.providers.instructions import (
     GUIDED_ROLES,
-    LOOK_CHECK_LINE,
-    PRE_REVIEW_HOW,
     SESSION_GUIDE_OPEN,
-    USE_CASE_WALKTHROUGH_LINE,
-    USE_CASE_WALKTHROUGH_NOT_APPLICABLE,
     WORK_SESSION_ROLE_INSTRUCTIONS,
     agentdeck_session_instructions,
     guide_topics,
@@ -58,6 +54,10 @@ def test_primary_session_guide_covers_agentdeck_action_contracts():
     # #4005: a choice cheap to undo is decided, not asked.
     assert "Do not ask about a choice that is cheap to undo" in flat
     assert "rough size in code, and how hard it is to undo" in flat
+    # #5755: the question box says it all; the Work page does not show the reply above it.
+    assert "When unsure if it is cheap, ask. Put all in the question box" in flat
+    assert "keep simple ones short" in flat
+    assert "the reply above the question" not in flat
     assert "Pick the safest option, the one that fixes the most" in flat
     # A Sentry report like #3999's is a harmless visible change, not a reason to ask.
     assert "at most in a small, harmless way (a test, a log line, a report to Sentry)" in flat
@@ -80,7 +80,11 @@ def test_primary_session_guide_covers_agentdeck_action_contracts():
     assert "sub-issue of the Work's issue" in epics and "AGENTDECK_NO_OWNER_LABEL=1" in epics
     # The link takes a database id, and only `gh issue create` adds the owner label (#4869).
     assert '-F sub_issue_id="$id"' in epics and "`gh issue create`" in epics
-    assert "/dependencies/blocked_by" in epics and "/start`" in epics
+    assert "/dependencies/blocked_by" in epics
+    # The Controller starts each open labelled issue; the start route and the epic keeper's
+    # and epic branch's routes are gone (#5827).
+    assert "add the Work label once its blockers are linked" in epics
+    assert "/start`" not in epics and "keeper/advice" not in epics and "epic-base" not in epics
     # #5030: every issue tied to an epic goes under it, a step's follow-ups too, and the
     # `gh issue create` rule every chat reads points there.
     assert "Every new issue tied to an epic is its sub-issue, whoever files it" in epics
@@ -138,13 +142,9 @@ def test_session_guide_lets_every_session_question_an_outdated_rule():
             assert 'offer "Allow once" and "Don\'t"' in flat
             # The Poller's board commands were retired with its cards (#3025).
             assert "board-commands" not in flat
-            # The merge queue a person asks an agent to reorder (#3022), and a Work a
-            # person asks an agent to star (#3116): on request since #4459.
-            assert "`GET $AGENTDECK_URL/api/guide/merge-queue`" in flat
-            queue = " ".join(guide_topics()["merge-queue"].split())
-            assert "GET $AGENTDECK_URL/api/merge-queue/<owner>/<repo>" in queue
-            assert '{"order": ["#<number>", ...]}' in queue
-            assert "PUT $AGENTDECK_URL/api/works/<owner>/<repo>/<issue number>/star" in queue
+            # The Controller has no merge queue or stars (#5827); a Work's date stays.
+            assert "merge-queue" not in flat and "merge-queue" not in guide_topics()
+            assert "`GET $AGENTDECK_URL/api/guide/work-date`" in flat
 
 
 def test_session_guide_requires_concise_updates_and_handoffs_for_every_role():
@@ -498,7 +498,7 @@ def test_the_deck_chat_guide_keeps_what_it_uses_and_drops_work_and_delegation_te
             "Never wait by polling.",
             "/api/guide/waits",
             "/api/guide/open-chat",
-            "/api/guide/merge-queue",
+            "/api/guide/work-date",
             "structured user-input tool is available, use it",
             "**None of these**",
             "`gh issue create` in a repository a poller manages adds",
@@ -554,7 +554,9 @@ def test_guide_tells_a_session_how_to_register_related_work_and_title():
     # The shim labels an agent-filed issue itself; a chat that hid its stderr told
     # the owner #2801 had no label when it did (#2802).
     assert "adds that project's ownership label by itself" in flat_guide
-    assert "$AGENTDECK_URL/api/works/<owner>/<repo>/<issue number>/start" in flat_guide
+    # The Controller starts each open labelled issue (#5827).
+    assert "add the one the shim names (`gh issue edit <n> --add-label" in flat_guide
+    assert "<issue number>/start" not in flat_guide
     assert "check the issue's labels before you report" in flat_guide
     # Another Work's agent never reads its issue's later edits or comments (#3908).
     assert "$AGENTDECK_URL/api/works/<owner>/<repo>/<issue number>/message" in flat_guide
@@ -723,27 +725,32 @@ def test_work_session_guide_says_what_the_deck_reads_and_names_no_poller():
         assert "Open every final reply with its outcome in one plain sentence" in flat
         assert "structured question tool" in flat
         assert "register a wake-on" in flat
-        # The router reviews a registered pull request once it is ready, never a draft.
-        assert "`gh pr create --draft`" in flat
-        assert "`gh pr ready`" in flat
-        assert "`gh pr ready --undo`" in flat
-        # How to prove a head, draw, screenshot and walk through is in the checklist the
-        # deck sends on ready, not in the guide every call carries (#4252).
-        assert "pre-review checklist the deck queues on ready says how" in flat
+        # The Controller opens the pull request ready and reviews after the Ready (#5827).
+        assert "/api/sessions/<your session key>/work/pull-requests`" in flat
+        assert "/pre-review-done` naming every open pull request and its full head SHA" in flat
+        assert "/review-request` with a new `command_id`" in flat
+        assert "gh pr create --draft" not in flat and "review-accepted" not in flat
+        assert "design-review" not in flat
+        # The agent checks its own work before Ready; the deck runs the tests after it (#5827).
+        assert "Before you report Ready, check the work yourself" in flat
         assert "--verification --session-token" not in flat
         # The Work page's summary (#3093): nothing but the Work agent writes it.
         assert "/work-resolution`, which `bookkeep --summary` makes for you" in flat
         # ... with its background and problem from the first turn on (#3928), and whole once
         # at ready, not after every step (#4254).
         assert "once before your first turn ends" in flat
-        assert "once whole when you mark a pull request ready" in flat
+        assert "once whole when you report Ready" in flat
         assert "Write it again only when a review or a person changes the solution" in flat
         # ... always in Finnish, over a guide's "respond in English" (#4056).
         assert "Write every part in Finnish" in flat
         assert "even where a guide says to respond in English" in flat
-        # How to draw and screenshot moved to the checklist sent on ready (#4252).
+        # No diagram recipe in the guide (#4252); the walkthrough line the reviewer reads is.
         assert "`<!-- agentdeck-diagram -->`" not in flat
-        assert LOOK_CHECK_LINE not in flat
+        assert "`Use-case walkthrough: <n> steps" in flat
+        # A completed Work ignores a Ready, and tests run in the Work's checkout (#5876).
+        assert "until its issue is reopened" in flat
+        assert "the deck runs the tests in this Work's own checkout" in flat
+        assert "Waiting on the deck's own review, tests or merge needs no wake-on" in flat
         # No diagram duty in the guide: only the owner's ask draws one (#4721).
         assert "a diagram when it adds a new feature" not in flat
         # The bookkeeping in one call, and reads batched (#4254).
@@ -758,27 +765,30 @@ def test_work_session_guide_says_what_the_deck_reads_and_names_no_poller():
         assert "/wake-on` before your one read" in flat
         # Big files in parts: about 2 % of a big read's lines are quoted later (#4767).
         assert "except a file over about 10k characters: read it alone, in parts" in flat
-        assert "Never merge a pull request yourself" in flat
+        assert "Never merge yourself" in flat
         # #3437: a verified live check closes the issue, with no ask; a merge never does.
         assert "write `Refs #<issue>`, not `Closes`" in flat
+        # A bare number names an issue of the pull request's own repository (#5762).
+        assert "(`Refs owner/repo#n` across repositories)" in flat
         # ... unless the issue asks for `Closes`, as #3838 did (#3880).
-        assert "unless the issue itself asks for `Closes`" in flat
-        # Marking ready sends the pre-review checklist first (#3880).
-        assert "a pre-review checklist" in flat and "`pre-review-done`" in flat
+        assert "unless the issue asks for `Closes`" in flat
+        # The Ready is the agent's own report; no checklist comes first (#5827).
+        assert "report Ready with" in flat and "pre-review checklist" not in flat.lower()
+        # Checks, the replay and bookkeeping hang on the Ready, never a ready mark (#5827).
+        assert "The deck sends no checklist" in flat
+        assert "mark a pull request ready" not in flat and "marking it ready" not in flat
+        assert "keep it a draft" not in flat and "before you report Ready" in flat
         # The live check and the close are in the merge message (#4252).
-        assert "close the issue yourself; the merge message says when to keep it open" in flat
+        # The deck alone closes the issue once the Work completes (#5827).
+        assert "Once you record `verified`, close the issue" not in flat
+        assert "the deck closes the issue itself once the Work completes" in flat
         assert "check the change live and record it as that message says" in flat
         # #4320: make the change run, not wait for a later deploy or a job's schedule.
         assert "redeploy a merge that only a later deploy would apply" in flat
         assert "offer to run a changed scheduled job now" in flat
-        # #4567: the helper checks start at the first push, beside the first full test run.
-        assert "Post the use-case walkthrough, then start its helper checks" in flat
-        assert "beside the first full test run" in flat
-        assert "--verification --if-needed" in flat and "Plain jobs never count" in flat
-        # The Work's issue, not the body's first reference; and room to run (#4567 helpers).
-        assert "pre-review-helpers --cwd . --pull <pr> --issue <work issue>`" in flat
-        # As a queued job, which a runtime restart does not kill (#4662).
-        assert "test run: `~/agentdeck/.venv/bin/agentdeck job submit --cwd <abs>" in flat
+        # The Controller runs each repository's tests on the Ready's head (#5827), so the
+        # guide no longer queues helper checks or a verification job of its own.
+        assert "pre-review-helpers" not in flat and "--verification --if-needed" not in flat
         assert "1800000" not in flat
         # No poller duties: nothing dispatches this chat, so nothing is owed to one.
         assert "There is no control command and no terminal report to file" in flat
@@ -809,7 +819,7 @@ def test_the_replay_topic_says_when_to_suggest_one_and_stays_read_only():
     for provider in ("claude_code", "codex"):
         work = agentdeck_session_instructions(provider=provider, role="work")
         flat = " ".join(work.split())
-        assert "read `GET $AGENTDECK_URL/api/guide/replay` before marking it ready" in flat
+        assert "read `GET $AGENTDECK_URL/api/guide/replay` before you report Ready" in flat
         primary = agentdeck_session_instructions(provider=provider, role="primary")
         assert "/api/guide/replay" not in primary
     replay = " ".join(guide_topics()["replay"].split())
@@ -820,10 +830,10 @@ def test_the_replay_topic_says_when_to_suggest_one_and_stays_read_only():
     assert "what it cannot show" in replay and "what it costs the owner" in replay
     assert "Read-only always: a local copy first" in replay
     assert "only through a route already approved for it" in replay
-    assert "keep it a draft until they answer" in replay
+    assert "do not report Ready until they answer" in replay
     assert "only a local copy needs no question: run it" in replay
     assert "does not stop an HTTP request, a mail or a queue" in replay
-    assert "Explain every mismatch before marking the pull request ready" in replay
+    assert "Explain every mismatch before you report Ready" in replay
     assert "the Work summary's `correctness`" in replay
 
 
@@ -848,48 +858,6 @@ def test_every_chat_checks_a_spec_or_design_for_plan_made_bugs():
     assert "two of them want different things" in check and "Say which one wins" in check
     assert "covers every mix of the inputs it splits on" in check
     assert "never goes out when only it changes" in check
-
-
-def test_the_pre_review_checklist_says_how_to_do_each_point():
-    """#4252: what only a chat marking a pull request ready needs moved out of the guide
-    into the checklist the deck sends then; each rule it held is still said there."""
-    flat = " ".join(PRE_REVIEW_HOW.split())
-    assert "Under either opening, even tests only, map every acceptance case" in flat
-    assert "--verification --session-token" in flat
-    assert "Start it right after the pull request's first push" in flat  # #4567
-    # A diagram only when the owner asked for one (#4721): a new feature draws nothing, and
-    # the existing ones are neither read nor kept in step.
-    assert "Diagram: none, unless the owner asked this Work for one (#4721)" in flat
-    assert "do not write, update or read `docs/diagrams/`" in flat
-    assert "a new feature draws nothing" in flat
-    assert "only when this Work adds a new feature" not in flat
-    assert "read each diagram's title" not in flat
-    # ... but an asked-for one still extends the feature's own diagram (#3860).
-    assert "first list `docs/diagrams/` and extend the diagram that already covers" in flat
-    assert "keep it matching the code" not in flat
-    assert '"Diagrams" part of `GET $AGENTDECK_URL/api/live-prototype/guide`' in flat
-    # Screenshots are cropped and scaled before they are read (#4254).
-    assert "scale it down to at most 800 pixels wide before you open it" in flat
-    assert "`<!-- agentdeck-diagram -->`" in flat and "never post a second one" in flat
-    assert "post them in one comment on the issue" in flat
-    assert "(a prototype is not one)" in flat
-    assert "/blob/<commit-sha>/<path>?raw=1" in flat
-    assert "as the person who will use it, not only whether it works" in flat
-    assert "does it look professional" in flat
-    assert f"add the line {LOOK_CHECK_LINE} to the screenshots comment" in flat
-    # The reviewer's walkthrough line (#3338), in the very form the poller brief asks for.
-    assert f"opening with the line {USE_CASE_WALKTHROUGH_LINE}" in flat
-    assert USE_CASE_WALKTHROUGH_NOT_APPLICABLE in flat
-    # Each step's variants, each with its test (#4407, #4430).
-    assert "Fix a gap or name it. Under each step, list its variants:" in flat
-    assert "`no test: <why>`" in flat and "Write the missing tests before you post" in flat
-    # The big pull request's reading guide (#4786), in the checklist's how and not the brief.
-    assert "body section opening `Reading guide:`. In a line or two, why the change" in flat
-    assert "what is safe to skip (tests, migrations, generated files, docs)" in flat
-    # The deck's checklist carries it.
-    from agentdeck.work_router import PRE_REVIEW_TEXT
-
-    assert "{how}" in PRE_REVIEW_TEXT
 
 
 def test_web_research_reaches_claude_and_the_page_reader_reaches_both():

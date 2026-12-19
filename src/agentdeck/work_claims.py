@@ -8,7 +8,7 @@ issue, always reach opposite answers. With no person named, the assignee is igno
 issue is this deck's, as before.
 
 Reassigning an issue hands it over: the deck it now belongs to starts on the event, and the
-one that loses it stops its agent (``work_router``).
+one that loses it no longer lists it (the Work rewrite, #5829, removed the old hand-over).
 """
 
 from __future__ import annotations
@@ -182,3 +182,32 @@ async def take_over(
     if comment != "done":
         done += f". {why}"
     return "done", done
+
+
+def make_deck_claims(config) -> Callable[[str, str], bool]:
+    """Whether an issue assigned to a login ("" for nobody) is this deck's to work (#3731).
+
+    Two decks on one repository: the issue's assignee says which one works it. The Work list
+    asks once per issue, so the overlays are read at most every 30 s.
+    """
+    import time
+
+    unassigned_elsewhere: list = [0.0, frozenset()]
+
+    def deck_claims(repository: str, assignee: str) -> bool:
+        from .poller_engine.github_authority import deck_person
+        from .poller_ops import work_unassigned_elsewhere
+
+        person = deck_person()
+        if person and not assignee and time.monotonic() - unassigned_elsewhere[0] > 30.0:
+            unassigned_elsewhere[:] = [
+                time.monotonic(),
+                work_unassigned_elsewhere(config.poller.root),
+            ]
+        return mine(
+            assignee,
+            person=person,
+            takes_unassigned=repository.lower() not in unassigned_elsewhere[1],
+        )
+
+    return deck_claims

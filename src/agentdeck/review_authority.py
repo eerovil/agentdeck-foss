@@ -143,8 +143,13 @@ def reconsider_answer(c, pull, head, kind, key, data):
     )
 
 
-def link(pool, pull, head, kind, key, data, at, expected=None, request=None):
-    """Recheck the derivation after network reads, serialized with dispatch."""
+def link(pool, pull, head, kind, key, data, at, expected=None, request=None, joint=None):
+    """Recheck the derivation after network reads, serialized with dispatch.
+
+    ``joint`` named a Work's joint pass, which went with the old Work review (#5829): a link
+    for one is refused."""
+    if joint:
+        return False
     event = rh.ReviewEvent(pull, head, at, kind, key, data)
     mode = proof(event)
     with pool.write() as c:

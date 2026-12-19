@@ -1819,7 +1819,9 @@ def run_helpers(args: argparse.Namespace) -> int:
     if found is None:
         if binding:
             raise NotRun("could not establish the bound issue")
-        why = "the pull request body names no issue: add `Refs #<issue>` or pass --issue"
+        from .review_paperwork import REFS_GENERAL
+
+        why = f"the pull request body names no issue: add {REFS_GENERAL} or pass --issue"
         _say(did_not_run(why, ref))
         log_not_run(ref, why, pull.head_oid)
         return 0

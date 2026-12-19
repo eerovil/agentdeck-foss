@@ -6,8 +6,6 @@ import time
 
 from agentdeck.shared_file import SharedFile, add_drained_hook, refresh_shared_files
 from agentdeck.wake_on import WakeOnRegistry, WakeRequest
-from agentdeck.work_release import ReleaseStore
-from agentdeck.work_router import KeyFile, PendingActions
 
 
 def _wait(id: str, chat: str = "chat-1") -> WakeRequest:
@@ -57,51 +55,6 @@ def test_a_foreign_write_replans_the_wake_on_deadlines_once_the_old_worker_drain
     remove()
     refresh_shared_files()
     assert drained == ["drained"]
-
-
-def test_release_writes_from_both_workers_survive(tmp_path):
-    path = tmp_path / "work-release.json"
-    new, old = ReleaseStore(path), ReleaseStore(path)
-    new.works  # noqa: B018 - loaded at start
-
-    old.put("work-a", {"asked": True})
-    new.put("work-b", {"asked": True})
-
-    assert set(ReleaseStore(path).works) == {"work-a", "work-b"}
-
-
-def test_a_queue_edit_keeps_the_other_workers_release_facts(tmp_path):
-    path = tmp_path / "work-release.json"
-    new, old = ReleaseStore(path), ReleaseStore(path)
-    new.queues.setdefault("eerovil/agentdeck", []).append({"pull": "#1", "work": "w"})
-    old.put("work-a", {"asked": True})
-
-    new.put_queues()
-
-    fresh = ReleaseStore(path)
-    assert set(fresh.works) == {"work-a"}
-    assert fresh.queues == {"eerovil/agentdeck": [{"pull": "#1", "work": "w"}]}
-
-
-def test_router_lists_keep_both_workers_entries(tmp_path):
-    heads_new, heads_old = KeyFile(tmp_path / "h.json"), KeyFile(tmp_path / "h.json")
-    assert "x" not in heads_new
-    heads_old.add("x")
-    heads_new.add("y")
-    fresh_heads = KeyFile(tmp_path / "h.json")
-    assert "x" in fresh_heads and "y" in fresh_heads
-
-    pending_new = PendingActions(tmp_path / "p.json")
-    pending_old = PendingActions(tmp_path / "p.json")
-    assert pending_new.entries == {}
-    pending_old.put("message:1", {"text": "hi"}, now=100.0)
-    pending_new.changed.clear()
-
-    refresh_shared_files()
-
-    assert pending_new.changed.is_set()  # its retry loop re-plans
-    pending_new.put("message:2", {"text": "yo"}, now=100.0)
-    assert set(PendingActions(tmp_path / "p.json").entries) == {"message:1", "message:2"}
 
 
 def test_the_lock_is_reentrant_and_a_missing_file_reads_as_none(tmp_path):

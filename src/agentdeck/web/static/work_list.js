@@ -497,23 +497,6 @@
   if (document.readyState !== 'loading') restore(document);
   document.addEventListener('htmx:afterSwap', function (e) { restore(e.target); });
 
-  function syncMessagePlaceholder() {
-    var form = document.querySelector('form[data-work-message]');
-    var box = form && form.querySelector('textarea[name="message"]');
-    if (!box) return;
-    var answer = form.querySelector('[data-wd-answer]');
-    var text = answer ? 'Answer the question\u2026' : 'Message this Work\u2026';
-    // A ticked "Also post to issue" keeps its own placeholder over this one (#2416).
-    if (window.AgentDeckIssuePost) window.AgentDeckIssuePost.setPlaceholder(form, text);
-    else box.placeholder = text;
-  }
-
-  ['htmx:afterSettle', 'htmx:sseMessage'].forEach(function (name) {
-    document.addEventListener(name, function (e) {
-      if (e.target && e.target.id === 'work-sec-message') syncMessagePlaceholder();
-    });
-  });
-
   // The words a send delivers: the server trims a message's ends (`_typed_text`), so a field
   // that differs from the words sent only there, or in line endings, is the same message.
   // Python's `str.strip()` set, not `trim()`'s: they differ at U+001C-U+001F, U+0085, U+FEFF.
@@ -621,7 +604,7 @@
     var form = e.detail && e.detail.elt;
     if (!form || !form.matches || !form.matches('form[data-work-action]')) return;
     // The front page and a Work can sit side by side, each with its own slot (#2290).
-    var scope = form.closest('.work-main, .session-sidebar, .session-work-actions, .session-final-review') || document;
+    var scope = form.closest('.work-main, .session-sidebar, .session-work-actions') || document;
     var result = scope.querySelector('.work-action-result');
     if (!result || !uncertain(e.detail.xhr)) return;
     result.innerHTML = '';
@@ -829,104 +812,6 @@
       if (input) input.value = '';
     }
     form.hidden = true;
-  });
-
-  // New chat (#2388). The action ID is minted when the box opens, not per click, so a double
-  // press or a press after no answer is the same press, which the deck answers with the chat
-  // it already started. Only a definite answer (a start, or a refusal) earns a fresh ID.
-  function newChatId() {
-    if (window.crypto && window.crypto.randomUUID) return window.crypto.randomUUID().replace(/-/g, '');
-    return (Date.now().toString(36) + Math.random().toString(36).slice(2) + '00000000').slice(0, 24);
-  }
-
-  function newChatForm(el) {
-    var scope = el.closest('.work-main') || document;
-    return scope.querySelector('form[data-work-new-chat]');
-  }
-
-  function freshNewChatId(form) {
-    var input = form.querySelector('input[name="client_action_id"]');
-    if (input) input.value = newChatId();
-  }
-
-  function showNewChat(form, open) {
-    form.hidden = !open;
-    var opener = (form.closest('.work-main') || document).querySelector('[data-work-new-chat-open]');
-    if (opener) opener.setAttribute('aria-expanded', open ? 'true' : 'false');
-    if (!open) return;
-    var input = form.querySelector('input[name="client_action_id"]');
-    if (input && !input.value) freshNewChatId(form);
-    var box = form.querySelector('textarea[name="message"]');
-    if (box) box.focus();
-  }
-
-  document.addEventListener('click', function (e) {
-    var open = e.target.closest && e.target.closest('[data-work-new-chat-open]');
-    var cancel = e.target.closest && e.target.closest('[data-work-new-chat-cancel]');
-    var form = open ? newChatForm(open) : (cancel ? cancel.closest('form[data-work-new-chat]') : null);
-    if (!form) return;
-    e.preventDefault();
-    showNewChat(form, cancel ? false : form.hidden);
-  });
-
-  document.addEventListener('change', function (e) {
-    var radio = e.target;
-    if (!radio.matches || !radio.matches('form[data-work-new-chat] input[name="account_key"]')) return;
-    var shown = radio.form.querySelector('[data-work-new-chat-account]');
-    var label = radio.closest('label');
-    if (shown && label) shown.textContent = label.textContent.trim();
-  });
-
-  // The start strip settles in the slot: a real chat clears the first message; a start
-  // refused after it was accepted opens the box again with the text still in it.
-  document.addEventListener('htmx:afterSettle', function (e) {
-    var slot = e.target && e.target.closest && e.target.closest('#work-new-chat-slot');
-    var strip = slot && slot.querySelector('[data-starting-state]');
-    var form = slot && newChatForm(slot);
-    if (!strip || !form) return;
-    var state = strip.getAttribute('data-starting-state');
-    if (state === 'ready') {
-      // Only the message that started this chat: a new one typed meanwhile stays.
-      var box = form.querySelector('textarea[name="message"]');
-      if (box && form._workNewChatSent !== undefined && box.value === form._workNewChatSent) {
-        box.value = '';
-      }
-      form._workNewChatSent = undefined;
-    } else if (state === 'failed') {
-      showNewChat(form, true);
-    }
-  });
-
-  document.addEventListener('htmx:afterRequest', function (e) {
-    var form = e.detail && e.detail.elt;
-    if (!form || !form.matches || !form.matches('form[data-work-new-chat]')) return;
-    var xhr = e.detail.xhr;
-    if (uncertain(xhr)) {
-      var slot = document.getElementById('work-new-chat-slot');
-      if (slot) {
-        slot.innerHTML = '';
-        var note = document.createElement('p');
-        note.className = 'wd-receipt is-uncertain';
-        note.setAttribute('data-wd-receipt', 'uncertain');
-        note.setAttribute('role', 'status');
-        note.textContent = 'No answer from the deck; the chat may have started. Press Start again to ' +
-          'find out: it will not start a second one.';
-        slot.appendChild(note);
-      }
-      return;
-    }
-    if (xhr.getResponseHeader('X-AgentDeck-New-Chat') === 'started') {
-      // This press has its chat, starting or started: the next press is a new chat. The box
-      // shuts but keeps the text until the strip says a chat really exists (#559).
-      var sent = form.querySelector('textarea[name="message"]');
-      form._workNewChatSent = sent ? sent.value : undefined;
-      freshNewChatId(form);
-      showNewChat(form, false);
-    } else if (xhr.status >= 400) {
-      // Refused: nothing started, so trying again is a new, deliberate press.
-      freshNewChatId(form);
-    }
-    // A 202 without a start is the deck saying the start may have begun: keep the ID.
   });
 
   // While a message goes its text cannot change, so a success clears only what was sent

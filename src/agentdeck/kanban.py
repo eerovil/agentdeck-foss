@@ -175,14 +175,13 @@ def format_title(ref: KanbanRef, issue_title: str | None) -> str:
 
 
 # One jq expression pulls the title and everything needed to derive the state
-# badge, so a single gh call per ref covers both. ``comments`` is the comment count a
-# hidden Work is brought back by (#2238), and ``labels`` say whether a Work is parked
-# (#4305). ``updatedAt`` is not read here: it
-# is carried so the webhook write-through in `webhook_status_cache` can compare a
-# delivery against a polled row and lose when it is the older snapshot (#1681).
+# badge, so a single gh call per ref covers both. ``labels`` say whether a Work is parked
+# (#4305). ``updatedAt`` is not read here: it is carried so the webhook write-through in
+# `webhook_status_cache` can compare a delivery against a polled row and lose when it is the
+# older snapshot (#1681).
 _ISSUE_JQ = (
     "{title, state, state_reason, updatedAt: .updated_at, closedAt: .closed_at, "
-    "comments, is_pr: (.pull_request != null), "
+    "is_pr: (.pull_request != null), "
     "merged: (.pull_request.merged_at != null), labels: [.labels[]?.name], "
     # Its own sub-issues' counts (#3622, ``work_tree``), and its GitHub parent issue only when
     # the read names one: GitHub's issue read leaves ``parent_issue_url`` out, so the link
@@ -294,14 +293,17 @@ class KanbanTitleCache:
         )
         return attempted or any(result.refreshed for result in results.values())
 
-    async def refresh(self, refs: list[KanbanRef], now: float, *, limit: int) -> int:
+    async def refresh(
+        self, refs: list[KanbanRef], now: float, *, limit: int, ignore_backoff: bool = False
+    ) -> int:
         """Re-read up to ``limit`` refs' records now, however fresh they are (#2226).
 
         For a record the deck knows is missing a field it needs — a closed issue cached
         before ``closedAt`` was read — which no TTL would ever refresh, because a closed
         record is terminal. Goes through the same shared cache and lease as
         ``resolve_missing``, so a key another process is already reading is not read
-        twice. Returns how many were actually refreshed.
+        twice. Returns how many were actually refreshed. ``ignore_backoff`` also reads one
+        whose last read failed a moment ago.
         """
         if self._gh is None or limit <= 0:
             return 0
@@ -323,6 +325,7 @@ class KanbanTitleCache:
             force=True,
             now=now,
             max_refreshes=limit,
+            ignore_backoff=ignore_backoff,
         )
         return sum(1 for result in results.values() if result.refreshed)
 

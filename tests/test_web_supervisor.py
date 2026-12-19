@@ -16,12 +16,15 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from jinja2 import TemplateError
 from starlette.applications import Starlette
 from starlette.responses import PlainTextResponse, StreamingResponse
 from starlette.routing import Route
+from starlette.templating import Jinja2Templates
 from uvicorn.logging import AccessFormatter
 
 from agentdeck import shutdown, web_idle, web_supervisor, web_worker
+from agentdeck.app import hold_templates
 
 # What the code allows an old worker: its graceful window, which the test's open SSE stream
 # always uses up, then a delivery drain in app teardown, then some room. Ten seconds left five
@@ -426,9 +429,17 @@ class _ThreadWorker:
         return self.returncode
 
 
-def _small_deck(runtime_socket: Path):
+def _small_deck(runtime_socket: Path, template_dir: Path):
     """What the supervisor needs of an app: `/healthz`, an SSE stream that never ends
-    by itself, finished initial scans, and a runtime client for the idle probe."""
+    by itself, a page with a partial, finished initial scans, and a runtime client for
+    the idle probe."""
+    (template_dir / "partials").mkdir(parents=True)
+    (template_dir / "page.html").write_text("page 1, {% include 'partials/part.html' %}")
+    (template_dir / "partials" / "part.html").write_text("part 1")
+    templates = Jinja2Templates(directory=str(template_dir))
+
+    async def page(request):
+        return templates.TemplateResponse(request, "page.html")
 
     async def healthz(_request):
         return PlainTextResponse("ok")
@@ -441,7 +452,10 @@ def _small_deck(runtime_socket: Path):
 
         return StreamingResponse(stream(), media_type="text/event-stream")
 
-    app = Starlette(routes=[Route("/healthz", healthz), Route("/events", events)])
+    app = Starlette(
+        routes=[Route("/healthz", healthz), Route("/events", events), Route("/page", page)]
+    )
+    app.state.templates = templates
     app.state.collector = SimpleNamespace(initial_scans_finished=lambda: True)
     # What the worker tells the wake-on service about serving (#3584).
     accepting: list[bool] = []
@@ -462,7 +476,7 @@ def in_process_workers(tmp_path: Path, monkeypatch):
             super().__init__(*args, **kwargs)
             threading.current_thread().server = self
 
-    app = _small_deck(tmp_path / "runtime.sock")
+    app = _small_deck(tmp_path / "runtime.sock", tmp_path / "templates")
     # The real watchdog starts a thread per worker; record its life instead.
     app.state.loop_watch = []
 
@@ -527,6 +541,91 @@ def _supervise(listener: socket.socket, pid_file: Path, drive, *, give_up_s: flo
 
 def _listener() -> socket.socket:
     return socket.create_server(("127.0.0.1", 0), backlog=2048, reuse_port=False)
+
+
+def test_a_worker_keeps_the_templates_it_started_with(
+    tmp_path: Path, in_process_workers
+) -> None:
+    """A deploy rewrites the files while the old worker still serves (#5760)."""
+    listener = _listener()
+    port = listener.getsockname()[1]
+    pid_file = tmp_path / "worker.pid"
+
+    def drive(supervisor) -> None:
+        _wait_for(pid_file.exists)
+        # Nobody has opened the page yet: the first reader must not get the new files.
+        (tmp_path / "templates" / "page.html").write_text(
+            "{% set a, b = missing.parts %}{% include 'partials/part.html' %}"
+        )
+        (tmp_path / "templates" / "partials" / "part.html").write_text("part 2")
+        for _ in range(2):
+            response = httpx.get(f"http://127.0.0.1:{port}/page", timeout=5)
+            assert (response.status_code, response.text) == (200, "page 1, part 1")
+        supervisor.request_stop(signal.SIGTERM, None)
+
+    with listener:
+        _supervise(listener, pid_file, drive)
+
+
+def test_only_a_new_worker_takes_the_new_templates(tmp_path: Path, caplog) -> None:
+    page = tmp_path / "page.html"
+
+    def app():
+        return SimpleNamespace(
+            state=SimpleNamespace(templates=Jinja2Templates(directory=str(tmp_path)))
+        )
+
+    def shown(deck) -> str:
+        return deck.state.templates.get_template("page.html").render()
+
+    page.write_text("1")
+    old, unsupervised = app(), app()
+    hold_templates(old)
+    assert shown(unsupervised) == "1"
+    page.write_text("2")
+    os.utime(page, (1, 1))  # a new time even where the clock is coarse
+    new = app()
+    hold_templates(new)
+    # A development server, which holds nothing, still shows an edit at once.
+    assert (shown(old), shown(new), shown(unsupervised)) == ("1", "2", "2")
+
+    # A file that is not text is reported, an editor's leftover is not a template, and
+    # neither stops the worker. One that does not compile fails on its own page.
+    (tmp_path / "broken.html").write_text("{% if %}")
+    (tmp_path / "binary.html").write_bytes(b"\xff\xfe")
+    (tmp_path / ".page.html.swp").write_bytes(b"\xff\xfe")
+    # Listed, then not found: Jinja's TemplateNotFound is an OSError.
+    (tmp_path / "gone.html").symlink_to(tmp_path / "nowhere.html")
+    started = app()
+    hold_templates(started)
+    reported = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert reported == [
+        "template binary.html cannot be read",
+        "template gone.html cannot be read",
+    ]
+
+    # The next deploy repairs both, changes the page and adds one: none of it reaches this
+    # worker, not even for a template that failed before or fell out of Jinja's cache.
+    def answers() -> list[str]:
+        out = []
+        for name in ("page.html", "broken.html", "binary.html", "added.html"):
+            try:
+                out.append(started.state.templates.get_template(name).render())
+            except TemplateError as error:
+                out.append(type(error).__name__)
+        return out
+
+    expected = ["2", "TemplateSyntaxError", "TemplateNotFound", "TemplateNotFound"]
+    assert answers() == expected
+    for name in ("page.html", "broken.html", "binary.html", "added.html"):
+        (tmp_path / name).write_text("3")
+        os.utime(tmp_path / name, (2, 2))
+    assert answers() == expected
+    started.state.templates.env.cache.clear()
+    assert answers() == expected
+    page.unlink()
+    started.state.templates.env.cache.clear()
+    assert answers() == expected
 
 
 def test_reload_serves_requests_until_the_replacement_is_ready(tmp_path: Path) -> None:

@@ -9,10 +9,12 @@ boundary proves the account can be considered again.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -77,11 +79,24 @@ def _read(cache_dir: Path | None, account: str) -> AccountCircuit | None:
     )
 
 
-def clear(cache_dir: Path | None, account: str) -> bool:
+@contextmanager
+def _locked(cache_dir: Path):
+    """One writer at a time, across processes: each compares with what is there first."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    with (cache_dir / ".account-health.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def clear(cache_dir: Path | None, account: str, seen: AccountCircuit | None = None) -> bool:
+    """Forget the account's refusal; with ``seen``, only while that is still the one kept."""
     if cache_dir is None or not account:
         return False
     try:
-        circuit_path(cache_dir, account).unlink(missing_ok=True)
+        with _locked(cache_dir):
+            if seen is not None and _read(cache_dir, account) != seen:
+                return False
+            circuit_path(cache_dir, account).unlink(missing_ok=True)
         return True
     except OSError:
         return False
@@ -98,8 +113,10 @@ def open_circuit(
         return None
     moment = _aware(now or datetime.now(UTC))
     if circuit.clears_at is not None and circuit.clears_at <= moment:
-        clear(cache_dir, account)
-        return None
+        if clear(cache_dir, account, circuit):
+            return None
+        kept = _read(cache_dir, account)  # a newer refusal may have come in between
+        return kept if kept != circuit else None
     return circuit
 
 
@@ -129,6 +146,8 @@ def trip_hard_quota(
     clears_at: datetime | None = None,
     now: datetime | None = None,
 ) -> bool:
+    """Keep a refusal seen at ``now``. One seen later stays: a report read late says nothing
+    newer about the account (#5749). False only when it could not be written."""
     if cache_dir is None or not account:
         return False
     moment = _aware(now or datetime.now(UTC))
@@ -148,15 +167,18 @@ def trip_hard_quota(
         "evidence": evidence[:500],
     }
     try:
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=cache_dir, prefix=".account-health-", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w") as handle:
-                json.dump(payload, handle)
-            os.replace(tmp, circuit_path(cache_dir, account))
-        finally:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
+        with _locked(cache_dir):
+            kept = _read(cache_dir, account)
+            if kept is not None and kept.observed_at > moment:
+                return True
+            fd, tmp = tempfile.mkstemp(dir=cache_dir, prefix=".account-health-", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w") as handle:
+                    json.dump(payload, handle)
+                os.replace(tmp, circuit_path(cache_dir, account))
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
     except OSError:
         return False
     return True
@@ -178,7 +200,7 @@ def reconcile_healthy_usage(
     reported = [float(value) for value in percentages if value is not None]
     if max(reported) >= 100.0:
         return False
-    return clear(cache_dir, account)
+    return clear(cache_dir, account, circuit)
 
 
 def structured_reset_at(payload: object) -> datetime | None:

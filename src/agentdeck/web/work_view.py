@@ -14,12 +14,12 @@ that leaves every Work card as it was sends nothing at all.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import functools
 import json
 import logging
 import os
 import re
+import sqlite3
 import time
 import unicodedata
 from collections import OrderedDict
@@ -35,15 +35,11 @@ import httpx
 from markupsafe import Markup
 
 from .. import (
-    design_review,
-    epic_branch,
-    epic_waits,
     keep_warm,
+    live_chats,
     live_prototype,
     review_authority,
-    review_findings,
     review_history,
-    review_limit,
     review_refs,
     row_counts,
     voice_helper,
@@ -51,48 +47,35 @@ from .. import (
     wayfinder_map,
     work_bugs,
     work_counter,
-    work_release,
-    work_review,
-    work_rounds,
+    work_date,
     work_tree,
 )
 from ..board_watch import BOARD_TOPIC
 from ..chat_board import NEEDS_YOU_LABELS
 from ..chat_board import TOPIC as CHAT_BOARD_TOPIC
 from ..chat_notes import TOPIC as CHAT_NOTES_TOPIC
+from ..chat_owners import controller_chat_link
 from ..jobs import WorkRows, rows_for_work
-from ..memory_retry import stopped_by_memory
 from ..memory_retry import wake_pending as memory_wake_pending
 from ..models import IssueRef
 from ..poller_engine import verification
-from ..providers.claude_code.auth import looks_like_auth_failure
-from ..quota_retry import QUOTA_RETRY_ID_PREFIX
 from ..quota_retry import message_id_for as quota_retry_message_id
 from ..review_refs import review_target
 from ..runtime_feed import RUNTIME_TOPIC
 from ..staging_deploys import staging_copy
 from ..state import READ, REVIEWS_TOPIC, chat_topic
 from ..wake_on import (
-    KIND_COMMIT,
     KIND_NEEDS_YOU,
-    KIND_PULL_REQUEST,
-    KIND_REVIEW,
     KIND_WATCH,
     NeedsYouStop,
     WakeRequest,
 )
-from ..work import Work, WorkEvidence, WorkRef, work_id_for
+from ..work import Work, WorkRef, work_id_for
 from ..work_actions import (
-    APPROVE_MERGE,
-    BRING_BACK,
-    RELEASE,
     ActionButton,
     WorkActionPress,
     buttons,
     finish_control,
-    merge_approval_control,
-    release_control,
-    ship_now_control,
     star_control,
     tried_buttons,
 )
@@ -105,6 +88,9 @@ from ..work_attention import (
     OperatorAttention,
     operator_attention,
 )
+from ..work_chats import ChatRow, chat_rows, replied
+from ..work_controller import view as controller_view
+from ..work_date import WorkDate
 from ..work_facts import (
     FINISH_SLACK,
     Registration,
@@ -119,11 +105,8 @@ from ..work_facts import (
     work_finished_at,
 )
 from ..work_hidden import (
-    HiddenWork,
     asked_now,
     box_question_ids,
-    soonest_until,
-    still_hidden,
 )
 from ..work_overview import (
     CONTINUED_GRACE,
@@ -132,7 +115,6 @@ from ..work_overview import (
     RECENT_WORK,
     OtherChat,
     OtherDeckWork,
-    UnplacedChat,
     WorkAttention,
     WorkCandidate,
     WorkCard,
@@ -140,7 +122,6 @@ from ..work_overview import (
     _reopened,
     attribute_insights,
     build_work_card,
-    carries_label,
     chat_legs,
     continued_at,
     front_page_works,
@@ -148,7 +129,7 @@ from ..work_overview import (
     other_activity,
     other_deck_status,
     other_deck_works,
-    unplaced_chats,
+    own_chats,
     unstarted_issues,
     work_candidates,
     work_chats,
@@ -157,16 +138,14 @@ from ..work_overview import (
     work_project,
     work_title,
 )
-from ..work_release import hold_line, unreviewed_at
 from ..work_resolution import WorkResolution
 from ..work_status_log import StatusPoint, changes
-from ..work_stops import FORGET_AFTER, facts_mark, is_unseen, track_stops
+from ..work_stops import FORGET_AFTER, facts_mark, is_unseen, track_stops, utc
 from ..work_story import (
     NEEDS_YOU,
     FrontRow,
     FrontSections,
     MessageTarget,
-    WorkspaceRow,
     WorkStatus,
     front_row,
     front_sections,
@@ -176,9 +155,7 @@ from ..work_story import (
     waiting_attention,
     waiting_story,
     work_status,
-    workspace_rows,
 )
-from ..work_try_waits import TRY_WAIT, TryWaits
 from ..work_workspace import (
     WorkPullRequest,
     WorkWorkspace,
@@ -187,7 +164,6 @@ from ..work_workspace import (
     run_verifications,
 )
 from ..work_workspace_claims import WorkspaceClaim, read_claims
-from . import design_waits
 from .render import chat_board_service
 
 logger = logging.getLogger(__name__)
@@ -220,14 +196,6 @@ def _per_pass(key: tuple, read: Callable[[], Any]) -> Any:
     return memo[key]
 
 
-def _switched(app: Any, repository: str) -> bool:
-    """Whether the deck runs ``repository``'s Works itself: a poller manifest declares it."""
-    switched = getattr(getattr(app.state, "work_router", None), "switched", None)
-    if switched is None:
-        return False
-    return _per_pass(("switched", repository.lower()), lambda: bool(switched(repository)))
-
-
 def _degraded(source: str) -> None:
     found = _DEGRADED.get()
     if found is not None and source not in found:
@@ -240,6 +208,9 @@ def _degraded(source: str) -> None:
 # A slow Runtime must not hold the dashboard's Work cards back; a missed read shows no
 # verification, never "verified".
 _RUNTIME_READ_TIMEOUT_S = 5.0
+
+# How soon dates that could not be read are read again (#5766).
+_DATES_AGAIN = timedelta(minutes=1)
 
 
 async def _runtime_rows(
@@ -273,22 +244,6 @@ async def _runtime_rows(
     ):
         raise ValueError(f"runtime{path} did not confirm a strict proof read")
     return [row for row in found if isinstance(row, dict)] if isinstance(found, list) else []
-
-
-async def runtime_work_jobs(app: Any, work_id: str) -> list[dict]:
-    """One Work's jobs, its retained evidence plus the live queue, for a check that must not
-    take an unread list for an empty one (#4326): raises when the Runtime cannot be read."""
-    client: httpx.AsyncClient | None = getattr(app.state, "runtime_http", None)
-    if client is None:
-        raise RuntimeError("no Runtime client")
-    params = {"work_id": work_id, "strict": "true"}
-    evidence = await _runtime_rows(client, "/job-evidence", "evidence", params, strict=True)
-    queue = await _runtime_rows(client, "/jobs", "jobs", params, strict=True)
-    rows: dict[str, dict] = {}
-    for row in [*evidence, *rows_for_work(queue, work_id)]:  # the queue's copy wins
-        if row.get("id"):
-            rows[str(row["id"])] = row
-    return list(rows.values())
 
 
 async def runtime_queue(app: Any, *, work_id: str = "") -> list[dict]:
@@ -343,21 +298,11 @@ def _db_path(app: Any) -> str | None:
 _PENDING_JOB_STATES = frozenset({"queued", "running"})
 
 
-# How long after an ended turn its uncollected background commands still count as the chat's
-# next step (#2890). A command that never finishes (a server left running) must not hold the
-# Work forever.
-BACKGROUND_HOLD = timedelta(hours=2)
 # How long a chat's registered restart nudge counts as its Work's next step (#5495). The deploy
 # restarts a held-back runtime anyway after ``QUIET_WAIT_S`` (30 min, scripts/deploy-live.sh);
 # a nudge registered when no restart is coming must not hide an idle Work for the registry's
 # whole 24-hour TTL.
 RESTART_NUDGE_HOLD = timedelta(minutes=60)
-#: How long a review with no live facts (an ask with no chat yet, or a chat the board has not
-#: seen) reads as in review. Past it nothing of the deck's can start a reviewer on it, so it
-#: reads stuck rather than "In review" for good (#3956 review).
-UNSEEN_REVIEW_GRACE = timedelta(hours=1)
-
-
 async def current_work_ids(app: Any, queue: Sequence[dict]) -> frozenset[str]:
     """Works with a verification queued or running (#2201), read from the queue in hand."""
     named = [
@@ -641,13 +586,14 @@ class _Pass:
     cancelled_retry_ids: frozenset[str] = frozenset()
     # The chats a message is being handed to, or was just delivered to (#3084).
     message_handoffs: dict[str, datetime] = field(default_factory=dict)
-    designs: design_waits.Evidence | None = None
     # Every wake-on, read with the pass (#4845); ``None`` when not, and ``waiting_work_ids``
     # reads the registry itself.
     waits: tuple | None = None
     # ``unstarted_issues`` of the pass's backlog, read with it (#4845); ``None`` when not.
     unstarted: dict | None = None
     # Each chat's restart-nudge registration by chat identity (#5495), read with the pass.
+    dates: dict[str, WorkDate] = field(default_factory=dict)
+    dates_held: datetime | None = None  # when ``dates`` were read, if not by this pass
     restart_nudges: dict[str, datetime] = field(default_factory=dict)
 
 
@@ -734,7 +680,6 @@ class _PassReads:
     pending_message_ids: frozenset[str]
     cancelled_retry_ids: frozenset[str]
     message_handoffs: dict[str, datetime]
-    designs: design_waits.Evidence
     limit_events: dict = field(default_factory=dict)
     work_reviews: dict = field(default_factory=dict)
     chats: Any = READ
@@ -743,6 +688,8 @@ class _PassReads:
     wake_fresh: tuple | None = None
     unstarted: dict | None = None
     restart_nudges: tuple[tuple[str, float], ...] = ()
+    dates: dict[str, WorkDate] = field(default_factory=dict)
+    dates_held: datetime | None = None  # when ``dates`` were read, if not by this pass
 
 
 @dataclass(frozen=True)
@@ -855,7 +802,6 @@ def _pass_reads(app: Any) -> _PassReads:
     cancelled_retry_ids = cancelled() if cancelled is not None else frozenset()
     from ..work_derived import HANDOFF_GRACE
 
-    designs = design_waits.read(app)
     now = datetime.now(UTC)
     handoffs = getattr(scheduler, "handoffs", None)
     try:
@@ -879,6 +825,7 @@ def _pass_reads(app: Any) -> _PassReads:
     except Exception:
         _degraded("review_events")
         shared = {}
+    dates, dates_held = _work_dates(app)
     return _PassReads(
         board=board,
         backlog=backlog,
@@ -891,16 +838,38 @@ def _pass_reads(app: Any) -> _PassReads:
         pending_message_ids=pending_message_ids,
         cancelled_retry_ids=cancelled_retry_ids,
         message_handoffs=message_handoffs,
-        designs=designs,
         chats=state.chat_snapshot() if hasattr(state, "chat_snapshot") else READ,
         work_links=links() if links is not None else None,
         review_fallback=_fallback_reads(app),
         wake_fresh=wake_fresh,
         unstarted=unstarted_issues(
-            backlog, now=now, mine=getattr(app.state, "deck_claims", None)
+            backlog, now=now, mine=getattr(app.state, "deck_claims", None), dated=dates
         ),
         restart_nudges=_read_restart_nudges(app),
+        dates=dates,
+        dates_held=dates_held,
     )
+
+
+def _work_dates(app: Any) -> tuple[dict[str, WorkDate], datetime | None]:
+    """Every Work's date (``work_date``, #5766), and None. Unreadable answers the ones read
+    last with when that was, and marks the pass degraded: the dates are judged as of then, so
+    none passes or goes until they can be read. With none read since the start it raises, so
+    the last page stays up rather than every dated Work asking at once."""
+    read = getattr(getattr(app.state, "control_db", None), "work_dates", None)
+    if read is None:
+        return {}, None
+    try:
+        dates = read()
+    except sqlite3.Error:
+        known = getattr(app.state, "work_dates_read", None)
+        if known is None:
+            raise
+        _degraded("work_dates")
+        logger.warning("Unreadable Work dates; keeping the last ones", exc_info=True)
+        return known
+    app.state.work_dates_read = (dates, datetime.now(UTC))
+    return dates, None
 
 
 def _read_restart_nudges(app: Any) -> tuple[tuple[str, float], ...]:
@@ -1006,10 +975,11 @@ def gather_pass(app: Any, reads: _PassReads | None = None) -> _Pass:
         pending_message_ids=reads.pending_message_ids,
         cancelled_retry_ids=reads.cancelled_retry_ids,
         message_handoffs=reads.message_handoffs,
-        designs=reads.designs,
         waits=waits,
         unstarted=reads.unstarted,
         restart_nudges=_chat_restart_nudges(state, reads.restart_nudges, chats),
+        dates=reads.dates,
+        dates_held=reads.dates_held,
     )
 
 
@@ -1171,37 +1141,6 @@ def _review_chats(app: Any, reads: Any = READ) -> dict[int, OpenReview | None]:
     return found
 
 
-def _head_review(snapshot: Any, output: Any) -> tuple[review_history.HeadReview, bool]:
-    """``output``'s review at the head the card holds, read from its history (#3956), and
-    whether a newer head's ask stood in for it.
-
-    The card's cached head can lag the push a review was asked for (#2943): when the newest
-    ask or chat of the pull request is about another head and newer than anything at the
-    card's, that head's answer is used, but only for "in review", never for a verdict.
-    """
-    history = getattr(snapshot, "review_events", None) or {}
-    rows = history.get(f"{output.repository}#{output.number}".lower(), ())
-    here = review_history.at_head(rows, output.head)
-    asks = [event for event in rows if event.kind in (review_history.ASKED, review_history.CHAT)]
-    newest = max(asks, key=lambda event: (event.at, event.seq), default=None)
-    if (
-        newest is not None
-        and newest not in here
-        and all((event.at, event.seq) < (newest.at, newest.seq) for event in here)
-    ):
-        found = review_history.head_review(e for e in rows if e.head == newest.head)
-        lag = review_history.HeadReview(
-            review_since=found.review_since, review_chat=found.review_chat
-        )
-        return lag, True
-    return review_history.head_review(here), False
-
-
-def _chat_number(ref: str) -> int | None:
-    number = (ref or "").rpartition("#")[2]
-    return int(number) if number.isdigit() else None
-
-
 def _custom_titles(app: Any) -> dict[str, str]:
     """The names the operator gave Works on this deck (#2328); none is the derived title."""
     control = getattr(app.state, "control_db", None)
@@ -1292,30 +1231,15 @@ def _stamps(value: Any, depth: int = 0):
             yield from _stamps(item, depth + 1)
 
 
-def _derived_deadlines(value: Any):
-    """The moment each card's derived status changes by itself (#2943: a review going
-    quiet), in a card or a sequence of cards."""
-    if isinstance(value, (tuple, list)):
-        for item in value:
-            yield from _derived_deadlines(item)
-        return
-    deadline = getattr(getattr(value, "derived", None), "deadline", None)
-    if isinstance(deadline, datetime) and deadline.tzinfo is not None:
-        yield deadline
-
-
 def time_deadline(now: datetime, *values: Any) -> datetime | None:
     """The first moment after ``now`` a clock-derived state of these may change."""
     return min(
         (
-            *(
-                moment
-                for value in values
-                for stamp in _stamps(value)
-                for gap in _TIME_THRESHOLDS
-                if (moment := stamp + gap) > now
-            ),
-            *(moment for value in values for moment in _derived_deadlines(value) if moment > now),
+            moment
+            for value in values
+            for stamp in _stamps(value)
+            for gap in _TIME_THRESHOLDS
+            if (moment := stamp + gap) > now
         ),
         default=None,
     )
@@ -1323,36 +1247,6 @@ def time_deadline(now: datetime, *values: Any) -> datetime | None:
 
 #: Published when a derived status's own inputs move: a wake-on (#2895).
 WORK_INPUTS_TOPIC = "work_inputs"
-
-
-def _deck_reviews_key(app: Any, snapshot: Any) -> tuple[tuple, tuple[int, int], tuple]:
-    """The deck-wide part of every card's derived key, worked out once per pass (#4014).
-
-    Every review chat on the board, the review history's size and newest row, and the
-    review chats the deck already started a reviewer on: none is the card's own, and with
-    thousands of review chats reading them once per card was half the web loop's CPU. The
-    deck starts reviewers only after a pass built its cards, so the pass reads one answer.
-    """
-
-    def read() -> tuple[tuple, tuple[int, int], tuple]:
-        chats = getattr(snapshot, "review_chats", None) or {}
-        reviews = tuple(sorted(chats.items(), key=lambda item: item[0]))
-        # The review history, which every review line reads (#3956): any new row or a pull
-        # request's rows dropped moves it.
-        history = getattr(snapshot, "review_events", None) or {}
-        events = [event for rows in history.values() for event in rows]
-        reviewed = (len(events), max((event.seq for event in events), default=0))
-        endings = getattr(app.state, "work_endings", None)
-        retried = tuple(
-            number
-            for number, _review in reviews
-            if endings is not None and endings.review_started(number)
-        )
-        return reviews, reviewed, retried
-
-    return _per_pass(
-        ("deck_reviews", id(snapshot)), lambda: _kept(app, "work_deck_reviews_key", read())
-    )
 
 
 def _kept(app: Any, name: str, value: Any) -> Any:
@@ -1363,58 +1257,6 @@ def _kept(app: Any, name: str, value: Any) -> Any:
         return before
     setattr(app.state, name, value)
     return value
-
-
-def _derived_key(app: Any, snapshot: Any, ref: WorkRef) -> tuple:
-    """What a derived status reads beyond the chats, for the card cache (#2895 step 3)."""
-    if not _switched(app, ref.repository):
-        return ()
-    from ..work_router import owner_of_issue
-
-    owner = owner_of_issue(
-        snapshot.state, ref.repository, ref.number, projection=getattr(snapshot, "projection", None)
-    )
-    wake_on = getattr(app.state, "wake_on", None)
-    registry = getattr(wake_on, "registry", None)
-    waits = tuple(registry.for_chat(owner[0])) if registry is not None and owner else ()
-    reviews, reviewed, retried = _deck_reviews_key(app, snapshot)
-    # The release's Ready for merge and the deck's one request for a next step (#2960).
-    awaiting = tuple(sorted(_awaiting_merge(app, ref.work_id).items()))
-    # Its place in the deck's merge queue (#3022).
-    queued = tuple(_queue_places(app, ref.work_id))
-    # What its own pull request waits for (#3097).
-    held = _pr_hold(app, ref.work_id, ())
-    endings = getattr(app.state, "work_endings", None)
-    asked = endings.get(ref.work_id) if endings is not None else (None, None)
-    handoffs = getattr(snapshot, "message_handoffs", None) or {}
-    handed = (owner[0] in handoffs, handoffs.get(owner[0])) if owner else (False, None)
-    # The check of its merged change in the live app (#3141).
-    live = _live_state(app, ref.work_id)
-    # The deck's own retry of a turn a full account stopped, while it is scheduled (#3305).
-    pending = getattr(snapshot, "pending_message_ids", None) or frozenset()
-    retrying = tuple(sorted(i for i in pending if i.startswith(QUOTA_RETRY_ID_PREFIX)))
-    return (
-        owner,
-        waits,
-        reviews,
-        reviewed,
-        awaiting,
-        asked,
-        retried,
-        queued,
-        handed,
-        held,
-        live,
-        retrying,
-        tuple(sorted((getattr(snapshot, "work_reviews", None) or {}).get(ref.work_id, {}).items())),
-        # A restart nudge its chat registered, while it holds the Work (#5495).
-        _restart_nudged(snapshot, owner[0]) if owner else None,
-        _handed_over(app, ref.work_id),
-        # Who tests it (#5109): a hand-over or take-back moves only a stored comment, or the
-        # manifest's marker.
-        _tester(app, ref),
-        _design_reviews(app, snapshot).get(f"{ref.repository}#{ref.number}".lower()),
-    )
 
 
 def _restart_nudged(snapshot: Any, chat: str) -> datetime | None:
@@ -1430,798 +1272,9 @@ def _restart_nudged(snapshot: Any, chat: str) -> datetime | None:
     return at if datetime.now(UTC) < at + RESTART_NUDGE_HOLD else None
 
 
-def _design_reviews(app: Any, snapshot: Any) -> dict[str, datetime]:
-    """Issue to latest design wait start, shared by both card comparisons and status."""
-
-    def read() -> dict[str, datetime]:
-        evidence = getattr(snapshot, "designs", None) or design_waits.read(app)
-        state = getattr(snapshot, "state", None)
-        # The pass's own presentation, built once (``gather_pass``): a fresh one walks every
-        # session, costly at thousands of them (#4756 review).
-        presentation = getattr(snapshot, "presentation", None)
-
-        def alive(token: str) -> bool | None:
-            finder = getattr(state, "session_key_for_token", None)
-            key = finder(token) if finder is not None else None
-            session = state.sessions.get(key) if key else None
-            if session is None:
-                return None
-            shown = presentation if presentation is not None else state.session_presentation()
-            return bool(shown.display(session).thinking)
-
-        found = design_waits.waits(evidence, time.time(), alive)
-        if "*" in evidence.unknown:
-            _degraded("design_reviews")
-        return found
-
-    return _per_pass(("design_reviews", id(snapshot)), read)
-
-
 def own_rows(app, rows: list[FrontRow], theirs: set[str]) -> list[FrontRow]:
-    """The rows this deck's own sections keep: none Other decks lists, and of a Work whose
-    issue was handed over only a turn or a question still live here (#4450). Resting, finished
-    or closed it is the other deck's, and Other decks drops it once its issue closes there."""
-    from ..work_derived import HANDED_OVER_SHOWN
-
-    def shown(row: FrontRow) -> bool:
-        if row.card.work_id in theirs:
-            return False
-        if not _handed_over(app, row.card.work_id):
-            return True
-        derived = row.card.derived
-        return derived is not None and derived.kind in HANDED_OVER_SHOWN
-
-    return [row for row in rows if shown(row)]
-
-
-def _handed_over(app: Any, work_id: str) -> bool:
-    """Whether the router handed this Work's issue to another deck and stopped its agent
-    (#3731): its ending is then nobody's next step here (#4450)."""
-    from ..work_router import HANDED_OVER
-
-    handed = getattr(getattr(app.state, "work_router", None), "handed_over", None)
-    if handed is None:
-        return False
-    return _per_pass(("handed_over", work_id), lambda: f"{HANDED_OVER}{work_id}" in handed)
-
-
-def _reads_closed(card: WorkCard) -> bool:
-    """D7 rule 5, "Issue closed — finish it?": the issue closed and nobody signed it off yet.
-
-    Once a person finished it (the sign-off cleared ``awaiting_finish``), never back to a
-    finish question the Finish route would refuse (D15).
-    """
-    return card.awaiting_finish
-
-
-def _still_finished(app: Any, work_id: str, card: WorkCard, session: Any) -> bool:
-    """Finished: its issue closed, a person signed it off, and nothing is left open (D15).
-
-    With every pull request settled it stays finished whatever its chat says later (#2944):
-    a restart notice, the hand-over notice or a reply to a follow-up ends a turn too, and
-    none of those is work. Only a running turn, or a question asked since the finish
-    (#5040), shows over it.
-
-    With a pull request still open, a turn that ended after the sign-off reads through D7
-    again, so it shows what became of that pull request. The press time is the sign-off
-    record's (#2510); a Work finished before sign-offs were recorded is measured from its
-    issue's closing.
-    """
-    if card.finished_at is None or card.awaiting_finish:
-        return False
-    if all(output.settled for output in card.outputs):
-        return True
-    return not _moved_since_finish(app, work_id, card, session)
-
-
-def _finish_time(app: Any, work_id: str, card: WorkCard) -> datetime | None:
-    """When the person finished the Work: the sign-off record's press (#2510), else the
-    issue's closing; None for a Work never finished."""
-    control = getattr(app.state, "control_db", None)
-    signed = None
-    if control is not None:
-        signed = (control.work_signoffs().get(work_id) or (None, None))[1]
-    since = signed or card.finished_at
-    return _aware(since) if since is not None else None
-
-
-def _moved_since_finish(app: Any, work_id: str, card: WorkCard, session: Any) -> bool:
-    """Whether the chat's last message is newer than the person's finish of the Work.
-
-    A chat with no stamp, or a Work with no finish time, has not moved since.
-    """
-    since = _finish_time(app, work_id, card)
-    ended = getattr(session, "last_message_at", None) if session is not None else None
-    if ended is None or since is None:
-        return False
-    return _aware(ended) > since
-
-
-def _asked_since_finish(
-    app: Any, work_id: str, card: WorkCard, session: Any, asked_at: float
-) -> bool:
-    """Whether a finished Work's open question was asked after the person finished it
-    (#5040). The runtime keeps an unanswered box for good, so one left open at the finish
-    is no new question, whatever the chat said since.
-
-    ``asked_at`` is the box's own ask time from the runtime. A runtime that does not say
-    leaves the chat's last message to judge by: a box asked since came with a newer one.
-    Unknown either way, it is a question, as before.
-    """
-    since = _finish_time(app, work_id, card)
-    if since is None:
-        return True
-    if asked_at > 0:
-        return datetime.fromtimestamp(asked_at, UTC) > since
-    ended = getattr(session, "last_message_at", None) if session is not None else None
-    return ended is None or _aware(ended) > since
-
-
-def derived_for(
-    app: Any, snapshot: Any, ref: WorkRef, card: WorkCard, jobs: Sequence[Any] = ()
-) -> Any:
-    """The derived status of a Work the deck runs itself, or ``None`` (#2895 step 3, D7).
-
-    Only a Work in a repository a poller manifest declares. Read from the owning chat (its
-    question box, turn, stall, failure and last text), its wake-ons, the open review chats and
-    the card's own facts; nothing is stored.
-    """
-    from ..work_derived import QUESTION, DerivedInputs, derived_status
-    from ..work_router import owner_of_issue
-
-    if not _switched(app, ref.repository):
-        (getattr(app.state, "work_ended_seen", None) or {}).pop(ref.work_id, None)
-        return None
-    state = snapshot.state
-    projection = getattr(snapshot, "projection", None)
-    owner = owner_of_issue(state, ref.repository, ref.number, projection=projection)
-    # The issue closed with nothing left open, and its chat is in other Works too (#3964): the
-    # chat went on to one of those, so its turn, question or stop is not this Work's. One chat
-    # asked for v2 and v3 after v1 merged showed "Working" on all three cards.
-    moved_on = False
-    if owner is not None and card.finished_at is not None:
-        if not any(output.is_open for output in card.outputs):
-            works_for = getattr(projection or state.work_projection(), "works_for_chat", None)
-            moved_on = works_for is not None and len(works_for(owner[0])) > 1
-    session = None
-    if owner is not None and not moved_on:
-        chat = state.chat_by_id(owner[0])
-        session = state.current_session_for_chat(chat) if chat is not None else None
-        session = session or state.sessions.get(owner[0])
-    question = ""
-    question_ids: tuple[str, ...] = ()  # the box's questions, each by its own id (#5341)
-    asked_at = 0.0
-    assistant = getattr(app.state, "assistant", None)
-    accounts = getattr(assistant, "accounts", None)
-    if session is not None and accounts is not None:
-        from ..providers import pending_interaction_for
-
-        pending = pending_interaction_for(session, accounts)
-        if pending is not None and pending.kind in _QUESTION_INTERACTIONS:
-            asked = next((q.prompt for q in pending.questions if q.prompt.strip()), "")
-            question = (asked or pending.message or pending.title or "a question").strip()
-            question_ids = box_question_ids(getattr(session, "key", "") or owner[0], pending)
-            asked_at = getattr(pending, "asked_at", 0.0) or 0.0
-        elif pending is not None:
-            # A permission the provider asks for even under bypass (``rm -rf *``, say) holds
-            # the turn as surely as a question: it read as an ending and was filed as a bug
-            # (#3138). Its title ("Allow Bash?") is the line; its message is the command.
-            question = (pending.title or pending.message or "approve the agent's request").strip()
-            question_ids = box_question_ids(getattr(session, "key", "") or owner[0], pending)
-    # A turn or a helper agent, not a background command left running after the turn ended
-    # (#683, #2783): the Work overview's own ``_leg_working``, plus a stalled turn, exactly as
-    # the release's ``work_busy`` reads it. Only a live worker is ever marked stalled: the
-    # provider sets the flag from the worker's real liveness (#2956).
-    from ..work_overview import _leg_working
-
-    stalled = bool(session is not None and session.stalled)
-    running = bool(
-        session is not None
-        and (_leg_working(session, getattr(snapshot, "presentation", None)) or stalled)
-    )
-    # D7 rule 6, "no verdict at its head", and every other review line, read from each open
-    # pull request's review history at the head the card holds (#3956): the newest event wins,
-    # so a pass recorded a moment before its chat closes is answered, and a review asked for
-    # again replaces an escalation. A ready pull request is in review while an ask or a review
-    # chat about its head is newer than any verdict there; that chat's own live facts come
-    # from the chat board by its number, and a chat the board saw close with no verdict ended
-    # that review.
-    chats = getattr(snapshot, "review_chats", None) or {}
-    answers: list[tuple[Any, review_history.HeadReview]] = []
-    review: Any = None
-    from .. import final_review
-
-    finals = []
-    review_rev = review_reason = ""
-    shared = (getattr(snapshot, "work_reviews", None) or {}).get(card.work_id)
-    if shared and shared["began"] != (
-        card.round_started_at.timestamp() if card.round_started_at else 0
-    ):
-        shared = None
-    changed = len(card.outputs) > 1
-    if shared:
-        inputs = work_review.stored_inputs(shared)
-        current = {f"{o.repository}#{o.number}".lower(): o for o in card.outputs}
-        heads = work_review.head_identity({
-            p: dict(state=o.state.upper(), head=o.head) for p,o in current.items()
-        })
-        changed = shared.get("stale") or set(inputs) != set(current)
-        if not changed:
-            for pull, output in current.items():
-                item = inputs[pull]
-                if output.settled:
-                    continue
-                if (
-                    not output.is_open
-                    or output.draft
-                    or item.get("head") != output.head
-                    or item["state"] != "OPEN"
-                ):
-                    changed = True
-                    break
-                if shared["verdict"] == "pass":
-                    events = snapshot.review_events.get(pull, ())
-                    verdict = review_history.standing_verdict(
-                        review_history.at_head(events, output.head)
-                    )
-                    if (
-                        not review_history.passed(verdict)
-                        or verdict.data.get("request") != shared["token"]
-                    ):
-                        changed = True
-                        break
-    escalated: Any = None
-    unstarted: tuple[int, str] | None = None
-    for output in card.outputs:
-        if output.settled:
-            continue
-        if not review_rev and (shared or len(card.outputs) == 1):
-            pull = f"{output.repository}#{output.number}".lower()
-            began = card.round_started_at
-            events = (
-                getattr(snapshot, "limit_events", None)
-                or getattr(snapshot, "review_events", None)
-                or {}
-            ).get(pull, ())
-            limit = work_review.owner_limit(shared, heads) if shared else review_limit.decision(
-                events, began.timestamp() if began else 0
-            )
-            # The owner's revision follows the live heads, the final review the stored request.
-            asked = work_review.decision(shared) if shared else limit
-            candidate = final_review.current(events, asked)
-            if limit.stopped and candidate.get("work") == ref.work_id and not candidate["grant"]:
-                if (
-                    candidate["source"] != final_review.identity(events, asked)
-                    or output.draft
-                    or candidate.get("head", output.head) != output.head
-                ):
-                    candidate = dict(candidate, offer="", status="Updating final review")
-                finals.append(candidate)
-            elif limit.stopped:
-                review_rev = f"{pull}|{limit.revision}"
-                reason = (
-                    # No decision of the deck's covers these (#5670).
-                    "its review history is lost; open a new pull request or merge on GitHub"
-                    if limit.kind == "unknown"
-                    or (shared and {
-                        f"{o.repository}#{o.number}".lower()
-                        for o in card.outputs
-                        if o.is_open
-                    } & set(shared.get("lost") or ()))
-                    else "it changed after its last review; open a new pull request or merge on"
-                    " GitHub"
-                    if not shared and output.head and output.head != limit.head
-                    else (
-                        review_history.first_finding(limit.findings) or "waiting for your decision"
-                    )
-                )
-                review_reason = reason[:180] if shared else f"{pull} · {reason[:180]}"
-        found, lag = _head_review(snapshot, output)
-        if changed or (shared and found.passed and shared["verdict"] != "pass"):
-            found = review_history.HeadReview(
-                review_since=found.review_since, review_chat=found.review_chat
-            )
-        if not lag:
-            answers.append((output, found))
-        if output.draft:
-            continue
-        if (
-            escalated is None
-            and found.verdict == review_history.ESCALATED
-            and found.review_since is None
-        ):
-            escalated = (output, found)
-        if unstarted is None and found.unstarted:
-            unstarted = (output.number, output.head)
-        number = _chat_number(found.review_chat)
-        if review is None and found.review_since is not None:
-            live = chats.get(number) if number is not None else None
-            if number is None or number not in chats or live is not None:
-                review = (output.number, found, number, live)
-    # Every open pull request reviewed and tested, a person's Merge all that is missing: the
-    # release's own answer, at the heads it was given for (#2960).
-    ready = None if changed else _ready_for_merge(app, ref.work_id, card.outputs)
-    if ready is not None and not any(output is ready and found.passed for output, found in answers):
-        # The release's Ready predates a review asked for since: its pass no longer stands
-        # (``standing_verdict``), so the Work is not Ready, whatever that review became.
-        ready = None
-    final_clear = not card.epic_release and _final_clear(finals, card.outputs)
-    if final_clear:
-        # Nothing is left to review here: Merge is all that is missing (#5738).
-        ready = next(output for output in card.outputs if not output.settled)
-        review = escalated = unstarted = None
-    passed = next(
-        (
-            found
-            for output, found in answers
-            # A final offer's fixes had no review, whatever pass stands at that head (#5738).
-            if output is ready and found.passed and not final_clear
-        ),
-        None,
-    )
-    ready_reviewed_at = _stamp(passed.verdict_at) if passed is not None else None
-    # Handed to a person for testing (#5109): read while a pull request is open, so a question
-    # or the tester's fix still holds back Merge when ready.
-    tester = (
-        _tester(app, ref) if any(output.is_open for output in card.outputs) else None
-    )
-    ready_review_chat = passed.verdict_chat if passed is not None else ""
-    # Its place in the deck's merge queue (#3022): the open pull request nearest the front.
-    queue_place, queued = None, None
-    for place in sorted(_queue_places(app, ref.work_id), key=lambda row: row[1]):
-        queued = next(
-            (
-                output
-                for output in card.outputs
-                if not output.settled
-                and f"{output.repository}#{output.number}".lower() == place[0]
-            ),
-            None,
-        )
-        if queued is not None:
-            queue_place = place
-            break
-    endings = getattr(app.state, "work_endings", None)
-    nudged_at, nudged_for = endings.get(ref.work_id) if endings is not None else (None, None)
-    waits: list[tuple[str, datetime | None]] = []
-    registry = getattr(getattr(app.state, "wake_on", None), "registry", None)
-    # A wait on the Work's own pull request merging is the Merge a Ready line asks for, so a
-    # ready Work drops it rather than reading "Waiting on pull request …" (#3003). A wait on
-    # anything else (a render, CI elsewhere) still comes first.
-    # Any other wait on its own pull request says what that pull request waits for (#3097).
-    # A CI wait on the head of a pull request the Ready covers is met by the same Ready: the release
-    # calls that head tested (#3863: a duplicate drone wait, left open after CI went green,
-    # read "Waiting" over Ready for merge).
-    own_pulls = {(o.repository.casefold(), o.number) for o in card.outputs}
-    # A pull request turned back to draft waits on no checklist (#5184): ``pre-review-done``
-    # refuses a draft, and marking it ready again sends a new checklist.
-    # A closed draft is no draft here: its hold stays as before.
-    own_drafts = {
-        (o.repository.casefold(), o.number) for o in card.outputs if o.draft and o.is_open
-    }
-    own_heads = {
-        (o.repository.casefold(), o.head.lower())
-        for o in card.outputs
-        if not o.settled and not o.draft and o.head
-    }
-    pr_waits: list[tuple[str, datetime | None]] = []
-    # When each of ``waits`` began, where known (#4562): a wait begun after a person's
-    # message shows over a request to try the change; an older one does not.
-    wait_starts: list[datetime] = []
-    if registry is not None and owner is not None:
-        # A chat that moved on to another Work (#3964) waits for that Work: only a wait that
-        # names this Work's own pull request or head is still this Work's.
-        all_heads = {
-            (o.repository.casefold(), o.head.lower()) for o in card.outputs if o.head
-        }
-        # A wait tied to another Work is that Work's (#4272 review); one the deck cannot tie
-        # to a single Work still reads on each, though it keeps none current.
-        chat_waits = list(registry.for_chat(owner[0]))
-        works_of = (
-            _direct_works(projection or state.work_projection(), {owner[0]}) if chat_waits else {}
-        )
-        for wait in chat_waits:
-            if wait.kind == KIND_WATCH:
-                continue  # run by the deck after the Work finished: no step of it (#4466)
-            if wait.kind == KIND_NEEDS_YOU:
-                # About every Work, not this one, and it never ends (#4820): no step of it,
-                # as ``waiting_work_ids`` already reads it.
-                continue
-            waited = wait_works(state, wait, works_of.get(owner[0], ()))
-            if waited and ref.work_id not in waited:
-                continue
-            own = (
-                wait.kind == KIND_PULL_REQUEST
-                and (wait.repository.casefold(), wait.number) in own_pulls
-            )
-            if moved_on and not (
-                (
-                    wait.kind in {KIND_PULL_REQUEST, KIND_REVIEW}
-                    and (wait.repository.casefold(), wait.number) in own_pulls
-                )
-                or _waits_on_own_head(wait, all_heads)
-            ):
-                continue
-            if ready is not None and (own or _waits_on_own_head(wait, own_heads)):
-                continue
-            if (
-                wait.kind in {KIND_PULL_REQUEST, KIND_REVIEW}
-                and (wait.repository.casefold(), wait.number) in own_pulls
-                and (wait.repository.casefold(), wait.number) not in own_drafts
-                and _held_for_agent(app, wait.repository, wait.number)
-            ):
-                # Its review waits on the agent's own ``pre-review-done`` (#4575): nothing
-                # moves that pull request until the agent acts, so a wait on its merge is no
-                # next step. The Work reads as ended and its agent is asked within minutes,
-                # where this wait read "Waiting" for three hours, then Needs retry.
-                continue
-            until = datetime.fromtimestamp(wait.deadline, UTC) if wait.deadline else None
-            words = _wait_words(wait, own_pulls)
-            if wait.kind == KIND_REVIEW:
-                # The head its page shows, so an older head's blocker is not named.
-                head = next(
-                    (
-                        o.head
-                        for o in card.outputs
-                        if (o.repository.casefold(), o.number)
-                        == (wait.repository.casefold(), wait.number)
-                        and o.head
-                    ),
-                    "",
-                )
-                words += _review_hold_words(app, wait.repository, wait.number, head)
-            (pr_waits if own else waits).append((words, until))
-            registered = getattr(wait, "registered_at", 0.0)
-            if not own and registered:
-                wait_starts.append(datetime.fromtimestamp(registered, UTC))
-    verification = card.verification
-    if verification is not None and getattr(verification, "status", "") in {"queued", "running"}:
-        waits.append(("its tests", None))
-    elif any(_open_deck_verification(job, ref.work_id) for job in jobs):
-        # A deck-run Work has no Run, so its verification job never becomes the card's
-        # ``verification`` (``run_verifications`` reads Run jobs only), and the agentdeck#2974
-        # run read as an ending without a next step while it ran (#2965).
-        waits.append(("its tests", None))
-    if waits and waits[-1][0] == "its tests":
-        # Its tests began when this Work's open verification job was queued (#4562 helper
-        # checks): a run started after a person's message is the work that message asked for.
-        wait_starts.extend(_verification_starts(jobs, ref.work_id, verification))
-    designing = _design_reviews(app, snapshot).get(f"{ref.repository}#{ref.number}".lower())
-    if designing is not None:
-        # The design review the agent asked for (#4756): its verdict comes to the chat as a
-        # message, so a turn that ends on the request has its next step. #4752 was asked for
-        # one while its reviewer read the design.
-        waits.append(("its design review", None))
-        wait_starts.append(designing)
-    # The chat waits for the runtime restart itself (#5495): the restart's own nudge wakes it.
-    # #5483 was asked for a next step three minutes after it registered one. Its own rule reads
-    # it after every hold, and it is no wait start: it supersedes no person's try (review).
-    nudged = _restart_nudged(snapshot, owner[0]) if owner is not None and not moved_on else None
-    waits.extend((job.label, None) for job in card.jobs)
-    for job in card.jobs:
-        begun = getattr(job, "queued", None) or job.since
-        if begun is not None:
-            wait_starts.append(_aware(begun))
-    # A command the turn left running in the background wakes the chat when it exits (#3405):
-    # the agent's own way to wait on a sweep or a build. Not work (#2783), but its next step,
-    # held for ``BACKGROUND_HOLD`` (#2890): Claude stops a background command by then.
-    from ..models import BACKGROUND_TASK_ACTIVITY
-
-    ended_at = getattr(session, "last_message_at", None) if session is not None else None
-    if (
-        session is not None
-        and ended_at is not None
-        and getattr(session, "thinking", False)
-        and getattr(session, "activity", None) == BACKGROUND_TASK_ACTIVITY
-    ):
-        hold = _aware(ended_at) + BACKGROUND_HOLD
-        if datetime.now(UTC) < hold:
-            waits.append(("its background command", hold))
-            wait_starts.append(_aware(ended_at))
-    # A message handed to the chat after its turn ended, a fired wake-on's among them: the
-    # turn it starts is the Work's next step until it shows as running (#3084).
-    from ..work_derived import HANDOFF_GRACE
-    from ..work_endings import NUDGE_PREFIX
-
-    handoffs = getattr(snapshot, "message_handoffs", None) or {}
-    handed, handed_until = False, None
-    if owner is not None and not moved_on and owner[0] in handoffs:
-        handed_at = handoffs[owner[0]]
-        # Or the handed message landing as the chat's last (#5000): its transcript stamp is
-        # its landing, seconds after the handoff, and no turn has moved on it yet.
-        if (
-            ended_at is None
-            or handed_at > _aware(ended_at)
-            or (_landed_unanswered(session) and not getattr(session, "turn_cut_off", False))
-        ):
-            handed, handed_until = True, handed_at + HANDOFF_GRACE
-    # The latest thing the agent said in this turn, else what the provider says it does
-    # (#2944): "Using tools" alone says nothing, and is dropped.
-    progress = ""
-    if session is not None:
-        spoke = getattr(session, "last_role", "") == "agent" and session.last_text
-        progress = str(session.last_text if spoke else getattr(session, "activity", "") or "")
-    # The pull request a Stopped line names: the open one, else the newest that landed.
-    named = [o for o in card.outputs if not o.settled] or list(card.outputs)
-    pr = named[-1] if named else None
-    chat_path = getattr(state, "chat_path_for_session", None)
-    chat_href = ""
-    if session is not None and chat_path is not None:
-        try:
-            chat_href = str(chat_path(session.key) or "")
-        except Exception:  # noqa: BLE001 -- the line stands without a link
-            chat_href = ""
-    pressed_at = None if pr_waits else _deck_merges(app, ref.work_id, card.outputs)
-    if pressed_at is not None:
-        # The deck's own wait for the merge a person pressed (#4753), bounded like the
-        # agent's: quiet for ``PR_STALE`` since the press, it reads as stuck.
-        pr_waits.append(("its pull request", None))
-    pr_hold = _pr_hold(app, ref.work_id, answers) if pr_waits else _PrHold()
-    moved = [
-        _aware(at)
-        for at in (ended_at, pr_hold.since, pr_hold.findings_at, pr_hold.passed_at, pressed_at)
-        if at is not None
-    ]
-    # The chat marked itself waiting for a person and ended its turn (#3106): the Mac runner's
-    # wrapper does, for a command only the boss's tap runs. That is its next step. The mark
-    # expires with the next user turn; one with a detail is the runtime's own (the loop guard).
-    waiting_on_you, approval_href = "", ""
-    attention_for = getattr(state, "attention_report_for", None)
-    report = attention_for(session.key) if session is not None and attention_for else None
-    if (
-        report is not None
-        and report.state == "waiting"
-        and not report.detail
-        and not running
-        and getattr(session, "last_role", "") == "agent"
-    ):
-        from ..mac_runner import approval_link
-
-        waiting_on_you = str(session.last_text or "").strip() or "the agent is waiting for you"
-        approval_href = approval_link(waiting_on_you)
-    elif (
-        report is None
-        and session is not None
-        and not running
-        and getattr(session, "last_role", "") == "agent"
-    ):
-        # The mark expires with the next user turn, and a deck notice (a deploy wake-on, the
-        # ask for a next step) is one (#5155). A reply that still links a Mac command whose
-        # outcome never came back still waits on the boss's tap, mark or not.
-        from ..mac_runner import awaited_run_link
-
-        text = str(session.last_text or "").strip()
-        approval_href = awaited_run_link(
-            text, getattr(app.state, "control_db", None), int(getattr(state, "mac_waiting", 0) or 0)
-        )
-        if approval_href:
-            waiting_on_you = text
-    # A turn that failed on a full account or a lost connection, with the deck's own retry
-    # scheduled for the reset (#3305): that retry continues it, so it is a wait, not a death.
-    retry_at = getattr(session, "automatic_retry_at", None) if session is not None else None
-    retry_cancelled = False
-    if retry_at is not None and quota_retry_message_id(session) not in (
-        getattr(snapshot, "pending_message_ids", None) or ()
-    ):
-        retry_at = None
-        retry_cancelled = quota_retry_message_id(session) in (
-            getattr(snapshot, "cancelled_retry_ids", None) or ()
-        )
-    # A turn the CLI failed at once because the account's sign-in expired (#3354): the deck
-    # did nothing wrong, and only a person's sign-in brings the account back.
-    login_expired = ""
-    if (
-        session is not None
-        and session.turn_failed
-        and getattr(session, "last_role", "") == "agent"
-        and looks_like_auth_failure(session.last_text)
-    ):
-        account = str(getattr(session, "account_key", "") or "")
-        login_expired = account.partition(":")[2] or account or "chat's"
-    # A turn Codex refused because the account cannot use the chat's model (#5358): every
-    # turn fails the same way, so only a person starting it on another model helps.
-    model_refused = (
-        str(getattr(session, "turn_refusal", "") or "")
-        if session is not None and session.turn_failed and not running
-        else ""
-    )
-    cut_off = bool(session is not None and getattr(session, "turn_cut_off", False) and not running)
-    cut_off_at = getattr(session, "turn_cut_off_at", None) if cut_off else None
-    pr_open = any(output.is_open for output in card.outputs)
-    # Merged and nothing open (#3578): the live check is due whether or not the issue closed.
-    merged = not pr_open and any(output.state == "merged" for output in card.outputs)
-    live = (
-        _live_state(app, ref.work_id, card.round_started_at)
-        if card.awaiting_finish or merged or card.release_wait or card.finish_held
-        else _LiveState()
-    )
-    live_superseded = _try_superseded(state, projection, ref, owner, live, wait_starts)
-    spec = _posted_spec(app, ref, card, owner[0] if owner is not None else "")
-    live_review = review[3] if review is not None else None
-    review_since = _stamp(review[1].review_since) if review is not None else None
-    unseen = review is not None and live_review is None and review_since is not None
-    stuck_at = live_review.stuck_at if live_review is not None else None
-    if unseen and review_since is not None:
-        stuck_at = review_since + UNSEEN_REVIEW_GRACE
-    finished = _still_finished(app, ref.work_id, card, session)
-    if finished and question and not _asked_since_finish(
-        app, ref.work_id, card, session, asked_at
-    ):
-        # A box left open when the person finished the Work is not a new question (#5040):
-        # the runtime keeps an unanswered box for good, and reading it flipped a finished
-        # Work to Needs answer, and told its epic's chat, each time the chat was read again.
-        question = ""
-        question_ids = ()
-    inputs = DerivedInputs(
-        question=question,
-        running=running,
-        stalled=stalled,
-        progress=progress,
-        handed=handed,
-        handed_until=handed_until,
-        last_progress=getattr(session, "last_progress", None) if session is not None else None,
-        died=bool(session is not None and session.turn_failed and not running),
-        died_at=getattr(session, "last_message_at", None) if session is not None else None,
-        retry_at=retry_at,
-        login_expired=login_expired,
-        model_refused=model_refused,
-        retry_cancelled=retry_cancelled,
-        memory_stopped=stopped_by_memory(session) and not running,
-        memory_wake=memory_wake_pending(
-            session, getattr(snapshot, "pending_message_ids", None) or ()
-        ),
-        # A turn a runtime death cut off is not an ending (#3008): asking it for a next step
-        # raced the runtime's own revival and read its lost question as none.
-        cut_off=cut_off,
-        cut_off_at=cut_off_at,
-        reviving=bool(cut_off and getattr(session, "revival_due", False)),
-        waiting_on_you=waiting_on_you,
-        approval_href=approval_href,
-        closed=_reads_closed(card),
-        pr_open=pr_open,
-        merged=merged,
-        live_pending=live.pending,
-        live_result=live.result,
-        live_line=live.line,
-        live_superseded=live_superseded,
-        release_wait=card.release_wait,
-        # A person finished it (D15): it stays finished until a message wakes its chat.
-        finished=finished,
-        review_pr=review[0] if review is not None else None,
-        review_unstarted=unstarted,
-        review_since=review_since,
-        review_active=live_review.active_at if live_review is not None else review_since,
-        review_stuck_at=stuck_at,
-        review_chat=review[2] if review is not None else None,
-        review_held=bool(live_review is not None and live_review.held),
-        review_held_why=live_review.held_why if live_review is not None else "",
-        review_stopped_by_ours=bool(live_review is not None and live_review.stopped_by_ours),
-        review_reopen_until=live_review.reopen_until if live_review is not None else None,
-        review_start_failed=live_review.start_failed if live_review is not None else "",
-        review_retried=unseen
-        or bool(
-            review is not None
-            and review[2] is not None
-            and (
-                (live_review is not None and live_review.stopped_by_ours)
-                or (endings is not None and endings.review_started(review[2]))
-            )
-        ),
-        final_reviews=tuple(finals),
-        final_clear=final_clear,
-        review_rev=review_rev,
-        shared_review=bool(shared and review_rev),
-        review_reason=review_reason,
-        escalated_pr=escalated[0].number if escalated is not None else None,
-        escalated_at=_stamp(escalated[1].verdict_at) if escalated is not None else None,
-        escalated_chat=escalated[1].verdict_chat if escalated is not None else "",
-        escalated_url=escalated[1].verdict_url if escalated is not None else "",
-        waits=tuple(waits),
-        pr_waits=tuple(pr_waits),
-        restart_until=nudged + RESTART_NUDGE_HOLD if nudged is not None else None,
-        pr_hold=pr_hold.words,
-        pr_hold_person=pr_hold.person,
-        pr_findings_at=pr_hold.findings_at,
-        pr_findings_told=pr_hold.findings_told,
-        pr_unreviewed=pr_hold.unreviewed,
-        pr_quiet_since=max(moved, default=None),
-        last_text=(
-            str(session.last_text or "")
-            if session is not None and getattr(session, "last_role", "") == "agent"
-            else ""
-        ),
-        ended_at=ended_at,
-        ready_pr=ready.number if ready is not None else None,
-        ready_reviewed_at=ready_reviewed_at,
-        ready_review_chat=ready_review_chat,
-        tester=tester[0] if tester is not None else "",
-        tester_since=tester[1] if tester is not None else None,
-        queue_pr=queued.number if queued is not None else None,
-        queue_place=queue_place[1] if queue_place else 0,
-        queue_size=queue_place[2] if queue_place else 0,
-        queue_round=queue_place[3] if queue_place else 0,
-        nudged_at=nudged_at,
-        nudged_for=nudged_for,
-        unanswered=_landed_unanswered(session) and str(
-            getattr(session, "last_prompt", "") or ""
-        ).startswith(NUDGE_PREFIX),
-        asks=endings is not None,
-        pr=pr.number if pr is not None else None,
-        chat_href=chat_href,
-        scheduled=card.scheduled,
-        parked=card.parked_label,
-        handed_over=_handed_over(app, ref.work_id),
-        spec_posted_at=spec[0] if spec is not None else None,
-        spec_url=spec[1] if spec is not None else "",
-        spec_rev=spec[2] if spec is not None else "",
-        spec_note=spec[3] if spec is not None else "",
-    )
-    now = datetime.now(UTC)
-    status = derived_status(inputs, now=now)
-    if status.kind == QUESTION and question_ids:
-        status = replace(status, question_ids=question_ids)
-    if status is not None and owner is not None:
-        status = replace(status, owner=owner[0])
-    return _settle_ending(app, ref.work_id, status, now)
-
-
-def _settle_ending(app: Any, work_id: str, status: Any, now: datetime) -> Any:
-    """Give an ended Work its time to settle from when it was first seen ended (#4753).
-
-    The deck asks ``ENDING_SETTLE`` after a turn ends with no next step. Counted from the
-    turn's end, that time was long past for a Work that rested until now (Ready for merge
-    until its Merge was pressed, In review until its pass), so it was asked at once, seconds
-    before the deck's own next message: 47 of 77 such requests in a week followed a Merge
-    press. The status's deadline is that time, so the Work refresher wakes for it; kept in
-    this process's memory, so a restart only starts the time again.
-    """
-    from ..work_derived import ENDED, ENDING_SETTLE
-
-    seen = getattr(app.state, "work_ended_seen", None)
-    if seen is None:
-        seen = app.state.work_ended_seen = {}
-    if status is None or status.kind != ENDED or status.at is None:
-        seen.pop(work_id, None)
-        return status
-    ended, since = seen.get(work_id, (None, None))
-    if ended != status.at or since is None:
-        since = max(status.at, now)
-        seen[work_id] = (status.at, since)
-    ask_at = since + ENDING_SETTLE
-    return replace(status, ask_at=ask_at, deadline=ask_at if now < ask_at else None)
-
-
-def _deck_merges(app: Any, work_id: str, outputs: Sequence[Any]) -> datetime | None:
-    """Since when the deck holds this Work's merge itself, else ``None`` (#4753).
-
-    Two cases, in both of which nothing is the agent's to do, so the Work rests as if its
-    agent had registered a merge wait. A person pressed Merge and the release is merging: from
-    the press. Or the release waits only on GitHub's checks at a reviewed and tested head,
-    pressed or not (a project that merges on its own never is): from the press, else from when
-    that hold began. Not when the release says the agent owes something (no test run started,
-    a press held for a CI fix, any other hold): those keep the deck's request for a next step.
-    Unreadable is no, and so is a press with no time (an old record) that nothing else dates.
-    """
-    from ..work_release import _held_for_fix
-
-    store = getattr(getattr(app.state, "work_release", None), "store", None)
-    if store is None or not any(not o.settled and not o.draft for o in outputs):
-        return None
-    try:
-        entry = store.get(work_id)
-    except Exception:  # noqa: BLE001 -- unreadable: no wait of the deck's is assumed
-        return None
-    if not isinstance(entry, Mapping) or entry.get("needs_verify") or _held_for_fix(dict(entry)):
-        return None
-    asked, hold = entry.get("asked"), entry.get("hold")
-    at = asked.get("at") if isinstance(asked, Mapping) else None
-    if entry.get("waiting_checks"):
-        if _epoch(at) is None and isinstance(hold, Mapping):
-            at = hold.get("since")
-    elif hold:
-        return None
-    at = _epoch(at)
-    return datetime.fromtimestamp(at, UTC) if at is not None else None
+    """The rows this deck's own sections keep: none Other decks lists (#4450)."""
+    return [row for row in rows if row.card.work_id not in theirs]
 
 
 def _epoch(value: object) -> float | None:
@@ -2229,64 +1282,6 @@ def _epoch(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     return float(value)
-
-
-def _posted_spec(
-    app: Any, ref: WorkRef, card: WorkCard, chat_id: str
-) -> tuple[datetime, str, str] | None:
-    """``(posted at, url, revision)`` of a spec-only Work's spec waiting for approval, else
-    ``None``.
-
-    The issue carries its project's spec-only label, no pull request is open, and the owning
-    chat's newest comment on the issue (``chat_notes``, the deck's own logins) is its spec,
-    marked with ``SPEC_MARKER`` as its brief says, and known to be the issue's newest comment
-    (``issue_latest_comment``): verified repeat evidence is ignored (#5612). Other replies leave the
-    Work to the rules below as usual (#3247). ``(posted, url, rev, note)``: ``rev`` names
-    the spec an Approve spec press approves (#5383). Once an approval's message row is
-    waiting, being sent, sent or maybe sent (``spec_approval.standing``), or unreadable, the
-    spec still waits, so no next-step ask is sent, but ``rev`` is empty (no button) and
-    ``note`` says why, with the chat to look at.
-    """
-    from .. import spec_approval
-
-    if not chat_id or any(output.is_open for output in card.outputs):
-        return None
-
-    def spec_only_label() -> str:
-        policy = app.state.work_release.ports.policy(ref.repository)
-        return str(getattr(policy, "spec_only_label", "") or "")
-
-    # Reading a policy stats every poller manifest (#4639). A failed read is not remembered.
-    try:
-        label = _per_pass(("spec_only_label", ref.repository.lower()), spec_only_label)
-    except Exception:  # noqa: BLE001 -- no policy read: no spec-only label known
-        return None
-    if not carries_label({"labels": list(card.labels)}, label):
-        return None
-    try:
-        note = spec_approval.posted_note(app, ref, chat_id)
-    except Exception:  # noqa: BLE001 -- no reliable spec
-        return None
-    if note is None:
-        return None
-    try:
-        posted = datetime.fromisoformat(note.created_at.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    rev = spec_approval.revision(note.comment_id, note.body)
-    try:
-        load = spec_approval.loader(getattr(app.state, "scheduled_messages", None))
-        standing = spec_approval.standing(load, ref.work_id, rev).state
-    except Exception:  # noqa: BLE001 -- unread approvals: never offer the press again
-        logger.warning("spec approvals of %s unread", ref.work_id, exc_info=True)
-        return _aware(posted), note.url, "", "its approvals could not be read; look at the chat"
-    if standing == spec_approval.APPROVED:
-        return _aware(posted), note.url, "", "approved; its agent was told to build it"
-    if standing == spec_approval.UNSURE:
-        return _aware(posted), note.url, "", (
-            "an approval may have reached its agent; look at the chat"
-        )
-    return _aware(posted), note.url, rev, ""
 
 
 #: A hand-over's value: a plain email, as the project's board reads it (#5109).
@@ -2321,7 +1316,7 @@ def _read_tester(app: Any, ref: WorkRef, depth: int = 0) -> tuple[str, datetime 
     """
 
     def marker_name() -> str:
-        policy = app.state.work_release.ports.policy(ref.repository)
+        policy = _policy(app, ref.repository)
         return str(getattr(policy, "testing_marker", "") or "")
 
     key = (ref.repository.lower(), ref.number)
@@ -2390,151 +1385,6 @@ def _tester_of(newest: tuple[Any, str] | None) -> tuple[str, datetime | None] | 
     return (first[:1].upper() + first[1:]) or email, since
 
 
-@dataclass(frozen=True)
-class _PrHold:
-    """What a Work's own open pull request waits for, as the release last said it (#3097)."""
-
-    words: str = ""
-    person: bool = False
-    since: datetime | None = None
-    findings_at: datetime | None = None
-    findings_told: bool = False
-    passed_at: datetime | None = None
-    # The release holds it on a head no review passed, and no verdict came at any open pull
-    # request's head (#4579): stuck that way for hours, no review ever started.
-    unreviewed: bool = False
-
-
-def _pr_hold(
-    app: Any, work_id: str, answers: Sequence[tuple[Any, review_history.HeadReview]]
-) -> _PrHold:
-    """The release's last hold of this Work, a reviewer's findings since, and its last pass.
-
-    ``answers`` is each open pull request's review at the head the card holds (#3956). A Work
-    the release has not looked at since this was recorded reads from those alone: an open
-    pull request with no pass at its head is not reviewed there, which is how a lost pass
-    looked (#3097).
-    """
-    store = getattr(getattr(app.state, "work_release", None), "store", None)
-    try:
-        entry = store.get(work_id) if store is not None else {}
-    except Exception:  # noqa: BLE001 -- unreadable: the wait stands without its reason
-        return _PrHold()
-    entry = entry if isinstance(entry, Mapping) else {}
-    passes = [found for _output, found in answers if found.passed]
-    passed_at = max((_stamp(found.verdict_at) for found in passes), default=None)
-    hold = entry.get("hold") if isinstance(entry.get("hold"), Mapping) else {}
-    since = _stamp(hold.get("since"))
-    words, person = str(hold.get("words") or ""), bool(hold.get("person"))
-    if len(answers) > 1 and words:
-        # "Its pull request" names none of several (#4089).
-        pressed = "Merge pressed; " if words.startswith("Merge pressed; ") else ""
-        words = pressed + hold_line(hold)
-    light = _light_line(app, answers)
-    if hold and light and words:
-        # Beside the hold, not only in its place (#4401 review): which review a held light
-        # pull request takes is what the person reads it for.
-        words = f"{words}. {light}"
-    if not hold and entry.get("needs_verify"):
-        words = "no test run started"
-    elif not hold and light:
-        words = light
-    elif not hold and any(
-        not output.draft and output.head and not found.passed
-        for output, found in answers
-    ):
-        words = "not reviewed at its head"
-    findings = max(
-        (found for _output, found in answers if found.findings_at is not None),
-        key=lambda found: found.findings_at or 0.0,
-        default=None,
-    )
-    found_at = _stamp(findings.findings_at) if findings is not None else None
-    if found_at is not None and since is not None and found_at < since:
-        found_at = None  # answered since: the hold moved on
-    return _PrHold(
-        words=words,
-        person=person,
-        since=since,
-        findings_at=found_at,
-        findings_told=bool(found_at is not None and findings.findings_told),
-        passed_at=passed_at,
-        unreviewed=_never_reviewed(hold, answers),
-    )
-
-
-def _never_reviewed(
-    hold: Mapping[str, Any], answers: Sequence[tuple[Any, review_history.HeadReview]]
-) -> bool:
-    """The release holds the Work on one pull request with green tests and no review at its
-    head, and that head has no verdict, findings or review asked (#4579)."""
-    named = unreviewed_at(str(hold.get("why") or ""))
-    if named is None or hold.get("green") is not True:
-        return False
-    ref, head = named
-    return any(
-        f"{output.repository}#{output.number}".lower() == ref
-        and str(output.head or "").lower().startswith(head)
-        and not (found.verdict or found.findings_at or found.review_since)
-        for output, found in answers
-    )
-
-
-def _light_line(app: Any, answers: Sequence[tuple[Any, review_history.HeadReview]]) -> str:
-    """The lighter-review line of an open pull request at its head (#4399), "" for none.
-
-    Rows exist only in repositories whose manifest entry says ``light_review``, so nowhere
-    else shows it. A light head has no reviewer, so "not reviewed" would mislead there.
-    """
-    from ..light_review import STICKY_KINDS, line_for
-
-    db = getattr(app.state, "db", None)
-    if db is None:
-        return ""
-    events = getattr(getattr(app.state, "app_state", None), "review_events", None)
-    for output, _found in answers:
-        if output.draft or not output.head:
-            continue
-        pull = f"{output.repository}#{output.number}".lower()
-        try:
-            row = db.light_review_row(pull)
-        except Exception:  # noqa: BLE001 -- unread: the line stands without it
-            continue
-        # As ``LightReview.view`` reads it: a review asked or answered makes it full.
-        reviewed = False
-        if row and events is not None:
-            with contextlib.suppress(Exception):
-                reviewed = any(event.kind in STICKY_KINDS for event in events(pull))
-        line = (
-            line_for(row, output.head, reviewed, command=_light_command(app, pull)) if row else None
-        )
-        if line:
-            return str(line["text"])
-    return ""
-
-
-_LIGHT_POLICIES: dict[str, Any] = {}
-
-
-def _light_command(app: Any, pull: str) -> str:
-    """The command a light head of ``pull`` merges on (#5068), from the manifests, re-read only
-    when one moves; ``bin/test.sh`` when they cannot be read."""
-    import shlex
-
-    from ..work_release import LIGHT_SCRIPT, Policies
-
-    repository = pull.partition("#")[0]
-    try:
-        root = str(app.state.config.poller.root)
-        policies = _LIGHT_POLICIES.get(root)
-        if policies is None:
-            policies = _LIGHT_POLICIES[root] = Policies(root)
-        command = policies(repository).light_command(repository)
-    except Exception:  # noqa: BLE001 -- unread: the default command names it
-        command = LIGHT_SCRIPT
-    return shlex.join(command)
-
-
 def _stamp(value: Any) -> datetime | None:
     try:
         return datetime.fromtimestamp(float(value), UTC) if value else None
@@ -2542,187 +1392,8 @@ def _stamp(value: Any) -> datetime | None:
         return None
 
 
-def _landed_unanswered(session: Any) -> bool:
-    """The chat's last message is a user's, and no turn moved since it landed (#5000): no
-    reply, no tool call, no reasoning (``last_progress``, which a text-less turn moves too)."""
-    if session is None or getattr(session, "last_role", "") != "user":
-        return False
-    landed = getattr(session, "last_message_at", None)
-    if landed is None:
-        return False
-    moved = getattr(session, "last_progress", None)
-    return moved is None or _aware(moved) <= _aware(landed)
-
-
 def _aware(value: datetime) -> datetime:
     return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
-
-
-def _open_deck_verification(job: Any, work_id: str) -> bool:
-    """A queued or running verification job for this Work that no Run owns (#2965)."""
-    return (
-        isinstance(job, Mapping)
-        and job.get("purpose") == "verification"
-        and str(job.get("work_id") or "").casefold() == work_id.casefold()
-        and not job.get("run_id")
-        and job.get("state") in {"queued", "running"}
-    )
-
-
-def _verification_starts(jobs: Sequence[Any], work_id: str, verification: Any) -> list[datetime]:
-    """When each of this Work's open verification jobs was queued (#4562).
-
-    A Run's job is the card's ``verification``, named by its id; a deck-run Work's has none
-    and is this Work's open verification job in the queue (``_open_deck_verification``).
-    """
-    run_job = str(getattr(verification, "job_id", "") or "")
-    starts = []
-    for job in jobs:
-        if not isinstance(job, Mapping):
-            continue
-        ours = (run_job and str(job.get("id") or "") == run_job) or _open_deck_verification(
-            job, work_id
-        )
-        stamp = job.get("submitted_at")
-        if ours and isinstance(stamp, (int, float)) and stamp > 0:
-            starts.append(datetime.fromtimestamp(float(stamp), UTC))
-    return starts
-
-
-def _waits_on_own_head(wait: Any, own_heads: set[tuple[str, str]]) -> bool:
-    """Whether ``wait`` is a CI wait on the head of a pull request a Ready covers."""
-    sha = str(wait.sha or "").lower()
-    return (
-        wait.kind == KIND_COMMIT
-        and len(sha) >= 7
-        and any(
-            repository == wait.repository.casefold() and head.startswith(sha)
-            for repository, head in own_heads
-        )
-    )
-
-
-def _wait_words(wait: Any, own_pulls: set[tuple[str, int]]) -> str:
-    """What a Work's line says it waits on, never naming a pull request (#3720)."""
-    if wait.kind not in {KIND_PULL_REQUEST, KIND_REVIEW}:
-        return wait.target
-    own = (wait.repository.casefold(), wait.number) in own_pulls
-    what = "its pull request" if own else "another pull request"
-    return what if wait.kind == KIND_PULL_REQUEST else f"the review of {what}"
-
-
-def _queue_places(app: Any, work_id: str) -> list[tuple[str, int, int, int]]:
-    """``(pull, place, size, rounds)`` per pull request of this Work in a merge queue (#3022)."""
-    store = getattr(getattr(app.state, "work_release", None), "store", None)
-    if store is None:
-        return []
-    try:
-        return sorted(store.place(work_id))
-    except Exception:  # noqa: BLE001 -- unreadable: in no queue
-        return []
-
-
-def _shown_pulls(card: Any) -> list[tuple[str, str, bool]]:
-    """The Work's pull requests as its page shows them, ``(ref, state, draft)``, for the
-    release's Merge reads (#4172 review): the web cannot ask the services process for them."""
-    return [
-        (f"{output.repository}#{output.number}".lower(), output.state, output.draft)
-        for output in card.outputs
-    ]
-
-
-def _release_read(release: Any, name: str, work_id: str, *args: Any) -> str:
-    """One of the release's words about an early Merge (#3320); "" when it has none."""
-    read = getattr(release, name, None)
-    try:
-        return str(read(work_id, *args) or "") if read is not None else ""
-    except Exception:  # noqa: BLE001 -- unreadable: nothing offered
-        return ""
-
-
-def _shippable(snapshot: Any, card: Any) -> tuple[str, ...]:
-    """The card's open pull requests whose head stands at findings or an escalation of its
-    review, with no newer review running (#4212): what Ship now, fix later may ship. Also one
-    whose Ship now press passed it but did not finish (#4212 review): its merge holds until a
-    press finishes it. The router checks each head live again when pressed."""
-    history = getattr(snapshot, "review_events", None) or {}
-    state = getattr(snapshot, "state", None)
-    found: list[str] = []
-    split: list[tuple[str, str]] = []
-    heads: set[str] = set()
-    began = getattr(card, "round_started_at", None)
-    since = began.timestamp() if began else 0
-    for output in getattr(card, "outputs", ()):
-        if not output.is_open or len(output.head or "") < 7:
-            continue
-        pull = f"{output.repository}#{output.number}".lower()
-        events = history.get(pull, ())
-        if review_history.shippable(events, output.head) is not None or _ship_unfinished(
-            state, pull, _ship_head(events, output.head)
-        ):
-            found.append(pull)
-            heads.add(output.head.lower())
-        elif (
-            earlier := review_history.split_head(events, output.head)
-        ) and not review_limit.decision(events, since).stopped:
-            # A stopped Work's newer commit is the owner's to merge on GitHub (#5670).
-            split.append((pull, earlier))
-    # A fix pushed on top of the findings and not yet answered: the reviewed commit may still
-    # ship, in a pull request the deck opens for it (``pull@head``, #4212 review). Not once it
-    # shipped, nor while that pull request is offered at it itself (a press to finish).
-    found.extend(
-        f"{pull}@{head}"
-        for pull, head in split
-        if head not in heads and not _split_shipped(state, card, head)
-    )
-    return tuple(found)
-
-
-def _split_shipped(state: Any, card: Any, head: str) -> bool:
-    """Whether this Work already shipped ``head`` in a pull request of its own (#4212).
-    Unread is shipped: nothing is offered twice on a guess."""
-    ref = WorkRef.from_work_id(getattr(card, "work_id", ""))
-    if ref is None or state is None:
-        return True
-    try:
-        records = state.shipped_by_work(f"{ref.repository}#{ref.number}".lower())
-    except Exception:  # noqa: BLE001 - unread: not offered
-        return True
-    return any(record.head == head and record.shipped for record in records)
-
-
-def _ship_head(events: Any, head: str) -> str:
-    """The head a Ship now press passed, when ``head``'s standing verdict is that pass."""
-    return review_history.ship_pass_head(events, head)
-
-
-def _ship_unfinished(state: Any, pull: str, head: str) -> bool:
-    """Whether the Ship now press that passed ``pull`` at ``head`` is not finished; the one
-    rule the release holds the merge by (``AppState.ship_unfinished``). Unread is not."""
-    if not head:
-        return False
-    try:
-        return bool(state.ship_unfinished(pull, head))
-    except Exception:  # noqa: BLE001 -- unreadable: nothing offered
-        return False
-
-
-def _ship_findings(
-    snapshot: Any, card: Any, shippable: tuple[str, ...]
-) -> tuple[tuple[str, str], ...]:
-    """``(pull, first line)`` of the findings Ship now would leave, for every such pull
-    request (#4212 D10 and review); a line is "" when the history kept no words."""
-    history = getattr(snapshot, "review_events", None) or {}
-    split = dict(entry.partition("@")[::2] for entry in shippable if "@" in entry)
-    found = []
-    for output in getattr(card, "outputs", ()):
-        pull = f"{output.repository}#{output.number}".lower()
-        if pull in shippable or pull in split:
-            events = history.get(pull, ())
-            head = split.get(pull) or _ship_head(events, output.head) or output.head
-            text, _url = review_history.findings_text(events, head)
-            found.append((pull, review_history.first_finding(text)))
-    return tuple(found)
 
 
 def _shipped_of(state: Any, ref: Any, card: Any = None) -> tuple[str, ...]:
@@ -2741,285 +1412,17 @@ def _shipped_of(state: Any, ref: Any, card: Any = None) -> tuple[str, ...]:
     return tuple(
         record.pull
         for record in records
-        if not work_rounds.is_earlier(record.pull, earlier)
+        if not _is_earlier(record.pull, earlier.earlier)
         and record.fix != review_history.FIX_DECLINED
     )
 
 
-def work_pulls(card: Any) -> list[str]:
-    """``owner/repo#n`` of every pull request of the Work, this round's and earlier ones'."""
-    outputs = (*getattr(card, "earlier_outputs", ()), *getattr(card, "outputs", ()))
-    return list(dict.fromkeys(f"{o.repository}#{o.number}".lower() for o in outputs))
-
-
-def design_verdicts(app: Any, ref: WorkRef) -> tuple[dict[str, str], dict[str, str]]:
-    """The issue's design verdicts and their messages (#5049), from the deck's own record;
-    none when this deck reviews no designs or the record is unreadable."""
-    review = getattr(getattr(app.state, "config", None), "review", None)
-    ledger = getattr(review, "ledger_path", None)
-    if not ledger:
-        return {}, {}
-    issue = f"{ref.repository}#{ref.number}".lower()
-    verdicts = design_review.Verdicts.beside(Path(ledger))
-    return verdicts.of(issue), verdicts.texts(issue)
-
-
-def work_review_findings(app: Any, ref: WorkRef, card: Any) -> review_findings.ReviewFindings:
-    """Every review finding of the Work and what became of it (#5049): each pull request's
-    kept and live history together, its Ship now records, and the design verdicts. Read from
-    the deck's own database and files only; unreadable is none, never a failed page."""
-    state = app.state.app_state
-    try:
-        # A head whose findings the owner left as shipped (#4797) has no fix to come.
-        shipped = {
-            (record.pull.lower(), record.head.lower(), record.fix == review_history.FIX_DECLINED)
-            for record in state.shipped_by_work(f"{ref.repository}#{ref.number}")
-        }
-        code: list[review_findings.Finding] = []
-        for pull in work_pulls(card):
-            events = review_findings.merged(
-                state.kept_review_events(pull), _work_history(app, state.review_events(pull))
-            )
-            heads = [head for name, head, left in shipped if name == pull and not left]
-            kept = [head for name, head, left in shipped if name == pull and left]
-            code.extend(review_findings.code_findings(pull, events, heads, kept))
-        verdicts, texts = design_verdicts(app, ref)
-        design = review_findings.design_findings(
-            f"{ref.repository}#{ref.number}", verdicts, texts
-        )
-    except Exception:  # noqa: BLE001 - the section is history, never a reason to fail the page
-        logger.warning("work page: review findings unreadable for %s", ref.work_id, exc_info=True)
-        return review_findings.ReviewFindings()
-    return review_findings.ReviewFindings(tuple(code), tuple(design))
-
-
-def _release_line(app: Any, card: WorkCard) -> str:
-    """Where an epic's release stands (#5269): not open yet and why, under review, ready for the
-    press, or pressed. Read from the release's own row and the card, never from GitHub."""
-    if not card.epic_release and not card.epic_merges:
-        return ""
-    entry = _release_entries(app).get(card.work_id) or {}
-    number = card.work_id.rpartition("#")[2]
-    why = str((entry.get(work_release.RELEASE_PREPARE) or {}).get("text") or "")
-    members = (entry.get(work_release.RELEASE_SET) or {}).get("pulls") or ()
-    opened = [
-        output for output in card.outputs
-        if output.is_open and f"{output.repository}#{output.number}".lower() in members
-    ]
-    # Named before the press, so a part labelled by mistake is seen in time (#5305). Not while
-    # the release waits: the list is the last opened release's, and such a part may hold it now.
-    left = () if why else (entry.get(work_release.RELEASE_SET) or {}).get("after") or ()
-    after = work_release.after_text(left)
-    if not opened:
-        if why == work_release.ALREADY_RELEASED:
-            return f"Release done: everything in epic/{number} is released."
-        if (entry.get(work_release.RELEASE_PREPARE) or {}).get("over"):
-            return f"Release done, but {why}."
-        merged = {
-            f"{output.repository}#{output.number}".lower()
-            for output in card.outputs
-            if output.state == "merged"
-        }
-        if not why and members and merged.issuperset(members):
-            return "Release merged."  # until the deck's next look at the epic
-        why = why or f"the deck opens it once every part is in epic/{number}"
-        return f"Release not open yet: {why}."
-    names = ", ".join(output.label for output in opened)
-    if entry.get("asked"):
-        once = "merge once every one is" if len(opened) > 1 else "merges once it is"
-        return f"Release pressed: {names} {once} reviewed and green.{after}"
-    if why:
-        return f"Release open, but it waits: {why}. Nothing merges before that."
-    if getattr(card.derived, "kind", "") in {"ready", "testing"} or getattr(
-        card.derived, "ready_pr", None
-    ):
-        return f"Release ready: one press of Release merges {names}.{after}"
-    return f"Release under review: {names}. Nothing merges until you press Release.{after}"
-
-
-def _release_handles(release: Any, work_id: str) -> bool:
-    """Does the deck release this Work? Unreadable is no."""
-    try:
-        return bool(release is not None and release.handles(work_id))
-    except Exception:  # noqa: BLE001 - nothing offered on an unreadable release
-        return False
-
-
-def _review_hold_words(app: Any, repository: str, number: int, head: str = "") -> str:
-    """`` (not started: <why>; next try 14:05)`` when the router kept the review start of
-    ``repository#number`` back and said why (#5532); "" otherwise or unreadable."""
-    from ..work_derived import clock
-
-    read = getattr(getattr(app.state, "work_router", None), "review_hold", None)
-    try:
-        hold = read(f"{repository}#{number}".lower(), head) if read is not None else None
-    except Exception:  # noqa: BLE001 -- unreadable: the wait reads as before
-        logger.debug("review hold unreadable for %s#%s", repository, number, exc_info=True)
-        return ""
-    if not hold:
-        return ""
-    words = f" (not started: {str(hold['held']).rstrip('.')}"
-    if hold.get("retry_at"):
-        words += f"; next try {clock(datetime.fromtimestamp(hold['retry_at'], UTC))}"
-    return words + ")"
-
-
-def _held_for_agent(app: Any, repository: str, number: int) -> bool:
-    """Whether ``repository#number``'s review waits on its agent's pre-review checklist
-    (#3880); unreadable is no."""
-    held = getattr(getattr(app.state, "work_router", None), "pre_review_held", None)
-    if held is None:
-        return False
-    try:
-        return bool(held(f"{repository}#{number}".lower()))
-    except Exception:  # noqa: BLE001 -- unreadable: the wait stands as before
-        logger.debug("pre-review hold unreadable for %s#%s", repository, number, exc_info=True)
-        return False
-
-
-def _design_waits(app: Any, work_id: str) -> bool | None:
-    """Whether the Work's design review was asked for and has not answered (#4781,
-    ``work_router.design_asked``), or waits on the owner at the series limit (#4800);
-    None when managed history needs attention."""
-    from .. import managed_design
-    from ..work_router import design_asked
-
-    config = getattr(app.state, "config", None)
-    issue = work_id.removeprefix("github_issue:")
-    try:
-        if config is None or "#" not in issue:
-            return False
-        waiting = design_asked(
-            config.github_webhook.path,
-            config.review.ledger_path,
-            issue,
-            time.time(),
-            managed_design.path(app),
-        )
-        return waiting
-    except Exception:  # noqa: BLE001 -- suppress advice on unreadable managed history
-        logger.debug("design review of %s unread", work_id, exc_info=True)
-        return None if managed_design.path(app) is not None else False
-
-
-def _pre_review_waits(
-    app: Any, state: Any, work_id: str, projection: Any = None, drafts: Iterable[str] = ()
-) -> str:
-    """The line naming the Work's pull requests whose review waits on the agent's pre-review
-    checklist (#3880), which has no time limit; "" when none does. ``drafts`` (lower-case
-    ``owner/repo#n``) are open drafts, which wait on no checklist (#5184)."""
-    from ..work_router import work_pulls
-
-    held = getattr(getattr(app.state, "work_router", None), "pre_review_held", None)
-    if held is None:
-        return ""
-    try:
-        skip = {pull.lower() for pull in drafts}
-        # Only the current round's (#4585): an earlier round's hold is no wait of this one.
-        rounds = work_rounds.load(getattr(app.state, "control_db", None), [work_id])
-        pulls = [
-            pull
-            for pull in work_rounds.current(
-                work_pulls(state, work_id, projection), rounds.get(work_id)
-            )
-            if pull.lower() not in skip and held(pull)
-        ]
-    except Exception:  # noqa: BLE001 -- unreadable: the page stands without the line
-        logger.debug("pre-review holds unreadable for %s", work_id, exc_info=True)
-        return ""
-    if not pulls:
-        return ""
-    waiting = _design_waits(app, work_id)
-    if waiting is None:
-        return ""
-    if waiting:
-        return (
-            f"Pre-review: the review of {', '.join(pulls)} waits on the Work's design review;"
-            " the agent goes through its checklist once the design passes."
-        )
-    return (
-        f"Pre-review: waiting for the agent to go through its checklist on {', '.join(pulls)}."
-        " The review starts once it has."
-    )
-
-
-def _awaiting_merge(app: Any, work_id: str) -> dict:
-    """``pull -> head`` while the release waits only for a person's Merge (#2960)."""
-    store = getattr(getattr(app.state, "work_release", None), "store", None)
-    if store is None:
-        return {}
-    try:
-        awaiting = store.get(work_id).get("awaiting_merge") or {}
-    except Exception:  # noqa: BLE001 -- unreadable: nothing is ready
-        return {}
-    return awaiting if isinstance(awaiting, dict) else {}
-
-
-@dataclass(frozen=True)
-class _LiveState:
-    """The live check of a merged Work (#3141): asked and not answered, or its answer."""
-
-    pending: bool = False
-    result: str = ""
-    line: str = ""
-    at: datetime | None = None  # when the agent recorded ``result``
-
-
-def _try_superseded(
-    state: Any,
-    projection: Any,
-    ref: Any,
-    owner: Any,
-    live: _LiveState,
-    wait_starts: Sequence[datetime],
-) -> bool:
-    """Whether the Work went back to work after asking a person to try it (#4562).
-
-    True when the check says ``needs_person``, a person wrote to the Work's owning chat or one
-    of its side chats after it, and a wait began after that message. A reply that ends with
-    no new wait stays Waiting for a try (#4210); so does one with only older waits.
-    """
-    if live.result != "needs_person" or live.at is None or owner is None:
-        return False
-    chats = {owner[0]}
-    lookup = getattr(projection or state.work_projection(), "get", None)
-    work = lookup(ref) if lookup is not None else None
-    for membership in getattr(work, "memberships", ()):
-        provenance = getattr(membership, "provenance", ())
-        if any(p.evidence == WorkEvidence.SIDE_CHAT for p in provenance):
-            chats.add(membership.chat_id)
-    reader = getattr(state, "person_message_at", None)
-    person_at = reader(chats) if reader is not None else None
-    if person_at is None or _aware(person_at) <= live.at:
-        return False
-    return any(start > _aware(person_at) for start in wait_starts)
-
-
-def start_follow_up_round(app: Any, card: Any) -> bool:
-    """Start a new round of ``card``'s Work for a person's message, when its round is over.
-
-    ``work_rounds.follow_up_due`` decides from the card, the release store and the live
-    check; the release store is read here, never written: its keys of the old round are the
-    services process's to drop (#4585). An unread store starts nothing."""
-    control = getattr(app.state, "control_db", None)
-    if card is None or control is None:
-        return False
-    store = getattr(getattr(app.state, "work_release", None), "store", None)
-    try:
-        merged_now = bool(store.get(card.work_id).get("merged_now")) if store else False
-    except Exception:  # noqa: BLE001 -- unread: the release may be following a merge
-        return False
-    live = _live_state(app, card.work_id, card.round_started_at)
-    if not work_rounds.follow_up_due(
-        card.outputs,
-        asked_pending=live.pending,
-        merged_now=merged_now,
-        result=live.result,
-        checked_at=live.at,
-    ):
-        return False
-    earlier = {round_key(output): output.state for output in card.outputs if output.settled}
-    return work_rounds.start(control, card.work_id, earlier, work_rounds.FOLLOW_UP)
+def _is_earlier(pull: str, earlier: frozenset[str]) -> bool:
+    """Whether ``pull`` (a URL or ``owner/repo#n``) is one of an earlier round's (#4585)."""
+    parts = pull.rstrip("/").split("/")
+    if len(parts) >= 4 and parts[-2] == "pull" and parts[-1].isdigit():
+        return f"{parts[-4]}/{parts[-3]}#{parts[-1]}".lower() in earlier
+    return pull.lower() in earlier
 
 
 def _this_round(press: Any, since: datetime | None) -> Any:
@@ -3032,107 +1435,6 @@ def _this_round(press: Any, since: datetime | None) -> Any:
     except ValueError:
         return press
     return press if _aware(at) >= _aware(since) else None
-
-
-def _live_state(app: Any, work_id: str, since: datetime | None = None) -> _LiveState:
-    """Whether the deck asked this Work's agent to check it live, and what it recorded.
-
-    Pending from the ask until a result recorded after it; a result recorded before the ask
-    was about an earlier merge. Unreadable is no ask, so the Finish line stands. ``since`` is
-    when the Work's current round started (#4585): an ask or a result before it is an
-    earlier round's, so it is neither pending nor shown.
-    """
-    store = getattr(getattr(app.state, "work_release", None), "store", None)
-    asked_at, open_at, deferred = None, None, False
-    if store is not None:
-        try:
-            entry = store.get(work_id)
-            asked = entry.get("live_check_asked")
-            deferred = bool(entry.get(epic_waits.DEFERRED))
-            kept = entry.get(epic_waits.CHECK_OPEN)
-        except Exception:  # noqa: BLE001 -- unreadable: nothing was asked
-            asked = kept = None
-        if isinstance(kept, dict) and isinstance(kept.get("at"), (int, float)):
-            open_at = datetime.fromtimestamp(float(kept["at"]), UTC)
-        if isinstance(asked, dict) and isinstance(asked.get("at"), (int, float)):
-            asked_at = datetime.fromtimestamp(float(asked["at"]), UTC)
-    control = getattr(app.state, "control_db", None)
-    reader = getattr(control, "work_live_check", None)
-    check = None
-    if reader is not None:
-        try:
-            check = reader(work_id)
-        except Exception:  # noqa: BLE001 -- unreadable: no answer yet
-            check = None
-    checked_at = _aware(check.checked_at) if check is not None and check.checked_at else None
-    # A check a part was asked stays owed across rounds, and so does one held back by it
-    # (#5269): neither is an earlier round's.
-    owed = deferred or (open_at is not None and (checked_at is None or checked_at < open_at))
-    if since is not None:
-        since = _aware(since)
-        if asked_at is not None and asked_at < since:
-            asked_at = None
-        if checked_at is None or checked_at < since:
-            check, checked_at = None, None
-    if owed or (asked_at is not None and (checked_at is None or checked_at < asked_at)):
-        return _LiveState(pending=True)
-    if check is None:
-        return _LiveState()
-    return _LiveState(result=check.result, line=check.line, at=checked_at)
-
-
-def _waiting_on_tests(app: Any, work_id: str) -> bool:
-    """Does the release hold this Work only for a verification nobody ran (#2999)?
-
-    Its review passed and no job is running or failed at its head: a red run is the agent's
-    to fix, never to run again.
-    """
-    store = getattr(getattr(app.state, "work_release", None), "store", None)
-    if store is None:
-        return False
-    try:
-        return bool(store.get(work_id).get("needs_verify"))
-    except Exception:  # noqa: BLE001 -- unreadable: the full list of endings is asked
-        return False
-
-
-def _final_clear(finals: Sequence[dict], outputs: Sequence[Any]) -> bool:
-    """Whether the final offer has every finding fixed (#5738) and is for exactly these pull
-    requests at the heads the card holds now."""
-    from .. import final_review
-
-    if not final_review.clear(finals):
-        return False
-    members = finals[0]["members"]
-    live = {f"{output.repository}#{output.number}".lower(): output for output in outputs}
-    return set(members) == set(live) and all(
-        output.settled
-        or (members[ref]["head"] == output.head and not output.draft and not output.conflicting)
-        for ref, output in live.items()
-    )
-
-
-def _ready_for_merge(app: Any, work_id: str, outputs: Sequence[Any]) -> Any:
-    """The open pull request a Ready for merge line names, or ``None``.
-
-    Ready only when the release's answer covers every open, ready pull request of the Work at
-    the head the card holds now: a push since then is a new head nobody reviewed yet.
-    """
-    from ..work_release import same_commit
-
-    awaiting = _awaiting_merge(app, work_id)
-    offered = [output for output in outputs if not output.settled and not output.draft]
-    if not awaiting or not offered:
-        return None
-    if any(output.conflicting for output in offered):
-        # GitHub says one cannot merge as it is (#4217): never offered for Merge, even before
-        # the release has read it and told the agent.
-        return None
-    for output in offered:
-        head = awaiting.get(f"{output.repository}#{output.number}".lower())
-        if not isinstance(head, str) or not same_commit(output.head, head):
-            return None
-    return offered[0]
 
 
 def _card_inputs(
@@ -3176,13 +1478,8 @@ def _card_inputs(
         for key in (*legs, *owned_keys)
     )
     # File-only transitions and handoffs can precede a topic change (#5470).
-    issue = f"{ref.repository}#{ref.number}".lower()
-    designing = _design_reviews(app, snapshot).get(issue)
-    evidence = getattr(snapshot, "designs", None)
-    unknown = evidence is not None and (issue in evidence.unknown or "*" in evidence.unknown)
     handoffs = getattr(snapshot, "message_handoffs", None) or {}
     by_value = (
-        designing, unknown, evidence.attempts.get(issue) if evidence else None,
         tuple(handoffs.get(m.chat_id) for m in memberships),
         tuple(_restart_nudged(snapshot, m.chat_id) for m in memberships),
         ref,
@@ -3211,9 +1508,11 @@ def _card_inputs(
         start_chat_title(snapshot, ref.work_id),
         snapshot.backlog.issue(ref.repository, ref.number) if snapshot.backlog else None,
         work_project(ref.repository, snapshot.board),
+        # A Continue moves the Controller's chat to a new leg with no topic of this Work's.
+        controller_chat_link(state, ref.repository, ref.number)
+        if facts.controller is not None
+        else None,
     )
-    if costly:
-        by_value = (*by_value, _derived_key(app, snapshot, ref))
     return by_value, by_identity
 
 
@@ -3376,13 +1675,13 @@ def _card(
         chat_reviews=snapshot.chat_reviews,
         jobs=work_jobs(jobs, chats),
     )
-    opening = opening_chat(message_target(built, chats, _can_send(app)), chats)
+    if facts.controller is not None:
+        # A Controller Work's own chat is not among the old router's records (#5886).
+        main = controller_chat_link(snapshot.state, ref.repository, ref.number)
+        built = replace(built, main_chat=main)
+    opening = opening_chat(message_target(built, chats, _can_send(app)), chats, built.main_chat)
     if opening is not None:
         built = replace(built, chat_href=opening[1], chat_key=opening[0])
-    # A Work no agent works on yet has no chat to derive a status from (#3558).
-    derived = None if built.start_label else derived_for(app, snapshot, ref, built, jobs)
-    if derived is not None:
-        built = replace(built, derived=derived)
     return built, chats
 
 
@@ -3547,7 +1846,7 @@ def _placed_pulls(
 
     Unreadable, the branch rules in ``work_facts`` stand alone, except on a ``strict`` pass.
     """
-    from ..work_router import pulls_by_work
+    from ..chat_owners import pulls_by_work
 
     state = snapshot.state
     try:
@@ -3602,14 +1901,10 @@ def _cached_merge_checks(app: Any, rows: Mapping[str, Mapping[str, Any]]) -> dic
 def _staging_sites(app: Any, repositories: Iterable[str]) -> dict[str, Any]:
     """Each repository's ``StagingSite`` from its manifest's ``[staging]`` (#3180), by
     lowercased ``owner/repo``; a repository that deploys into no staging copy is absent."""
-    ports = getattr(getattr(app.state, "work_release", None), "ports", None)
-    policy = getattr(ports, "policy", None)
-    if policy is None:
-        return {}
     found = {}
     for repository in {name.lower() for name in repositories if name}:
         try:
-            rules = policy(repository)
+            rules = _policy(app, repository)
         except Exception:  # noqa: BLE001 -- an unreadable manifest shows no staging copy
             continue
         site = getattr(rules, "staging", None)
@@ -3687,15 +1982,12 @@ def gather_facts(
     starred = starred_ids(app)
     try_checks = try_wait_checks(app)
     for_person = person_steps_labels(app)
+    dates = getattr(snapshot, "dates", None) or {}
+    dates_held = getattr(snapshot, "dates_held", None)
     unstarted = unstarted_issues(
-        snapshot.backlog, now=now, mine=getattr(app.state, "deck_claims", None)
+        snapshot.backlog, now=now, mine=getattr(app.state, "deck_claims", None), dated=dates
     )
     finished_maps = _finished_maps(app, records, signoffs, cutoff)
-    # One read for the pass (#4585); unread is no round, so everything counts as before.
-    rounds = work_rounds.load(
-        getattr(app.state, "control_db", None), [ref.work_id for ref, _, _ in inputs]
-    )
-    kept = _release_entries(app)
     found = {}
     for (ref, open_pulls, registered), item in zip(inputs, candidates, strict=True):
         facts = work_facts(
@@ -3706,16 +1998,16 @@ def gather_facts(
             registered=registered,
             checks=checks,
             homes=homes,
-            round_=rounds.get(ref.work_id),
         )
         signed = signoffs.get(ref.work_id)
         if awaiting_finish(
             facts.finished_at, signed[1] if signed else None, cutoff
         ) and not _finishes_by_itself(facts, finished_maps):
             facts = replace(facts, awaiting_finish=True)
-        facts = _release_facts(app, facts, ref.work_id, kept.get(ref.work_id))
         if ref.work_id.casefold() in starred:
             facts = replace(facts, starred=True)
+        if (date := dates.get(ref.work_id)) is not None and date.ahead(dates_held or now):
+            facts = replace(facts, date=date)
         checked = try_checks.get(ref.work_id)
         began = facts.round_started_at
         # A reopened issue with no round is left out, as ``deployed_set`` does: the pass
@@ -3738,6 +2030,8 @@ def gather_facts(
             # No agent works on it yet (#3558): the label that would start one.
             labels = snapshot.backlog.board.ownership_labels(ref.repository)
             facts = replace(facts, start_label=labels[0])
+        if (view := controller_view.view_of(app, ref.work_id)) is not None:
+            facts = _with_controller(facts, view)
         found[ref.work_id] = facts
     emojis = work_emojis(app, found, (), give=False)
     for work_id, emoji in emojis.items():
@@ -3745,50 +2039,69 @@ def gather_facts(
     return _staging(app, found)
 
 
-def _release_entries(app: Any) -> Mapping[str, dict]:
-    """The release store's rows, in one read for a pass; unread is none."""
-    store = getattr(getattr(app.state, "work_release", None), "store", None)
-    try:
-        works = getattr(store, "works", None)
-    except Exception:  # noqa: BLE001 -- unreadable: no wait shown
-        logger.debug("release rows unreadable for the Work overview", exc_info=True)
-        return {}
-    return works if isinstance(works, Mapping) else {}
+def _with_controller(facts: WorkFacts, view: Any) -> WorkFacts:
+    """A Controller Work's facts (#5826): its pull requests are the Controller's links, read
+    or not, so a cached one it does not link leaves the card and one only it links joins it.
+    The Controller's own state, draft, head and base win over the cache; the cache adds the
+    title, size and the rest. Unknown keeps what the cache says.
 
-
-def _release_facts(app: Any, facts: WorkFacts, work_id: str, entry: Any) -> WorkFacts:
-    """``facts`` with what an epic's release means for this Work (#5269): the release a merged
-    part waits for, why its Finish is held, and whether its own merge button is Release, which it
-    is unless no release is left to make or what it has open is not its release (#5317)."""
-    entry = entry if isinstance(entry, Mapping) else {}
-    branch = epic_waits.waits_for(entry)
-    held = f"it waits for the release of {branch} and a live check after it" if branch else ""
-    if not held and (entry.get(epic_waits.CHECK_OPEN) or entry.get(epic_waits.DEFERRED)):
-        # The check itself still has to be answered; a recorded result lets Finish back.
-        if _live_state(app, work_id, facts.round_started_at).pending:
-            held = "its live check has no answer yet"
-    epic = carries_label(facts.record, epic_branch.LABEL)
-    if not held and not epic:
+    A closed issue the Controller never ran is never decided (#5883): it reads as it did
+    before the Controller, its Finish included, rather than as unknown for good."""
+    if view.not_run and facts.finished_at is not None:
         return facts
-    # With the release off here nothing would ever end the wait, so it holds nothing.
-    if not _release_handles(getattr(app.state, "work_release", None), work_id):
-        return facts
-    epic = epic and facts.finished_at is None
-    merges = ""
-    if epic and (entry.get(work_release.RELEASE_PREPARE) or {}).get("over"):
-        merges = "the epic's release is done; a later pull request merges by Merge."
-    elif epic:
-        # The press refuses beside another open pull request, and the deck opens no release
-        # until that one is in. One whose branch is unread may be the release: Release stays.
-        branches = {output.head_branch for output in facts.outputs if not output.settled}
-        if branches and not branches & {"", epic_branch.branch_name(facts.ref.number)}:
-            merges = "its open pull request is not its release; it merges by Merge first."
+    if not view.known:
+        return replace(facts, controller=view)
+    cached = {
+        f"{o.repository}#{o.number}".casefold(): (o, earlier)
+        for earlier, rows in ((True, facts.earlier_outputs), (False, facts.outputs))
+        for o in rows
+    }
+    outputs, earlier_outputs = [], []
+    for pull in view.pulls:
+        output, earlier = cached.get(pull.ref.casefold(), (None, False))
+        (earlier_outputs if earlier else outputs).append(_linked_output(pull, output))
     return replace(
         facts,
-        release_wait=branch,
-        finish_held=held,
-        epic_release=epic and not merges,
-        epic_merges=merges,
+        controller=view,
+        outputs=tuple(outputs),
+        earlier_outputs=tuple(earlier_outputs),
+    )
+
+
+def _linked_output(pull: Any, output: Any) -> Any:
+    """One Controller link as an output: the cached row with the Controller's facts over it,
+    or, with none cached, the link alone. The cache's size is for one head, and GitHub's
+    merge answer for one head into one base while open: each goes when the Controller read
+    another, so nothing from an older head or target is shown as current."""
+    from ..work_facts import _SETTLED, FOUND_BY_CONTROLLER, OutputFact
+
+    if output is None:
+        repository, _, number = pull.ref.partition("#")
+        output = OutputFact(
+            pull.url, repository, int(number) if number.isdigit() else 0, FOUND_BY_CONTROLLER
+        )
+    if not pull.state:
+        return output
+    state = pull.state.lower()
+    head = pull.head or output.head
+    base = pull.base or output.base
+    moved = head != output.head
+    stale = moved or base != output.base or state in _SETTLED
+    return replace(
+        output,
+        state=state,
+        draft=pull.draft,
+        head=head,
+        base=base,
+        mergeable="" if stale else output.mergeable,
+        merge_state="" if stale else output.merge_state,
+        head_at=None if moved else output.head_at,
+        additions=None if moved else output.additions,
+        deletions=None if moved else output.deletions,
+        files=None if moved else output.files,
+        new_lines=None if moved else output.new_lines,
+        new_files=None if moved else output.new_files,
+        file_list=False if moved else output.file_list,
     )
 
 
@@ -4014,44 +2327,55 @@ def _note_awaiting(app: Any, facts: Mapping[str, WorkFacts]) -> None:
 # --- the dashboard --------------------------------------------------------------------------
 
 
-def _hidden_works(app: Any, cards: dict[str, WorkCard]) -> dict[str, HiddenWork]:
-    """The hides that still hold for these Works, expiring the ones that no longer do (#2238).
+def _end_dates(
+    app: Any,
+    dates: Mapping[str, WorkDate],
+    cards: Mapping[str, WorkCard],
+    moved: Mapping[str, datetime | None],
+    now: datetime,
+) -> None:
+    """Drop each date that is over (``work_date.ended``, #5766). The cards already show it so;
+    only the date this pass read goes, so one set meanwhile stands. ``moved`` is when each
+    Work's chats last did: an issue's own change is no reason to drop a date.
 
-    A hide ends when the Work's issue has a newer comment, its Poller card moved, or a chat
-    carried on in the finished Work after it was archived (``work_hidden.still_hidden``);
-    the row is deleted here, so the Work is classified normally from this pass on. A hide
-    taken while the comment count was not known yet
-    records the first count seen, and a lower count (a deleted comment) becomes the new
-    baseline, so the next new comment still ends the hide. A hide for a Work not among
-    ``cards`` is left as it is.
-    """
-    control = getattr(app.state, "control_db", None)
-    if control is None:
-        return {}
-    now = datetime.now(UTC)
-    kept: dict[str, HiddenWork] = {}
-    for work_id, hidden in control.hidden_works().items():
-        card = cards.get(work_id)
-        if card is None:
+    That does not say when the turn began, so ``work_date_rests`` keeps when a Work past its
+    day was first seen with no turn running: what moves after that is a turn begun after the
+    day. After a restart of the web process the next pass notes it anew."""
+    before = getattr(app.state, "work_date_rests", {})
+    rests = app.state.work_date_rests = {}
+    for work_id, date in dates.items():
+        if (card := cards.get(work_id)) is None:
             continue
-        continued = continued_at(card.finished_at, card.last_activity)
-        if not still_hidden(hidden, card.comments, continued, now=now, asked=asked_now(card)):
-            logger.info("hidden Work %s came back: its time, issue, question or chat", work_id)
-            # Only the hide this pass read (#5341): a Later pressed meanwhile stands.
-            control.unhide_work(work_id, hidden.hidden_at)
+        last, row = moved.get(work_id), (work_id, date.written_at)
+        rested = None if date.ahead(now) else before.get(row)
+        if rested is not None:
+            rests[row] = rested
+        elif not date.ahead(now) and not card.working_count:
+            rests[row] = max(now, last) if last is not None else now
+        why = work_date.ended(
+            date,
+            now=now,
+            asked=asked_now(card),
+            finished=card.work_state == "done" and not card.awaiting_finish,
+            chat_moved=last,
+            turned=rested is not None
+            and (card.working_count > 0 or (last is not None and last > rested)),
+        )
+        if not why:
             continue
-        seen = card.comments
-        if seen is not None and (hidden.comments is None or seen < hidden.comments):
-            # A deleted comment lowers the baseline, so the next new one still counts.
-            control.note_hidden_comments(work_id, card.comments, hidden.hidden_at)
-        kept[work_id] = hidden
-    return kept
+        logger.info("the date of %s ended: %s", work_id, why)
+        try:
+            app.state.control_db.clear_work_date(work_id, date.written_at)
+        except sqlite3.Error:
+            logger.warning("the date of %s stays: not removed", work_id, exc_info=True)
+
 
 def _mark_stops(
     app: Any,
     rows: Sequence[FrontRow],
     now: datetime,
     changed_since: datetime | None = None,
+    dates: Mapping[str, WorkDate] | None = None,
 ) -> list[FrontRow]:
     """Each Needs you row with when it stopped and whether it is unseen (#2283).
 
@@ -4064,7 +2388,8 @@ def _mark_stops(
     ``changed_since`` is when the first change since the previous pass arrived. The overview
     is not rebuilt while nobody watches (#2865), so a Work that stopped in that gap is dated
     by its own last activity inside the gap, not by when a page next connected. While a page
-    watches, the gap is one debounce and the date is as before.
+    watches, the gap is one debounce and the date is as before. A Work whose date passed in
+    the gap (#5766) stopped no earlier than that: it was waiting until then.
     """
     control = getattr(app.state, "control_db", None)
     if control is None:
@@ -4077,13 +2402,17 @@ def _mark_stops(
         )
         for row in rows
     }
+    seed = {row.card.work_id: row.card.last_activity for row in rows}
+    for work_id, date in (dates or {}).items():
+        if work_id in seed and date.until is not None and date.until <= now:
+            seed[work_id] = max(filter(None, (seed[work_id], date.until)))
     previous = control.work_stops()
     bootstrap = control.work_stops_started() is None
     changed = track_stops(
         previous,
         present,
         now=now,
-        seed={row.card.work_id: row.card.last_activity for row in rows},
+        seed=seed,
         bootstrap=bootstrap,
         marks={row.card.work_id: facts_mark(row.card) for row in rows},
         changed_since=changed_since,
@@ -4130,7 +2459,6 @@ def _log_status(
     rows: Sequence[FrontRow],
     now: datetime,
     *,
-    hidden: frozenset[str],
     degraded: Sequence[str],
 ) -> list[StatusPoint]:
     """Append every Work whose front-page status this pass changed to the status log (#2751).
@@ -4150,7 +2478,6 @@ def _log_status(
         last,
         rows,
         now=now,
-        hidden=hidden,
         degraded=degraded,
         pid=os.getpid(),
         revision=getattr(app.state, "revision", None),
@@ -4187,7 +2514,6 @@ def _report_bugs(
 @dataclass(frozen=True)
 class WorkOverview:
     cards: tuple[WorkCard, ...] = ()
-    hidden: int = 0  # unused since #2219: sections bound themselves (``FrontSections``)
     other: tuple[OtherChat, ...] = ()
     other_hidden: int = 0
     # Issues another deck works, listed read only in their own folded group (#3834).
@@ -4220,16 +2546,15 @@ class WorkOverview:
     # Each Work's parent Work id, for parents whose issue is read and closed, so a refusal
     # can say the parent is closed (#5136). Not part of equality.
     closed_parents: Mapping[str, str] = field(default_factory=dict, compare=False, repr=False)
-    # The sub-issues whose question the person hears only through their epic's chat
-    # (``epic_asks``, #5110). Not part of equality.
-    epic_asked: frozenset[str] = field(default=frozenset(), compare=False, repr=False)
     # The reads this pass failed, so the refresher asks no Work for a next step from it
     # (#3031). Not part of equality.
     degraded: tuple[str, ...] = field(default=(), compare=False)
-    design_unknown: frozenset[str] = field(default=frozenset(), compare=False)
-    # When the next Work put off with Later comes back (#5341): the refresher wakes then, with
-    # nobody watching too, so it comes back on a quiet night. Not part of equality.
-    hidden_until: datetime | None = field(default=None, compare=False)
+    # When each Work began what it does now, from the status log (#5763): where a working
+    # row stands on the chats front page. It moves only with the status, so it is not compared.
+    since: Mapping[str, datetime] = field(default_factory=dict, compare=False, repr=False)
+    # When the next Work's date arrives (#5766): the refresher wakes then, with nobody
+    # watching too, so the Work asks on a quiet night as well. Not part of equality.
+    next_date: datetime | None = field(default=None, compare=False)
 
 
 def owned_chat_ids(projection: Any) -> frozenset[str]:
@@ -4286,7 +2611,7 @@ def chat_work_actions(
 
     Read once from the refresher's snapshot when the page loads, so it builds nothing. Inspect
     is left out (the chat's header already links to the Work), and so is a link that only
-    opens this same chat, named by ``chat_paths``. Answer links to the Work page's message box.
+    opens this same chat, named by ``chat_paths``: its own message box is already here.
     """
     service = getattr(app.state, "work_overview", None)
     overview = getattr(service, "overview", None)
@@ -4295,51 +2620,15 @@ def chat_work_actions(
     card = next((c for c in overview.cards if c.work_id == work_id), None)
     if card is None:
         return None, ()
-    hidden = any(row.card.work_id == work_id for row in overview.front.hidden)
     status = work_status(card)
     attention = operator_attention(card, waiting_story(card, status))
+    chat = (card.chat_key, card.chat_href) if card.chat_href else None
     found = [
         button
-        for button in buttons(card, attention, status.where_href, hidden=hidden)
-        if button.action != "inspect"
-        and not (button.href and button.href.split("?", 1)[0] in chat_paths)
+        for button in buttons(card, attention, status.where_href, page=True, chat=chat)
+        if not (button.href and button.href.split("?", 1)[0] in chat_paths)
     ]
-    if hidden:
-        found.append(BRING_BACK)
     return card, tuple(found)
-
-
-async def chat_final_review(
-    app: Any, templates: Any, chat_id: str, work_id: str | None
-) -> str | None:
-    """The final review of the Work a chat page was opened for, or "" (#5683).
-
-    The Work page's own partial, for the page load and its stream alike: from the refresher's
-    snapshot, or from the Work page's own shared build for a Work the front page has dropped,
-    built only when a final review is stored for it. ``None`` when that build failed, so a
-    stream leaves its page as it is. A chat that has left ``work_id`` shows nothing, never
-    another Work's.
-    """
-    overview = getattr(getattr(app.state, "work_overview", None), "overview", None)
-    if not work_id or overview is None or chat_work_id(app, chat_id, wanted=work_id) != work_id:
-        return ""
-    card = next((c for c in overview.cards if c.work_id == work_id), None)
-    if card is None:
-        from .routes_works import work_page_builds
-
-        try:
-            if not await asyncio.to_thread(app.state.db.has_final_review, work_id):
-                return ""
-            ref = WorkRef.from_work_id(work_id)
-            build = await work_page_builds(app).current(app, ref, templates)
-        except Exception:
-            logger.exception("final review of %s could not be read", work_id)
-            return None
-        card = build.card if build is not None else None
-    if card is None or not card.derived or not card.derived.final_reviews:
-        return ""
-    partial = templates.get_template("partials/work_final_review.html")
-    return partial.render(card=card, review_place="chat").strip()
 
 
 def note_work_opened(app: Any, work_id: str, at: datetime | None = None) -> bool:
@@ -4358,15 +2647,119 @@ def note_work_opened(app: Any, work_id: str, at: datetime | None = None) -> bool
     recorded.
     """
     control = getattr(app.state, "control_db", None)
+    service = getattr(app.state, "work_overview", None)
+    overview = getattr(service, "overview", None)
+    had_reply = _shown_as_replied(app, overview, work_id)
     if control is None or not control.note_work_opened([work_id], at or datetime.now(UTC)):
         return False
-    service = getattr(app.state, "work_overview", None)
     if service is None or not hasattr(service, "refresh_soon"):
         return True
-    overview = getattr(service, "overview", None)
     if overview is not None and not _shown_as_new(overview, work_id):
+        if had_reply:
+            publish_works(app)
         return True
     service.refresh_soon()
+    return True
+
+
+# How soon after an agent's message its Work stops when that message is what asks: one pass.
+ASKED_WITHIN = timedelta(minutes=2)
+
+
+def note_work_read(
+    app: Any, work_id: str, session_key: str, shown: datetime, at: datetime
+) -> bool:
+    """A person left this Work's chat (#5763): ``shown`` is the time of the newest agent message
+    they had on screen in ``session_key``, and ``at`` when they last had it there.
+
+    The Work is read up to ``at``, or to just before the earliest thing they did not see: a
+    reply that came later or to another of its chats, or a stop since it was last read. The
+    chat shows only one kind of stop, the question its agent just asked; a stop the deck made
+    itself (ready for merge, a review's findings) stays new, as on the old page.
+    """
+    overview = getattr(getattr(app.state, "work_overview", None), "overview", None)
+    projection = getattr(overview, "projection", None)
+    if projection is None:
+        return False
+    rows = [row for row in overview.front.rows if row.card.work_id == work_id]
+    state = app.state.app_state
+
+    def chats_of(ids: Collection[str]) -> list[WorkChat]:
+        # Read now: the last overview may be older than a chat's newest reply.
+        return own_chats([
+            chat
+            for work in projection.works
+            if work.ref.work_id in ids
+            for chat in work_chats(state, work, projection)
+        ])
+
+    def on_screen(chats: Sequence[WorkChat]) -> bool:
+        return any(session_key in (chat.session_key, *chat.legs) for chat in chats)
+
+    # An epic's row also speaks for the step it names.
+    chats = chats_of({work_id} | {row.actor.work_id for row in rows})
+    if not on_screen(chats_of({work_id})):
+        # The row opened a sub-issue's chat (#5793): that Work is the one read, whichever
+        # sub-issue the row has moved on to since.
+        work_id, chats = next(
+            (
+                (child.card.work_id, own)
+                for row in rows
+                for child in row.children
+                if on_screen(own := chats_of({child.card.work_id}))
+            ),
+            (work_id, []),
+        )
+        if not chats:
+            return False  # the chat on screen was another Work's
+    opened = getattr(getattr(app.state, "control_db", None), "works_opened", None)
+    read = opened().get(work_id) if opened else None
+    for chat in chats:
+        said = chat.said_at
+        if said is None or (read is not None and said <= read):
+            continue
+        if said > shown or session_key not in (chat.session_key, *chat.legs):
+            at = min(at, said - timedelta(microseconds=1))
+    stops = getattr(app.state.control_db, "work_stops", None)
+    stop = stops().get(work_id) if stops else None
+    if is_unseen(stop, read):
+        asked = stop.category == NEEDS_ANSWER and (read is None or shown > read)
+        if not asked or utc(stop.stopped_at) - shown > ASKED_WITHIN:
+            at = min(at, utc(stop.stopped_at) - timedelta(microseconds=1))
+    return note_work_opened(app, work_id, at)
+
+
+async def note_works_read(app: Any, marks: Mapping[str, datetime]) -> bool:
+    """"Mark all read" on the chats front page (#5763): each Work is read up to the newest
+    thing its row showed, so what came after the page drew it stays unread.
+
+    The overview is rebuilt first, as Finish does: the redraw reads it, and one from before a
+    reply that came ahead of the press would show that Work as read.
+
+    One write and one redraw for them all. False when the rebuild or the write failed: then
+    no Work is marked.
+    """
+    control = getattr(app.state, "control_db", None)
+    if control is None:
+        return False
+    now = datetime.now(UTC)
+    service = getattr(app.state, "work_overview", None)
+    before = getattr(service, "overview", None)
+    try:
+        if service is not None:
+            await service.refresh()
+    except Exception:  # noqa: BLE001 -- nothing was written; the page says so
+        logger.exception("work overview refresh before Mark all read failed")
+        return False
+    overview = getattr(service, "overview", None)
+    if overview is not None and overview is before:
+        return False  # not rebuilt: the sessions are not all scanned yet
+    capped = {work_id: min(at, now) for work_id, at in marks.items()}
+    if not await asyncio.to_thread(control.note_works_opened, capped):
+        return False
+    publish_works(app)
+    if overview is not None and any(_shown_as_new(overview, work_id) for work_id in marks):
+        service.refresh_soon()
     return True
 
 
@@ -4386,11 +2779,15 @@ def note_work_visited(app: Any, work_id: str) -> bool:
     if not writer(work_id, datetime.now(UTC)):
         return False
     if not newest or newest[0][0].casefold() != work_id.casefold():
-        state = getattr(app.state, "app_state", None)
-        bus = getattr(state, "bus", None)
-        if bus is not None:
-            bus.publish(WORKS_TOPIC)
+        publish_works(app)
     return True
+
+
+def publish_works(app: Any) -> None:
+    """Ask the open front pages to redraw from the overview they have, rebuilding nothing."""
+    bus = getattr(getattr(app.state, "app_state", None), "bus", None)
+    if bus is not None:
+        bus.publish(WORKS_TOPIC)
 
 
 def opened_rows(app: Any, overview: WorkOverview | None) -> tuple[FrontRow, ...]:
@@ -4405,11 +2802,26 @@ def opened_rows(app: Any, overview: WorkOverview | None) -> tuple[FrontRow, ...]
     return overview.front.opened(visited)
 
 
+def _shown_as_replied(app: Any, overview: WorkOverview | None, work_id: str) -> bool:
+    """The chats front page shows this Work unread for its agent's reply alone (#5763)."""
+    if overview is None:
+        return False
+    reader = getattr(getattr(app.state, "control_db", None), "works_opened", None)
+    opened = reader() if reader else {}
+    # An epic's row is also read by opening the sub-issue it shows (#5793).
+    return any(
+        replied(row, opened)
+        for row in overview.front.rows
+        if work_id in (row.card.work_id, row.actor.work_id)
+    )
+
+
 def _shown_as_new(overview: WorkOverview, work_id: str) -> bool:
+    """An epic's row also shows the stop of the sub-issue it opens (#5793)."""
     front = overview.front
     return any(
-        row.unseen and row.card.work_id == work_id
-        for row in (*front.needs_you, *front.needs_you_works, *front.stopped, *front.hidden)
+        row.unseen and work_id in (row.card.work_id, row.actor.work_id)
+        for row in (*front.needs_you, *front.needs_you_works, *front.stopped)
     )
 
 
@@ -4423,9 +2835,8 @@ class NeedsYouMenu:
     """The top bar's list (#3239): Needs you Works stopped since their page was last opened.
 
     The same rows as the front page's unseen marks, so the icon and the front page agree;
-    a hidden Work (#2238) is not in Needs you and so not here either. A Work whose issue
-    closed and only waits for a Finish is left out, here and on the phone (#3368): nothing is
-    urgent about it, and the front page still lists it.
+    a Work whose issue closed and only waits for a Finish is left out, here and on the phone
+    (#3368): nothing is urgent about it, and the front page still lists it.
     """
 
     rows: tuple[FrontRow, ...] = ()
@@ -4477,41 +2888,7 @@ def needs_you_menu(overview: WorkOverview | None, seen: Iterable[str] = ()) -> N
     )
 
 
-def epic_asks(
-    overview: WorkOverview,
-    owner: Callable[[str], str | None],
-    reachable: Callable[[str], bool],
-    identity: Callable[[str], str] = lambda key: key,
-) -> frozenset[str]:
-    """The Works whose question reaches the person only through their epic (#5110): each
-    stop the epic relay tells (``work_keeper.relay_chat``, the relay's own test): a
-    sub-issue in Needs answer with a recorded stop that really asks (a box, or its chat's
-    reply ending on a question, ``asked_questions``), under an open parent Work whose owning
-    chat (``owner``, the chat ``epic_needs_messages`` tells, #5028) takes a message now
-    (``reachable``) and is not one of the sub-issue's own chats (by durable ``identity``).
-    That chat is told the question and asks the person itself, so the envelope, the phone,
-    the deck chat's Needs you list and a needs-you wake-on leave the sub-issue out
-    (``epic_asked``). Its own Work page and the front page's folded row still show it. A
-    sub-issue whose epic has no chat that can be told is kept, so no question goes unseen."""
-    from ..work_keeper import relay_chat
-
-    parents = {child.casefold(): parent for child, parent in overview.open_parents.items()}
-    if not parents:
-        return frozenset()
-    return frozenset(
-        stop.work_id
-        for stop in needs_you_stops(overview, identity)
-        if (chat := relay_chat(stop, parents, owner, identity)[1]) and reachable(chat)
-    )
-
-
-def epic_asked(overview: Any) -> frozenset[str]:
-    """The sub-issues an overview's epics ask the person about (``epic_asks``), if any."""
-    return getattr(overview, "epic_asked", None) or frozenset()
-
-
 def _new_needs_you(overview: WorkOverview, skip: set[str]) -> list[FrontRow]:
-    skip = skip | epic_asked(overview)
     return sorted(
         (
             row for row in overview.front.needs_you_works
@@ -4790,49 +3167,14 @@ def asked_questions(
     question a chat's last reply ends on. A chat's question with no name yet
     (``_question_name``) is left out: the person sees it on the front page until it has one.
     The name is never the time the Work stopped, so a stop re-dated by a flicker out of Needs
-    answer is the same question; "" when only its words are known, for the owning chat's own
-    question alone: a needs-you wait tells it, the epic relay does not (review 18).
-
-    The Work's status (``card.derived``) speaks for its owning chat alone; every other chat's
-    question stands beside it, whatever that status is."""
-    from ..work_derived import asked_question
-
-    derived = card.derived
-    owner = identity(getattr(derived, "owner", "") or "")
-    own: list[tuple[str, str, str, str]] = []
-    others: list[tuple[str, str, str, str]] = []
-    own_asks = False
+    answer is the same question.
+    """
+    asked: list[tuple[str, str, str, str]] = []
     for item in waiting:
-        if not item.asks:
-            continue
-        asker = identity(item.session_key)
-        mine = bool(owner) and asker == owner
-        own_asks = own_asks or mine
-        if name := _question_name(item):
+        if item.asks and (name := _question_name(item)):
             asks = "chat" if item.answered_by_message else "box"
-            (own if mine else others).append((asks, item.question, name, asker))
-    if derived is None:
-        # A chat's approval or other wait: ``card.question`` is only a sentence of its reply.
-        return others
-    if derived.kind == "asked_in_chat":
-        # Its chat's card may hold the same question by its record: told by this name only.
-        # ``at`` and the words come from the same reply, so the same words in a later turn are
-        # a new question; with no time nothing tells the two apart, so it has no name.
-        text, at = asked_question(derived.summary), getattr(derived, "at", None)
-        timed = bool(text) and isinstance(at, datetime)
-        name = f"text:{card.work_id}:{at.timestamp():.3f}:{text}" if timed else ""
-        own = [("chat", text, name, owner)]
-    elif derived.kind != "question" or getattr(derived, "approval_href", ""):
-        # A Mac command waits on approval, a spec to approve or a failed live check on the
-        # person's decision: the stop itself asks nothing.
-        own = [("", "", "", "")]
-    elif ids := ",".join(getattr(derived, "question_ids", ())):
-        words = next((text for _, text, name, _ in own if name == ids), "")
-        # Never ``card.question``: it is the last chat's to speak, not surely this one's.
-        own = [("box", words or derived.summary, ids, owner)]
-    elif not own_asks:
-        own = [("box", derived.summary, "", owner)]  # the deck's own question to the person
-    return own + [each for each in others if each[2] not in {name for _, _, name, _ in own}]
+            asked.append((asks, item.question, name, identity(item.session_key)))
+    return asked
 
 
 def needs_you_where(overview: WorkOverview) -> Callable[[str], str]:
@@ -4885,7 +3227,6 @@ def needs_you_clears(
 # What ``population_rows`` calls a section; a Needs you row's bucket is its category instead.
 POPULATION_SECTIONS = {
     "needs_you": "Needs you",
-    "hidden": "Hidden",
     "active": "Active",
     "waiting": "Waiting",
     "live": "Live checking",
@@ -4907,7 +3248,7 @@ def needs_you_rows(
     since: datetime | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """The front page's Needs you section as short rows to answer "do you need me?" from
-    (#3773): one call for the deck chat, in the page's order, hidden Works left out.
+    (#3773): one call for the deck chat, in the page's order.
 
     ``question`` is the card's own short line on a ``Needs answer`` row, never the whole
     question box. ``repo`` keeps one repository, compared case-insensitively.
@@ -4928,14 +3269,8 @@ def needs_you_rows(
     wanted = (repo or "").strip().lower()
     rows: list[dict[str, Any]] = []
     older = 0
-    hidden = epic_asked(overview)
     for row_item in overview.front.needs_you:
-        # A folded row led by a sub-issue its epic asks for (#5110) is unfolded, so the
-        # parent's own stop, if any, is still listed.
-        unfold = since is not None or row_item.actor.work_id in hidden
-        for item, actor in _needs_you_members(row_item, unfold=unfold):
-            if actor.work_id in hidden:
-                continue
+        for item, actor in _needs_you_members(row_item, unfold=since is not None):
             ref = WorkRef.from_work_id(actor.work_id)
             if wanted and (ref is None or ref.repository != wanted):
                 continue
@@ -5039,7 +3374,6 @@ def population_rows(overview: WorkOverview) -> list[dict[str, Any]]:
     front = overview.front
     for section, items in (
         ("needs_you", front.needs_you),
-        ("hidden", front.hidden),
         ("active", front.active),
         ("waiting", front.waiting),
         ("live", front.live),
@@ -5160,28 +3494,14 @@ def open_pull_rows(cards: Sequence[WorkCard]) -> tuple[tuple[str, int, str], ...
 
 def merge_watch_pulls(cards: Sequence[WorkCard]) -> tuple[tuple[str, int], ...]:
     """Open pull requests whose ``merge_checks`` row is worth reading: those with auto-merge
-    on, for their required checks (#2275), and those a person may be offered Merge on — reviewed
-    clean at their head, or at a head a review passed — for GitHub's merge answer (#2332)."""
+    on, for their required checks (#2275)."""
     found = (
         (output.repository, output.number)
         for card in cards
         for output in card.outputs
-        if output.repository and not output.settled and _merge_watched(card, output)
+        if output.repository and not output.settled and output.auto_merge
     )
     return tuple(dict.fromkeys(found))
-
-
-def _merge_watched(card: WorkCard, output: Any) -> bool:
-    if output.auto_merge:
-        return True
-    # A Work the deck runs itself is offered Merge by its own release (#3199): without this
-    # none of its pull requests ever had a row.
-    from ..work_derived import READY
-
-    # A question over a ready pull request offers that Merge too (#4294).
-    derived = card.derived
-    offered = getattr(derived, "kind", "") == READY or getattr(derived, "ready_pr", None)
-    return bool(offered) and bool(output.head)
 
 
 def unresolved_issues(
@@ -5198,339 +3518,6 @@ def unresolved_issues(
         elif backlog is not None and backlog.issue(item.ref.repository, item.ref.number):
             continue
         found.append((item.ref.repository, item.ref.number))
-    return tuple(found)
-
-
-# The derived kinds of a deck-run Work whose chat has ended and nothing else is under way.
-_ENDED_KINDS = frozenset(
-    {"ended", "nudged", "unfinished", "review_queued", "review_stuck", "live_done"}
-)
-# The kinds a Work properly rests in (#2960): one of them clears the deck's request for a next
-# step, so the next ending without one is asked about afresh. A running, stalled or died turn
-# clears nothing: the answer to the request is still under way.
-_RESTING_KINDS = frozenset(
-    {
-        "question",
-        "waiting",
-        "queued",
-        "review",
-        "ready",
-        "closed",
-        "finished",
-        "scheduled",
-        "pr_held",
-        "pr_stuck",
-        "live_failed",
-        "not_live",
-        "reviews_not_passed",
-        "review_escalated",
-        "spec_wait",
-        "parked",
-        "asked_in_chat",
-        "testing",
-    }
-)
-
-
-async def start_quiet_reviews(app: Any, cards: Sequence[WorkCard]) -> int:
-    """Start a reviewer once on each review chat no reviewer ran on (#2960, part 2).
-
-    The Agent review button, pressed by the deck: every ready head is reviewed by itself, so a
-    quiet chat is not the owner's to notice. Once per chat; if that reviewer also leaves it
-    quiet, the Work reads Needs retry and is reported as a bug. Returns how many started.
-
-    At most one reviewer starts per pass, so the pass's own starts never refuse each other on
-    "a new session is already starting" (#2967); the rest start on later passes.
-    """
-    from ..review_fallback import busy_refusal
-
-    endings = getattr(app.state, "work_endings", None)
-    fallback = getattr(app.state, "review_fallback", None)
-    board = chat_board_service(app.state)
-    if endings is None or fallback is None or board is None:
-        return 0
-    for card in cards:
-        derived = getattr(card, "derived", None)
-        chat = getattr(derived, "review_chat", None)
-        if derived is None or derived.kind != "review_queued" or chat is None:
-            continue
-        if endings.review_started(chat):
-            continue
-        row = board.board.rows.get(chat)
-        if row is None:
-            continue
-        # Written first: a crash between the two loses the retry, never doubles it.
-        endings.record_review(chat)
-        try:
-            # The cap holds: the deck's retry is not a person's press.
-            ok, note = await fallback.start_on(row, by_person=False)
-        except Exception:  # noqa: BLE001 -- the Work then reads Needs retry, as a bug
-            # It may have launched before failing, so the retry stays spent and nothing else
-            # starts this pass.
-            logger.warning(
-                "work %s quiet review #%s: start failed", card.work_id, chat, exc_info=True
-            )
-            break
-        if not ok and busy_refusal(note):
-            # Only waiting for room, or for another start of that account to finish (#2964):
-            # the next pass asks again, and the one retry is kept for a review that is really
-            # quiet.
-            endings.forget_review(chat)
-            logger.info("work %s quiet review #%s: not yet (%s)", card.work_id, chat, note)
-            continue
-        if not ok:
-            logger.info("work %s quiet review #%s: not started (%s)", card.work_id, chat, note)
-            continue
-        logger.info("work %s quiet review #%s: started a %s reviewer", card.work_id, chat, note)
-        return 1
-    return 0
-
-
-# How many failed reads of an ended Work's issue hold it from being asked (#3144 review).
-ENDING_REREAD_TRIES = 3
-ENDING_REREAD_RETRY_S = 60.0
-
-
-async def reread_ended_issues(
-    app: Any, cards: Sequence[WorkCard], *, degraded: Sequence[str] = ()
-) -> frozenset[str]:
-    """Re-read the issue of each Work whose turn ended without a next step, once per ending
-    (#3143); the Works read, which this pass must not ask or report.
-
-    An errand Work produces no pull request, so nothing else re-reads it (#2947), and an agent
-    that closed its issue as its last act reads as ended with a dropped ``closed`` delivery:
-    it was asked for a next step, said the issue was closed, and was reported as a bug. One
-    forced read per turn end; the next pass, which the publish starts, sees the close. A read
-    that fails or reads nothing holds the Work too and is tried again on a later pass, up to
-    ``ENDING_REREAD_TRIES`` times, so a GitHub outage cannot hold it for good (#3144 review).
-    """
-    refresh = getattr(getattr(app.state, "issues", None), "refresh_issue_records", None)
-    if degraded or refresh is None:
-        return frozenset()
-    done = getattr(app.state, "work_ending_rereads", None)
-    if done is None:
-        done = app.state.work_ending_rereads = {}
-    read: set[str] = set()
-    for card in cards:
-        derived = getattr(card, "derived", None)
-        if derived is None or derived.at is None or card.work_state == "done":
-            continue
-        if derived.kind not in {"ended", "live_done"} and not (
-            derived.kind == "unfinished" and derived.bug
-        ):
-            continue
-        ref = WorkRef.from_work_id(card.work_id)
-        if ref is None:
-            continue
-        # A merge checked live is read as its wait for the close starts, and once more before
-        # the deck asks (#5033): a read right after the agent's close may not show it yet.
-        ending = (derived.at, derived.kind == "live_done")
-        at, failed = done.get(card.work_id, (None, 0))
-        if at == ending and failed < 0:
-            continue  # read for this turn end
-        failed = failed if at == ending else 0
-        if failed >= ENDING_REREAD_TRIES:
-            continue  # asked from the cache as it is
-        try:
-            refreshed = await refresh([(ref.repository, ref.number)], limit=1)
-        except Exception:  # noqa: BLE001 -- held, and tried again on a later pass
-            logger.warning("work %s issue re-read failed", card.work_id, exc_info=True)
-            refreshed = 0
-        # Nothing read (no ``gh``, a failed fetch, another process's lease) is a failure too.
-        done[card.work_id] = (ending, -1 if refreshed else failed + 1)
-        read.add(card.work_id)
-    if read:
-        app.state.app_state.bus.publish(WORK_INPUTS_TOPIC)
-    return frozenset(read)
-
-
-def ask_for_next_steps(
-    app: Any,
-    cards: Sequence[WorkCard],
-    *,
-    degraded: Sequence[str] = (),
-    held: Collection[str] = (),
-) -> int:
-    """Ask each deck-run Work whose turn ended without a next step for one, once (#2960).
-
-    The ledger is written before the message is scheduled, and the message's id is the Work
-    and turn end, so a pass repeated, or a crash in between, never asks twice. Returns how
-    many were asked.
-
-    A pass that failed a read (``degraded``) asks nothing, as ``work_bugs.report`` reports
-    nothing: a timed-out job queue read gives no rows, so a Work whose tests are queued or
-    running reads as ended, and four Works were asked at once that way (#3031). A restarting
-    runtime shows no open question, so a Work waiting on one reads as ended too (#3487). The next
-    pass, with its reads answered, asks any Work that really ended. A Work in ``held`` just
-    had its issue re-read (``reread_ended_issues``), and waits for the pass that sees it.
-    """
-    if degraded:
-        return 0
-    from ..scheduled_messages import ScheduledMessage
-    from ..work_derived import ENDING_SETTLE
-    from ..work_endings import message_id
-    from ..work_router import owner_of_issue
-
-    endings = getattr(app.state, "work_endings", None)
-    messages = getattr(app.state, "scheduled_messages", None)
-    if endings is None or messages is None:
-        return 0
-    state = app.state.app_state
-    asked = 0
-    resting = []
-    for card in cards:
-        derived = getattr(card, "derived", None)
-        if derived is None:
-            continue
-        if derived.kind in _RESTING_KINDS:
-            resting.append(card.work_id)
-            continue
-        if derived.kind == "review_stuck":
-            if derived.review_failed:
-                asked += _tell_review_stuck(app, card, derived, messages)
-            continue
-        if derived.kind != "ended" or derived.at is None:
-            continue
-        if card.work_id in held:
-            continue
-        if datetime.now(UTC) < (getattr(derived, "ask_at", None) or derived.at + ENDING_SETTLE):
-            # A person who stopped the turn may still be typing (#2965), and the deck's own
-            # next message to a Work that rested until now may still be on its way (#4753).
-            continue
-        ref = WorkRef.from_work_id(card.work_id)
-        owner = owner_of_issue(state, ref.repository, ref.number) if ref is not None else None
-        if owner is None:
-            continue
-        try:
-            text = _nudge_text(app, card, owner[1])
-            if not text:
-                continue
-            endings.record(card.work_id, derived.at)
-            key = message_id(card.work_id, derived.at)
-            if not messages.exists(key):
-                now = datetime.now(UTC)
-                messages.schedule(
-                    ScheduledMessage(
-                        id=key,
-                        chat_id=owner[0],
-                        text=text,
-                        due_at=now,
-                        created_at=now,
-                    )
-                )
-        except Exception:  # noqa: BLE001 -- the next pass, or the grace, covers it
-            logger.warning("work %s next-step request failed", card.work_id, exc_info=True)
-            continue
-        asked += 1
-        logger.info("work %s ended without a next step; asked its agent once", card.work_id)
-    try:
-        endings.forget(resting)
-    except Exception:  # noqa: BLE001 -- forgotten on a later pass
-        logger.warning("work endings ledger unwritable", exc_info=True)
-    if asked:
-        app.state.app_state.bus.publish(WORK_INPUTS_TOPIC)
-    return asked
-
-
-def _nudge_text(app: Any, card: WorkCard, ref: str) -> str:
-    """The request a Work that ended without a next step is sent: the one ending that applies
-    when the deck knows it (#2999, #4575), else the whole list."""
-    from ..work_endings import (
-        DESIGN_WAIT_NUDGE_TEXT,
-        NUDGE_TEXT,
-        PRE_REVIEW_NUDGE_TEXT,
-        REVIEW_PASSED_NUDGE_TEXT,
-    )
-
-    held = [
-        f"{output.repository}#{output.number}"
-        for output in card.outputs
-        # A draft waits on no checklist (#5184): ``pre-review-done`` would refuse it, and an
-        # agent that turned it back on the owner's word was told to start its review.
-        if not output.settled
-        and not (output.draft and output.is_open)
-        and _held_for_agent(app, output.repository, output.number)
-    ]
-    if held:
-        bodies = " or ".join(f'`{{"pull_request": "{pull}"}}`' for pull in held)
-        waiting = _design_waits(app, card.work_id)
-        if waiting is None:
-            return ""
-        text = DESIGN_WAIT_NUDGE_TEXT if waiting else PRE_REVIEW_NUDGE_TEXT
-        return text.format(ref=ref, pulls=", ".join(held), bodies=bodies)
-    if _waiting_on_tests(app, card.work_id):
-        return REVIEW_PASSED_NUDGE_TEXT.format(ref=ref)
-    return NUDGE_TEXT.format(ref=ref)
-
-
-def _tell_review_stuck(app: Any, card: WorkCard, derived: Any, messages: Any) -> int:
-    """Tell the Work's chat once that its review stopped with no verdict, and why (#3356).
-
-    The deck already spent its own reviewer on the chat, so nothing else starts one; without
-    this the Work chat waited on a verdict that was never coming. Keyed by the review chat, so
-    a repeated pass, or a crash after scheduling, never tells twice. Returns 1 when told.
-    """
-    from ..scheduled_messages import ScheduledMessage
-    from ..work_endings import REVIEW_STUCK_TEXT, review_stuck_id, review_stuck_reasons
-    from ..work_router import owner_of_issue
-
-    chat = getattr(derived, "review_chat", None)
-    ref = WorkRef.from_work_id(card.work_id)
-    if chat is None or ref is None:
-        return 0
-    owner = owner_of_issue(app.state.app_state, ref.repository, ref.number)
-    if owner is None:
-        return 0
-    key = review_stuck_id(card.work_id, chat)
-    try:
-        if messages.exists(key):
-            return 0
-        service = chat_board_service(app.state)
-        reasons = service.board.block_reasons(chat) if service is not None else ()
-        row = service.board.rows.get(chat) if service is not None else None
-        now = datetime.now(UTC)
-        messages.schedule(
-            ScheduledMessage(
-                id=key,
-                chat_id=owner[0],
-                text=REVIEW_STUCK_TEXT.format(
-                    pr=derived.pr,
-                    ref=owner[1],
-                    chat=(row.url if row is not None and row.url else f"#{chat}"),
-                    reasons=review_stuck_reasons(reasons),
-                ),
-                due_at=now,
-                created_at=now,
-            )
-        )
-    except Exception:  # noqa: BLE001 -- the next pass tells it
-        logger.warning("work %s stuck-review message failed", card.work_id, exc_info=True)
-        return 0
-    logger.info("work %s review #%s stopped with no verdict; told its agent", card.work_id, chat)
-    return 1
-
-
-def stopped_open_issues(
-    cards: Sequence[WorkCard], facts: Mapping[str, WorkFacts]
-) -> tuple[tuple[str, int], ...]:
-    """Deck-run Works whose chat stopped while their cached issue still reads open (#2960).
-
-    The deck hears a close only from the ``issues`` ``closed`` delivery; one that never came
-    left a Work its agent had closed in Needs you as Stopped. The overview's backfill re-reads
-    these, each at most once per ``BACKFILL_RETRY_S``, so a missed close corrects itself
-    without a page being opened (#2947 covers only an opened page with every PR settled).
-    """
-    found = []
-    for card in cards:
-        derived = getattr(card, "derived", None)
-        if derived is None or derived.kind not in _ENDED_KINDS:
-            continue
-        record = getattr(facts.get(card.work_id), "record", None)
-        if not record or record.get("is_pr") or record.get("state") != "open":
-            continue
-        ref = WorkRef.from_work_id(card.work_id)
-        if ref is not None:
-            found.append((ref.repository, ref.number))
     return tuple(found)
 
 
@@ -5637,30 +3624,6 @@ def _refresh_tree_records(app: Any, work_ids: Collection[str]) -> None:
     app.state.tree_refresh = asyncio.get_running_loop().create_task(run())
 
 
-def _parse_time(value: str | None) -> datetime | None:
-    try:
-        when = datetime.fromisoformat(value) if value else None
-    except ValueError:
-        return None
-    return when.replace(tzinfo=UTC) if when is not None and when.tzinfo is None else when
-
-
-def _end_hides(
-    app: Any, hidden: frozenset[str], ended: frozenset[str], read: Mapping[str, str]
-) -> frozenset[str]:
-    """End the hides of parent rows a child newly needs the owner in (#3622).
-
-    Only the hide this pass read ends (``read``: its ``hidden_at``): a Later pressed since
-    is the person's newer choice and stays (#5341).
-    """
-    control = getattr(app.state, "control_db", None)
-    for work_id in ended:
-        logger.info("hidden Work %s came back: a sub-issue's Work needs you", work_id)
-        if control is not None:
-            control.unhide_work(work_id, read.get(work_id))
-    return hidden - ended
-
-
 async def _work_candidates(app: Any, snapshot: _Pass, queue: Sequence[dict]) -> Sequence[Any]:
     """Every Work the dashboard builds this pass, the front page's and ``pull_work``'s alike."""
     return work_candidates(
@@ -5679,11 +3642,14 @@ async def _work_candidates(app: Any, snapshot: _Pass, queue: Sequence[dict]) -> 
         ),
         # A starred Work stays built, like one waiting for Finish, so it stays on the Starred
         # list however long it sits quiet (#4121). So does one asking a person to try it, as
-        # Waiting for a try has no time limit (#4210, #5325); a closed one is left out later.
+        # quiet chats never take it off (#4210, #5325); a closed one is left out later.
         awaiting_work_ids=(
             await asyncio.to_thread(awaiting_work_ids, app)
             | await asyncio.to_thread(starred_works, app)
             | frozenset(await asyncio.to_thread(try_wait_checks, app))
+            # A dated Work stays built too, its passed date included, so it asks on its day
+            # however long ago its chats moved (#5766).
+            | frozenset(getattr(snapshot, "dates", None) or ())
         ),
         presentation=snapshot.presentation,
         let_go=_let_go_works(app),
@@ -5696,6 +3662,7 @@ async def _work_candidates(app: Any, snapshot: _Pass, queue: Sequence[dict]) -> 
                 snapshot.backlog,
                 now=datetime.now(UTC),
                 mine=getattr(app.state, "deck_claims", None),
+                dated=getattr(snapshot, "dates", None) or (),
             )
         ),
     )
@@ -5797,57 +3764,44 @@ async def load_work_overview(
     return overview
 
 
-async def _kept_tries(
-    app: Any,
-    snapshot: _Pass,
-    selection: Any,
-    tries: frozenset[str],
-    facts: Mapping[str, WorkFacts],
-    queue_rows: Any,
-    *,
-    now: datetime,
-) -> tuple[Any, ...]:
-    """``selection``'s Works, less each one shown only for its try that no longer waits for one.
+# The oldest pass a Work page is drawn from at once (#5785). Nobody watching the front page
+# leaves the last pass standing; past this the page waits for a new one instead.
+HELD_PASS_S = 600.0
 
-    Waiting for a try has no time limit (#4210, #5325), so a Work whose live check asks a person
-    to try it is built however long its chats are quiet. Its card's status decides whether it
-    still waits: one that moved on (a new question, a reopen with no merge this round) goes
-    back to being archived rather than standing in another group weeks later.
+
+@dataclass(frozen=True)
+class HeldPass:
+    """The last whole front-page pass, kept so a Work opens without waiting for another (#5785).
+
+    Only a first paint reads it: the page's stream builds the Work from a pass of its own and
+    sends every section this one drew differently.
     """
-    archived = {item.ref.work_id for item in selection.buckets.archived}
-    kept = []
-    for item in selection.shown:
-        work_id = item.ref.work_id
-        if work_id in tries and work_id in archived:
-            card, _ = _cached_card(
-                app,
-                snapshot,
-                item.ref,
-                item.work,
-                hydrated=False,
-                now=now,
-                jobs=queue_rows.for_work(work_id),
-                claims=(),
-                facts=facts[work_id],
-            )
-            if getattr(card.derived, "kind", "") != TRY_WAIT:
-                continue
-            await asyncio.sleep(0)
-        kept.append(item)
-    return tuple(kept)
+
+    snapshot: _Pass
+    facts: Mapping[str, WorkFacts]
+    cards: Mapping[str, tuple[WorkCard, tuple[WorkChat, ...]]]
+    began: datetime  # before its first read, so a press after it is surely not in it
+    began_s: float  # the same on the monotonic clock, which its age is told by
+
+    def holds(self, work_id: str) -> bool:
+        return work_id in self.cards and time.monotonic() - self.began_s < HELD_PASS_S
 
 
 async def _load_work_overview(
     app: Any, *, now: datetime, degraded: list[str], changed_since: datetime | None = None
 ) -> WorkOverview:
+    began, began_s = datetime.now(UTC), time.monotonic()
     snapshot = await gather_pass_off_loop(app)
     _note_interactions_unknown(app)
     queue = await runtime_queue(app)
     candidates = await _work_candidates(app, snapshot, queue)
+    # The Controller's decisions first: ``gather_facts`` puts each on its Work (#5826).
+    await controller_view.read_views(app, [item.ref.work_id for item in candidates])
     facts = await asyncio.to_thread(
         functools.partial(gather_facts, app, snapshot, candidates, strict=True)
     )
     await asyncio.to_thread(_note_awaiting, app, facts)
+    dates = getattr(snapshot, "dates", None) or {}
     _publish_live_works(app, snapshot, facts, candidates, now=now)
     finished_at = {
         work_id: item.finished_at for work_id, item in facts.items() if item.finished_at is not None
@@ -5855,18 +3809,13 @@ async def _load_work_overview(
     awaiting = frozenset(
         work_id
         for work_id, item in facts.items()
-        if item.awaiting_finish or item.starred
+        if item.awaiting_finish or item.starred or work_id in dates
     )
-    tries = frozenset(work_id for work_id, item in facts.items() if item.try_wait)
-    selection = front_page_works(
-        candidates, now=now, finished_at=finished_at, awaiting=awaiting | tries
-    )
+    selection = front_page_works(candidates, now=now, finished_at=finished_at, awaiting=awaiting)
     # Each queue row by its Work, from one walk of the queue (#2841): the whole queue scanned
     # again for every card was much of a pass's time on a deck with a long job history.
     queue_rows = WorkRows(queue)
-    shown = await _kept_tries(
-        app, snapshot, selection, tries - awaiting, facts, queue_rows, now=now
-    )
+    shown = tuple(selection.shown)
     # The parent issues the shown Works fold into (#3622): each is built too, and the ones
     # listed only for their children (``tree_only``) are kept out of everything per-Work.
     parents, tree_only = await _tree_parents(app, snapshot, shown, candidates, facts)
@@ -5885,8 +3834,10 @@ async def _load_work_overview(
     #    finish times and the live queue. No workspace claims per Work, and no retained job
     #    evidence: neither moves a Work between sections.
 
+    held: dict[str, tuple[WorkCard, tuple[WorkChat, ...]]] = {}
+
     def light(item: Any) -> tuple[WorkCard, FrontRow]:
-        card, _ = _cached_card(
+        card, chats = _cached_card(
             app,
             snapshot,
             item.ref,
@@ -5897,6 +3848,7 @@ async def _load_work_overview(
             claims=(),
             facts=facts[item.ref.work_id],
         )
+        held[item.ref.work_id] = (card, chats)
         return card, front_row(card, current=item.live)
 
     built: dict[str, tuple[WorkCard, FrontRow]] = {}
@@ -5905,21 +3857,19 @@ async def _load_work_overview(
         # Let a waiting page request in between cards: a pass is pure work on the event loop,
         # and one long run of it held every request behind it for up to a second (#2841).
         await asyncio.sleep(0)
-    hides = await asyncio.to_thread(
-        _hidden_works, app, {work_id: card for work_id, (card, _) in built.items()}
-    )
-    hidden = frozenset(hides)
+    light_cards = {work_id: card for work_id, (card, _) in built.items()}
+    moved = {item.ref.work_id: item.last_activity for item in shown if item.work is not None}
+    dates_held = getattr(snapshot, "dates_held", None) is not None
+    if not dates_held:
+        await asyncio.to_thread(_end_dates, app, dates, light_cards, moved, now)
 
     def folded(rows: Sequence[FrontRow]) -> list[FrontRow]:
-        return work_tree.fold(
-            rows, parents=parents, counts=counts, hidden=hidden, tree_only=tree_ids
-        )
+        return work_tree.fold(rows, parents=parents, counts=counts, tree_only=tree_ids)
 
     classified = front_sections(
         folded([row for _, row in built.values()]),
         now=now,
         max_active=MAX_DASHBOARD_WORKS,
-        hidden=hidden,
     )
     # 2. The section policy decides what is listed: every Needs you row, Active and Recently
     #    finished up to their limits. 3. Only those rows are hydrated with their claims and
@@ -5929,7 +3879,6 @@ async def _load_work_overview(
             item.card.work_id
             for row in (
                 *classified.needs_you,
-                *classified.hidden,
                 *classified.active,
                 *classified.idle,
                 *classified.finished,
@@ -5943,7 +3892,7 @@ async def _load_work_overview(
     by_id = {item.ref.work_id: item for item in shown}
     for work_id in listed:
         item = by_id[work_id]
-        card, _ = _cached_card(
+        card, chats = _cached_card(
             app,
             snapshot,
             item.ref,
@@ -5955,6 +3904,7 @@ async def _load_work_overview(
             facts=facts[work_id],
         )
         built[work_id] = (card, front_row(card, current=item.live))
+        held[work_id] = (card, chats)
         await asyncio.sleep(0)
     cards = [built[item.ref.work_id][0] for item in shown if item.ref.work_id not in tree_ids]
     # A Work this pass no longer builds keeps no card in the cache (#2865).
@@ -5962,49 +3912,31 @@ async def _load_work_overview(
     if card_cache:
         for key in [key for key in card_cache if key[0] not in built]:
             del card_cache[key]
-    await start_quiet_reviews(
-        app, [built[work_id][0] for work_id in built if work_id not in tree_ids]
-    )
     rows = await asyncio.to_thread(
         _mark_stops,
         app,
         [built[item.ref.work_id][1] for item in shown if item.ref.work_id not in tree_ids],
         now,
         changed_since,
+        dates,
     )
     tree_rows = [built[work_id][1] for work_id in tree_ids]
     # Another deck's Works (#3834), this deck's own former ones among them: one whose issue
     # went to another deck while its chat ran here leaves this deck's own sections for that
     # list, as its Work page shows it read only (#4450). Kept in Needs you, it could be
-    # neither answered nor hidden there, and its stopped chat read as a bug.
+    # neither answered nor put off there, and its stopped chat read as a bug.
     elsewhere = tuple(
         other_deck_works(snapshot.backlog, now=now, mine=getattr(app.state, "deck_claims", None))
     )
     theirs = {item.work_id for item in elsewhere}
     rows = own_rows(app, rows, theirs)
     tree_rows = own_rows(app, tree_rows, theirs)
-    # A child that newly needs the owner brings back the parent row hiding it (#3622).
-    ended = work_tree.hides_ended(
-        [*rows, *tree_rows],
-        parents=parents,
-        hidden_at={work_id: _parse_time(item.hidden_at) for work_id, item in hides.items()},
-    )
-    if ended:
-        read = {work_id: item.hidden_at for work_id, item in hides.items()}
-        hidden = await asyncio.to_thread(_end_hides, app, hidden, ended, read)
     board = snapshot.board
     if board is not None and not getattr(board, "complete", True):
         _degraded("board_incomplete")
     _note_interactions_unknown(app)  # again: the runtime may have gone during the pass
-    await asyncio.to_thread(
-        _log_status, app, rows, now, hidden=hidden, degraded=tuple(degraded)
-    )
-    designs = getattr(snapshot, "designs", None)
-    uncertain = frozenset(
-        f"github_issue:{issue}" for issue in (designs.unknown if designs else ())
-    )
-    known = [row for row in rows if row.card.work_id not in uncertain] if uncertain else rows
-    await asyncio.to_thread(_report_bugs, app, known, board, now, tuple(degraded))
+    await asyncio.to_thread(_log_status, app, rows, now, degraded=tuple(degraded))
+    await asyncio.to_thread(_report_bugs, app, rows, board, now, tuple(degraded))
     states = snapshot.insight_states
     other, other_hidden = other_activity(
         snapshot.state,
@@ -6022,16 +3954,14 @@ async def _load_work_overview(
     listed_cards = [built[work_id][0] for work_id in listed]
     overview = WorkOverview(
         tuple(cards),
-        0,
         other,
         other_hidden,
         other_decks=other_decks,
         front=front_sections(
-            folded([*rows, *tree_rows]), now=now, max_active=MAX_DASHBOARD_WORKS, hidden=hidden
+            folded([*rows, *tree_rows]), now=now, max_active=MAX_DASHBOARD_WORKS
         ),
         unresolved=(
             *unresolved_issues(candidates, records, snapshot.backlog),
-            *stopped_open_issues(cards, facts),
         ),
         # Another deck's pull requests are sized and kept current like your own (#3855), but
         # never merge-watched: this deck merges none of them.
@@ -6043,57 +3973,21 @@ async def _load_work_overview(
         work_chat_ids=owned_chat_ids(snapshot.projection),
         projection=snapshot.projection,
         degraded=tuple(degraded),
-        design_unknown=uncertain,
         open_parents=open_parents(parents, facts),
         closed_parents=open_parents(parents, facts, state="closed"),
-        hidden_until=soonest_until(
-            (item for work_id, item in hides.items() if work_id in hidden), now
-        ),
+        since={
+            work_id: point.at
+            for work_id, point in (getattr(app.state, "work_status_points", None) or {}).items()
+            if work_id in built
+        },
+        # Dates that could not be read are read again soon, as one may have passed meanwhile.
+        next_date=now + _DATES_AGAIN if dates_held else work_date.soonest(dates, now),
     )
-    # A Work put off with Later says on its Hidden row when it comes back (#5341); the time
-    # is on the row so that its revision, and with it every cache and stub, follows it.
-    back_at = {
-        work_id: moment
-        for work_id, item in hides.items()
-        if work_id in hidden and (moment := item.until_time()) is not None
-    }
-    if back_at:
-        rows = tuple(
-            replace(row, back_at=back_at[row.card.work_id])
-            if row.card.work_id in back_at
-            else row
-            for row in overview.front.hidden
-        )
-        overview = replace(overview, front=replace(overview.front, hidden=rows))
-    return replace(overview, epic_asked=_epic_asked_now(app, overview, snapshot.projection))
-
-
-def _epic_asked_now(app: Any, overview: WorkOverview, projection: Any) -> frozenset[str]:
-    """``epic_asks`` with this deck's chats: the owner the epic relay tells, and whether
-    its current leg takes a message now. A failure hides nothing."""
-    from ..work_router import owner_of_issue
-
-    state = app.state.app_state
-    can_send = _can_send(app)
-
-    def owner(work_id: str) -> str | None:
-        ref = parse_work_id(work_id)
-        found = owner_of_issue(state, ref.repository, ref.number, projection) if ref else None
-        return found[0] if found else None
-
-    def reachable(chat_id: str) -> bool:
-        chat = state.chat_by_id(chat_id)
-        session = state.current_session_for_chat(chat) if chat is not None else None
-        session = session or state.sessions.get(chat_id)
-        return session is not None and can_send(session.key)
-
-    try:
-        return epic_asks(
-            overview, owner, reachable, getattr(state, "chat_identity_key", None) or str
-        )
-    except Exception:  # noqa: BLE001 -- shown on its own rather than lost
-        logger.warning("epic-asked sub-issues failed", exc_info=True)
-        return frozenset()
+    # A pass that could not read something opens no page (#5785): its Works are half read.
+    app.state.work_held_pass = (
+        None if degraded else HeldPass(snapshot, facts, held, began, began_s)
+    )
+    return overview
 
 
 def open_parents(
@@ -6160,14 +4054,10 @@ class WorkOverviewService:
         self.overview: WorkOverview | None = None
         self._lock = asyncio.Lock()
         self._task: asyncio.Task | None = None
-        # Deployed Works waiting for a try, which unblock what they block (#4384).
-        self.try_waits = TryWaits(app, self._lock)
         self._backfilled_at: float | None = None
         # ``("issue" | "pull", (repository, number))`` -> when it was last tried.
         self._backfill_tried: dict[tuple[str, tuple[str, int]], float] = {}
         self._merges_checked_at: float | None = None
-        # The conflicting heads each Work's release was last asked about (#4217).
-        self._conflicts_told: dict[str, tuple[str, ...]] = {}
         self._soon: asyncio.Task | None = None
         # A rebuild was asked for while ``_soon`` ran (#3328): that one owes another pass.
         self._again = False
@@ -6181,9 +4071,7 @@ class WorkOverviewService:
         # Set when a dashboard connects: the refresher may be sleeping with no deadline
         # from a pass nobody watched, and must now arm the one it skipped (#2865).
         self._rearm = asyncio.Event()
-        # The newest turn end the last pass saw (``_turn_ended``, #2960).
-        self._seen_end = 0.0
-        # The next derived deadline (``_derived_deadlines``), kept with nobody watching.
+        # The next put-off's end (``next_date``), kept with nobody watching.
         self._work_deadline: datetime | None = None
         # When a waiting chat's keep-warm ping next falls due (#4737): a pass runs then,
         # watched or not, and decides from a fresh build.
@@ -6203,18 +4091,12 @@ class WorkOverviewService:
         self._needs_you_seen: dict[tuple[str, str], datetime] = {}
         self._push_hold_at: datetime | None = None
         self._hold_ended = False  # the loop spent a hold: the next completed pass pushes
-        # When the first sub-issue stop an epic's or keeper's chat waits to be told settles
-        # (#5060, ``work_keeper.settled``): a pass runs then, watched or not.
-        self._relay_at: datetime | None = None
-        # A stop was still settling on the last complete pass: a degraded pass keeps a retry.
-        self._relay_owed = False
 
     def start(self) -> None:
         if self._task is None:
             self._task = asyncio.create_task(self._run(), name="work-overview")
 
     async def stop(self) -> None:
-        await self.try_waits.close()
         task, self._task = self._task, None
         if task is not None:
             task.cancel()
@@ -6327,139 +4209,27 @@ class WorkOverviewService:
                     stops,
                     # A sub-issue's question reaches a waiting chat through its epic only
                     # (#5110); the epic's own chat still hears it below.
-                    quiet=epic_asked(overview),
+                    quiet=frozenset(),
                     complete=not overview.degraded,
                     where=needs_you_where(overview),
                 )
         except Exception:  # noqa: BLE001 -- a wake is never worth a failed pass
             logger.exception("Needs you wake-on failed")
-        self._tell_keepers(stops, overview)
-
-    def _tell_keepers(self, stops: Sequence[Any], overview: WorkOverview) -> None:
-        """Tell an epic's own chat that a sub-issue's Work now asks the person (#5028): the
-        parent Work's owning chat, whether its hourly wake is on or not (#5092). Once per
-        question (#5535)."""
-        from ..work_keeper import (
-            EPIC_ASK_PREFIX,
-            NEEDS_SETTLE,
-            epic_needs_messages,
-            needs_told,
-            relay_keys,
-            untold_id,
-        )
-        from ..work_router import owner_of_issue
-
-        messages = getattr(self._app.state, "scheduled_messages", None)
-        if messages is None:
-            return
-        state = self._app.state.app_state
-
-        def owner(work_id: str) -> str | None:
-            ref = parse_work_id(work_id)
-            if ref is None:
-                return None
-            found = owner_of_issue(state, ref.repository, ref.number, overview.projection)
-            return found[0] if found else None
-
-        now = datetime.now(UTC).timestamp()
-        later: list[float] = []  # when each stop that is not settled yet will be (#5060)
-        try:
-            told = epic_needs_messages(
-                stops,
-                overview.open_parents,
-                owner,
-                getattr(state, "chat_identity_key", None) or (lambda key: key),
-                now,
-                later,
-            )
-            for message in told:
-                if message.id.startswith(EPIC_ASK_PREFIX):
-                    message = untold_id(messages, message)
-                if not needs_told(messages, message):
-                    messages.schedule(message)
-            identity = getattr(state, "chat_identity_key", None) or (lambda key: key)
-            asking = relay_keys(stops, overview.open_parents, owner, identity)
-        except Exception:  # noqa: BLE001 -- told on a later pass
-            logger.warning("epic needs-you message failed", exc_info=True)
-            asking = None
-        # A pass runs when the first of them settles, watched or not, and tells it only if
-        # it still asks then. Only later times, and only stops a chat would be told: a stop
-        # nobody is told never keeps the loop passing (#5060 design review).
-        degraded = getattr(overview, "degraded", True)
-        if later:
-            self._relay_at = datetime.fromtimestamp(min(later), UTC)
-        elif degraded and self._relay_owed:
-            # A degraded pass may have dropped the unread stop that was settling: look again
-            # a settle later, as ``needs_you_holds`` does for its holds (#5063 review).
-            self._relay_at = datetime.fromtimestamp(now + NEEDS_SETTLE.total_seconds(), UTC)
-        else:
-            self._relay_at = None
-        self._relay_owed = bool(later) or (degraded and self._relay_owed)
-        if self._relay_at is not None:
-            self._rearm.set()
-        if not degraded and asking is not None:
-            self._withdraw_relays(messages, asking)
-
-    def _withdraw_relays(self, messages: Any, asking: set[str]) -> None:
-        """Cancel each epic relay still unsent, read from the store so one from before a
-        restart counts too (#5535 review 9), once its sub-issue left that Needs answer stop
-        (#5060): it went back to Working, or stopped anew with another question. Only on a
-        complete pass; a row the dispatcher already took is never touched, as ``cancel``
-        moves only a ``scheduled`` (or ``failed``) row.
-        ``asking`` holds each question asking now, by the chat it is told to
-        (``relay_keys``): a relay is kept only while its question asks to that same chat,
-        whatever the stop's time (a re-dated stop, #5535). Anything else withdraws it: back
-        to Working, another question, another epic chat, or Needs answer asking nothing (an
-        approval, or an answered question; #5535 review 6). Withdrawn before it was sent,
-        nothing reached the chat, so the same question asking again is told once, under a
-        fresh id (``untold_id``). One queued before #5535 names no question, so nothing can
-        tell whether it still asks: it is withdrawn, and a question that does is told anew."""
-        from ..work_keeper import EPIC_ASK_PREFIX, EPIC_NEEDS_PREFIX, relay_key_of
-
-        try:
-            unsent = {**messages.unsent(EPIC_NEEDS_PREFIX), **messages.unsent(EPIC_ASK_PREFIX)}
-            for message_id, chat_id in unsent.items():
-                if relay_key_of(message_id) not in asking:
-                    messages.cancel(message_id, chat_id)
-        except Exception:  # noqa: BLE001 -- tried again on the next pass
-            logger.warning("epic relay withdraw failed", exc_info=True)
 
     def _push_sent(self, task: asyncio.Task) -> None:
         self._push_tasks.discard(task)
         if not task.cancelled() and task.exception() is not None:
             logger.warning("Needs you push failed: %s", task.exception())
 
-    def _newest_end(self) -> float:
-        """The newest last message of any chat not taking a turn now, as a timestamp."""
-        from ..work_overview import _leg_working
-
-        newest = 0.0
-        if getattr(self._app.state, "work_endings", None) is None:
-            return newest  # nothing is asked, so nothing is owed (``_turn_ended``)
-        sessions = getattr(self._app.state.app_state, "sessions", None) or {}
-        for session in list(sessions.values()):
-            when = getattr(session, "last_message_at", None)
-            if when is None or _leg_working(session):
-                continue
-            if when.tzinfo is None:
-                when = when.replace(tzinfo=UTC)
-            newest = max(newest, when.timestamp())
-        return newest
-
-    def _turn_ended(self) -> bool:
-        """Did a chat end a turn the last pass did not see (#2960)?
-
-        A pass then runs even with nobody watching: it is where the deck asks a Work that
-        ended without a next step for one (``ask_for_next_steps``), and that must not wait
-        for the owner to open the deck. Read from what each chat holds, not from tracking
-        turns start and end: any idle chat whose last message is newer than the newest one
-        the last pass saw (``_seen_end``, written by the pass itself).
-        """
-        if getattr(self._app.state, "work_endings", None) is None:
-            return False
-        if self.overview is None:
-            return True  # nothing built since the start: the first pass looks at every Work
-        return self._newest_end() > self._seen_end
+    async def front_page(self, *, wait: float) -> WorkOverview | None:
+        """A missing list can arrive on the page's stream, just like a stale one (#5629)."""
+        if self.overview is not None:
+            return await self.current(wait=wait)
+        self.refresh_soon(first_only=True)
+        if self._soon is not None:
+            # A timeout or a disconnected visitor must leave the shared build running.
+            await asyncio.wait({self._soon}, timeout=wait)
+        return self.overview
 
     async def current(self, *, wait: float = 0.0) -> WorkOverview:
         """The last overview, building one first if none exists yet.
@@ -6484,7 +4254,7 @@ class WorkOverviewService:
         unwatched."""
         self._rearm.set()
         if self._due():
-            self.refresh_soon()
+            self.refresh_soon(first_only=self.overview is None)
 
     async def refresh(self, *, first_only: bool = False) -> bool:
         """Rebuild; publish ``works`` and return True only when something changed.
@@ -6505,8 +4275,6 @@ class WorkOverviewService:
             changed_since, self._stale_since = self._stale_since, None
             work_counter.count(work_counter.WORK_OVERVIEW)
             now = datetime.now(UTC)
-            # Before the build: an ending that lands during it is newer, and owes another.
-            seen_end = self._newest_end()
             try:
                 overview = await load_work_overview(
                     self._app, now=now, changed_since=changed_since
@@ -6525,40 +4293,20 @@ class WorkOverviewService:
                 filter(None, (
                     time_deadline(now, overview.cards, overview.other),
                     idle_deadline(overview.front.rows, now),
-                    overview.hidden_until,
+                    overview.next_date,
                 )),
                 default=None,
             )
-            self._seen_end = seen_end
-            # The derived states the deck acts on by itself (a quiet review, an unanswered
-            # request) fall due with nobody watching too (#2960), and so does a put-off's end
-            # (#5341): its return is a Needs you row the counts and phone pushes read.
-            self._work_deadline = min(
-                (
-                    moment
-                    for moment in (*_derived_deadlines(overview.cards), overview.hidden_until)
-                    if moment is not None and moment > now
-                ),
-                default=None,
-            )
+            # A put-off's end falls due with nobody watching (#5341): its return is a Needs
+            # you row the counts and phone pushes read.
+            ends = overview.next_date
+            self._work_deadline = ends if ends is not None and ends > now else None
             changed = overview != self.overview
             # Kept every pass, published only when changed: the fields left out of equality
             # (parents, projection, chat ids) are read from it and must not go stale (#5136).
             self.overview = overview
-            # Under the lock (#4384): an older pass never saves its set over a newer one.
-            try:
-                await self.try_waits.keep(overview.cards, degraded=overview.degraded)
-            except Exception:  # noqa: BLE001 -- the next pass saves it again
-                logger.exception("Deployed Works were not saved")
         # Only once the snapshot is current. On the loop: it schedules a message and
         # publishes, neither of which is thread-safe.
-        held = await reread_ended_issues(self._app, overview.cards, degraded=overview.degraded)
-        ask_for_next_steps(
-            self._app,
-            overview.cards,
-            degraded=overview.degraded,
-            held=held | overview.design_unknown,
-        )
         try:
             self._keep_warm_at = keep_warm.tend_waiting_chats(
                 self._app, overview.cards, degraded=overview.degraded, now=datetime.now(UTC)
@@ -6566,9 +4314,6 @@ class WorkOverviewService:
         except Exception:  # noqa: BLE001 -- a ping is never worth a failed pass
             self._keep_warm_at = None
             logger.exception("Keep-warm pings failed")
-        if held:
-            # A held Work owes a pass: the one its read publishes, or a retry of a failed one.
-            self.refresh_soon(delay=ENDING_REREAD_RETRY_S)
         # Every pass, not only a changed one: a wake whose save failed is tried again.
         self._wake_needs_you(overview)
         # A stop whose push hold ended (#4998) is pushed by the pass after it, changed or not.
@@ -6594,7 +4339,7 @@ class WorkOverviewService:
                 self._rearm.set()
         return changed
 
-    def refresh_soon(self, *, delay: float = 0.0) -> None:
+    def refresh_soon(self, *, delay: float = 0.0, first_only: bool = False) -> None:
         """Rebuild in the background now, not at the next change: a Work was just opened
         (#2283), a page connected to a stale overview, or a rebuild failed (``delay``).
 
@@ -6609,12 +4354,15 @@ class WorkOverviewService:
         """
         if self._soon is not None and not self._soon.done():
             # Its own pass asking (a held Work's retry) is not a change it missed.
-            if not delay and asyncio.current_task() is not self._soon:
+            if not first_only and not delay and asyncio.current_task() is not self._soon:
                 self._again = True
             return
 
+        self._again = False
+
         async def run() -> None:
             wait = delay
+            initial = first_only
             backoff = watch_retry.Backoff(first=self.RETRY_MIN_S, cap=self.RETRY_MAX_S)
             while True:
                 if wait:
@@ -6622,12 +4370,19 @@ class WorkOverviewService:
                     if not self._watched():
                         return  # the kept stale marker makes the next connect retry
                 try:
+                    # A change before this pass starts upgrades a first-list request.
+                    initial = initial and not self._again
                     self._again = False
-                    await self.refresh()
-                    if not self._again:
+                    if initial:
+                        await self.refresh(first_only=True)
+                    else:
+                        await self.refresh()
+                    if self._again:
+                        wait = 0.0
+                        continue
+                    if self.overview is not None:
                         return
-                    wait = 0.0
-                    continue
+                    # Initial scans still pending. Use the same watched backoff as a failure.
                 except Exception:  # noqa: BLE001 -- retried below, or by the next connect
                     logger.exception("work overview refresh failed")
                 if not self._watched():
@@ -6640,11 +4395,6 @@ class WorkOverviewService:
         bus = self._app.state.app_state.bus
         loop = asyncio.get_running_loop()
         built_at = loop.time()
-        # Every start owes one complete pass, watched or not (#4384 review): the deployed
-        # Works it saves unblock what they block, and a quiet restart has no event to wait
-        # for. Owed again, with a growing wait, until ``try_waits`` says one was handed over.
-        sweep = watch_retry.Backoff(first=self.RETRY_MIN_S, cap=self.RETRY_MAX_S)
-        sweep_at: datetime | None = None if self.try_waits.swept else datetime.now(UTC)
         with bus.subscribe(*self.TOPICS) as sub:
             while True:
                 # Sleep until a change, or until a card's clock-derived state falls due.
@@ -6656,17 +4406,12 @@ class WorkOverviewService:
                 phone_at = None if watched else self._phone_deadline(built_at, loop)
                 if phone_at is not None:
                     due_at = phone_at if due_at is None else min(due_at, phone_at)
-                if sweep_at is not None:
-                    due_at = sweep_at if due_at is None else min(due_at, sweep_at)
                 warm_at = self._keep_warm_at
                 if warm_at is not None:
                     due_at = warm_at if due_at is None else min(due_at, warm_at)
                 hold_at = self._push_hold_at
                 if hold_at is not None:
                     due_at = hold_at if due_at is None else min(due_at, hold_at)
-                relay_at = self._relay_at
-                if relay_at is not None:
-                    due_at = relay_at if due_at is None else min(due_at, relay_at)
                 if due_at is not None:
                     timeout = max(0.0, (due_at - datetime.now(UTC)).total_seconds())
                 changed = await self._wait_for_change(sub, timeout)
@@ -6682,13 +4427,9 @@ class WorkOverviewService:
                     self._work_deadline is not None
                     and datetime.now(UTC) >= self._work_deadline
                 )
-                owed = fell_due or (
-                    changed and (WORK_INPUTS_TOPIC in topics or self._turn_ended())
-                ) or (phone_at is not None and datetime.now(UTC) >= phone_at)
-                if sweep_at is not None and datetime.now(UTC) >= sweep_at:
-                    owed = True
-                    self._stale = True
-                    sweep_at = None  # set again below while the sweep is still owed
+                owed = fell_due or (changed and WORK_INPUTS_TOPIC in topics) or (
+                    phone_at is not None and datetime.now(UTC) >= phone_at
+                )
                 if fell_due:
                     # Spent: the pass sets the next one, and a failed pass must not spin here.
                     self._work_deadline = None
@@ -6707,12 +4448,6 @@ class WorkOverviewService:
                     self._hold_ended = True
                     self._stale = True
                     owed = True
-                if relay_at is not None and datetime.now(UTC) >= relay_at:
-                    # A sub-issue stop settled (#5060): a fresh build decides whether it still
-                    # asks. Spent here; the pass sets the next one.
-                    self._relay_at = None
-                    self._stale = True
-                    owed = True
                 if (not self._watched() and not owed) or not self._due():
                     # A connect with nothing owed only re-plans the deadline above.
                     continue
@@ -6728,21 +4463,12 @@ class WorkOverviewService:
                     read += await self.check_merges(loop.time())
                     if read:
                         await self.refresh()
-                    await self.release_conflicts()
                 except asyncio.CancelledError:
                     raise
                 except Exception:  # noqa: BLE001 -- one bad pass must not stop the refresher
                     logger.exception("work overview refresh failed")
                     self.refresh_soon(delay=self.RETRY_MIN_S)
-                    if relay_at is not None and self._relay_at is None:
-                        # A settle this pass spent: planned again by the loop itself, as
-                        # ``refresh_soon`` stops retrying with no page open (#5060).
-                        self._relay_at = datetime.now(UTC) + timedelta(
-                            seconds=self.RETRY_MIN_S
-                        )
                 self._hold_retry()
-                if not self.try_waits.swept:
-                    sweep_at = datetime.now(UTC) + timedelta(seconds=sweep.failed())
 
     def _hold_retry(self) -> None:
         """A push hold the loop spent whose pass never pushed (it failed or returned early) is
@@ -6822,49 +4548,6 @@ class WorkOverviewService:
         return read
 
 
-    async def release_conflicts(self) -> int:
-        """Have the release look again at each Work it holds Ready for merge whose pull request
-        now conflicts with its base (#4217); how many it was asked about.
-
-        Nothing on the Work's own pull requests moves when another pull request lands on their
-        base, in that repository or another, so the release would hold it Ready until a person
-        pressed Merge. ``check_merges`` keeps those pull requests' merge answers read; this
-        passes a conflict found there on, once per Work and heads, so its agent is told.
-        """
-        overview = self.overview
-        release = getattr(self._app.state, "work_release", None)
-        evaluate = getattr(release, "evaluate", None)
-        if overview is None or evaluate is None:
-            return 0
-        asked = 0
-        for card in overview.cards:
-            awaiting = _awaiting_merge(self._app, card.work_id)
-            if not awaiting:
-                continue
-            conflicts = tuple(
-                sorted(
-                    f"{output.label.lower()}@{output.head}"
-                    for output in card.outputs
-                    if not output.settled and output.conflicting
-                )
-            )
-            if not conflicts or self._conflicts_told.get(card.work_id) == conflicts:
-                continue
-            try:
-                await evaluate(card.work_id)
-            except asyncio.CancelledError:
-                raise
-            except Exception:  # noqa: BLE001 -- one Work's failure must not skip the next
-                # Not kept as asked, so the next pass asks again (the services process may be
-                # restarting).
-                logger.warning(
-                    "work overview: release look at %s failed", card.work_id, exc_info=True
-                )
-                continue
-            self._conflicts_told[card.work_id] = conflicts
-            asked += 1
-        return asked
-
     async def check_merges(self, now: float) -> int:
         """Keep Merge candidates' check rows current; how many rows are held (#2275, #2332).
 
@@ -6884,20 +4567,6 @@ class WorkOverviewService:
 
 
 # --- one Work -------------------------------------------------------------------------------
-
-# The Work page's workspace is the one part that runs git. The page and its stream share one
-# inspection per Work for this long, so an open page does not re-read every checkout on each
-# refresh, and the stream's first pass reuses what the page load just built.
-WORKSPACE_TTL_S = 30.0
-_WORKSPACE_CACHE_SIZE = 16
-
-
-def _workspace_cache(app: Any) -> OrderedDict[str, tuple[float, WorkWorkspace | None]]:
-    cache = getattr(app.state, "work_workspace_cache", None)
-    if cache is None:
-        cache = app.state.work_workspace_cache = OrderedDict()
-    return cache
-
 
 @dataclass(frozen=True)
 class WorkDiagram:
@@ -6985,41 +4654,19 @@ class WorkDetail:
     card: WorkCard
     workspace: WorkWorkspace | None
     chats: tuple[WorkChat, ...]
-    verifications: tuple[Any, ...]  # every retained RunVerification, newest first
     # Where a message sent to the Work goes (#2218); None when no chat can take one now.
     message_target: MessageTarget | None = None
-    unplaced: tuple[UnplacedChat, ...] = ()  # ambiguous delegations naming this Work
     # The Work's newest action press and what became of it (#2237), or None.
     last_action: WorkActionPress | None = None
-    # The Work's hide, while it holds (#2238), or None.
-    hidden: HiddenWork | None = None
+    # The chat that set the Work's date (#5766), as its address and name; None without one.
+    date_by: tuple[str, str] | None = None
     # The name the operator gave the Work on this deck, "" for the derived title (#2328).
     custom_title: str = ""
     # The Work's persisted decision record (#2328), or None before the verify worker wrote it.
     resolution: WorkResolution | None = None
-    # The release's ``approval`` for an early Merge (#3320), and its line once one was cleared.
-    approval: str = ""
-    approval_cleared: str = ""
-    # Why a Work with a pull request in a repository that merges on its own still waits for a
-    # person's Merge (#4172).
-    approval_reason: str = ""
-    # While a press stands and something holds it: what it waits for (#3869).
-    approval_waits: str = ""
-    # A pull request whose review waits on the agent's pre-review checklist (#3880).
-    pre_review_waits: str = ""
-    # Open pull requests standing at review findings, which Ship now, fix later may ship
-    # (#4212), and whether the deck releases this Work at all.
-    shippable: tuple[str, ...] = ()
-    deck_release: bool = False
-    # Where an epic's release stands, in one plain line (#5269); "" on any other Work.
-    release_line: str = ""
-    # The first line of those findings, quoted in Ship now's confirm (#4212 D10).
-    ship_findings: tuple[tuple[str, str], ...] = ()
     # This Work's pull requests shipped with findings left to fix in it, so the page says
     # the review never passed (D12).
     shipped: tuple[str, ...] = ()
-    # Every review finding the Work received and what became of it (#5049).
-    review: review_findings.ReviewFindings = review_findings.ReviewFindings()
     # The issue's parent and sub-issues (#3622), or None when it is in no tree.
     tree: work_tree.WorkTree | None = None
     # The Diagram button (#3827), or None while no chat of the Work has drawn one.
@@ -7028,6 +4675,18 @@ class WorkDetail:
     issue_text: str = ""
     # The agent's screenshots of the change (#4992), or None while it posted none.
     screenshots: WorkScreenshots | None = None
+    # When a Work waiting for a try closes by itself (#5789); None on any that will not.
+    closes_at: datetime | None = None
+
+    @property
+    def closes_text(self) -> str:
+        """``closes_at`` in words: a time already here is the deck's next try at it."""
+        from ..work_derived import clock
+
+        if self.closes_at is None:
+            return ""
+        due = self.closes_at <= datetime.now(UTC)
+        return "closes by itself soon" if due else f"closes by itself {clock(self.closes_at)}"
 
     @property
     def issue_short(self) -> bool:
@@ -7074,50 +4733,20 @@ class WorkDetail:
 
     @property
     def buttons(self) -> tuple[ActionButton, ...]:
-        """The same controls the front page's row offers (#2237); Hide only while not hidden.
-
-        A Work waiting for a person to try it (#4210) offers Works, close and Doesn't work, and
-        one In testing (#5225) offers Merge."""
+        """The same controls the front page's row offers (#2237), and Doesn't work while a
+        Controller Work waits for a try (#5826)."""
         return buttons(
             self.card,
             self.attention,
             self.status.where_href,
             page=True,
-            hidden=self.hidden is not None,
-        ) + tried_buttons(self.card, page=True)
+            chat=self.open_chat,
+        ) + tried_buttons(self.card, page=True, chat=self.open_chat)
 
     @property
     def finish_control(self) -> ActionButton | None:
         """Finish beside the headline when its actions offer none (#3187)."""
         return finish_control(self.card, self.attention)
-
-    @property
-    def merge_approval_control(self) -> ActionButton | None:
-        """Merge when ready, or Withdraw while a press stands (#3320), beside the headline."""
-        return merge_approval_control(self.card, self.attention, self.approval)
-
-    @property
-    def release_control(self) -> ActionButton | None:
-        """An epic's Release beside the headline (#5261)."""
-        return release_control(self.card, self.deck_release)
-
-    @property
-    def release_beside(self) -> ActionButton | None:
-        """``release_control``, unless the page's button list already shows Release (#5269)."""
-        shown = any(button.action == RELEASE for button in self.buttons)
-        return None if shown else self.release_control
-
-    @property
-    def ship_now_control(self) -> ActionButton | None:
-        """Ship now, fix later beside the headline, at review findings (#4212)."""
-        return ship_now_control(self.card, self.deck_release, self.shippable, self.ship_findings)
-
-    @property
-    def merge_approved(self) -> bool:
-        """Does a person's early Merge press stand (#3320)?"""
-        from ..work_release import MERGE_APPROVED
-
-        return self.approval == MERGE_APPROVED
 
     @property
     def star_control(self) -> ActionButton:
@@ -7128,9 +4757,7 @@ class WorkDetail:
     def last_action_followed(self) -> str:
         """The newest press in the past tense once it was acted on, else "" (#2460).
 
-        A Merge is acted on once the Work merged. Until then a press that still stands says
-        what it waits for now (#3869), not what held it when pressed: a base update after the
-        press and its long re-test made the press look ignored.
+        A Merge is acted on once the Work merged.
         """
         press = self.last_action
         if press is None or press.state != "sent" or press.reserved is None:
@@ -7139,24 +4766,13 @@ class WorkDetail:
             outputs = self.card.outputs
             if any(o.state == "merged" for o in outputs) and all(o.settled for o in outputs):
                 return "Merge asked; merged"
-        if press.action in {MERGE, APPROVE_MERGE} and self.merge_approved:
-            return self.approval_waits
         return ""
-
-    @property
-    def bring_back(self) -> ActionButton:
-        """What a hidden Work's page offers (#2238)."""
-        return BRING_BACK
-
-    @property
-    def workspace_rows(self) -> tuple[WorkspaceRow, ...]:
-        return workspace_rows(self.workspace, self.card.workspace)
 
     @property
     def open_chat(self) -> tuple[str, str] | None:
         """``(session key, path)`` of the chat a desktop opens beside this Work (#2345); the
         same chat a phone's front-page row opens (``opening_chat``, #2512)."""
-        return opening_chat(self.message_target, self.chats)
+        return opening_chat(self.message_target, self.chats, self.card.main_chat)
 
 
 def work_checkouts(
@@ -7247,47 +4863,10 @@ class StepTimes:
         return " ".join(f"{name}={ms:.0f}ms" for name, ms in self.steps.items())
 
 
-async def _reread_settled_issue(
-    app: Any, ref: WorkRef, facts: WorkFacts, *, publish: bool = True
-) -> bool:
-    """Re-read a deck-run Work's open issue once its pull requests have all settled (#2947).
-
-    The deck hears a close only from the ``issues`` ``closed`` delivery, and no Poller re-reads
-    a Work the deck runs itself, so a dropped delivery would leave it open for good. Only a
-    stale record is read (the cache's open TTL), so a page drawn often costs one read per few
-    minutes at most. True when the record may have changed; the bus then tells the overview.
-    """
-    record = facts.record
-    router = getattr(app.state, "work_router", None)
-    switched = getattr(router, "switched", None)
-    refresh = getattr(getattr(app.state, "issues", None), "refresh_stale_issue_records", None)
-    if (
-        refresh is None
-        or switched is None
-        or not switched(ref.repository)
-        or not record
-        or record.get("is_pr")
-        or record.get("state") != "open"
-        or not facts.outputs
-        or not all(output.settled for output in facts.outputs)
-    ):
-        return False
-    try:
-        read = await refresh([(ref.repository, ref.number)])
-    except Exception:  # noqa: BLE001 -- the page draws from the cache as it is
-        logger.warning("work %s issue re-read failed", ref.work_id, exc_info=True)
-        return False
-    if read and publish:
-        app.state.app_state.bus.publish(WORK_INPUTS_TOPIC)
-    return bool(read)
-
-
 async def _reread_issue(
     app: Any, ref: WorkRef, facts: WorkFacts, *, publish: bool = True
 ) -> bool:
-    return await _reread_settled_issue(
-        app, ref, facts, publish=publish
-    ) or await _reread_tree_issue(app, ref, facts)
+    return await _reread_tree_issue(app, ref, facts)
 
 
 def _held_issue(app: Any, ref: WorkRef) -> Any:
@@ -7338,11 +4917,56 @@ def _run_behind(
     task.add_done_callback(forget)
 
 
+def _date_by(state: Any, date: WorkDate | None) -> tuple[str, str] | None:
+    """The chat that set a Work's date; None for the Later button's, which names none."""
+    if date is None or not date.set_by:
+        return None
+    chat = state.sessions.get(date.set_by)
+    return state.chat_path_for_session(date.set_by), getattr(chat, "display_title", "") or "a chat"
+
+
+async def load_work_card(app: Any, ref: WorkRef) -> WorkCard | None:
+    """One issue's card, whether or not the deck lists it as a Work (#5766); None when GitHub
+    has no such issue. Raises when anything it reads cannot be read: what it asks is decided
+    on this card, so a half-read one must not pass for a quiet one."""
+    from ..epic_preview import read_issue
+
+    degraded: list[str] = []
+    token = _DEGRADED.set(degraded)
+    try:
+        snapshot = await gather_pass_off_loop(app)
+        work = snapshot.projection.get(ref)
+        candidates = [SimpleNamespace(ref=ref, work=work)]
+        await controller_view.read_views(app, [ref.work_id])
+        read = functools.partial(gather_facts, app, snapshot, candidates, strict=True)
+        facts = (await asyncio.to_thread(read))[ref.work_id]
+        if await _reread_issue(app, ref, facts):
+            facts = (await asyncio.to_thread(read))[ref.work_id]
+        absent = not facts.record and await read_issue(ref.repository, ref.number) is None
+        if not facts.record and not absent:
+            # GitHub answers now, and the failed read before it holds the next one back.
+            await app.state.issues.refresh_issue_records(
+                [(ref.repository, ref.number)], limit=1, ignore_backoff=True
+            )
+            facts = (await asyncio.to_thread(read))[ref.work_id]
+            if not facts.record:
+                raise RuntimeError(f"the issue record of {ref.work_id} could not be read")
+        card = None
+        if not absent:
+            card = _card(app, snapshot, ref, work, jobs=[], claims=None, facts=facts)[0]
+        _note_interactions_unknown(app)
+    finally:
+        _DEGRADED.reset(token)
+    if degraded:  # also when GitHub has no such issue: a half-read pass decides nothing
+        raise RuntimeError(f"{ref.work_id} was only partly read: {', '.join(degraded)}")
+    return card
+
+
 async def load_work_detail(
     app: Any,
     ref: WorkRef,
     *,
-    workspace: WorkWorkspace | None | bool = True,
+    workspace: bool = False,
     times: StepTimes | None = None,
     wait_for_issue: bool = True,
 ) -> WorkDetail | None:
@@ -7353,7 +4977,8 @@ async def load_work_detail(
     record of a Work with none yet is still waited for, and so is an action press, which
     decides on what the record says.
 
-    ``workspace=True`` inspects the workspace (bounded git reads, in a thread).
+    ``workspace=True`` inspects the workspace (bounded git reads, in a thread), for what reads
+    the Work's checkouts: its diff, and where a new chat of it runs.
     """
     lap = times.lap if times is not None else (lambda _name: None)
     snapshot = await gather_pass_off_loop(app)
@@ -7365,31 +4990,14 @@ async def load_work_detail(
     lap("jobs")
     claims = (await asyncio.to_thread(_read_claims, _db_path(app), [ref.work_id]))[ref.work_id]
     lap("stores")
-    if workspace is True:
-        cache = _workspace_cache(app)
-        cached = cache.get(ref.work_id)
-        if cached is not None and time.monotonic() - cached[0] < WORKSPACE_TTL_S:
-            workspace = cached[1]
-        else:
-            assistant = getattr(app.state, "assistant", None)
-            facts = gather_work_workspace(
-                snapshot.state,
-                ref,
-                board=snapshot.board,
-                git_contexts=assistant.contexts if assistant is not None else None,
-                jobs=jobs,
-                claims=claims,
-            )
-            workspace = await asyncio.to_thread(facts.build) if facts.known else None
-            cache[ref.work_id] = (time.monotonic(), workspace)
-            cache.move_to_end(ref.work_id)
-            while len(cache) > _WORKSPACE_CACHE_SIZE:
-                cache.popitem(last=False)
-    elif workspace is False:
-        workspace = None
-    lap("workspace")
+    inspected = None
+    if workspace:
+        known = _workspace_facts(app, snapshot, ref, jobs=jobs, claims=claims)
+        inspected = await asyncio.to_thread(known.build) if known.known else None
+        lap("workspace")
     # The same facts the front page reads, so the Work page agrees with it (#2229).
     candidate = SimpleNamespace(ref=ref, work=work)
+    await controller_view.read_views(app, [ref.work_id])
     facts = (await asyncio.to_thread(gather_facts, app, snapshot, [candidate]))[ref.work_id]
     if facts.record and not wait_for_issue:
         _reread_issue_behind(app, ref, facts)
@@ -7404,12 +5012,11 @@ async def load_work_detail(
         jobs=jobs,
         claims=claims,
         facts=facts,
-        workspace=workspace,
+        workspace=inspected,
     )
     lap("card")
     if (
         work is None
-        and workspace is None
         and not facts.awaiting_finish
         and not facts.start_label  # an issue no agent works on yet is a Work too (#3558)
         # A parent issue's row, and each sub-issue its page lists, opens its page whether or
@@ -7417,10 +5024,97 @@ async def load_work_detail(
         and work_tree.sub_issue_counts(facts.record) is None
         and work_tree.parent_ref(facts.record) is None
         and not in_inventory(snapshot.state.db, ref)
+        # Nor one only a workspace claim or a Run's chat names.
+        and not _workspace_facts(app, snapshot, ref, jobs=jobs, claims=claims).known
     ):
         return None
+    return await _work_detail(
+        app,
+        snapshot,
+        ref,
+        facts,
+        card,
+        chats,
+        workspace=inspected,
+        wait_for_issue=wait_for_issue,
+        lap=lap,
+    )
+
+
+def _workspace_facts(app: Any, snapshot: _Pass, ref: WorkRef, *, jobs: Any, claims: Any) -> Any:
+    """What the deck knows of the Work's workspace, before any git read."""
+    assistant = getattr(app.state, "assistant", None)
+    return gather_work_workspace(
+        snapshot.state,
+        ref,
+        board=snapshot.board,
+        git_contexts=assistant.contexts if assistant is not None else None,
+        jobs=jobs,
+        claims=claims,
+    )
+
+
+async def load_held_detail(
+    app: Any, ref: WorkRef, *, times: StepTimes | None = None
+) -> WorkDetail | None:
+    """One Work's page from the last front-page pass, waiting for no new pass, no job queue,
+    no git and no GitHub (#5785); None when that cannot draw it and ``load_work_detail`` must.
+
+    Its card is as old as that pass, so a page drawn from it must be corrected by a later
+    build: the Work page's stream makes one as it connects. Nothing is decided on it. A Work
+    with a press newer than the pass is not drawn from it: the person would see their own
+    press undone.
+    """
+    held: HeldPass | None = getattr(app.state, "work_held_pass", None)
+    if held is None or not held.holds(ref.work_id):
+        return None
+    facts = held.facts.get(ref.work_id)
+    if facts is None or not facts.record:
+        return None
+    control = getattr(app.state, "control_db", None)
+    presses = control.load_work_actions(ref.work_id, limit=1) if control is not None else ()
+    if presses and not presses[0].done_before(held.began):
+        return None
+    card, chats = held.cards[ref.work_id]
+    state = held.snapshot.state
+    if not any(leg in state.sessions for chat in chats for leg in chat.legs) and any(
+        leg in state.sessions for legs in live_chats.work_chats(state, ref.work_id) for leg in legs
+    ):
+        return None  # its chat was let go, and opening this page just loaded it (#3229)
+    detail = await _work_detail(
+        app,
+        held.snapshot,
+        ref,
+        facts,
+        card,
+        chats,
+        held_only=True,
+        lap=times.lap if times is not None else (lambda _name: None),
+    )
+    tree = detail.tree
+    if tree is not None and (tree.unreadable or (tree.diagram and tree.diagram.partial)):
+        return None  # sub-issues or a map never read yet: the whole build waits for them
+    _reread_issue_behind(app, ref, facts)
+    return detail
+
+
+async def _work_detail(
+    app: Any,
+    snapshot: _Pass,
+    ref: WorkRef,
+    facts: WorkFacts,
+    card: WorkCard,
+    chats: tuple[WorkChat, ...],
+    *,
+    workspace: WorkWorkspace | None = None,
+    wait_for_issue: bool = False,
+    held_only: bool = False,
+    lap: Callable[[str], None],
+) -> WorkDetail:
+    """The Work page around a card: its issue's text and tree, and the deck's own records.
+    ``held_only`` waits for no GitHub read, not even of something never read."""
     # One set of reads, so the tree and the issue's text share one refresh behind the page.
-    reads = _TreeReads(ref, getattr(app.state, "issues", None))
+    reads = _TreeReads(ref, getattr(app.state, "issues", None), held_only=held_only)
     # A map's diagram is drawn from the body, so a map waits for one never read.
     labels = facts.record.get("labels") if isinstance(facts.record, Mapping) else None
     wait_for_text = wait_for_issue or wayfinder_map.is_map(
@@ -7435,55 +5129,21 @@ async def load_work_detail(
     lap("tree")
     control = getattr(app.state, "control_db", None)
     presses = control.load_work_actions(ref.work_id, limit=1) if control is not None else ()
-    hidden = await asyncio.to_thread(_hidden_works, app, {ref.work_id: card})
     resolution = control.work_resolution(ref.work_id) if control is not None else None
-    release = getattr(app.state, "work_release", None)
-    shippable = _shippable(snapshot, card)
     detail = WorkDetail(
         card=card,
         workspace=workspace,
         chats=chats,
-        verifications=run_verifications(jobs, ref.work_id, limit=None),
         last_action=_this_round(presses[0], card.round_started_at) if presses else None,
-        hidden=hidden.get(ref.work_id),
+        date_by=_date_by(snapshot.state, card.date),
         custom_title=snapshot.titles.get(ref.work_id, ""),
         resolution=resolution,
-        approval=_release_read(release, "approval", ref.work_id, _shown_pulls(card)),
-        approval_cleared=_release_read(release, "approval_cleared", ref.work_id),
-        approval_reason=_release_read(
-            release, "approval_reason", ref.work_id, _shown_pulls(card)
-        ),
-        approval_waits=_release_read(release, "approval_waits", ref.work_id),
-        pre_review_waits=_pre_review_waits(
-            app,
-            snapshot.state,
-            ref.work_id,
-            snapshot.projection,
-            drafts=[
-                f"{output.repository}#{output.number}"
-                for output in card.outputs
-                if output.draft and output.is_open
-            ],
-        ),
-        shippable=shippable,
-        ship_findings=_ship_findings(snapshot, card, shippable),
         shipped=_shipped_of(snapshot.state, ref, card),
-        review=await asyncio.to_thread(work_review_findings, app, ref, card),
-        deck_release=_release_handles(release, ref.work_id),
-        release_line=_release_line(app, card),
         tree=tree,
         issue_text=issue_text,
         diagram=await asyncio.to_thread(work_diagram, app, ref, chats),
         screenshots=await asyncio.to_thread(work_screenshots, app, ref),
         message_target=message_target(card, chats, _can_send(app)),
-        unplaced=unplaced_chats(
-            snapshot.state,
-            ref,
-            snapshot.projection,
-            chats=snapshot.chats,
-            legs_by_chat=snapshot.legs,
-            presentation=snapshot.presentation,
-        ),
     )
     lap("rest")
     return detail
@@ -7597,9 +5257,10 @@ class _TreeReads:
     kept, with whether it was out of date, so ``_refresh_tree`` can re-read them afterwards
     and tell the open pages to redraw only when GitHub's answer moved."""
 
-    def __init__(self, ref: WorkRef, issues: Any) -> None:
+    def __init__(self, ref: WorkRef, issues: Any, *, held_only: bool = False) -> None:
         self.ref = ref
         self.issues = issues
+        self.held_only = held_only  # no read waits, whatever it asks (#5785)
         self.drawn: dict[tuple, Any] = {}
         self.stale = False
 
@@ -7612,7 +5273,7 @@ class _TreeReads:
                 "tree %s: held %s%s unreadable", self.ref.work_id, name, args, exc_info=True
             )
             value, fresh = None, False
-        if value is None and wait:
+        if value is None and wait and not self.held_only:
             method = getattr(self.issues, name, None)
             try:
                 value = await method(*args) if method is not None else None
@@ -7753,79 +5414,53 @@ def _overview(app: Any) -> Any:
 
 # --- rendering ------------------------------------------------------------------------------
 
-# The Work page's sections, in the order the page shows them (#2218): the status story, the
-# Work-level message box, the milestones, the result, the resolution (#2328), the workspace,
-# then the collapsed Runs, Chats and technical details.
+# The Work page's sections, in the order the page shows them (#2218): the status story with its
+# controls, the open question boxes, the issue's tree, then what came of the Work. The chat
+# opens beside it, so nothing here repeats the chat (#5785).
 WORK_SECTIONS = (
     "status",
     "questions",
     "tree",
-    "message",
-    "lifecycle",
     "result",
     "screenshots",
     "issue",
     "resolution",
-    "review",
-    "workspace",
-    "chats",
-    "inspector",
 )
 
 
 # What each Work page section reads of the Work (#3228), from ``work_detail.html``, so a live
-# build renders only the sections whose inputs moved: a review verdict moves the status, the
-# milestones, the result and the details, but not the resolution, the workspace or the chats.
+# build renders only the sections whose inputs moved: a review verdict moves the status and the
+# result, but not the issue's text or the resolution.
 # ``line`` is the status as of the build, which also carries what moves with the clock. A
 # section that starts reading more of the Work must say so here, or it shows stale markup.
 SECTION_INPUTS: dict[str, Callable[[WorkDetail, Any], tuple]] = {
     # The status reads the whole card through its controls, and moves with every chat.
     "status": lambda d, line: (
-        d.card, line, d.hidden, d.last_action, d.message_target, d.custom_title, d.chats,
+        d.card, line, d.date_by, d.last_action, d.message_target, d.custom_title, d.chats,
         # Its controls and notes, as rendered: derived from the fields above today, named
         # here so a control that starts reading something else cannot go stale.
         d.attention, d.buttons, d.finish_control, d.star_control,
-        d.last_action_followed, d.bring_back, d.merge_approval_control,
-        d.approval, d.approval_cleared, d.approval_reason, d.approval_waits, d.pre_review_waits,
-        d.diagram, d.ship_now_control, d.shipped, d.release_beside,
-        d.release_line,
+        d.last_action_followed, d.diagram, d.shipped, d.closes_text,
     ),
     # The open question boxes (#5400): fetched by the page, so drawn again only when a chat
     # starts or stops asking, never on a status tick that would clear a pick being made.
     "questions": lambda d, line: (
         d.card.work_id,
+        line.asks_held,
         tuple(
             (a.session_key, a.interaction, a.question, a.question_ids)
             for a in d.card.attention
             if a.asks
         ),
-        getattr(d.card.derived, "kind", None),
-        getattr(d.card.derived, "question_ids", ()),
     ),
     # The issue's parent and sub-issues (#3622), each line as the front page last drew it.
     "tree": lambda d, line: (d.tree,),
-    "message": lambda d, line: (d.card, line, d.message_target, d.chats),
-    "lifecycle": lambda d, line: (d.card.derived, line.milestones),
     "result": lambda d, line: (
         d.card.outputs, d.card.staging, d.card.verification
     ),
     "screenshots": lambda d, line: (d.screenshots,),
     "issue": lambda d, line: (d.card.work_id, d.issue_text),
     "resolution": lambda d, line: (d.resolution, d.resolution_behind),
-    "review": lambda d, line: (d.card.work_id, d.review),
-    "workspace": lambda d, line: (
-        d.card.work_id, d.card.workspace_note, d.card.workspace, d.workspace, d.workspace_rows
-    ),
-    "chats": lambda d, line: (d.card.work_id, d.card.derived, d.chats, d.unplaced),
-    "inspector": lambda d, line: (
-        d.card.work_id, d.chats, d.verifications, d.workspace,
-    ),
-}
-
-
-# Which section shows which pre-rendered fragment (``work_detail.html``); no other reads one.
-SECTION_FRAGMENTS: dict[str, tuple[str, ...]] = {
-    "inspector": ("workspace_html",),
 }
 
 
@@ -7858,30 +5493,8 @@ def render_changed_sections(
 ) -> dict[str, tuple[tuple, str]]:
     """``name -> (inputs, html)``, rendering only the sections whose ``SECTION_INPUTS`` moved
     since ``previous`` (#3228). Counted as ``work_counter.WORK_SECTION`` per render."""
-    from .work_workspace_view import render_work_workspace
-
     line = detail.line
     template = templates.get_template("partials/work_detail.html")
-    # The workspace fragment, built only for the section that shows it (#3228): a status or
-    # chats change does not render it.
-    builders: dict[str, Callable[[], str]] = {
-        "workspace_html": lambda: (
-            render_work_workspace(templates, detail.workspace, show_verifications=False)
-            if detail.workspace is not None
-            else ""
-        ),
-    }
-    built: dict[str, str] = {}
-
-    def extra(name: str) -> dict[str, Any]:
-        fragments = {key: "" for key in builders}
-        for key in SECTION_FRAGMENTS.get(name, ()):
-            if key not in built:
-                work_counter.count(work_counter.WORK_FRAGMENT)
-                built[key] = builders[key]()
-            fragments[key] = built[key]
-        return {"status": line, **fragments}
-
     rendered: dict[str, tuple[tuple, str]] = {}
     for name in names:
         inputs = SECTION_INPUTS[name](detail, line)
@@ -7890,7 +5503,7 @@ def render_changed_sections(
             rendered[name] = kept
             continue
         work_counter.count(work_counter.WORK_SECTION)
-        rendered[name] = (inputs, template.render(section=name, detail=detail, **extra(name)))
+        rendered[name] = (inputs, template.render(section=name, detail=detail, status=line))
     return rendered
 
 
@@ -7903,7 +5516,7 @@ FRONT_GROUP_PARTS = tuple(category for groups in PLACE_GROUPS.values() for categ
 FRONT_ROW_PARTS = frozenset(
     {
         "starred", "opened", "active", "waiting", "live", "try", "testing",
-        "finished", "parked", "stopped", "hidden", *FRONT_GROUP_PARTS,
+        "finished", "parked", "stopped", *FRONT_GROUP_PARTS,
     }
 )
 FRONT_PARTS = (
@@ -7911,14 +5524,15 @@ FRONT_PARTS = (
     *PLACE_GROUPS["stuck"], "active", *PLACE_GROUPS["cleanup"], "testing", "waiting",
     "live", "try", "finished", "parked", "stopped", "board",
 )
-# The ``/events?view=`` values that show Works: the front page, ``/works?view=hidden`` and the
+# The ``/events?view=`` values that show Works: the front page and the
 # default ``/works`` list. Every other page's stream neither subscribes to ``works`` nor sends it.
 WORKS_FRONT_VIEW = "works"
-WORKS_HIDDEN_VIEW = "works-hidden"
 WORKS_INDEX_VIEW = "works-index"
 # The Inbox page (#5349, ``/inbox``): Needs you as cards, its count and the rest of the deck.
 WORKS_INBOX_VIEW = "works-inbox"
-WORKS_VIEWS = frozenset({WORKS_FRONT_VIEW, WORKS_HIDDEN_VIEW, WORKS_INDEX_VIEW, WORKS_INBOX_VIEW})
+# The front page as chats (#5763, ``chats_front.html``).
+WORKS_CHATS_VIEW = "works-chats"
+WORKS_VIEWS = frozenset({WORKS_FRONT_VIEW, WORKS_INDEX_VIEW, WORKS_INBOX_VIEW, WORKS_CHATS_VIEW})
 
 
 class RowRenders:
@@ -8084,6 +5698,51 @@ def render_work_front(
     return html
 
 
+def chats_front(app: Any, overview: WorkOverview | None) -> tuple[ChatRow, ...]:
+    """The front page's Works as chats (#5763), with when each was last opened read fresh."""
+    if overview is None:
+        return ()
+    reader = getattr(getattr(app.state, "control_db", None), "works_opened", None)
+    return chat_rows(overview.front, since=overview.since, opened=reader() if reader else {})
+
+
+def render_chat_rows(
+    templates: Any,
+    rows: Sequence[ChatRow],
+    part: str,
+    *,
+    renders: RowRenders | None = None,
+    sent: dict | None = None,
+) -> Markup:
+    """The ``list`` of chats, or the ``starred`` strip above it: the front page's keyed rows
+    again, each built once per revision, and one a stream's reader holds sent as a stub."""
+    module = templates.get_template("partials/chat_rows.html").module
+    strip = part == "starred"
+    shown: set[str] = set()
+    html = []
+    for row in rows:
+        if strip and not row.starred:
+            continue
+        # Its own revision in the strip: holding the row in the list is not holding its star.
+        revision = row.star_revision if strip else row.revision
+        if sent is not None and mark_sent(sent, shown, part, row.work_id, revision):
+            html.append(row_stub(row.work_id, revision))
+            continue
+        macro = module.star if strip else module.row
+        build = functools.partial(macro, row, revision)
+        key = ("chats", part, row.work_id, revision)
+        html.append(renders.get(key, build) if renders is not None else Markup(build()))
+    out = Markup("\n").join(html)
+    if sent is not None:
+        forget_unsent(sent, part, out)
+    return out
+
+
+def render_chats_more(templates: Any, overview: WorkOverview) -> Markup:
+    """The links under the chats to what their list leaves out (#5763)."""
+    return templates.get_template("partials/chat_rows.html").module.more(overview.front)
+
+
 def render_work_other(templates: Any, overview: WorkOverview) -> str:
     return templates.get_template("partials/work_other.html").render(work_overview=overview)
 
@@ -8108,10 +5767,20 @@ def other_deck_work(app: Any, ref: WorkRef) -> OtherDeckWork | None:
 
 def _spec_label(app: Any, repository: str) -> str:
     try:
-        policy = app.state.work_release.ports.policy(repository)
+        policy = _policy(app, repository)
     except Exception:  # noqa: BLE001 -- no policy read: no spec-only label known
         return ""
     return str(getattr(policy, "spec_only_label", "") or "")
+
+
+def _policy(app: Any, repository: str) -> Any:
+    """``repository``'s poller manifest policy, read once per overview pass (#5829: the
+    release that used to hold it is gone). Raises when the manifests cannot be read."""
+    from ..poller_ops import Policy, release_policies
+
+    root = str(app.state.config.poller.root)
+    policies = _per_pass(("policies", root), lambda: release_policies(root))
+    return policies.get(repository.lower()) or Policy()
 
 
 def dress_other_decks(

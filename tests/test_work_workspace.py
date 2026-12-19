@@ -571,24 +571,24 @@ def workspace_app(tmp_path):
     return app
 
 
-SECTION_URL = "/__test__/work-workspace"  # served by Playwright, not by the deck
-
-
-async def _section_html(app) -> str:
-    from agentdeck.web.work_workspace_view import load_work_workspace, render_work_workspace
-
-    workspace = await load_work_workspace(app, WORK)
-    return render_work_workspace(app.state.templates, workspace)
-
-
 @pytest.mark.asyncio
-async def test_the_loader_builds_the_model_and_knows_an_unknown_work(tmp_path):
-    from agentdeck.web.work_workspace_view import load_work_workspace
+async def test_the_deck_builds_the_model_and_knows_an_unknown_work(tmp_path):
+    from agentdeck.work_workspace_claims import read_claims
 
     app = workspace_app(tmp_path)
-    assert await load_work_workspace(app, WorkRef("eerovil/agentdeck", 9999)) is None
 
-    workspace = await load_work_workspace(app, WORK)
+    def facts(work: WorkRef):
+        return gather_work_workspace(
+            app.state.app_state,
+            work,
+            board=app.state.issues.read_board(),
+            git_contexts=app.state.assistant.contexts,
+            claims=read_claims(app.state.config.history.db_path, work.work_id),
+        )
+
+    assert not facts(WorkRef("eerovil/agentdeck", 9999)).known
+
+    workspace = facts(WORK).build()
     assert [repo.repository for repo in workspace.repositories] == [
         "eerovil/agentdeck",
         "eerovil/agent-evidence",
@@ -618,22 +618,15 @@ def test_the_workspace_is_served_only_inside_the_work_page(tmp_path):
         "/works/{work_id:path}/message",
         # The Work action route (#2237) performs an operator action; it serves no workspace.
         "/works/{work_id:path}/action",
-        # Take over another deck's Work (#3834) reassigns its issue; no workspace.
-        "/works/{work_id:path}/take-over",
-        # Hide and Bring back (#2238) change this deck's display only; no workspace.
+        # Later (#5341) and Finish (#2510) change this deck's display only; no workspace.
         "/works/finish-all",  # Finish all (#4623); this deck's record only, no workspace
         "/works/{work_id:path}/visibility",
         "/works/{work_id:path}/star",
         "/api/works/{work_id:path}/star",
         # An agent's message to the chat running another Work (#3908); no workspace.
         "/api/works/{work_id:path}/message",
-        # A chat starts an issue with its project's own label (#4141); no workspace.
-        "/api/works/{work_id:path}/start",
-        "/api/works/{work_id:path}/keeper/steps",
-        # A stopped epic part rechecks its branch (#5250); no workspace.
-        "/api/works/{work_id:path}/epic-base",
-        # An epic keeper's pick for a step's question (#4980); this deck's record only.
-        "/api/works/{work_id:path}/keeper/advice",
+        # The Work Controller's last decision (#5822); read-only, no workspace.
+        "/api/work-controller/works/{work_id:path}",
         "/api/works/{work_id:path}/map-layout",
         "/api/works/{work_id:path}/question",
         # Rename (#2328) stores this deck's own name for the Work; no workspace.
@@ -643,9 +636,9 @@ def test_the_workspace_is_served_only_inside_the_work_page(tmp_path):
         "/works/{work_id:path}/new-chat",
         # Side chat (#4199) starts a copy of the working chat; it serves no workspace.
         "/works/{work_id:path}/side-chat",
-        "/works/{work_id:path}/keeper",
         # New work (#2415) files a new issue; there is no Work, so no workspace, yet.
         "/works/new",
+        "/works/new/retry",
         "/works/new/guess-project",
         # The form keeping a Work spare (#3590) asks for a worktree before any Work exists.
         "/works/new/warm",
@@ -669,8 +662,8 @@ def test_the_workspace_is_served_only_inside_the_work_page(tmp_path):
         "/api/works/search",
         # One Work's status (#4827) reads the same overview and this deck's records; no workspace.
         "/api/works/{owner}/{repo}/{number:int}",
-        # The merge button, said to the deck chat (#4643); no workspace.
-        "/api/works/merge",
+        # The day a Work waits for (#5766): this deck's own row; no workspace.
+        "/api/works/{owner}/{repo}/{number:int}/date",
         # The status log (#2751) reads this deck's own record of status changes; no workspace.
         "/api/works/status-log",
         "/api/works/status-log/flaps",
@@ -683,67 +676,7 @@ def test_the_workspace_is_served_only_inside_the_work_page(tmp_path):
         "/works/{work_id:path}/inbox",
         # The Work page's open question boxes (#5400), as the row draws them; no workspace.
         "/works/{work_id:path}/questions",
-        # Approve spec's claim (#5383): whether its agent may act on it; no workspace.
-        "/api/works/{work_id:path}/approve-spec/claim",
     }
-
-
-@pytest.mark.asyncio
-async def test_the_section_renders_stacked_repositories_with_problems_visible(tmp_path):
-    html = await _section_html(workspace_app(tmp_path))
-
-    assert 'id="work-workspace"' in html
-    # Two repositories; every worktree is a claim naming its repository, so nothing is unknown.
-    assert html.count('<article class="ww-repo') == 2
-    assert 'data-ww-issue="missing_worktree"' in html
-    assert 'data-ww-issue="cwd_outside_worktree"' in html
-    # Session ids stay in the collapsed inspector, not in the compact view.
-    compact, _, inspector = html.partition('<details class="ww-inspector">')
-    repo_compact = compact.split('data-ww-repo="eerovil/agentdeck"', 1)[1]
-    assert "worker-1" not in repo_compact and "review-1" not in repo_compact
-    assert "worker-1" in inspector and "review-1" in inspector
-
-
-@pytest.mark.browser
-@pytest.mark.asyncio
-async def test_the_section_fits_a_phone_screen(tmp_path):
-    """The rendered section, swapped by HTMX into the real deck page and its stylesheet."""
-    from conftest import async_playwright
-    from test_web import _live_server
-
-    app = workspace_app(tmp_path)
-    html = await _section_html(app)
-    async with _live_server(app) as base, async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        page = await browser.new_page(
-            viewport={"width": 390, "height": 844}, service_workers="block"
-        )
-        await page.route(
-            base + SECTION_URL,
-            lambda route: route.fulfill(status=200, content_type="text/html", body=html),
-        )
-        await page.goto(base + "/")
-        await page.evaluate(
-            """async (url) => {
-                const host = document.createElement('div');
-                host.id = 'ww-host';
-                (document.querySelector('main') || document.body).prepend(host);
-                await htmx.ajax('GET', url, {target: '#ww-host', swap: 'innerHTML'});
-            }""",
-            SECTION_URL,
-        )
-        section = page.locator("#work-workspace")
-        await section.wait_for()
-        assert await page.locator(".ww-repo").count() == 2
-        assert await page.locator(".ww-issue.is-problem").first.is_visible()
-        assert await page.locator(".ww-inspector").first.evaluate("el => el.open") is False
-        overflow = await section.evaluate(
-            """el => [...el.querySelectorAll('*')].filter(
-                node => node.getBoundingClientRect().right > window.innerWidth + 1
-            ).map(node => node.className || node.tagName)"""
-        )
-        assert overflow == []
-        await browser.close()
 
 
 def test_a_spent_time_budget_leaves_paths_uninspected(tmp_path, git):
@@ -894,28 +827,19 @@ def test_a_remote_less_checkout_does_not_borrow_git_contexts_repository(tmp_path
     assert workspace.repositories[0].cwds == ()
 
 
-def test_the_unknown_bucket_is_only_warning_styled_for_a_real_problem(tmp_path, git):
+def test_the_unknown_bucket_is_only_a_problem_for_a_real_one(tmp_path, git):
     """A vanished session cwd is history; a missing registered worktree is a problem."""
-    from test_web import _app_with_state
-
-    from agentdeck.web.work_workspace_view import render_work_workspace
-
-    templates = _app_with_state(tmp_path).state.templates
     vanished = build_work_workspace(
         WORK, sessions=[_leg("k:a:1", tmp_path / "gone")], probe=WorkspaceProbe(git)
     )
     assert _kinds(vanished) == [WorkspaceIssueKind.MISSING_CWD]
     assert not vanished.unresolved_problem
-    html = render_work_workspace(templates, vanished)
-    assert 'class="ww-repo ww-unresolved"' in html
-    assert "has-problems" not in html
 
     # A claimed worktree that is missing belongs to its repository, and is a problem there.
     missing = build_work_workspace(
         WORK, claims=_held(git, tmp_path / "gone-too"), probe=WorkspaceProbe(git)
     )
     assert WorkspaceIssueKind.MISSING_WORKTREE in _kinds(missing)
-    assert 'data-ww-issue="missing_worktree"' in render_work_workspace(templates, missing)
 
 
 def test_declared_repositories_appear_before_any_checkout_exists(tmp_path, git):

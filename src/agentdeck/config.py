@@ -14,7 +14,14 @@ import tomllib
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, StrictBool, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    PrivateAttr,
+    StrictBool,
+    field_validator,
+    model_validator,
+)
 
 from . import default_db, worker_limits
 from .github_webhook_log import KEEP_ROTATIONS, ROTATE_BYTES
@@ -588,6 +595,151 @@ class ServicesConfig(BaseModel):
     socket: str = ""
 
 
+class WorkControllerTest(BaseModel):
+    """One test the Work Controller runs on every head it may merge (#5824)."""
+
+    #: Unique within its repository; part of the test's identity.
+    name: str
+    command: list[str]
+    #: Where it runs, relative to the checkout's root.
+    directory: str = "."
+    #: ``local`` or another configured lane of the job queue.
+    lane: str = "local"
+
+    # Helps the agent: a nameless test could not be told apart in its results.
+    @field_validator("name")
+    @classmethod
+    def _named(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("a test needs a name")
+        return value.strip()
+
+    # Stops a danger: an empty command would pass and let failing code merge.
+    @field_validator("command")
+    @classmethod
+    def _command(cls, value: list[str]) -> list[str]:
+        if not value or not all(part.strip() for part in value):
+            raise ValueError("a test needs a command")
+        return value
+
+
+class WorkControllerRepository(BaseModel):
+    """One repository the Work Controller runs Works in (#5822)."""
+
+    repository: str
+    #: The main checkout on this host; each Work gets ``.worktrees/issue-<n>`` in it.
+    checkout: str = ""
+    #: An issue-only repository (#5827): another managed repository, ``owner/repo``, whose
+    #: checkout and base its Works use, as the poller's ``workspace``. Its Works' folders and
+    #: branches carry this repository's name (``issue-<n>-<name>``), the poller's own names
+    #: (#1087), so issue N never meets the workspace's issue N.
+    workspace: str = ""
+    #: The branch every pull request targets.
+    base: str = "main"
+    #: The start labels: an open issue with any of them is a Work (owner, 2026-12-19: the deck
+    #: starts on both ``agent`` and ``claude``). A single ``label`` is read as a list of one.
+    labels: list[str] = ["agent", "claude"]
+    #: The account the Work agents start on, ``<provider>:<name>``: Claude or Codex (#5823).
+    #: The deck's reviewer runs on Claude only (``policy.SUPPORTED_PROVIDER``).
+    account: str = ""
+    #: The checks that must succeed on the exact head; with neither these nor ``tests``,
+    #: nothing merges.
+    required_checks: list[str] = []
+    #: The tests each head must pass before it merges; the Controller runs them in the
+    #: job queue after each Ready (#5824).
+    tests: list[WorkControllerTest] = []
+    merge_method: str = "merge"
+    #: Stops wrong code (#5825): only the owner's Merge press on the Work page approves a
+    #: merge, as today's project without ``auto_release``. The Controller reads no
+    #: ``auto_release``: set this off for a project that merges on its own.
+    merge_press: bool = True
+    #: The deck's review and the owner's Merge press alone prove a pull request here, with no
+    #: checks or tests (owner, 2026-12-19, #5827); the press is always asked for. A pull
+    #: request is released by the rules of the repository it goes into.
+    review_only: bool = False
+    #: Helps the agent (#5825): after its last merge the deck asks the agent to check it
+    #: live, as today for every merged Work, and the Work completes only on a passing result
+    #: for that version. Off for a project with nothing to check live (#5818's ruling).
+    live_check: bool = True
+
+    @model_validator(mode="before")
+    @classmethod
+    def _one_label(cls, value):
+        if isinstance(value, dict) and "label" in value and "labels" not in value:
+            value = {**value, "labels": [value["label"]]}
+            del value["label"]
+        return value
+
+    #: The branch a Work's worktree starts from: the workspace's base for an issue-only
+    #: repository, set by ``WorkControllerConfig``; else ``base``.
+    _start_base: str = PrivateAttr("")
+
+    @property
+    def start_base(self) -> str:
+        return self._start_base or self.base
+
+    @property
+    def label(self) -> str:
+        """The label the deck names when it asks for one."""
+        return self.labels[0] if self.labels else ""
+
+    # Helps the agent: two tests with one name would share one result.
+    @field_validator("tests")
+    @classmethod
+    def _distinct_tests(cls, value: list[WorkControllerTest]) -> list[WorkControllerTest]:
+        names = [test.name for test in value]
+        if len(set(names)) != len(names):
+            raise ValueError("two tests share a name")
+        return value
+
+
+class WorkControllerConfig(BaseModel):
+    """The Work Controller (#5822): issue to merged pull request, in the services process.
+
+    Off by default and empty: nothing is managed until a repository is listed here.
+    """
+
+    enabled: bool = False
+    #: Stops doing something twice at the cutover (#5827): off, the Controller reads and
+    #: decides as usual but runs no action, so the first read after the import can be checked
+    #: before anything is sent. Switched on by hand once that read looks right.
+    dispatch: bool = False
+    repositories: list[WorkControllerRepository] = []
+    #: Seconds between full scans; webhooks and commands reconcile sooner.
+    scan_interval_s: float = 120.0
+
+    @model_validator(mode="after")
+    def _borrow_workspaces(self) -> WorkControllerConfig:
+        """An issue-only repository's Works are worked in its workspace's checkout, from the
+        workspace's base; its own pull requests keep its own base and merge rules, as a pull
+        request is released by the rules of the repository it goes into (#5818's audit). A
+        workspace not managed here with a checkout of its own, or two issue-only repositories
+        one workspace would give one folder, is refused."""
+        by_name = {r.repository.lower(): r for r in self.repositories}
+        folders: set[tuple[str, str]] = set()
+        for repo in self.repositories:
+            if not repo.workspace:
+                continue
+            target = by_name.get(repo.workspace.lower())
+            if target is None or target is repo or target.workspace or not target.checkout:
+                raise ValueError(
+                    f"{repo.repository}: workspace {repo.workspace!r} must be another managed"
+                    " repository with a checkout of its own"
+                )
+            if repo.checkout and repo.checkout != target.checkout:
+                raise ValueError(f"{repo.repository}: set a checkout or a workspace, not both")
+            folder = (target.repository.lower(), repo.repository.rpartition("/")[2].lower())
+            if folder in folders:
+                raise ValueError(
+                    f"{repo.repository}: another issue-only repository of {repo.workspace!r}"
+                    " has the same name, so their Works would share one folder"
+                )
+            folders.add(folder)
+            repo.checkout = target.checkout
+            repo._start_base = target.base
+        return self
+
+
 class ReviewCheckConfig(BaseModel):
     """The GitHub check that shows each pull request's review (#4152).
 
@@ -698,15 +850,16 @@ class ReviewConfig(BaseModel):
     ``max_reviewers`` caps how many run at once host-wide; unset, none is capped (the owner's
     decision on #5500: a cap of two left older queued reviews unstarted for hours).
 
-    With ``codex`` and a ``pool_account`` every code review is one prepared call, in every
-    repository. Without the pool a code review could only be a chat, so none starts until
-    ``chat_reviews = true`` allows it (#5601): a missing or misspelt setting starts no chat.
+    With ``claude`` or ``codex`` and a ``pool_account`` of the same provider every code review
+    is one prepared call, in every repository (Claude: #5749). Without the pool a code review
+    could only be a chat, so none starts until ``chat_reviews = true`` allows it (#5601): a
+    missing or misspelt setting starts no chat.
     """
 
     reviewer: Literal["chatgpt", "claude", "codex", "off"] = "chatgpt"
     account: str = ""
     astra_design: bool = False
-    pool_account: str = ""  # pool identity for managed Sol and Astra reviews
+    pool_account: str = ""  # the review pool's account key, "<provider>:<label>"
     # Allow code review chats where there is no pool (#5601). Strict: only a real ``true``
     # does; "yes" or 1 stops the config from loading, as any wrong value here does.
     chat_reviews: StrictBool = False
@@ -988,6 +1141,7 @@ class AppConfig(BaseModel):
     github_webhook: GitHubWebhookConfig = Field(default_factory=GitHubWebhookConfig)
     epic_preview: EpicPreviewConfig = Field(default_factory=EpicPreviewConfig)
     services: ServicesConfig = ServicesConfig()
+    work_controller: WorkControllerConfig = WorkControllerConfig()
     chat_board: ChatBoardConfig = ChatBoardConfig()
     review: ReviewConfig = ReviewConfig()
     review_check: ReviewCheckConfig = ReviewCheckConfig()

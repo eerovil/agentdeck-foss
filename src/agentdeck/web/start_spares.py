@@ -162,7 +162,7 @@ class StartSpares:
 
     async def _work_shape(self) -> Shape | None:
         """The Work spare a New work form asked for lately, or None (#3590)."""
-        from .. import work_start
+        from .. import chat_start
         from ..work_side_chat import local_repository_checkout
 
         wanted = self._work_wanted
@@ -170,28 +170,28 @@ class StartSpares:
             self._work_wanted = None
             return None
         repository = wanted[0]
-        if work_start.codex_policy(self._app, repository) is not False:
+        if chat_start.codex_policy(self._app, repository) is not False:
             return None
-        account = work_start.start_account(self._app, repository)
+        account = chat_start.start_account(self._app, repository)
         if account is None:
             return None
         main = await asyncio.to_thread(
-            local_repository_checkout, repository, work_start.checkout_candidates(self._app)
+            local_repository_checkout, repository, chat_start.checkout_candidates(self._app)
         )
         if not main:
             return None
         # What a press that picks nothing sends: the project's model, else the saved default.
-        options = work_start.chosen_options(
-            self._app, account, work_start.with_project_model(self._app, repository)
+        options = chat_start.chosen_options(
+            self._app, account, chat_start.with_project_model(self._app, repository)
         )
         return Shape(WORK, account.key, main, **options, role="work", repository=repository)
 
     async def _forget(self, offer: _Offer) -> None:
         """An offer nothing will take: a Work spare's worktree goes with it."""
-        from .. import work_start
+        from .. import chat_start
 
         if offer.folder:
-            await asyncio.to_thread(work_start.remove_spare_worktree, offer.folder)
+            await asyncio.to_thread(chat_start.remove_spare_worktree, offer.folder)
 
     async def _run(self) -> None:
         while True:
@@ -204,7 +204,7 @@ class StartSpares:
                 await asyncio.wait_for(self._wake.wait(), REFRESH_S)
 
     async def refresh(self) -> None:
-        from .. import work_start
+        from .. import chat_start
 
         accounts = {account.key: account for account in self._app.state.accounts or []}
         shapes = desired_shapes(self._app)
@@ -234,7 +234,7 @@ class StartSpares:
                     del self._offers[shape.name]
                 folder = ""
                 if shape.name == WORK:
-                    folder = await asyncio.to_thread(work_start.make_spare_worktree, shape.cwd)
+                    folder = await asyncio.to_thread(chat_start.make_spare_worktree, shape.cwd)
                     if not folder:
                         continue
                 offer = _Offer(shape, uuid.uuid4().hex, f"chat-{uuid.uuid4().hex[:12]}", folder)

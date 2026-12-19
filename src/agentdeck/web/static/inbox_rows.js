@@ -135,7 +135,7 @@
     'Finish': 'Finished', 'Release': 'Released', 'Approve spec': 'Spec approved',
     'Merge when ready': 'Set to merge when ready', 'Withdraw': 'Withdrawn', 'Ship now': 'Shipping',
     'Works, close': 'Closed as working',
-    "Doesn't work": 'Said it does not work', 'Hide': 'Hidden'};
+    "Doesn't work": 'Said it does not work'};
   function didFor(form, button) {
     if (form.matches('form.fr-later')) return 'Put off';
     if (form.matches('form.fr-reply')) return 'Answered';
@@ -461,12 +461,7 @@
       // new press, made from what the row shows now (the route refuses an older view).
       if (!(status >= 200 && status < 500)) {
         var result = form.querySelector('.fr-later-result');
-        result.textContent = 'May have been put off; see ';
-        var hidden = document.createElement('a');
-        hidden.href = '/works?view=hidden';
-        hidden.textContent = 'Hidden';
-        result.appendChild(hidden);
-        result.appendChild(document.createTextNode('.'));
+        result.textContent = 'May have been put off; if so, the front page says Waiting until when.';
       } else if (status >= 400 && !/text\/html/.test(xhr.getResponseHeader('Content-Type') || '')) {
         // A JSON refusal is never drawn (`refusal_swap.js`): say it here (#5592).
         var why = detailOf(xhr);

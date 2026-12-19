@@ -197,11 +197,8 @@
       });
     }
 
-    // The Work's final review (#5683) grows under the transcript, so a reader at the end
-    // keeps the end in view; one reading it opened is left where they are.
     function followsSwap(target) {
-      return target.matches('.transcript') ||
-        (target.id === 'session-final-review' && !target.querySelector('details[open]'));
+      return target.matches('.transcript');
     }
 
     function beforeTranscriptSwap(event) {

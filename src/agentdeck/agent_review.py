@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import inspect
 import json
 import logging
@@ -42,7 +43,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from .design_review import NOT_FOR_REVIEW_NOTE, AstraUnavailable, Verdicts
 from .epic_branch import EPIC_BODY_CHARS, EpicPart, epic_number, epic_part
 from .review_refs import (
     ACCEPTANCE_NOTE,
@@ -52,16 +52,19 @@ from .review_refs import (
     ReviewError,
     _read_json,
 )
-from .work_release import (
+from .review_text import (
     DEFAULT_REVIEW_STRICTNESS,
     EDGE_CASE_NOTE,  # noqa: F401 - read as agent_review.EDGE_CASE_NOTE
     MINOR_LINES,
     MINOR_REVIEWED_TEXT,
     MINOR_TEST,
+    NOT_FOR_REVIEW_NOTE,
     TEST_FILES_TEXT,
     review_note,
 )
-from .work_signals import MARKER as START_MARKER
+
+#: The marker the old Work start put on its issue comment (#5829: kept to skip old ones).
+START_MARKER = "<!-- agentdeck-work-start id="
 
 log = logging.getLogger(__name__)
 
@@ -419,8 +422,8 @@ raised that came back after its fix: quote that earlier finding and say why it i
 flaw, not just the same file or feature (#4763). Any other finding is an ordinary one.
 - {review_note(strictness)}
 {acceptance}{ONE_CHAT}- Report through the deck, which delivers to the Work agent and release. \
-Write each message to a new file of its own, `/var/tmp/review-{(token or head)[:12]}-1.md`, \
-`-2.md` and so on, and send it with
+Write each message to a new file of its own, \
+`/var/tmp/review-{token_tag(token or head, 12)}-1.md`, `-2.md` and so on, and send it with
     `{DECK_REQUEST} {issue}{sender} --body-file <file>`
   with a 10-minute timeout, never in the background. The deck's answer is the delivery. If the \
 command fails or its answer is unclear, run the same command once more: a repeat is the same \
@@ -545,7 +548,7 @@ class AgentReviewer:
         max_reviewers: int | None,
         ledger: Path,
         start: Starter,
-        alive: Alive,
+        alive: Alive = lambda _token: None,
         checkout_of: CheckoutOf,
         digest: Digest,
         read_pull: ReadPull = read_pull,
@@ -559,6 +562,7 @@ class AgentReviewer:
         strictness: Callable[[str], Awaitable[str]] | None = None,
         chats: bool = False,
         work_pulls: Callable[[str], tuple[str, ...]] | None = None,
+        record_open: Callable[[str], bool] | None = None,
     ) -> None:
         if kind not in PROVIDERS:
             raise ValueError(f"no agent reviewer {kind!r}")
@@ -588,6 +592,9 @@ class AgentReviewer:
         self._chats = chats
         #: Every pull request a Work's issue registered, for the package's evidence rule.
         self._work_pulls = work_pulls
+        #: The Work Controller's record of each review (#5838): while it is open, the review's
+        #: checkout stays, whatever its chat looks like; it decides alone when given.
+        self._record_open = record_open
         self._lock = asyncio.Lock()
         self._checks: set[asyncio.Future] = set()
 
@@ -603,6 +610,12 @@ class AgentReviewer:
         temporary.replace(self._ledger)
 
     def _running(self, line: dict, now: float) -> bool:
+        if self._record_open is not None:
+            try:
+                return bool(self._record_open(str(line.get("token") or "")))
+            except Exception:  # noqa: BLE001 - unreadable: keep the checkout
+                log.exception("agent review: unreadable record for %s", line.get("pull"))
+                return True
         if (line.get("astra") or {}).get("route") == "package" and self.pool:
             # A package run has no session: it runs until recovery stops its row (#5553),
             # so its checkout is never removed under it.
@@ -635,10 +648,6 @@ class AgentReviewer:
         now = self._clock()
         kept, done = [], []
         lines = self._read()
-        if self.pool:
-            from .review_recovery import restore
-
-            lines = await restore(self, lines)
         for line in lines:
             (kept if self._running(line, now) else done).append(line)
         for line in done:
@@ -722,6 +731,7 @@ class AgentReviewer:
         expected_head="",
         review_digest="",
         intent="",
+        token: str = "",
     ) -> Started:
         """Start the review of ``pull``'s ready head for ``work``; the router's ``start_review``.
 
@@ -731,7 +741,6 @@ class AgentReviewer:
         ``epic`` (``epic_release.Note``) goes into the brief only when it was read for this
         pull request at the base and head read here (#5239).
         """
-        from .epic_release import fitting
         from .work import WorkRef
 
         target = _PULL_RE.match(pull)
@@ -783,40 +792,21 @@ class AgentReviewer:
             if self.pool and not self.pool.reconcile(token, digest):
                 raise ReviewBusy("Review input or answer changed. Rechecking the review.")
             if not self.pool:
-                token = uuid.uuid4().hex
-            elif getattr(self.pool, "work_pulls", None):
-                from . import work_review_inputs
-
-                group = await work_review_inputs.collect(
-                    self,
-                    work,
-                    pull,
-                    head,
-                    digest,
-                    strictness,
-                    again and not generation.startswith("nv"),
-                    choice=choice,
-                )
-                if group:
-                    choice = dict(choice, group=group)
+                # The Work Controller names the review by its attempt id (#5822).
+                token = token or uuid.uuid4().hex
             alone = issue.lower() == pull.lower()
-            store = Verdicts.beside(self._ledger)
-            store.database = self.pool.path if self.pool else None
             facts = None if alone else await self._issue_facts(issue)
-            group = (choice or {}).get("group")
-            covered = sorted(group["checklists"]) if group else [pull]
-            evidence = (
-                "" if alone else store.evidence(issue, covered, (facts or {}).get("comments"))
-            )
+            # Design verdicts and joint Work reviews went with the old Work review (#5829).
+            evidence = ""
             path, root = await self._checkout(pull, repository, number, head, base, token)
             line = _line(token, pull, head, path, root, self._clock())
             if choice:
-                line.update(astra=choice, kind=CODEX)
+                line.update(astra=choice, kind=self.kind)
             self._write([*self._read(), line])
             name = NAMES[self.kind]
             # A pull request no Work owns is no part of an epic: no parent to read.
             part = None if alone else await self._epic_part(repository, issue, base)
-            release = fitting(epic, pull, base, head)
+            release = ""  # The deck's epic release is gone (#5829).
             text = brief(
                 name=name,
                 pull=pull,
@@ -845,8 +835,6 @@ class AgentReviewer:
                         asked,
                         epic_unread(part),
                     )
-                    if choice.get("group") and choice.get("failed"):
-                        raise ReviewBusy(choice["failed"])
                 except ReviewBusy:
                     await self._remove(line)
                     self.pool.cleaned(token)
@@ -873,9 +861,6 @@ class AgentReviewer:
                     raise ReviewBusy(refusal)
                 raise ReviewError(f"the {name} reviewer did not start: {refusal}")
         log.info("agent review: a %s reviewer started on %s at %s", name, pull, head[:12])
-        if group:
-            heads = tuple((ref, group["inputs"][ref]["head"]) for ref in covered)
-            return Started(heads, f"One Work review started for {', '.join(covered)}")
         return Started(((pull, head),), f"a {name} reviewer started on {pull} at {head[:7]}")
 
     async def _route(
@@ -916,21 +901,12 @@ class AgentReviewer:
         target = pull.lower()
         owned = issue.lower() != target
         others = _other_pulls(self._work_pulls, issue.lower(), target) if owned else ()
-        from . import work_review_inputs
-
-        group = choice.get("group")
-        paths = await work_review_inputs.repositories(self, group, target, path) if group else {}
-        earlier = None if group else self.pool.previous_round(target, head)
+        earlier = self.pool.previous_round(target, head)
         previous = review_package.Previous(*earlier) if earlier else None
 
         def build():
             fork = review_package.git(path, "merge-base", f"origin/{base}", head).strip()
             facts, why = review_package.read_issue(issue) if owned else (None, "")
-            if group:
-                reviewed = work_review_inputs.proven(self.pool, group)
-                return work_review_inputs.combined(
-                    paths, group, target, facts, why, asked, unread, reviewed
-                )
             return review_package.build(
                 path,
                 base=fork,
@@ -1042,7 +1018,7 @@ class AgentReviewer:
     async def _managed_start(self, path, text, token, choice, digest=""):
         self.pool.bind(token, choice, text, digest)
         try:
-            await self._start(CODEX, path, text, token, astra=choice)
+            await self._start(self.kind, path, text, token, astra=choice)
         except Exception:
             log.exception("Managed reviewer launch reply lost")
         # A waiting token must be fenced before freeing its checkout. An older
@@ -1056,104 +1032,6 @@ class AgentReviewer:
             if status in ("prepared", "dispatching"):
                 raise ReviewBusy("Review admission awaiting reconciliation")
             return status not in ("waiting", "refused", "cancelled"), "Review held for admission"
-
-    async def start_design(
-        self,
-        issue: str,
-        design_url: str,
-        *,
-        checkout: str = "",
-        earlier: str = "",
-        astra: dict | None = None,
-    ) -> Started:
-        """Start the design review of ``issue``'s design comment ``design_url`` (#4332).
-
-        One per design comment: asked again while it runs, it answers that one. It takes one
-        of the same places as code reviews. The reviewer reads a throwaway checkout of the
-        repository's default branch, made from ``checkout`` (the asking chat's directory) when
-        that is one of the repository. Raises ``ReviewBusy`` and ``ReviewError`` as ``start``
-        does. ``earlier`` makes it the last round (#4463): the design whose gaps it rechecks.
-        """
-        from .design_review import brief as design_brief
-        from .design_review import comment_id
-
-        repository, _, number = issue.partition("#")
-        number_id = comment_id(design_url)
-        if not repository or not number.isdigit() or not number_id:
-            raise ReviewError(f"cannot review the design {design_url!r} of {issue!r}")
-        key, head = f"design:{issue.lower()}", f"comment-{number_id}"
-        async with self._lock:
-            running = await self.sweep()
-            if self.pool:
-                token, astra = self.pool.plan(
-                    self.policy, key, head, "", dict(checkout=checkout, url=design_url)
-                )
-                if not astra:
-                    return Started((), f"Review already registered for {design_url}")
-            if any(line.get("pull") == key and line.get("head") == head for line in running):
-                return Started((), f"a reviewer already reviews the design {design_url}")
-            if self._max is not None and len(running) >= self._max:
-                raise ReviewBusy(f"{len(running)} agent reviews already run (the cap)")
-            if not self.pool:
-                token = uuid.uuid4().hex
-            # The place is taken before the checkout, which can be slow (#4337 review): until
-            # the reviewer spawns, ``GET …/design-review`` reads this line as starting.
-            starting = {**_line(token, key, head, "", "", self._clock()), "starting": True}
-            if self.pool:
-                starting["managed"] = True
-            self._write([*self._read(), {**starting, "pid": os.getpid()}])
-            path = None
-            try:
-                copy = issue_copy(issue, await self._issue_facts(issue))
-                path, root, base = await self._checkout_default(repository, number, token, checkout)
-                kind = CODEX if astra else self.kind
-                name = NAMES[kind]
-                text = design_brief(
-                    name=name,
-                    issue=issue,
-                    design_url=design_url,
-                    base=base,
-                    request=DECK_REQUEST,
-                    token=token,
-                    earlier=earlier,
-                    copy=copy,
-                ) + Verdicts.beside(self._ledger).frozen(issue)
-                started = _line(token, key, head, path, root, self._clock())
-                if astra:
-                    started.update(astra=astra, kind=kind)
-                self._write(
-                    [started if line.get("token") == token else line for line in self._read()]
-                )
-            except BaseException:
-                if path is not None:
-                    await self._remove({"path": str(path), "root": str(root)})
-                self._write([line for line in self._read() if line.get("token") != token])
-                raise
-            try:
-                options = {"astra": astra} if astra else {}
-                if self.pool:
-                    accepted, refusal = await self._managed_start(path, text, token, astra)
-                else:
-                    accepted, refusal = await self._start(kind, path, text, token, **options)
-            except Exception as exc:  # noqa: BLE001 - Astra may already have launched
-                if self.pool:
-                    raise ReviewBusy("Design launch awaiting reconciliation") from exc
-                if astra:
-                    log.exception("agent review: unconfirmed Astra start for %s", issue)
-                    return Started((), f"Astra start awaiting confirmation for {design_url}")
-
-                accepted, refusal = False, str(exc) or type(exc).__name__
-            if not accepted:
-                await self._remove({"path": str(path), "root": str(root)})
-                self._write([line for line in self._read() if line.get("token") != token])
-                if self.pool:
-                    self.pool.cleaned(token)
-                    raise ReviewBusy(refusal)
-                if astra:
-                    raise AstraUnavailable(refusal)
-                raise ReviewError(f"the {name} design reviewer did not start: {refusal}")
-        log.info("agent review: a %s design reviewer started on %s", name, design_url)
-        return Started((), f"a {name} reviewer started on the design {design_url}")
 
     async def _checkout_default(
         self, repository: str, number: str, token: str, checkout: str
@@ -1170,7 +1048,7 @@ class AgentReviewer:
         )
         if code:
             raise ReviewError(f"could not fetch {repository} {base}: {out}")
-        path = root / ".worktrees" / f"design-{number}-{token[:6]}"
+        path = root / ".worktrees" / f"design-{number}-{token_tag(token, 6)}"
         if self.pool:
             self.pool.checkout(token, path, root)
         code, out = await self._git(
@@ -1235,7 +1113,7 @@ class AgentReviewer:
     ) -> tuple[Path, Path]:
         """A detached checkout of ``head`` under the main checkout's ``.worktrees/``."""
         root = await self._root_of(repository, pull)
-        path = root / ".worktrees" / f"review-{number}-{head[:12]}-{token[:6]}"
+        path = root / ".worktrees" / f"review-{number}-{head[:12]}-{token_tag(token, 6)}"
         refs = [f"pull/{number}/head"] + ([base] if base else [])
         code, out = await self._git("fetch", "-q", "origin", *refs, cwd=root)
         if code:
@@ -1299,6 +1177,15 @@ def running(line: dict, now: float, alive: Alive) -> bool:
     if found is None:
         return bool(line.get("astra")) or age < SPAWN_GRACE_S
     return found
+
+
+def token_tag(token: str, length: int) -> str:
+    """A short, path-safe tag of a session token. A random token's own start is enough; a
+    structured one (the Work Controller's ``wc-review:<work>:...#a<n>``, #5822) shares its
+    start with every other, so it is hashed."""
+    if ":" in token or "#" in token:
+        return hashlib.sha256(token.encode()).hexdigest()[:length]
+    return token[:length]
 
 
 def _process_alive(pid) -> bool:
@@ -1390,6 +1277,37 @@ def account_refusal(config, key: str) -> str:
     return reason or window_refusal(cache, key)
 
 
+def _reviewer_accounts(config, repository: str, undeclared: str):
+    """The accounts that may review ``repository``, best first, and why there is none.
+
+    A managed pool uses accounts of its own provider; a Claude pool's account must also be on
+    this deck (#5749), so a misspelt one is told rather than passed over."""
+    from . import poller_ops
+
+    pool = getattr(config.review, "pool_account", "")
+    provider = PROVIDERS[CLAUDE] if pool.startswith(PROVIDERS[CLAUDE] + ":") else PROVIDERS[CODEX]
+    listed, _ = poller_ops.project_accounts(config.poller.root, repository)
+    accounts = {a.key: a for a in config.build_accounts() if a.provider_id == provider}
+    if provider == PROVIDERS[CLAUDE] and pool not in accounts:
+        return [], f"{pool} is not an account on this deck"
+    if listed is None:
+        return [], f"the accounts of {repository}'s projects could not be read"
+    pinned = config.review.account.strip()
+    if undeclared and not listed:
+        listed, pinned = (undeclared,), ""
+    found = [accounts[key] for key in listed if key in accounts and pinned in ("", key)]
+    allowed = f" that [review] account ({pinned}) allows" if pinned else ""
+    return found, "" if found else f"no project of {repository} names one{allowed}"
+
+
+def no_account_reason(config, repository: str, undeclared: str = "") -> str:
+    """Why ``astra_choice`` finds no account now, each one with what stops it."""
+    found, why = _reviewer_accounts(config, repository, undeclared)
+    if not found:
+        return why
+    return "; ".join(f"{a.key}: {account_refusal(config, a.key) or 'not usable'}" for a in found)
+
+
 def astra_choice(config, repository: str, undeclared: str = "") -> dict | None:
     """Managed reviews need a listed account without a known provider refusal.
 
@@ -1398,7 +1316,6 @@ def astra_choice(config, repository: str, undeclared: str = "") -> dict | None:
     accounts only, never against this one. Projects that did not read still wait."""
     from datetime import UTC, datetime
 
-    from . import poller_ops
     from .models import SEVEN_DAY, USAGE_WINDOW_KEYS
     from .poller_engine.github import _usage_snapshot
     from .providers import PROVIDERS as providers
@@ -1407,17 +1324,14 @@ def astra_choice(config, repository: str, undeclared: str = "") -> dict | None:
     managed = bool(getattr(config.review, "pool_account", ""))
     if not config.review.astra_design and not managed:
         return None
-    listed, _ = poller_ops.project_accounts(config.poller.root, repository)
-    accounts = {a.key: a for a in config.build_accounts() if a.provider_id == CODEX}
-    pinned = config.review.account.strip()
     cache = shared_cache_dir(config.usage.shared_cache_dir)
     now = datetime.now(UTC)
-    if undeclared and listed is not None and not listed:
-        listed, pinned = (undeclared,), ""
-    for key in listed or ():
-        if key not in accounts or (pinned and key != pinned):
-            continue
-        if not providers[CODEX].can_start_session(accounts[key]):
+    for account in _reviewer_accounts(config, repository, undeclared)[0]:
+        key = account.key
+        # A Claude account's chat worker is known to the web process alone, and the services
+        # choose too: a prepared call needs none, and a design chat without one is refused
+        # at its start (#5749).
+        if account.provider_id == CODEX and not providers[CODEX].can_start_session(account):
             continue
         try:
             if account_refusal(config, key):
@@ -1505,7 +1419,7 @@ def checkout_candidates(
 
 def deck_hooks(config, *, injector, state, accounts, providers) -> dict:
     """``start``, ``alive`` and ``checkout_of`` for ``AgentReviewer``, over the deck's own parts."""
-    from .work_router import owner_of_pull
+    from .chat_owners import owner_of_pull
 
     def account_for(kind: str):
         chosen = config.review.account.strip()
@@ -1515,16 +1429,17 @@ def deck_hooks(config, *, injector, state, accounts, providers) -> dict:
         if getattr(config.review, "pool_account", ""):
             from .review_pool import matches
 
-            if kind != CODEX or not astra or not astra.get("managed") or not matches(config, astra):
+            if (
+                kind != config.review.reviewer
+                or not astra
+                or not astra.get("managed")
+                or not matches(config, astra)
+            ):
                 return False, "Managed reviewer unavailable"
             account = next((a for a in accounts if a.key == astra["account"]), None)
         elif astra:
-            from .work_services import design_chat_route
-
-            route = design_chat_route(config)
-            if kind != CODEX or not route.wanted() or route.astra(astra["repository"]) != astra:
-                return False, "Astra is no longer available"
-            account = next((a for a in accounts if a.key == astra["account"]), None)
+            # Astra design chats went with the design gate (#5829).
+            return False, "Astra is no longer available"
         else:
             account = account_for(kind)
         if account is None:

@@ -106,12 +106,9 @@ async def test_a_work_cannot_be_paused_and_a_paused_label_changes_nothing(agent_
     label, the front page has no Paused group, and a page open since before is refused."""
     app, record, gh = agent_deck
     client = _client(app)
-    (plain,) = (await app.state.work_overview.current()).cards
     record["labels"] = ["agent", "paused"]
     await app.state.work_overview.refresh()
     overview = await app.state.work_overview.current()
-    (card,) = overview.cards
-    assert card.derived == plain.derived
     assert [row.card.work_id for row in overview.front.active] == [WORK.work_id]
 
     page = client.get(work_href(WORK.work_id)).text
@@ -211,36 +208,3 @@ async def test_a_star_lists_the_row_in_starred_too_live_on_a_phone(tmp_path, mon
         await browser.close()
 
 
-def _chat_only(tmp_path, monkeypatch):
-    """A Work whose only members are chats: no Poller card tracks its issue."""
-    from test_work_ui import _add
-
-    app = _app(tmp_path)
-    record = {"title": "Chat only", "state": "open", "is_pr": False, "comments": 0}
-    app.state.issues.cached_issues = lambda refs: {(WORK.repository, WORK.number): record}
-    _add(app, "claude_code:test:helper", WORK)
-    gh = _Gh((0, b"", b""))
-    monkeypatch.setattr(gh_cli, "run_once", gh)
-    return app, gh
-
-
-@pytest.mark.asyncio
-async def test_a_deck_without_a_reviewer_counts_a_merge_press_as_the_review(
-    tmp_path, monkeypatch
-):
-    """The app wires the release from the reviewer it has (#3623): none in the public copy,
-    where ``chat_review`` is a stand-in, so a person's Merge press is the review pass."""
-    from agentdeck import chat_review
-
-    monkeypatch.setattr(chat_review, "PUBLIC_STUB", False, raising=False)  # the real module
-    app, _gh = _chat_only(tmp_path, monkeypatch)
-    assert app.state.work_services.release.ports.press_is_review is False
-    monkeypatch.setattr(chat_review, "PUBLIC_STUB", True, raising=False)
-    app, _gh = _chat_only(tmp_path / "public", monkeypatch)
-    assert app.state.work_services.release.ports.press_is_review is True
-    # A deck-started Claude or Codex reviewer is a reviewer in either edition (#3640).
-    from agentdeck import agent_review
-
-    monkeypatch.setattr(agent_review, "effective", lambda reviewer, review_chats: "claude")
-    app, _gh = _chat_only(tmp_path / "agent", monkeypatch)
-    assert app.state.work_services.release.ports.press_is_review is False

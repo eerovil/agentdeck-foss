@@ -341,7 +341,9 @@ def failed_head_for_work_alone(job: object, *, work_id: str, jobs: Iterable[obje
     The deck's merge queue drops a pull request whose re-test failed. Only a settled failure
     counts: the command ran and failed (not the runner), on a clean tree that held still, no
     job of this Work is still queued or running (a rerun or merge-base follow-up may yet
-    forgive it, #2382), and the follow-ups that did run forgave nothing.
+    forgive it, #2382), and the follow-ups that did run forgave nothing. A run cut off before
+    it had a test result is no failure, and a verification submitted later that proves the
+    same commit green settles an earlier one (#5808): the release merges on that pass.
     """
     if not isinstance(job, dict):
         return ""
@@ -351,6 +353,8 @@ def failed_head_for_work_alone(job: object, *, work_id: str, jobs: Iterable[obje
     if str(job.get("purpose") or "") != PURPOSE:
         return ""
     if str(job.get("state") or "") != "failed" or job.get("result_class") != "failure":
+        return ""
+    if flaky.no_test_result(job):
         return ""
     rows = [row for row in jobs if isinstance(row, dict)]
     if any(
@@ -364,7 +368,21 @@ def failed_head_for_work_alone(job: object, *, work_id: str, jobs: Iterable[obje
     after = WorkspaceSnapshot.from_record(job.get("verified_workspace"))
     if not tested.clean or not after.clean or after.snapshot_id != tested.snapshot_id:
         return ""
+    if any(
+        _submitted_at(row) > _submitted_at(job)
+        and credited_head_for_work_alone(row, work_id=work_id, jobs=rows) == tested.head
+        for row in rows
+    ):
+        return ""
     return tested.head
+
+
+def _submitted_at(job: dict) -> float:
+    """When ``job`` was queued; 0 when unknown, so a pass with no time settles nothing."""
+    try:
+        return float(job.get("submitted_at") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def awaited_run_job(

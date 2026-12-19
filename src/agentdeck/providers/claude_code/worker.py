@@ -276,6 +276,13 @@ def _is_model_cap(evidence: str) -> bool:
     )
 
 
+def hard_quota_refusal(event: dict[str, Any]) -> str | None:
+    """The line saying this account's own window is used up, or None; a cap on one model is
+    none, for the account's other models still answer."""
+    evidence = _hard_quota_evidence(event)
+    return None if evidence is None or _is_model_cap(evidence) else evidence
+
+
 def _plain_apostrophes(value: str) -> str:
     """The CLI renders this line with either apostrophe; match one alphabet, not two."""
     return value.replace("’", "'")

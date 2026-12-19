@@ -186,7 +186,7 @@ def test_the_store_3368_shape_leaves_working_now_for_release_blocked(tmp_path):
     assert row.section == NEEDS_YOU
     attention = operator_attention(work, story)
     assert attention.category == RELEASE_BLOCKED
-    assert attention.actions == ("review", "inspect", "hide")
+    assert attention.actions == ("review", "inspect")
     assert attention.review_url == PR
 
 
@@ -301,22 +301,11 @@ def test_a_row_cached_before_it_carried_the_merge_answer_is_never_found():
 
 
 def test_a_merge_candidate_is_watched_for_its_merge_answer(tmp_path):
-    from dataclasses import replace
-
     from agentdeck.web.work_view import merge_watch_pulls
 
     plain = _work(tmp_path, row=_row(), checks=None)
 
     assert merge_watch_pulls([plain]) == ()
-    # A Work the deck runs itself reads Ready for merge from its own release, with no
-    # Poller reviewer behind its outputs (#3199): its pull requests are candidates too.
-    from agentdeck.work_derived import READY, DerivedStatus
-
-    ready = replace(plain, derived=DerivedStatus(READY, "Ready for merge"))
-    assert merge_watch_pulls([ready]) == ((f"{ORG}/agentdeck", 7),)
-    # A question over a ready pull request offers its Merge too (#4294).
-    asked = replace(plain, derived=DerivedStatus("asked_in_chat", "Needs you", ready_pr=7))
-    assert merge_watch_pulls([asked]) == ((f"{ORG}/agentdeck", 7),)
 
 
 # --- a conflict found after Ready for merge (#4217) -------------------------------------------
@@ -332,48 +321,6 @@ def _release(awaiting: dict[str, dict]):
 
     store = SimpleNamespace(get=lambda work_id: {"awaiting_merge": awaiting.get(work_id, {})})
     return SimpleNamespace(store=store, evaluate=evaluate), looked
-
-
-@pytest.mark.asyncio
-async def test_a_ready_work_that_starts_conflicting_is_not_ready_and_its_release_looks(tmp_path):
-    """#4217: robot#30 conflicted after something else landed on its base; the Work page kept
-    it Ready for merge and nothing told its agent."""
-    from agentdeck.web.work_view import WorkOverview, WorkOverviewService, _ready_for_merge
-
-    clean = _work(tmp_path, row=_row(), checks=_checked(mergeable="MERGEABLE"))
-    dirty = _work(
-        tmp_path, row=_row(), checks=_checked(mergeable="CONFLICTING", merge_state="DIRTY")
-    )
-    older = _work(  # a conflict read about an older head says nothing about this one
-        tmp_path, row=_row(), checks=_checked(head="f" * 40, mergeable="CONFLICTING")
-    )
-    release, looked = _release({WORK.work_id: {f"{ORG}/agentdeck#7": HEAD}})
-    app = SimpleNamespace(state=SimpleNamespace(work_release=release))
-
-    assert _ready_for_merge(app, WORK.work_id, clean.outputs) is clean.outputs[0]
-    assert _ready_for_merge(app, WORK.work_id, older.outputs) is older.outputs[0]
-    assert _ready_for_merge(app, WORK.work_id, dirty.outputs) is None
-
-    service = WorkOverviewService(app)
-    service.overview = WorkOverview(cards=(clean,))
-    assert await service.release_conflicts() == 0
-    service.overview = WorkOverview(cards=(dirty,))
-    works = release.evaluate
-
-    async def restarting(work_id):
-        raise OSError("the merge service is restarting")
-
-    release.evaluate = restarting
-    assert await service.release_conflicts() == 0, "a failed ask is asked again"
-    release.evaluate = works
-    assert await service.release_conflicts() == 1
-    assert await service.release_conflicts() == 0, "once per Work and heads"
-    assert looked == [WORK.work_id]
-    # Not held Ready by the release: nothing to pass on.
-    release.store.get = lambda work_id: {}
-    service = WorkOverviewService(app)
-    service.overview = WorkOverview(cards=(dirty,))
-    assert await service.release_conflicts() == 0
 
 
 @pytest.mark.asyncio

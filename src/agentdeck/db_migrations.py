@@ -352,6 +352,15 @@ MIGRATIONS = (
         (("final_claim", "action", "TEXT"),),
     ),
     Migration(28, "drop work_paused", (), _drop_work_paused),
+    Migration(
+        29,
+        "the question a claimed answer settled, for its epic",
+        (
+            ("question_answer_claims", "question", "TEXT NOT NULL DEFAULT ''"),
+            ("question_answer_claims", "question_id", "TEXT NOT NULL DEFAULT ''"),
+        ),
+    ),
+    Migration(30, "the chat that set a Work's date", (("work_hidden", "set_by", "TEXT"),)),
 )
 
 

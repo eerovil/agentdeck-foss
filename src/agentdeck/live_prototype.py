@@ -357,7 +357,7 @@ def diagram_link(
     file was drawn in (``repository`` only when that was not recorded): only the deck's
     checkout is kept current, so another one could be stale.
     """
-    from .work_release import DECK_REPOSITORY
+    DECK_REPOSITORY = "eerovil/agentdeck"
 
     file = diagram_file((record or {}).get("diagram"))
     if not file:

@@ -11,6 +11,7 @@ from pathlib import Path
 
 from . import github_identity, issue_post, poller_ops
 from .models import IssueRef, PullRequestRef
+from .review_paperwork import REFS_GENERAL, refs_line
 from .work import WorkRef
 
 
@@ -84,35 +85,88 @@ def owner(db, actual, given):
 
     pull = PullRequestRef(actual.repository, actual.number)
     registered = db.load_session_pull_requests_or_raise()
-    owners = set()
+    registrations = set()
     for session, rows in registered.items():
         for row in rows:
             if row.identity != pull.identity:
                 continue
             if row.work_id:
-                owners.add(row.work_id)
+                registrations.add(row.work_id)
             else:
                 _, works = db.helper_membership(session)
                 if len(works) != 1:
                     raise ValueError("register this pull request for its specific Work first")
-                owners.update(works)
-    owners.update(
+                registrations.update(works)
+    named = {
         WorkRef(*ref).work_id
         for ref, text in helpers.issue_references(actual)
         if "/pull/" not in text
-    )
+    }
+    owners = registrations | named
     if given:
         claimed = WorkRef(*helpers.issue_of(actual, given))
         if owners != {claimed.work_id}:
-            raise ValueError(
-                "the pull request ownership is missing, ambiguous or contradicts --issue"
-            )
+            raise ValueError(_not_this_work(pull, registrations, named, claimed))
         return claimed
     if len(owners) == 1:
-        work = WorkRef.from_work_id(owners.pop())
+        work = WorkRef.from_work_id(next(iter(owners)))
         if work:
             return work
-    raise ValueError("cannot establish the pull request's owning Work")
+        raise ValueError("cannot establish the pull request's owning Work")
+    if owners:
+        raise ValueError(
+            f"the pull request is tied to more than one Work ({_issues(owners)}): its"
+            " registration and the `Refs` or `Closes` lines of its body must name only one"
+        )
+    raise ValueError(_NO_WORK + f"write {REFS_GENERAL}")
+
+
+_NO_WORK = (
+    "the pull request is not registered for a Work and its body names no issue: register it, and "
+)
+
+
+def _issues(works) -> str:
+    """Work ids as the issues a person reads, ``owner/repo#n``."""
+    return ", ".join(sorted(work.partition(":")[2] for work in works))
+
+
+def _not_this_work(pull: PullRequestRef, registrations: set, named: set, claimed: WorkRef) -> str:
+    """Why ``--issue`` is not the pull request's one Work, and the line that mends it (#5762).
+    A bare ``#n`` for an issue in another repository names another issue, and is the usual cause."""
+    ref = f"{pull.repository}#{pull.number}"
+    line = refs_line(ref, claimed.source_key)
+    body_others = named - {claimed.work_id}
+    registered_others = registrations - {claimed.work_id}
+    registered_too = claimed.work_id in registrations
+    found = []
+    # A body that only agrees with the one registration is mended by that sentence below.
+    if body_others and (registered_too or body_others != registered_others):
+        found.append(
+            f"the pull request body names {_issues(body_others)}, but --issue is"
+            f" {claimed.source_key}: write {line} and name no other issue with `Refs` or `Closes`"
+            + ("" if registrations else ", and register the pull request for that Work")
+        )
+    if registered_others and registered_too:
+        found.append(
+            f"the pull request is registered for {_issues(registrations)}: one Work owns it,"
+            " so remove the wrong registration"
+        )
+    elif registered_others:
+        why = (
+            f"the pull request is registered for {_issues(registered_others)}, not"
+            f" {claimed.source_key}: remove that registration, register it for the right Work,"
+            f" write {line} in its body and name no other issue there with `Refs` or `Closes`"
+        )
+        if len(registered_others) == 1:
+            (right,) = registered_others
+            issue = right.partition(":")[2]
+            why += (
+                f". Or, if {issue} is the right Work, pass `--issue {issue}`"
+                f" and write only {refs_line(ref, issue)} there"
+            )
+        found.append(why)
+    return "; ".join(found) or _NO_WORK + f"write {line}"
 
 
 def admission(db, config, body) -> Binding | None:

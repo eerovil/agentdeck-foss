@@ -387,11 +387,8 @@ def test_the_cli_and_the_log_name_each_repository_at_its_head():
     assert cli._job_line(job).endswith("[tested o/a@a1a1a1a, o/b@b4b4b4b]")
 
 
-def test_the_work_workspace_shows_each_runs_verification_compactly(tmp_path):
-    from test_web import _app_with_state
+def test_the_work_workspace_lists_each_runs_verification():
     from test_work_workspace import WORK as WORK_REF
-
-    from agentdeck.web.work_workspace_view import render_work_workspace
 
     work = WORK_REF.work_id
     green = _job(_snap(A, "a1a1a1a1a1"), _snap(B, "b4b4b4b4b4"), work_id=work, id="job-green")
@@ -406,12 +403,6 @@ def test_the_work_workspace_shows_each_runs_verification_compactly(tmp_path):
     assert [item.status for item in verifications] == ["unproven", "verified"]
 
     workspace = build_work_workspace(WORK_REF, verifications=verifications)
-    html = render_work_workspace(_app_with_state(tmp_path).state.templates, workspace)
-
-    assert 'class="ww-verification is-verified" data-ww-verification="job-green"' in html
-    assert 'class="ww-verification is-unproven" data-ww-verification="job-dirty"' in html
-    assert "o/a@<code>a1a1a1a</code>" in html and "o/b@<code>b4b4b4b</code>" in html
-    assert 'class="ww-tested is-problem" data-ww-tested="o/b"' in html
     assert workspace.as_json()["verifications"][1]["tested"][B]
 
 

@@ -61,16 +61,21 @@ subject = ""                       # e.g. "mailto:you@example.com"
 # review to a person's Merge press. "claude" or "codex" starts a deck-owned review chat in a
 # throwaway checkout of the head, beside the Work chat's checkout, and its verdict and
 # findings reach the Work through `agentdeck deck-request`.
-# "codex" with `pool_account` runs every code review as one prepared call with no tools, in
-# every repository. Without a pool a code review can only be a chat, and none starts while
-# `chat_reviews` is false, whatever `reviewer` names. Setting it to true deliberately turns on
-# review chats without a pool; one can use many times the tokens of a prepared call.
+# Either one with `pool_account` runs every code review as one prepared call with no tools over
+# the whole Work, in every repository; this needs Linux with a systemd user session. The pool
+# turns on by itself within minutes of a restart, unless [chat_board] names a repository: then
+# it waits for a step by hand, and the deck says so. Without a pool a code review can only be a
+# chat, and none starts while `chat_reviews` is false, whatever `reviewer` names. Setting it to
+# true deliberately turns on review chats without a pool; one can use many times the tokens of
+# a prepared call.
 # Design reviews, and a review a person starts by hand, are chats with or without it.
 # [review]
-# reviewer = "claude"
+# reviewer = "claude"                    # or "codex"
+# pool_account = "claude_code:personal"  # "<provider>:<label>" of one [[accounts]] entry of
+#                                        # that provider; "codex:<label>" with "codex"
 # chat_reviews = false  # true deliberately allows review chats without a pool (see above)
-# pool_account = ""     # e.g. "codex:main": the pool's account, with reviewer = "codex"
-# account = ""          # empty: the deck's first account of that provider
+# account = ""          # only this account reviews; empty: the project's own accounts, and the
+#                       # pool's for a repository no project names
 # max_reviewers = 2     # host-wide cap; unset (the default) runs every review at once
 
 [assistant]

@@ -28,7 +28,7 @@ def _line(event, body, at, repo=("Owner", "Repo")):
     return json.dumps(record, separators=(",", ":")) + "\n"
 
 
-def _pull(number, at, *, merged=True, action="closed", title="A pull"):
+def _pull(number, at, *, merged=True, action="closed", title="A pull", received=None):
     return _line(
         "pull_request",
         {
@@ -42,7 +42,7 @@ def _pull(number, at, *, merged=True, action="closed", title="A pull"):
                 "user": {"login": "bot"},
             },
         },
-        at,
+        received or at,
     )
 
 
@@ -103,6 +103,12 @@ def test_merges_and_closes_after_since_are_read_from_a_seek_into_the_live_stream
     assert list(activity.read_github(tmp_path, SINCE, repo="OWNER/repo").merged) == [
         ("owner/repo", 3)
     ]
+    # A reader that goes on from its last read gets a merge whose notice came late.
+    with live.open("a") as out:
+        out.write(_pull(9, SINCE + timedelta(hours=1), received=SINCE + timedelta(hours=9)))
+    late = SINCE + timedelta(hours=8)
+    assert not activity.read_github(tmp_path, late).merged
+    assert ("owner/repo", 9) in activity.read_github(tmp_path, late, merged_since=SINCE).merged
 
 
 def test_archives_are_read_only_back_to_the_one_that_starts_before_since(tmp_path):

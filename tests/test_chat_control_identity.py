@@ -425,6 +425,10 @@ async def test_a_token_bound_key_stores_its_rows_before_the_first_scan(tmp_path)
     async with _client(app) as client:
         resolved = (await client.get("/api/sessions/by-token/tok-2627")).json()
         assert resolved["session_key"] == UNSCANNED_KEY
+        # A Work Controller start's token holds a slash and a hash, quoted by the CLI (#5868).
+        state.bind_session_token("wc-start:github_issue:o/r#1", UNSCANNED_KEY)
+        quoted = (await client.get("/api/sessions/by-token/wc-start%3Agithub_issue%3Ao%2Fr%231"))
+        assert quoted.json()["session_key"] == UNSCANNED_KEY
         assert resolved["works"] == ["github_issue:eerovil/agentdeck#2627"]
         title = await client.put(f"{base}/title", json={"title": "agentdeck#2627 · Fix it"})
         issue = await client.post(f"{base}/issues", json={"issue": "eerovil/agentdeck#2627"})

@@ -25,15 +25,8 @@
   <section class="wd-status is-{{ status.tone if status else 'idle' }}" id="work-status" data-wd-tone="{{ status.tone if status else 'idle' }}"
            data-other-deck-status="{{ status.key if status else '' }}">
     {#- The status line from GitHub alone (#3855): what the other deck keeps to itself (a
-        question, a stuck chat, its Merge) is never guessed. A div, not a p: the form inside
-        would close a p and land on a line of its own. #}
+        question, a stuck chat, its Merge) is never guessed. #}
     <div class="wd-status-head">{{ status.headline if status else "Working" }} on {{ whose }}
-      <form class="op-form wd-other-deck-take" hx-post="{{ other.href }}/take-over" hx-target="#work-action-result" hx-swap="innerHTML"
-            hx-disabled-elt="find button" data-work-action data-agentdeck-action="work_action"
-            {%- if other.started %} hx-confirm="Stop the agent on {{ whose }} and take {{ issue_label }} over? The issue is assigned to you and an agent starts here on the same branch."
-            {%- else %} hx-confirm="Start {{ issue_label }} here? It is assigned to you and an agent starts on it."{% endif %}>
-        <button type="submit" class="fr-action" data-front-action="take_over">{{ "Take over" if other.started else "Start here" }}</button>
-      </form>
     </div>
     <p class="wd-other-deck-line">
       {%- if status and status.link %}<a href="{{ status.link }}" target="_blank" rel="noopener" data-other-deck-link>{{ "Read the spec" if status.key == "spec" else "Read the review" }}</a> · {% endif %}

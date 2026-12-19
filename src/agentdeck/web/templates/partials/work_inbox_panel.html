@@ -38,30 +38,17 @@
   {%- elif unanswerable %}
   <p class="fr-panel-question" data-fr-question>{{ question }}</p>
   <p class="fr-panel-note">Answer it in the chat: this question cannot be matched to a reply here.</p>
-  {%- elif spec_url %}
-  {#- A spec waiting for approval (#5383): Approve spec is the card's own button; this box says
-      what to change instead, sent to the Work's chat like any message. #}
-  <form class="fr-reply" hx-post="{{ card.href }}/message" hx-target="#fr-reply-result"
-        hx-swap="innerHTML" hx-disabled-elt="find .fr-reply-send" data-work-message
-        data-agentdeck-action="send">
-    <textarea name="message" rows="2" required aria-label="Say what to change in the spec" placeholder="Say what to change…"></textarea>
-    <div class="fr-reply-bar">
-      <button type="submit" class="fr-reply-send" disabled>Send</button>
-    </div>
-    <div class="wd-message-result" id="fr-reply-result" data-work-message-result aria-live="polite"></div>
-  </form>
   {%- elif not boxes and attention %}
   <p class="fr-panel-note">{{ attention.label }}{% if attention.reason %}: {{ attention.reason }}{% endif %}</p>
   {%- endif %}
   <p class="fr-panel-links">
-    {%- if spec_url %}<a href="{{ spec_url|issue_href }}" target="_blank" rel="noopener" data-fr-spec>Read the spec</a> · {% endif -%}
     {%- if chat %}<a href="{{ chat.href }}">Open the chat</a> · {% endif -%}
     <a href="{{ card.href }}">Work page</a>
     {%- if later %}<button type="button" class="fr-later-open" data-fr-later-open aria-expanded="false" aria-controls="fr-later">Later</button>{% endif %}
   </p>
   {%- if later %}
-  {#- Later (#5341): Hide until a time the phone works out on its own clock (`inbox_rows.js`),
-      bound to the questions shown and the hide seen, so an older view refuses. The times show
+  {#- Later (#5341): a date (#5766) at a time the phone works out on its own clock (`inbox_rows.js`),
+      bound to the questions shown and the date seen, so an older view refuses. The times show
       only after a tap on Later; a refusal or a lost reply says so here. The fieldset is what a
       press disables: htmx's `find` takes one element, so `find button` held only the first
       time and a tap on another queued a second press (#5592). #}

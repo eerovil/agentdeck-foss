@@ -3283,51 +3283,6 @@ async def test_a_verification_submitted_to_the_runtime_records_the_head_it_was_q
     app.state.budget_db.close()
 
 
-@pytest.mark.parametrize("failure", ["ledger", "queue", "none"])
-async def test_only_durable_verification_is_reused(tmp_path, monkeypatch, failure):
-    from test_review_paperwork import HEAD, W, _job
-
-    from agentdeck.review_paperwork import verification_gap
-    from agentdeck.work_release import verifies
-
-    queue = _queue(tmp_path)
-    cwd = str(tmp_path)
-    snapshot = dict(_job("j", "done", HEAD)["tested_workspace"], repository="o/r", root=cwd)
-    job = queue.submit(command=["true"], cwd=cwd, work_id=W, purpose=VERIFICATION)
-    queue._jobs[job.id] = replace(
-        job,
-        state=RUNNING,
-        tested_workspace=snapshot,
-        verified_workspace=snapshot,
-        tested_workspaces={"o/r": snapshot},
-        verified_workspaces={"o/r": snapshot},
-    )
-
-    def lookup():
-        return queue.existing_verification(W, snapshot, cwd, job.command)
-
-    queue._finalizing[job.id] = asyncio.current_task()
-    assert lookup()["reused"] == "running"
-    if failure == "ledger":
-        monkeypatch.setattr(queue._evidence, "record", lambda row: False)
-    elif failure == "queue":
-        monkeypatch.setattr(queue, "_save", lambda: False)
-    persisted = queue._finish(job.id, state=DONE, exit_code=0, note="")
-    queue._finalizing.clear()
-    if failure != "none":
-        assert not persisted
-        with pytest.raises(JobError, match="could not save"):
-            lookup()
-        rows = [queue.live_row(queue.get(job.id))]
-        assert "could not save" in verification_gap(rows, W, HEAD, "o/r")
-        assert not verifies(rows, W) and not verifies(rows, W, [job.command])
-    else:
-        assert persisted and lookup()["reused"] == "green"
-        queue._jobs.clear()
-        assert lookup()["id"] == job.id
-        assert queue.existing_verification(W, snapshot, cwd + "/other", job.command) is None
-
-
 async def test_follow_up_preparation_is_pending_until_it_fails(tmp_path, monkeypatch):
     from test_review_paperwork import HEAD, W, _job
 
@@ -3425,28 +3380,17 @@ async def test_conditional_verification_at_submission(tmp_path, monkeypatch):
         assert {first.get("reused"), second.get("reused")} == {None, "queued"}
         assert not verification_gap([first], work, workspace["head"], "o/r")
         assert (await submit(work_id="github_issue:o/r#2"))["id"] != first["id"]
-        # A report on an unchanged commit needs a new job, even with --if-needed.
-        after = time.time()
+        # A final review's report no longer asks for a fresh job: final review was removed
+        # for the Work rewrite (#5829), so the queued one is named again.
         app.state.budget_db.append_review_event(
             "o/r#8",
             workspace["head"],
             "final_review",
             "report",
-            after,
-            dict(work=work, after=after),
+            time.time(),
+            dict(work=work, after=time.time()),
         )
-        fresh, duplicate = await asyncio.gather(submit(), submit())
-        assert fresh["id"] == duplicate["id"] != first["id"]
-        # A report made after that run, on the same findings, asks for no further one (#5724).
-        app.state.budget_db.append_review_event(
-            "o/r#8",
-            workspace["head"],
-            "final_review",
-            "later report",
-            time.time() + 5,
-            dict(work=work, report="later"),
-        )
-        assert (await submit())["id"] == fresh["id"]
+        assert (await submit())["id"] == first["id"]
         assert (await submit(command=["true", "other"]))["id"] != first["id"]
         (tmp_path / "sub").mkdir()
         assert (await submit(cwd=str(tmp_path / "sub")))["id"] != first["id"]

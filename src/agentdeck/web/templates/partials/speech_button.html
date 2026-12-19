@@ -23,6 +23,12 @@
         it (deck_voice_hold.js), kept on the device. Unticked until the script reads it. #}
     <button type="button" role="menuitemcheckbox" aria-checked="false" data-deck-voice-hold
             title="Other chats open over this one; your voice stays with the deck chat">Stay on deck chat</button>
+    {#- The voice conversation (#5767, voice_talk.js): on this device, whether 🎧 opens it
+        or voice mode, and whether talking over it stops it. #}
+    <button type="button" role="menuitemcheckbox" aria-checked="true" data-voice-talk
+            title="🎧 opens a live talk with the deck chat; unticked, it reads replies aloud">Conversation</button>
+    <button type="button" role="menuitemcheckbox" aria-checked="true" data-voice-talk-over
+            title="In a conversation, talking stops what is being read">Interrupt by talking</button>
     {%- endif %}
   </span>
   {%- endif %}

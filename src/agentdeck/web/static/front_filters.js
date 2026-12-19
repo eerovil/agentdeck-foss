@@ -22,7 +22,8 @@
 //    last. The order holds while the page is open: it is sorted again only on a load, or when
 //    a project comes onto the page or leaves it, so a push never moves a tab under a finger. A tap shows only that project, a hold adds or removes it, and a sideways
 //    swipe on the list steps to the next or previous tab, round the ends, except that on a
-//    phone a swipe to the right on a Work's row opens its Work page (#4625). The hidden
+//    phone a swipe to the right on a Work's row opens its Work page (#4625), and on the
+//    chats front page no swipe steps the tabs (#5763). The hidden
 //    projects persist in localStorage under
 //    `agentdeck-front-hidden-projects` as `{project: true}`. Like folding it is a generated
 //    stylesheet, so a pushed row is hidden before it paints; the group headers, their NEW
@@ -181,6 +182,8 @@
     return words.split(/\s+/).every(function (word) { return text.indexOf(word) !== -1; });
   }
 
+  var announced = '';  // the search `agentdeck:front-search` last told of
+
   function applySearch(hidden) {
     var bar = document.getElementById('front-bar');
     var note = document.getElementById('front-find-note');
@@ -192,9 +195,15 @@
       document.head.appendChild(style);
     }
     if (bar) bar.classList.toggle('finding', !!finding);
+    if (finding !== announced) {
+      announced = finding;
+      document.dispatchEvent(new CustomEvent('agentdeck:front-search'));
+    }
     var rules = [];
     var here = 0;
     var elsewhere = 0;
+    // Only the chats list has chips (#5763); its script is on every page.
+    var chats = document.getElementById('front-chats') && window.AgentDeckChats;
     var counted = {};  // a starred Work is a row in Starred and in its own group (#4745)
     if (finding) {
       Array.prototype.forEach.call(document.querySelectorAll(
@@ -209,6 +218,7 @@
         }
         if (counted[id]) return;
         counted[id] = true;
+        if (chats && !chats.listed(row)) return;  // left out by the chip, in any project
         if (hidden[row.getAttribute('data-work-project')]) elsewhere += 1;
         else here += 1;
       });
@@ -231,6 +241,12 @@
     note.appendChild(all);
   }
 
+  // The search's current Works past the page's limit (#5885) go with the search.
+  function clearFound() {
+    var found = document.getElementById('front-found-rows');
+    if (found) found.textContent = '';
+  }
+
   // Show older's button knows no query: it is away until the search's answer brings its own.
   // The rows it loaded go at the first letter, not when the answer comes.
   var searching = false;
@@ -239,6 +255,7 @@
     var more = document.getElementById('front-older-more');
     if (query() && more) more.hidden = true;
     if (query() && !searching && rows) rows.textContent = '';
+    if (query() && !searching) clearFound();
     searching = !!query();
   }
 
@@ -570,7 +587,7 @@
     if (!wasHeld) showOnly(tab.getAttribute('data-project-tab'));
   });
 
-  // Swiping the list sideways steps to the next or previous tab. A swipe that starts at the
+  // Swiping the list sideways steps to the next or previous tab (not on the chats front page). A swipe that starts at the
   // screen's edge is left to the browser's own back gesture.
   var EDGE_PX = 24;
   var SWIPE_PX = 70;
@@ -590,14 +607,25 @@
 
   // On a phone a row's tap opens its chat, so swiping the row to the right opens its Work page
   // (#4625): the row follows the finger and uncovers a "Work" label, which lights up once
-  // letting go will open it. A swipe to the left on a row still steps the tabs.
+  // letting go will open it. A swipe to the left on a row still steps the tabs, except on the
+  // chats front page (#5763): there it marks an unread row read, or finishes
+  // a Work that waits for nothing else, and no swipe steps the tabs.
   var LOCK_PX = 10;
   var ROW_PX = 90;
+  var BACK_PX = 24;
   var phone = window.matchMedia('(max-width: 999px)');
 
   function swipeRow(target) {
-    var row = phone.matches ? target.closest('main .fr') : null;
+    var row = phone.matches ? target.closest('main .fr:not(.ch-star)') : null;
     return row && row.querySelector('a.fr-body[href^="/works/"]') ? row : null;
+  }
+
+  // On the chats front page a finger that has gone back this far from its furthest point has
+  // changed its mind: letting go there does nothing, unless it goes out again (#5763).
+  function turnedBack(s, dx) {
+    var far = s.way === 'left' ? -dx : dx;
+    s.furthest = Math.max(s.furthest || 0, far);
+    return Boolean(s.chats && s.way && s.furthest - far >= BACK_PX);
   }
 
   function dropSwipe() {
@@ -618,8 +646,10 @@
     if (x < EDGE_PX || x > window.innerWidth - EDGE_PX) return;
     var bar = document.getElementById('front-tabs');
     var row = swipeRow(t);
-    var tabs = Boolean(bar && !bar.hidden && !query());
-    if (row || tabs) swipe = {x: x, y: e.touches[0].clientY, row: row, tabs: tabs, way: ''};
+    var chats = document.getElementById('front-chats') && window.AgentDeckChats;
+    var tabs = Boolean(bar && !bar.hidden && !query() && !chats);
+    var left = Boolean(row && chats && chats.swipes(row));
+    if (row || tabs) swipe = {x: x, y: e.touches[0].clientY, row: row, tabs: tabs, chats: !!chats, left: left, way: ''};
   }, {passive: true});
 
   document.addEventListener('touchmove', function (e) {
@@ -629,12 +659,15 @@
     var dy = Math.abs(e.touches[0].clientY - swipe.y);
     if (!swipe.way) {
       if (Math.max(Math.abs(dx), dy) < LOCK_PX) return;
-      swipe.way = dx > dy ? 'row' : 'other';
+      swipe.way = dx > dy ? 'row' : swipe.left && -dx > dy ? 'left' : 'other';
     }
-    if (swipe.way !== 'row') return;
+    if (swipe.way === 'other') return;
+    var sign = swipe.way === 'left' ? -1 : 1;  // the row moves only the way the swipe began
+    var far = dx * sign;
     swipe.row.classList.add('fr-swiping');
-    swipe.row.classList.toggle('fr-swipe-ready', dx >= SWIPE_PX && dy * 2 < dx);
-    swipe.row.style.setProperty('--swipe-x', Math.max(0, Math.min(dx, ROW_PX)) + 'px');
+    var back = turnedBack(swipe, dx);
+    swipe.row.classList.toggle('fr-swipe-ready', far >= SWIPE_PX && dy * 2 < far && !back);
+    swipe.row.style.setProperty('--swipe-x', sign * Math.max(0, Math.min(far, ROW_PX)) + 'px');
   }, {passive: true});
 
   document.addEventListener('touchend', function (e) {
@@ -644,13 +677,19 @@
     var dy = e.changedTouches[0].clientY - done.y;
     var link = done.row && done.row.querySelector('a.fr-body');
     dropSwipe();
+    if (turnedBack(done, dx)) return;
     var far = Math.abs(dx) >= SWIPE_PX;
     var flat = Math.abs(dy) * 2 < Math.abs(dx);
+    if (done.left && dx < 0 && far && flat && (done.way === 'left' || !done.way)) {
+      if (navigator.vibrate) navigator.vibrate(15);
+      window.AgentDeckChats.swipe(done.row);
+      return;
+    }
     if (done.row && (done.way === 'row' || dx > 0)) {
       // A fast swipe can be sampled as only a start and an end, so one that never chose a
       // way is judged by where it ended. One that started off the row's way opens nothing.
       var nav = window.AgentDeckSessionNavigation;
-      if (done.way !== 'other' && dx > 0 && far && flat && nav) {
+      if ((done.way === 'row' || !done.way) && dx > 0 && far && flat && nav) {
         if (navigator.vibrate) navigator.vibrate(15);
         nav.openRowWork(link);
       }
@@ -708,6 +747,7 @@
     var more = document.getElementById('front-older-more');
     if (!rows || !more) return;
     rows.textContent = '';
+    clearFound();
     more.hidden = false;
     more.setAttribute('hx-get', '/works/finished');
     more.setAttribute('hx-target', '#front-older-rows');
@@ -822,7 +862,7 @@
   });
 
   window.AgentDeckFront = {
-    apply: apply, onlyProject: onlyProject, finishable: finishable, showFinishAll: showFinishAll
+    apply: apply, found: found, onlyProject: onlyProject, finishable: finishable, showFinishAll: showFinishAll
   };
   // A live push redraws the links with a plain `/works`, so each one is set again as it is
   // reached for, by press, keyboard or a long-press's open in new tab, as well as after a swap.
