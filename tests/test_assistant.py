@@ -17,6 +17,7 @@ from agentdeck.assistant import (
 from agentdeck.config import AccountConfig, AppConfig, AssistantConfig
 from agentdeck.db import Db
 from agentdeck.git_context import GitContext, PullRequestContext
+from agentdeck.job_view import build_view
 from agentdeck.models import (
     Capability,
     IssueRef,
@@ -390,6 +391,40 @@ async def test_a_pending_interaction_card_ends_the_mute_and_still_publishes(
 
     assert [insight.session_key for insight in assistant.view.insights] == [session.key]
     assert not state.session_is_muted(session.key)
+
+    # Reading the box does not answer it: only an answer or a dismissal takes the card (#5998).
+    state.mark_session_opened(session.key)
+    await assistant.refresh()
+    assert [insight.cause for insight in assistant.view.insights] == ["pending_interaction"]
+
+    # Nor does a job it queued, or a helper it started, hide the box of a chat whose own turn
+    # ended; its own running turn, or a message the deck just handed it, still does.
+    job = {"id": "j1", "state": "running", "command": ["pytest"], "session_key": session.key,
+           "submitted_at": 1.0, "started_at": 1.0}
+    state.set_job_queue(build_view([job]))
+    helper = _finished(
+        tmp_path, key="codex:test:helper", session_id="helper", kind="subagent",
+        parent_session_key=session.key, status=SessionStatus.LIVE, thinking=True,
+    )
+    state.update_session(helper)
+    await assistant.refresh()
+    assert [insight.cause for insight in assistant.view.insights] == ["pending_interaction"]
+    state.update_session(replace(session, thinking=True, status=SessionStatus.LIVE))
+    await assistant.refresh()
+    assert assistant.view.insights == ()
+    state.update_session(session)
+    state.session_sent_at[session.key] = datetime.now(UTC)
+    await assistant.refresh()
+    assert assistant.view.insights == ()
+    del state.session_sent_at[session.key]
+    await assistant.refresh()
+    assert assistant.view.insights
+
+    monkeypatch.setattr(
+        "agentdeck.assistant.pending_interaction_for", lambda s, accounts: None
+    )
+    await assistant.refresh()
+    assert assistant.view.insights == ()  # no box: the job and the helper hold it working
 
 
 

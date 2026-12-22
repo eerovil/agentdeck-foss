@@ -25,13 +25,14 @@ import os
 import signal
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from ..config import WorkControllerRepository
+from ..inject import temporary_refusal
 from ..review_refs import ReviewBusy
 from . import policy as p
 from .github import GhGitHub, WriteOutcome
@@ -97,12 +98,17 @@ class Controller:
         claims: Callable[[str, str], bool] | None = None,
         jobs: Any = None,
         dispatch: bool = True,
+        chooser: Any = None,
     ) -> None:
+        self.questions_enabled = False
         self.store = store
         self.github = github
         self.web = web
         self.repos = {k.lower(): v for k, v in repos.items()}
         self.reviewer = reviewer
+        #: ``repository -> Astra choice or None`` for a design reviewer (#5943); set by the
+        #: runner from ``[review] astra_design``. None: the code reviewer's account.
+        self.astra: Callable[[str], dict | None] | None = None
         self._prepare = prepare_checkout or prepare_worktree
         self._prepare_retest = prepare_retest or prepare_retest_checkout
         self._remove_retest = remove_retest or remove_retest_checkout
@@ -117,6 +123,9 @@ class Controller:
         self.jobs = jobs
         #: Off, a pass decides and shows its decision but runs nothing (#5827).
         self.dispatch = dispatch
+        #: Picks each start's account by usage (``accounts.AccountChooser``, #5928); without
+        #: one a start runs on its repository's ``account``.
+        self.chooser = chooser
         #: What this process's last pass decided, for the Work's read only (a cache).
         self._memo: dict[str, _Memo] = {}
         #: Reconciles started by a command: the loop keeps only a weak reference to a task.
@@ -127,6 +136,19 @@ class Controller:
         self._ended_tests: set[str] = set()
         #: Works a wake is passing over now: True when another wake came meanwhile.
         self._waking: dict[str, bool] = {}
+        #: Why the last saved config.toml was not applied (#5918), "" when it was: every
+        #: Work's view says so, and the Controller goes on with the settings it had.
+        self.settings_error = ""
+
+    def apply_settings(
+        self, repos: Mapping[str, WorkControllerRepository], *, dispatch: bool
+    ) -> None:
+        """Helps the owner (#5918): a saved config.toml applies without a restart. One
+        swap between passes: a pass already running finishes under the rules it read, and
+        every pass after this one, each merge it decides included, reads the new ones."""
+        self.repos = {k.lower(): v for k, v in repos.items()}
+        self.dispatch = dispatch
+        self.settings_error = ""
 
     # --- passes ----------------------------------------------------------------------------
 
@@ -140,14 +162,19 @@ class Controller:
                     works.add(self.store.ensure_work(issue))
         return works
 
-    async def scan(self) -> None:
+    async def scan(self, between_works: Callable[[], Awaitable[None]] | None = None) -> None:
         began = time.monotonic()
         works = sorted(await self.intake() | set(self.store.active_works()))
         for work_id in works:
+            # [Help] New issues need not wait for hundreds of GitHub reads (#5968).
+            if between_works is not None:
+                await between_works()
             try:
                 await self.reconcile(work_id)
             except Exception:  # noqa: BLE001 - one Work's fault never stops the others
                 log.exception("work controller: reconcile of %s failed", work_id)
+        if between_works is not None:
+            await between_works()  # also after the final Work or an empty intake
         # How long a Work waits for what only a scan notices (#5893).
         log.info(
             "work controller: scan of %d Works took %.1f s", len(works), time.monotonic() - began
@@ -177,17 +204,31 @@ class Controller:
         if memo is None:
             return None
         d = memo.decision
+        blockers = [vars(b) for b in d.blockers]
+        if self.settings_error:
+            blockers.append(
+                {
+                    "cause": "config.toml not applied",
+                    "subject": "",
+                    "party": "deck",
+                    "next_step": f"{self.settings_error}; the settings it had still run",
+                }
+            )
         return {
             "work_id": work_id,
             "status": d.status,
-            "blockers": [vars(b) for b in d.blockers],
+            "early_merge": d.early_merge,
+            "blockers": blockers,
             "decided_at": memo.at,
             **memo.facts,
         }
 
     async def views(self, work_ids: list[str]) -> dict[str, dict | None]:
-        """The last decision of each named Work, from this process's memo only (#5826): the
-        screens' one read. None for a Work no pass decided since this process started, and
+        """The last decision of each named Work, from this process's memo (#5826): the
+        screens' one read. A Work no pass decided since this process started is completed when
+        that is its last stored event (#6047): the first scan takes minutes, and until it came
+        by every finished Work was back on the front page. Any other is None, as an older open
+        decision could offer a merge that no longer holds, and
         ``{"not_run": True}`` for one the Controller never acted for (#5883): a scan decides
         only open labelled issues and the Works it acted for, so a closed one it never ran is
         never decided, and its screens can say so rather than wait for a decision."""
@@ -195,8 +236,14 @@ class Controller:
         found = {w: self.view(w) for w in asked}
         if any(v is None for v in found.values()):
             ran = {w.casefold() for w in self.store.active_works()}
+            over = {w.casefold(): w for w in self.store.completed_works()}
             for w, v in found.items():
-                if v is None and w.casefold() not in ran:
+                if v is not None:
+                    continue
+                if stored := over.get(w.casefold()):
+                    links = [link.pull for link in self.store.links(stored)[0]]
+                    found[w] = {"work_id": w, "status": "completed", "links": links}
+                elif w.casefold() not in ran:
                     found[w] = {"work_id": w, "not_run": True}
         return found
 
@@ -278,6 +325,7 @@ class Controller:
         found = self.store.live_check_after(work_id, requests[-1]) if requests else None
         now = self._clock()
         ready = self.store.ready(work_id)
+        epic = _epic(lifecycle)
         slots, compare, parents = await self._release_facts(
             work_id, links, pulls, checks, ready, attempts, now
         )
@@ -285,6 +333,8 @@ class Controller:
             work_id=work_id,
             repo=repo,
             issue_state=issue_fact.state if issue_fact else None,
+            has_mirrors=bool(self.questions_enabled and started and self.store.mirrors(work_id)),
+            question_sync=bool(self.questions_enabled and issue_fact and issue_fact.is_issue),
             issue_labels=issue_fact.labels if issue_fact else None,
             issue_assignee=assignee or "",
             issue_ours=ours,
@@ -304,6 +354,7 @@ class Controller:
             slots=slots,
             compare=compare,
             parents=parents,
+            epic=(epic, self.store.lifecycle(p.work_id_of(epic))) if epic else None,
         )
 
     async def _release_facts(self, work_id, links, pulls, checks, ready, attempts, now) -> tuple:
@@ -376,6 +427,12 @@ class Controller:
             log.info("work controller: dispatch off, %s not run for %s", action, s.work_id)
             return False
         match action:
+            case p.SyncQuestions():
+                try:
+                    await self.web.sync_questions(s)
+                except Exception:
+                    log.exception("Question sync failed for %s", s.work_id)
+                return False
             case p.HoldSlot():
                 taken = s.slots.get(action.name) != s.work_id
                 held = self.store.hold_slot(
@@ -412,6 +469,8 @@ class Controller:
                 return True
             case p.RequestReview():
                 return await self._review(s, action)
+            case p.StartDesignReview():
+                return await self._design(s, action)
             case p.Deliver():
                 return await self._deliver(s, action)
             case p.RunTest():
@@ -419,7 +478,10 @@ class Controller:
             case p.MergePR():
                 return await self._merge(s, action, holder)
             case p.Complete():
-                done = self.store.complete(s.work_id, action.membership_seq, action.merges)
+                # Helps the epic's agent (#5910): the parent read once here is kept with the
+                # completion, so its one message never needs GitHub again.
+                epic = await self.github.parent(s.issue)
+                done = self.store.complete(s.work_id, action.membership_seq, action.merges, epic)
                 if done:
                     await self._retest_cleanup(s)
                 return done
@@ -431,10 +493,21 @@ class Controller:
 
     async def _start(self, s: p.Snapshot, action: p.StartAgent) -> bool:
         repo = s.repo
-        if self.store.attempt(action.attempt_id) is None:
-            detail = {"account": repo.account, "checkout": repo.checkout}
+        found = self.store.attempt(action.attempt_id)
+        if found is None:
+            detail = {"checkout": repo.checkout}
             if not self.store.reserve(action.attempt_id, s.work_id, "wc_start", detail):
                 return False
+            found = self.store.attempt(action.attempt_id)
+        # Stops starting an agent twice (#5928): the account is recorded before the send, so
+        # a start sent again after a crash or an unreachable web goes to the same account.
+        account = str(found[1].result.get("account") or "") if found else ""
+        if not account:
+            account, waits = self._choose(repo)
+            if not account:
+                self.store.note_unsent(action.attempt_id, {"waits": waits})
+                return False
+            self.store.note_unsent(action.attempt_id, {"account": account, "waits": ""})
         try:
             cwd = await self._prepare(repo, int(s.issue.partition("#")[2]))
         except Exception as exc:  # noqa: BLE001 - nothing was sent: kept, shown, tried again
@@ -447,7 +520,7 @@ class Controller:
         try:
             answer = await self.web.start_chat(
                 action.attempt_id,
-                repo.account,
+                account,
                 str(cwd),
                 agent_brief(s.issue, repo, self.repos.get(repo.workspace.lower())),
                 "work",
@@ -456,8 +529,12 @@ class Controller:
             return False  # still ``new``: the next pass sends it
         why = str(answer.get("why") or "")
         if answer.get("refused"):
-            # The deck refused before the send: still ``new``, tried again each pass.
-            self.store.note_unsent(action.attempt_id, {"reason": why or "refused"})
+            # The deck refused before the send: still ``new``, tried again each pass, on an
+            # account chosen again, since nothing was sent (#5928).
+            # One refused only for now asks nothing of the owner (#6003).
+            party = "deck" if temporary_refusal(why) else "owner"
+            detail = {"reason": why or "refused", "account": "", "party": party}
+            self.store.note_unsent(action.attempt_id, detail)
             return False
         if answer.get("sent") and answer.get("started") is False:
             # The runtime refused it after the send: a person starts it (known limit).
@@ -465,6 +542,14 @@ class Controller:
             return True
         # Started, or uncertain: the token's binding settles it, so read again once.
         return bool(answer.get("sent"))
+
+    def _choose(self, repo) -> tuple[str, str]:
+        """The account a Work of ``repo`` starts on now, or ``("", why it waits)``."""
+        if self.chooser is None:
+            return repo.account, ("" if repo.account else "the repository names no account")
+        from .accounts import candidates
+
+        return self.chooser.pick(candidates(repo, self.chooser.accounts()))
 
     async def _review(self, s: p.Snapshot, action: p.RequestReview) -> bool:
         if self.reviewer is None:
@@ -493,9 +578,41 @@ class Controller:
             return False
         except Exception as exc:  # noqa: BLE001 - settled failed; the agent is told once
             log.info("work controller: review of %s not started: %s", action.pull, exc)
-            if WEB_UNREACHABLE in str(exc):
+            if WEB_UNREACHABLE in str(exc) or temporary_refusal(str(exc)):
                 return False
             self.store.settle_unsent(attempt, "failed", {"reason": str(exc)[:300]})
+        return True
+
+    async def _design(self, s: p.Snapshot, action: p.StartDesignReview) -> bool:
+        """Start the design reviewer of an ask the agent's call reserved (#5943). Stops
+        starting it twice: the web flips the row to ``sent`` just before the runtime gets it,
+        and the Astra choice is written on the row before that, so a start sent again after a
+        crash goes to the same account and model."""
+        found = self.store.attempt(action.attempt_id)
+        if self.reviewer is None or found is None:
+            return False
+        row = found[1]
+        if "astra" not in row.result:
+            choice = self.astra(s.repo.repository) if self.astra is not None else None
+            self.store.note_unsent(action.attempt_id, {"astra": choice or {}})
+            row = self.store.attempt(action.attempt_id)[1]
+        try:
+            await self.reviewer.start_design(
+                s.issue,
+                action.comment,
+                # The config writes it as `~/...`; the reviewer reads it as a path (#5943).
+                checkout=str(Path(s.repo.checkout).expanduser()) if s.repo.checkout else "",
+                token=str(row.result.get("token") or ""),
+                astra=row.result.get("astra") or None,
+            )
+        except ReviewBusy as exc:
+            log.info("work controller: design review of %s waits: %s", s.issue, exc)
+            return False
+        except Exception as exc:  # noqa: BLE001 - settled failed; the agent is told once
+            log.info("work controller: design review of %s not started: %s", s.issue, exc)
+            if WEB_UNREACHABLE in str(exc) or temporary_refusal(str(exc)):
+                return False
+            self.store.settle_unsent(action.attempt_id, "failed", {"reason": str(exc)[:300]})
         return True
 
     async def _test(self, s: p.Snapshot, action: p.RunTest) -> bool:
@@ -536,7 +653,8 @@ class Controller:
         return self.store.note_unsent(attempt, {"job": str(row.get("id") or "")})
 
     async def _deliver(self, s: p.Snapshot, action: p.Deliver) -> bool:
-        started = next((e for e in s.lifecycle if e.event == "started"), None)
+        lifecycle = self.store.lifecycle(action.to_work) if action.to_work else s.lifecycle
+        started = next((e for e in lifecycle if e.event == "started"), None)
         if started is None:
             return False
         # The main chat as the web knows it now, resolved at the send. While the web cannot
@@ -736,6 +854,7 @@ class Controller:
         body: str = "",
         chat_id: str = "",
         repository: str = "",
+        draft: bool = False,
     ) -> dict:
         """Create a pull request of the Work on GitHub and associate it, as one command, in
         the issue's repository or another managed one (``repository``). Its branch comes from
@@ -779,7 +898,9 @@ class Controller:
             )
         if not self.store.mark_sent(attempt):
             raise Refused("the pull request is being created right now; send it again shortly")
-        outcome = await self.github.create_pull(repo.repository, branch, repo.base, title, body)
+        outcome = await self.github.create_pull(
+            repo.repository, branch, repo.base, title, body, draft
+        )
         if outcome.state == "done":
             return self._linked(work_id, repo, str(outcome.detail["pull"]), session_key, attempt)
         if outcome.state == "refused":
@@ -813,7 +934,7 @@ class Controller:
         if why:
             raise Refused(f"{pull} was created but not joined to the Work: {why}")
         self._later(work_id)
-        return {"pull": pull, "target": repo.base}
+        return {"pull": pull, "target": repo.base, "work_id": work_id}
 
     async def attach_pull(self, session_key: str, pull: str, chat_id: str = "") -> dict:
         work_id, _own = self._work_of_chat(session_key, chat_id)
@@ -835,7 +956,7 @@ class Controller:
             raise Refused(f"{pull} targets {fact.base}, not {repo.base}")
         self.store.add_pull(work_id, pull, repo.base, session_key, check=second)
         self._later(work_id)
-        return {"pull": pull, "target": repo.base}
+        return {"pull": pull, "target": repo.base, "work_id": work_id}
 
     async def remove_pull(self, session_key: str, pull: str, chat_id: str = "") -> dict:
         work_id, _repo = self._work_of_chat(session_key, chat_id)
@@ -859,12 +980,15 @@ class Controller:
             for k, v in (pulls or {}).items()
         }
         links, membership = self.store.links(work_id)
+        prior = self.store.ready(work_id)
         open_links: dict[str, p.PullFact] = {}
+        verified = True
         for link in links:
             fact = await self.github.pull(link.pull)
             if fact is None and named.get(link.pull):
                 # GitHub unread: keep the Ready as named; the merge gate reads the head and
                 # target again before anything merges (#5838 item 5).
+                verified = False
                 fact = p.PullFact(link.pull, "OPEN", False, named[link.pull], link.target)
             if fact is None:
                 raise Refused(f"{link.pull} could not be read; name it in the Ready too")
@@ -888,16 +1012,78 @@ class Controller:
             and (told := attempts.get(p.delivery_intent(work_id, "findings", intent))) is not None
             and told.outcome == "done"
         )
+        heads = {k: (v.head, v.base) for k, v in open_links.items()}
+        bases = {k: v.base_sha for k, v in open_links.items()}
+        carry = (
+            verified
+            and prior is not None
+            and prior.membership_seq == membership
+            and all(link.pull not in heads or heads[link.pull][1] == link.target for link in links)
+            and await self._same_diff(prior, heads, bases)
+        )
         self.store.store_ready(
             work_id,
             session_key,
-            {k: (v.head, v.base) for k, v in open_links.items()},
+            heads,
             membership,
             considered,
             attestation[:TEXT_LIMIT],
+            previous=prior.seq if prior else 0,
+            bases=bases,
+            carry_press=carry,
         )
         self._later(work_id)
         return {"stored": True, "work_id": work_id}
+
+    async def _same_diff(
+        self, prior: p.Ready, heads: dict[str, tuple[str, str]], bases: dict[str, str]
+    ) -> bool:
+        """[Danger] A new commit can keep the owner's press only for identical changes.
+        Git's raw diff includes modes and full before/after blob IDs, even for binary files.
+        Use each report’s own recorded target commit. Missing local objects mean a fresh press.
+        """
+        if prior.pulls.keys() != heads.keys():
+            return False
+        for pull, (head, target) in heads.items():
+            old, base = prior.pulls[pull]
+            if base != target:
+                return False
+            before, after = prior.bases.get(pull, ""), bases.get(pull, "")
+            if old == head and (before == after or pull not in prior.bases):
+                continue
+            repo = self.repos.get(pull.partition("#")[0])
+            if (
+                not repo
+                or not repo.checkout
+                or not all(
+                    len(h) == 40 and all(c in "0123456789abcdef" for c in h)
+                    for h in (old, head, before, after)
+                )
+            ):
+                return False
+            root = Path(repo.checkout).expanduser()
+            try:
+                if (await _git(root, "rev-parse", "--is-shallow-repository"))[1] != "false":
+                    return False
+                args = (
+                    "diff",
+                    "--raw",
+                    "-z",
+                    "--no-abbrev",
+                    "--no-renames",
+                    "--ignore-submodules=none",
+                )
+                diffs = []
+                for tip, commit in ((before, old), (after, head)):
+                    _, ancestor = await _git(root, "merge-base", "--all", tip, commit)
+                    if len(ancestor) != 40:
+                        return False
+                    diffs.append(await _git(root, *args, ancestor, commit, "--"))
+                if diffs[0] != diffs[1]:
+                    return False
+            except (OSError, RuntimeError):
+                return False
+        return True
 
     async def press_merge(self, work_id: str, ready_seq: int | None = None) -> dict:
         """The owner's Merge press on the Work page (#5825): on a project that needs it, the
@@ -912,7 +1098,12 @@ class Controller:
             raise Refused("the agent has not reported Ready yet, so there is nothing to merge")
         if isinstance(ready_seq, bool) or not isinstance(ready_seq, int) or ready_seq < 1:
             raise Refused("the press names no Ready; open the Work page again and press Merge")
-        fresh = self.store.press_merge(work_id, ready_seq)
+        from .view import parse
+
+        view = parse(self.view(work_id))
+        fresh = self.store.press_merge(
+            work_id, ready_seq, offered=view.ready_seq == ready_seq and view.press_offered
+        )
         self._later(work_id)
         return {"pressed": p.press_intent(work_id, ready_seq), "already": not fresh}
 
@@ -927,7 +1118,7 @@ class Controller:
                 continue
             self._bound_starts.add(attempt)
             woken.append(work_id)
-            self._later(work_id)
+            self._wake(work_id)
         return woken
 
     async def note_finished_tests(self) -> list[str]:
@@ -978,8 +1169,8 @@ class Controller:
                     log.exception("work controller: reconcile of %s failed", work_id)
                     return
                 if decision is None:
-                    # A pass already holds the Work and may have read the job before it
-                    # ended: pass again once it lets go, or leave it to the scan.
+                    # A pass already holds the Work and may have missed the change.
+                    # Pass again once it lets go, or leave it to the scan.
                     if waited >= WAKE_BUSY_LIMIT_S:
                         return
                     await asyncio.sleep(WAKE_BUSY_RETRY_S)
@@ -987,6 +1178,16 @@ class Controller:
                     self._waking[work_id] = True
         finally:
             self._waking.pop(work_id, None)
+
+    async def questions_changed(self, session_key: str, chat_id: str = "") -> None:
+        """[Help] Check just this chat's Work without waiting for the scan."""
+        if not self.questions_enabled or not self.dispatch:
+            return
+        work_id = self.store.work_of_session(session_key, chat_id)
+        if work_id:
+            repo = self.repos.get(p.issue_of(work_id).partition("#")[0])
+            if repo and (repo.copy_questions or self.store.mirrors(work_id)):
+                self._wake(work_id)
 
     async def live_checked(self, work_id: str) -> dict:
         """The agent recorded its live check (#5825): reconcile now rather than at the next
@@ -1020,6 +1221,73 @@ class Controller:
         self._later(work_id)
         return {"stored": stored}
 
+    async def design_review(
+        self, session_key: str, command_id: str, comment: str, chat_id: str = ""
+    ) -> dict:
+        """The agent's ask for the review of its ``**Design:**`` comment (#5943). The ask is
+        the reviewer's record, written before anything starts; a replayed ask stores nothing.
+        One revised design per Work: after it, an ask is refused."""
+        work_id, _repo = self._work_of_chat(session_key, chat_id)
+        if not command_id or len(command_id) > 80 or ":" in command_id:
+            raise Refused("a command_id of at most 80 characters, with no colon, is needed")
+        issue = p.issue_of(work_id)
+        repository, _, number = issue.partition("#")
+        wanted = f"github.com/{repository}/issues/{number}#issuecomment-"
+        tail = comment.strip().rpartition("#issuecomment-")[2]
+        if wanted not in comment.strip().lower() or not tail.isdigit():
+            raise Refused(
+                f"name the `**Design:**` comment of {issue} by its URL (https://{wanted}<id>)"
+            )
+        asks = self.store.attempts(work_id)
+        if any(p.is_design(i) and a.result.get("revised") for i, a in asks.items()):
+            raise Refused(
+                "this Work had its design review and its revised design is on the issue; write"
+                " a later change on the issue: the code review checks the code against it"
+            )
+        return {"stored": self._ask_design(work_id, command_id, comment.strip())}
+
+    def person_commented(self, ref: str, is_pull: bool, where: str, comment: Mapping) -> None:
+        """Helps the agent: a person's ``/claude`` comment on its Work's issue or pull request
+        is kept with its text, and the next pass sends it once (issues#2304). A Work with no
+        agent yet keeps nothing: its agent reads the comments when it starts."""
+        work_id = self.store.work_of_pull(ref) if is_pull else p.work_id_of(ref)
+        if not work_id or not (
+            self.store.lifecycle(work_id) or self.store.attempt(p.start_intent(work_id))
+        ):
+            return
+        body = str(comment["body"]).strip()
+        if len(body) > TEXT_LIMIT:
+            body = body[:TEXT_LIMIT].rstrip() + " … (cut; the rest is at the link)"
+        text = (
+            f"{comment['user']['login']} commented on {where}:\n\n{body}\n\n"
+            f"{comment.get('html_url') or ''}\n\nWhen you have acted on it, answer there in one"
+            " short comment: what you did, or your answer."
+        )
+        self.store.reserve(
+            p.comment_intent(work_id, comment["id"]), work_id, "wc_deliver", {"text": text}
+        )
+
+    async def design_posted(self, issue: str, comment: str, comment_id: int) -> None:
+        """A `**Design:**` comment appeared on a Work's issue (owner, #5943): the deck asks
+        for its review itself, keyed by the comment, so a replayed delivery asks nothing more.
+        Only a started Work's first design gets one; a later one is an amendment the code
+        review reads, and a design reviewer that could not start may be tried again."""
+        work_id = p.work_id_of(issue)
+        lifecycle = self.store.lifecycle(work_id)
+        if not lifecycle or lifecycle[-1].event == "completed":
+            return
+        asks = self.store.attempts(work_id)
+        if any(p.is_design(i) and a.outcome != "failed" for i, a in asks.items()):
+            return
+        self._ask_design(work_id, f"c{comment_id}", comment)
+
+    def _ask_design(self, work_id: str, command_id: str, comment: str) -> bool:
+        intent = p.design_intent(work_id, command_id)
+        detail = {"comment": comment, "token": new_token(intent), "asked_at": self._clock()}
+        stored = self.store.reserve(intent, work_id, "wc_design", detail)
+        self._later(work_id)
+        return stored
+
     async def review_message(self, token: str, issue: str, command: str) -> dict:
         """A reviewer's message through ``agentdeck deck-request``. Only the review's own
         one-time token, bound to its chat, speaks for it (#5838); the token names the Work,
@@ -1030,6 +1298,17 @@ class Controller:
             raise Refused("this session token names no review the Controller started")
         work_id, row = found
         first, _, rest = command.strip().partition("\n")
+        if p.is_design(attempt):
+            if not first.lower().startswith("/claude revised design of ") or not rest.strip():
+                hint = f"send `/claude Revised design of {issue}` and the revised design below it"
+                return {"received": "note", "hint": hint}
+            kept = self.store.record_revised(attempt, token, rest.strip())
+            if kept == "again":
+                return {"received": "revised design", "again": True}
+            if kept != "recorded":
+                raise Refused(kept)
+            self._later(work_id)
+            return {"received": "revised design"}
         form = (
             "send `/reviewed <pass|minor|changes-needed>` for the verdict, or"
             f" `/claude Review of {row.result.get('pull') or ''}` and the findings below it"
@@ -1052,6 +1331,14 @@ class Controller:
             self._later(work_id)
             return {"received": "verdict"}
         return {"received": "note", "hint": form}
+
+
+def _epic(lifecycle: tuple[p.LifecycleEvent, ...]) -> str:
+    """The epic of the Work's newest completion, while that completion is the newest event."""
+    last = lifecycle[-1] if lifecycle else None
+    if last is None or last.event != "completed":
+        return ""
+    return str(last.detail.get("epic") or "")
 
 
 def _local_facts(links, membership: int, ready: p.Ready | None, attempts: Mapping) -> tuple:
@@ -1106,7 +1393,7 @@ def _facts(s: p.Snapshot) -> dict:
 def _shown(memo: _Memo) -> tuple:
     """What the screens show of a memo: never the time it was decided at."""
     d = memo.decision
-    return (d.status, d.blockers, memo.facts)
+    return (d.status, d.blockers, d.early_merge, memo.facts)
 
 
 async def prepare_worktree(
@@ -1157,6 +1444,9 @@ async def _git(cwd: Path, *args: str, check: bool = True) -> tuple[int, str]:
             os.killpg(process.pid, signal.SIGKILL)
         await process.wait()
         raise RuntimeError(f"git {args[0]} ran past {GIT_TIMEOUT_S:.0f} s") from None
+    # NUL-delimited raw diffs must distinguish whitespace and non-UTF8 paths.
+    if "-z" in args and not process.returncode:
+        return 0, out.decode(errors="surrogateescape")
     text = out.decode(errors="replace").strip()
     if process.returncode and check:
         raise RuntimeError(text[-300:])
@@ -1221,7 +1511,7 @@ def agent_brief(
     api = "$AGENTDECK_URL/api/sessions/<your session key>"
     branch = branch or p.work_branch(issue, repo)
     if issue:
-        opening = f"""You are the Work agent for {issue}. Read the issue and its comments with \
+        opening = f"""You are the Work agent for {issue}. Read the issue, labels and comments with \
 `gh`, then do what it asks"""
         refs = issue
     else:
@@ -1233,7 +1523,35 @@ your pull request and Ready are accepted from then on. What was asked, as the is
 
 Do what it asks"""
         refs = "<the issue the deck names>"
-    return f"""{opening} in this checkout, on branch {branch}, committing as you go. The deck's \
+    question_note = ""
+    if repo.copy_questions:
+        question_note = (
+            "The deck copies your choice questions to the issue. Shop staff read them and "
+            "the person who filed the issue answers them. Write questions and options in plain "
+            "words. Leave out customer details and never quote private chat.\n\n"
+        )
+    return f"""{opening} in this checkout, on branch {branch}, committing as you go.
+
+{question_note}\
+For a spec-only Work, investigate and post the proposal first. Open it with a short part the \
+owner can decide from, in plain words, and fold the rest under "Details for the agent"; \
+`GET $AGENTDECK_URL/api/guide/plan-check` gives its four headings. Only after publication, if \
+implementation awaits approval, link the proposal and ask in the chat question box: \
+"Do you approve this spec for implementation?" Put the short part in the question. Offer \
+approval and revision. If the box is \
+unavailable, end your reply with that question. An issue comment alone leaves the Work waiting \
+for you. Stop until the owner answers. Only explicit approval permits removing the spec-only \
+label and implementing. A request for changes means revise the spec and ask again.
+
+A Work is draft-only while its issue's text has a line that starts "Draft-only Work:", or \
+while the owner's latest word is to keep it a draft. Then add `"draft": true` when you open a \
+pull request and do not report Ready, whatever the steps below say. When the draft is \
+finished, link it and ask in the chat question box: "Let this draft go ahead?" Offer Go ahead \
+and Change something. Say that after Go ahead it is reviewed and then merged. Silence is not a \
+yes. On Go ahead, note the answer on the issue, remove that line from its text, take the pull \
+requests out of draft with `gh pr ready` and report Ready.
+
+The deck's \
 Work Controller runs the rest; talk to it with these calls (your session key is the \
 `session_key` that `~/agentdeck/.venv/bin/agentdeck bookkeep` prints):
 
@@ -1269,8 +1587,33 @@ The deck merges when the latest Ready, the review, the required checks \
 ({", ".join(into.required_checks) or "none"}) and the required tests \
 ({", ".join(t.name for t in into.tests) or "none"}) all hold, and closes the issue; with \
 neither checks nor tests configured it does not merge, unless the repository is set to \
-review only: there the review and the owner's Merge press are enough. Never merge yourself. \
-The deck runs the tests itself after each Ready, in this checkout, so have it at the pushed \
-head before you report Ready. To rerun a failed or flaky test, report Ready again: tests \
-that passed on that head are not run again.
+review only (the review and the owner's Merge press are enough) or to agent tests (your \
+Ready and the review are enough). Never merge yourself. {_tests_paragraph(into)}
 """
+
+
+def _tests_paragraph(into: WorkControllerRepository) -> str:
+    """Who runs the tests: the deck after each Ready, or the agent itself (#5908)."""
+    if into.agent_tests and not into.tests:
+        return (
+            "The deck runs no tests here: you pick and run the tests that show your change "
+            "works and breaks nothing near it, and the deck trusts your Ready. Name the "
+            "command you ran and its result in the attestation. "
+            + (
+                "Run the test files your change can reach, not the whole suite; when unsure, "
+                "add files. Run the whole suite only when you change something every test runs "
+                "through, such as the shared test setup or dependencies. After a fix, rerun "
+                "only what the fix can reach. A nightly run of every test on the base catches "
+                "what a pick missed."
+                if into.nightly_tests
+                else "When unsure what your change can reach, run the whole suite. No test "
+                "runs after yours: besides any required checks, your tests are "
+                "the only ones before merge and nothing runs on the base later, so pick wider "
+                "rather than narrower."
+            )
+        )
+    return (
+        "The deck runs the tests itself after each Ready, in this checkout, so have it at the "
+        "pushed head before you report Ready. To rerun a failed or flaky test, report Ready "
+        "again: tests that passed on that head are not run again."
+    )

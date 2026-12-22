@@ -1199,7 +1199,7 @@ def test_an_issue_filed_in_a_managed_repository_gains_its_ownership_label(
     assert shim.reads == [["issue", "create", "--title", "t", "--body", "b", "--label", "agent"]]
     captured = capsys.readouterr()
     assert captured.out == "https://github.com/o/r/issues/9\n"
-    assert "added label 'agent'" in captured.err
+    assert "added label 'agent' to request a Work" in captured.err
     assert "AGENTDECK_NO_OWNER_LABEL=1" in captured.err
 
 

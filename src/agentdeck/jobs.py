@@ -771,8 +771,8 @@ Notifier = Callable[[Job, str], Awaitable[bool | NotifyOutcome]]
 ProgressNotifier = Callable[[Job, str, int], Awaitable[bool | NotifyOutcome]]
 #: (job, note id, text): keep a pending note for the job's chat, waking nothing (#4306).
 NoteKeeper = Callable[[Job, str, str], bool]
-# Whether a job's chat still waits on its green verification (#4556): a Work with a pull
-# request still a draft, or none ready, is still to be told: its agent has not handed it over.
+# Whether a job's chat still waits on its green verification (#4556): its Work's latest Ready
+# does not name the commit the run proved, so its agent has not handed it over (#5953).
 ChatWaits = Callable[[Job], bool]
 
 
@@ -841,7 +841,7 @@ class JobQueue:
         # A green verification that proves its commit wakes nobody (#4080); its chat hears
         # of it as a pending note with its next message (#4306).
         self._keep_note = keep_note
-        # Unless its chat has not marked every open pull request ready yet (#4556): then it may
+        # Unless its chat has not reported Ready at that commit yet (#4556, #5953): then it may
         # be waiting on this run to do so, and is woken as for any other job.
         self._chat_waits = chat_waits
         # Whether this host has the memory for one more local job (#3614), shared with the
@@ -3001,48 +3001,6 @@ def _result_speaks_for_itself(job: Job) -> bool:
     if not _is_verification(job) or not job.work_id or job.run_id:
         return False
     return proves_commit(job.to_dict())
-
-
-def deck_head_run(job: Job) -> bool:
-    """Whether the deck itself ran ``job`` at a head, in its own fresh checkout (#4253).
-
-    Such a run often outlasts the GitHub cache's five minutes for an open pull request, so its
-    chat's readiness check (#4556) reads the rows it last held even when they are older: the
-    webhooks rewrite a row's draft flag whenever it changes (#5068 live check).
-    """
-    return bool(_head_checkout(job.cwd)) or Path(job.cwd).name.startswith(HEAD_CHECKOUT_PREFIX)
-
-
-def awaits_ready(
-    pulls: Iterable[tuple[Mapping[str, object] | None, bool]],
-    unnamed: Iterable[tuple[Mapping[str, object] | None, bool]] = (),
-) -> bool:
-    """Whether a Work's chat still waits on its green verification (#4556).
-
-    ``pulls`` are the Work's registered pull requests as the shared GitHub cache last read them,
-    each with whether that read is still fresh; ``None`` for one it has not read. The chat
-    waits unless at least one is open and ready and none is open and a draft: an agent that
-    has not marked every pull request ready may be waiting on this run to do so. Merged and
-    closed ones are earlier rounds and say nothing. Only a fresh read of an open one whose
-    ``isDraft`` is false counts as ready: one read too long ago, a row without a state or
-    without a draft flag, or one never read is unknown and counts as waiting, since a pull
-    request turned back to a draft must not read as ready for ever.
-
-    ``unnamed`` are the chat's registrations that named no Work: they may be another Work's,
-    so a draft or an unknown one among them wakes the chat, but a ready one never keeps it
-    silent.
-    """
-    ready = False
-    for named, rows in ((True, pulls), (False, unnamed)):
-        for pull, fresh in rows:
-            if not isinstance(pull, Mapping) or not pull.get("state"):
-                return True
-            if str(pull["state"]).upper() != "OPEN":
-                continue
-            if pull.get("isDraft") is not False or not fresh:
-                return True
-            ready = ready or named
-    return not ready
 
 
 #: The line ``scripts/kube_pytest.sh`` ends with when it exits ``flaky.TMP_FULL_EXIT``.

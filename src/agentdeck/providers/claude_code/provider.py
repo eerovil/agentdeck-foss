@@ -831,6 +831,10 @@ class ClaudeCodeProvider(SessionProvider):
             return None
         return _pending_from_dict(workers.pending_interaction(session_id))
 
+    def pending_ids(self, account, session):
+        workers = self._workers.get(account.key)
+        return workers.pending_ids(session.session_id) if workers and workers.available else None
+
     def _last_seen_interaction(
         self, account: Account, session_id: str
     ) -> PendingInteraction | None:
@@ -1138,7 +1142,8 @@ class ClaudeCodeProvider(SessionProvider):
             **({"fork_from": fork_from} if fork_from is not None else {}),
             # Only a Work agent and the deck chat name a role (#2895 step 5b, #4831).
             **({"role": role} if role else {}),
-            # Only a Continue starts past the running-chat cap whatever its role (#5598).
+            # Only a Continue (#5598) and a New work press (#6022) start past the
+            # running-chat cap whatever their role.
             **({"past_cap": True} if past_cap else {}),
         )
         if not result.accepted and result.reason == "delivery_id_conflict":

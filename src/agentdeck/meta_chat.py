@@ -32,13 +32,22 @@ ANSWER_PLACEHOLDER = "<the owner's answer>"
 #: The reason a fresh-start seam carries, beside context management's rollover reasons.
 IDLE_RESET = "idle_reset"
 
+WORK_START_CHECK = (
+    "Check once before claiming a start: GET $AGENTDECK_URL/works/<owner>/<repo>/<number>/chat "
+    "without following redirects. Only a 303 to /chats/<id> or /sessions/<key> confirms a bound "
+    "chat. This says nothing about current activity. Else read "
+    "GET $AGENTDECK_URL/api/works/<owner>/<repo>/<number> and report its blockers "
+    "and next steps or say the start is unconfirmed."
+)
+
 _BRIEF_HEAD = "(Deck chat: "
 BRIEF = (
     _BRIEF_HEAD + "you are the owner's always-on helper for AgentDeck. Answer questions about "
     "chats, Works, pull requests and usage by reading $AGENTDECK_URL's API and gh. For how "
     "a Work is going, read GET $AGENTDECK_URL/api/works/<owner>/<repo>/<number> first; use "
     "gh only for what it lacks. To "
-    "get code changed, file an issue in the right repository (it starts a Work); never "
+    "get code changed, file an issue in the right repository. "
+    f"{WORK_START_CHECK} Never "
     "edit code yourself. When you ask the owner about a Work's question, name that one Work "
     "as owner/repo#n, with no link and no other issue or pull request in that reply, so "
     "their answer can be passed on as theirs. When the owner answers a Work's question, GET "
@@ -134,6 +143,8 @@ Reading
   `failed` was not marked, so say so. Only when
   the owner's own words ask to mark items read: find a named item's `ref` in
   `GET /api/works/envelope` first.
+- `GET /works/<owner>/<repo>/<n>/chat` -> 303. Check Location without following it.
+  A /chats/ or /sessions/ path confirms a bound chat. A Work page does not.
 - `GET /api/works/population` -> `{"generated_at", "ready", "revision", "works":
   [{"work_id", "title", "section", "bucket", "attention", "headline", "reason",
   "line", "actions"}]}`. Every Work the front page holds, one row each; `section`

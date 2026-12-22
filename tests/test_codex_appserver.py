@@ -28,6 +28,7 @@ from agentdeck.providers.codex import (
 )
 from agentdeck.providers.codex.appserver import (
     STDOUT_LINE_LIMIT,
+    STEERED_CLIENT_ID,
     THREAD_LIST_PAGE_SIZE,
     AppServerError,
     CodexAppServer,
@@ -1590,6 +1591,7 @@ async def test_owned_thread_start_steer_and_interrupt(tmp_path):
                 {"type": "text", "text": "Use SQLite instead"},
                 {"type": "localImage", "path": str(image)},
             ],
+            "clientUserMessageId": STEERED_CLIENT_ID,
         },
     )
 
@@ -1916,7 +1918,7 @@ async def test_queued_followup_does_not_retarget_concurrent_steer(tmp_path):
             "turn": {"id": "turn-a", "status": "inProgress"},
         },
     )
-    queued = asyncio.create_task(server.queue_turn("thread-1", "queued batch"))
+    queued = asyncio.create_task(server.queue_turn("thread-1", "queued batch", effort="high"))
     await asyncio.sleep(0)
     steered = asyncio.create_task(server.steer("thread-1", "amend turn A"))
     await asyncio.sleep(0)
@@ -1938,9 +1940,178 @@ async def test_queued_followup_does_not_retarget_concurrent_steer(tmp_path):
             {
                 "threadId": "thread-1",
                 "input": [{"type": "text", "text": "queued batch"}],
+                "effort": "high",
             },
         )
     ]
+
+
+def _busy_server(tmp_path, answer=None):
+    """An owned thread with ``turn-a`` running; ``answer`` may raise for ``turn/steer``."""
+    server = _server(tmp_path)
+    server.start = AsyncMock()
+    server._owned.add("thread-1")
+    server._loaded.add("thread-1")
+    server._active_turn["thread-1"] = "turn-a"
+    calls = []
+
+    async def request(method, params, **kwargs):
+        calls.append((method, params))
+        if method == "turn/steer" and answer is not None:
+            answer(server)
+        if method == "turn/start":
+            return {"turn": {"id": "turn-b", "status": "inProgress"}}
+        return {}
+
+    server._request = request
+    return server, calls
+
+
+def _turn_ended(server, turn_id="turn-a", status="completed"):
+    server._notification(
+        "turn/completed", {"threadId": "thread-1", "turn": {"id": turn_id, "status": status}}
+    )
+
+
+def _item_started(server, item, turn_id="turn-a"):
+    server._notification(
+        "item/started", {"threadId": "thread-1", "turnId": turn_id, "item": item}
+    )
+
+
+# The shape Codex 0.179.0 sends for a message put into a running turn (#6026).
+STEERED_ITEM = {
+    "type": "userMessage",
+    "id": "item-1",
+    "clientId": STEERED_CLIENT_ID,
+    "content": [{"type": "text", "text": "stop that", "text_elements": []}],
+}
+
+
+async def test_a_burst_of_messages_joins_the_running_turn_in_order(tmp_path):
+    server, calls = _busy_server(tmp_path)
+    texts = ["one", "two", "three", "four"]
+
+    results = await asyncio.wait_for(
+        asyncio.gather(*(server.queue_turn("thread-1", text) for text in texts)),
+        timeout=HANG_GUARD_S,
+    )
+
+    assert all(result.accepted for result in results)
+    assert [(method, params["expectedTurnId"]) for method, params in calls] == [
+        ("turn/steer", "turn-a")
+    ] * 4
+    assert [params["input"][0]["text"] for _, params in calls] == texts
+
+
+@pytest.mark.parametrize("result_taken", [False, True])
+async def test_a_refused_steer_starts_its_own_turn_once(tmp_path, result_taken):
+    """The turn ended while Codex refused the steer, with or without another waiter."""
+
+    def refuse(server):
+        if result_taken:
+            server._turn_waiters["turn-a"] = asyncio.get_running_loop().create_future()
+        _turn_ended(server)
+        error = AppServerError("no active turn to steer")
+        error.rpc_error = {"code": -32600, "message": "no active turn to steer"}
+        raise error
+
+    server, calls = _busy_server(tmp_path, refuse)
+    armed = []
+
+    result = await asyncio.wait_for(
+        server.queue_turn("thread-1", "next", before_start=lambda: armed.append(1)),
+        timeout=HANG_GUARD_S,
+    )
+
+    assert result.accepted and armed == [1]
+    assert [method for method, _ in calls] == ["turn/steer", "turn/start"]
+    assert calls[1][1]["input"] == [{"type": "text", "text": "next"}]
+
+
+async def test_a_message_waits_for_a_compaction_that_cannot_be_steered(tmp_path):
+    def refuse(_server):
+        error = AppServerError("cannot steer a compact turn")
+        error.rpc_error = {"code": -32600, "message": "cannot steer a compact turn"}
+        raise error
+
+    server, calls = _busy_server(tmp_path, refuse)
+    waiting = asyncio.create_task(server.queue_turn("thread-1", "next"))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not waiting.done()
+    _turn_ended(server)
+
+    assert (await asyncio.wait_for(waiting, timeout=HANG_GUARD_S)).accepted
+    assert [method for method, _ in calls] == ["turn/steer", "turn/start"]
+
+
+async def test_a_message_sent_after_stop_gets_its_own_turn(tmp_path):
+    server, calls = _busy_server(tmp_path)
+    await server.interrupt("thread-1", by_person=True)
+    waiting = asyncio.create_task(server.queue_turn("thread-1", "do this instead"))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    _turn_ended(server, status="interrupted")
+
+    assert (await asyncio.wait_for(waiting, timeout=HANG_GUARD_S)).accepted
+    assert [method for method, _ in calls] == ["turn/interrupt", "turn/start"]
+
+
+async def test_a_steer_with_no_answer_is_never_written_again(tmp_path):
+    def silent(_server):
+        raise AppServerError("Codex app-server turn/steer timed out")
+
+    server, calls = _busy_server(tmp_path, silent)
+
+    with pytest.raises(AppServerError):
+        await server.queue_turn("thread-1", "next")
+
+    assert [method for method, _ in calls] == ["turn/steer"]
+
+
+@pytest.mark.parametrize(
+    ("later_item", "by_person", "status", "answered"),
+    [
+        (None, True, "interrupted", True),
+        (None, None, "failed", True),
+        ({"type": "agentMessage", "id": "item-2"}, True, "interrupted", False),
+        ({"type": "commandExecution", "id": "item-2"}, True, "interrupted", False),
+        (None, False, "interrupted", False),
+    ],
+    ids=["person-stop", "failed", "replied", "acted", "runtime-stop"],
+)
+async def test_a_message_the_ended_turn_never_read_gets_one_turn(
+    tmp_path, later_item, by_person, status, answered
+):
+    server, calls = _busy_server(tmp_path)
+    assert (await server.queue_turn("thread-1", "stop that")).accepted
+    assert calls[0][1]["clientUserMessageId"] == STEERED_CLIENT_ID
+    _item_started(server, STEERED_ITEM)
+    if later_item is not None:
+        _item_started(server, later_item)
+    if by_person is not None:
+        assert (await server.interrupt("thread-1", by_person=by_person)).accepted
+    _turn_ended(server, status=status)
+    await asyncio.gather(*server._unread_tasks)
+
+    started = [params for method, params in calls if method == "turn/start"]
+    assert started == ([{"threadId": "thread-1", "input": []}] if answered else [])
+    if answered:
+        # A second Stop ends the chat's work: nothing is unread any more.
+        assert (await server.interrupt("thread-1", by_person=True)).accepted
+        _turn_ended(server, "turn-b", "interrupted")
+        assert not server._unread_tasks
+
+
+async def test_stopping_a_turn_before_its_first_reply_starts_nothing(tmp_path):
+    server, _calls = _busy_server(tmp_path)
+    _item_started(server, {**STEERED_ITEM, "clientId": None})
+    await server.interrupt("thread-1", by_person=True)
+    _turn_ended(server, status="interrupted")
+    assert not server._unread_tasks
+
+
 def test_unsafe_mcp_url_is_not_exposed(tmp_path):
     server = _server(tmp_path)
     server._owned.add("thread-1")
@@ -2446,9 +2617,15 @@ async def test_an_async_question_opens_a_box_its_answer_reaches_codex_once(tmp_p
     assert _questions_server(tmp_path).interaction("thread-1").id == box.id
 
     sent = _record_starts(server)
+    steered = asyncio.Event()
+
+    async def steer(thread_id, turn_id, message, images):
+        await steered.wait()
+        sent.append(message)
+        return InjectResult(True)
+
+    server._steer_unlocked = steer
     server._active_turn["thread-1"] = "turn-1"
-    turn_done = asyncio.get_running_loop().create_future()
-    server._turn_waiters["turn-1"] = turn_done
     # The box's Submit button sends ``decision=accept`` with the pick, here an "Other" text.
     # The answer is taken at once, though Codex is still working (#5400 Simplify).
     result = await asyncio.wait_for(
@@ -2463,11 +2640,11 @@ async def test_an_async_question_opens_a_box_its_answer_reaches_codex_once(tmp_p
     assert thread_id == "thread-1"
     assert pending["message"] == "My answer to your question:\n\n> Which colour?\n\nTeal"
     await asyncio.sleep(0)
-    assert sent == []  # queued behind the running turn, as a typed message is
-    del server._active_turn["thread-1"]
-    turn_done.set_result({"status": "completed"})
+    assert sent == []
+    steered.set()  # it joins the running turn, as a typed message does (#6026)
     await _answers_settled(server)
     assert sent == [pending["message"]]
+    del server._active_turn["thread-1"]
     assert _questions_server(tmp_path)._open_questions.pending() == []
     # The same item again (a reconnect, a re-sent item) cannot reopen it, here or after
     # a restart; a second answer is refused with nothing written.
@@ -2581,13 +2758,14 @@ async def test_an_answer_codex_plainly_refused_is_tried_again_and_stays_closed(
     server = _questions_server(tmp_path)
     _asks(server, "msg-1", "Which colour?")
     box = server.interaction("thread-1")
-    # The app-server goes away while the answer waits for the running turn, before any
-    # write: the wait fails, and that is a refusal.
+    # Codex refuses it for the running turn, and goes away while the answer then waits
+    # for that turn: nothing was written, so that is a refusal.
     server._active_turn["thread-1"] = "turn-1"
     turn_done = asyncio.get_running_loop().create_future()
     server._turn_waiters["turn-1"] = turn_done
     rejected = AppServerError("no")
     rejected.rpc_error = {"message": "no"}
+    server._steer_unlocked = AsyncMock(side_effect=rejected)
     # Then a JSON-RPC error reply and a plain refusal, both after the arm.
     sent = _record_starts(server, rejected, InjectResult(False, "Codex is busy"))
 
@@ -2624,7 +2802,7 @@ async def test_an_answer_that_may_have_landed_stays_closed_and_is_not_tried_agai
 
 
 async def test_an_answer_left_waiting_by_a_stopped_runtime_is_sent_once_after(tmp_path):
-    """The runtime stops while the answer waits for a running turn: its fence was never
+    """The runtime stops while the answer waits behind another send: its fence was never
     armed, so the next runtime sends it, once (#5400 design review)."""
     fence = SessionDeliveryFence(tmp_path / "deliveries.json")
 
@@ -2642,11 +2820,10 @@ async def test_an_answer_left_waiting_by_a_stopped_runtime_is_sent_once_after(tm
     _asks(server, "msg-1", "Which colour?")
     box = server.interaction("thread-1")
     sent = _record_starts(server)
-    server._active_turn["thread-1"] = "turn-1"
-    server._turn_waiters["turn-1"] = asyncio.get_running_loop().create_future()
-    assert (await server.answer("thread-1", box.id, answers={"msg-1:0": ["Red"]})).accepted
-    await asyncio.sleep(0)
-    await server.cancel_answers()
+    async with server._thread_operation_lock("thread-1"):
+        assert (await server.answer("thread-1", box.id, answers={"msg-1:0": ["Red"]})).accepted
+        await asyncio.sleep(0)
+        await server.cancel_answers()
     assert sent == []
 
     fence = SessionDeliveryFence(tmp_path / "deliveries.json")
@@ -2786,6 +2963,13 @@ async def test_an_answer_whose_write_may_have_begun_is_never_sent_after_a_restar
 async def test_a_request_codex_waits_on_comes_before_the_open_questions(tmp_path):
     server = _questions_server(tmp_path)
     _asks(server, "msg-1", "Which colour?")
+    before = server.interaction("thread-1")
+    _asks(server, "msg-2", "Which size?")
+    both = server.interaction("thread-1")
+    result = await server.answer(
+        "thread-1", before.id, answers={"msg-1:0": ["Red"]}, decision="answer-all"
+    )
+    assert not result.accepted and server.interaction("thread-1") == both
     server._server_request(
         7,
         "item/commandExecution/requestApproval",
@@ -2793,6 +2977,7 @@ async def test_a_request_codex_waits_on_comes_before_the_open_questions(tmp_path
     )
     assert server.interaction("thread-1").kind == "command_approval"
     assert server.blocking_interaction("thread-1").kind == "command_approval"
+    assert both.id in server.pending_ids("thread-1")
 
 
 async def _reader_eof(server):

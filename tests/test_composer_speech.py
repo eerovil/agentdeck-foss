@@ -6288,6 +6288,12 @@ async def test_voice_mode_stays_on_the_deck_chat_while_another_page_is_open_over
         await front.wait_for_load_state()
         dictate = await front.evaluate("""() => [...document.querySelectorAll(
             '[data-speech-button]')].filter((b) => b.offsetParent !== null).length""")
+        # Back closes the front page shown there: it holds Back only as a page of its own (#6040).
+        await page.go_back()
+        await wait_until(page, "Back closed the front page over the deck chat",
+                         "() => !document.querySelector('[data-deck-voice-frame]')")
+        await page.locator("a.back").click()
+        await frame_el.wait_for()
         await page.locator("[data-deck-voice-close]").click()
         await page.wait_for_timeout(300)
         after_close = [await page.locator("[data-deck-voice-frame]").count(),

@@ -188,7 +188,9 @@ class Sent:
 
 def is_agent_message(text: str) -> bool:
     """Whether a delivered row's text is one of these messages, not a person's."""
-    return text.startswith(HEADER.split("{", 1)[0])
+    from .work_presentations import PREFIX
+
+    return text.startswith((HEADER.split("{", 1)[0], PREFIX))
 
 
 def _quoted(text: str) -> str:

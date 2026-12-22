@@ -59,6 +59,8 @@ from .work import WorkRef
 from .work_controller.schema import SCHEMA as _WORK_CONTROLLER_SCHEMA
 from .work_keeper_store import SCHEMA as _KEEPER_SCHEMA
 from .work_keeper_store import WorkKeeperStore
+from .work_presentations import SCHEMA as _PRESENTATION_SCHEMA
+from .work_presentations import PresentationStore
 
 if TYPE_CHECKING:
     from .work_actions import WorkActionPress
@@ -81,6 +83,8 @@ ISSUE_POST_ACTION = "post_to_issue"
 # A Claude or Codex reviewer's plain comment the deck posted on its card (#2814). The same
 # ledger and rules, and likewise not a press on the Work.
 REVIEWER_COMMENT_ACTION = "reviewer_comment"
+#: The start of a pending note's id when it says a separate guide changed (#6012).
+GUIDE_NOTE_PREFIX = "guide-changed:"
 
 
 def _escape_like(value: str) -> str:
@@ -1308,6 +1312,13 @@ CREATE TABLE IF NOT EXISTS pending_event_claims (
     action_id TEXT PRIMARY KEY,
     claimed_at TEXT NOT NULL
 );
+-- The separate guides (``GET /api/guide/<topic>``) as the last web start served them (#6012).
+-- ``changed_at`` is when a start last found another text than the one before; null until then.
+CREATE TABLE IF NOT EXISTS guide_texts (
+    topic TEXT PRIMARY KEY,
+    fingerprint TEXT NOT NULL,
+    changed_at TEXT
+);
 -- The host's memory use, one row a minute, beside how many chats each account had running
 -- (#5598). ``running_chats`` is JSON by account key; null is an account whose runtime did not
 -- answer, never 0. ``accounts_read`` counts the others.
@@ -1342,6 +1353,7 @@ def ensure_deck_schema(conn: sqlite3.Connection) -> None:
         + _KEEPER_SCHEMA
         + _QUESTION_SCHEMA
         + _EPIC_PREVIEW_SCHEMA
+        + _PRESENTATION_SCHEMA
         + _LEGACY_WORK_REVIEW_SCHEMA
         + _WORK_CONTROLLER_SCHEMA,
     )
@@ -1535,7 +1547,7 @@ class MacDispatch(NamedTuple):
     replayed: int
 
 
-class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
+class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore, PresentationStore):
     def __init__(
         self,
         path: Path,
@@ -3487,6 +3499,16 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
         rows = self._query("SELECT work_id, source_kind, source_key, created_at FROM works")
         return {str(row[0]): (str(row[1]), str(row[2]), str(row[3])) for row in rows}
 
+    def works_per_repository(self, since: str) -> dict[str, int]:
+        """Lowercased repository → how many Works it got after ``since`` (ISO, UTC)."""
+        rows = self._query(
+            "SELECT lower(substr(source_key, 1, instr(source_key, '#') - 1)) AS repository,"
+            " COUNT(*) FROM works WHERE source_kind = 'github_issue' AND created_at >= ?"
+            " GROUP BY repository",
+            (since,),
+        )
+        return {str(row[0]): int(row[1]) for row in rows}
+
     def known_work_ids(self, work_ids: Iterable[str]) -> set[str]:
         """Which of ``work_ids`` the inventory holds: one lookup per id, never the table."""
         wanted = list(dict.fromkeys(work_ids))
@@ -4639,6 +4661,63 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
             return False
         return True
 
+    def record_guide_texts(self, fingerprints: Mapping[str, str]) -> None:
+        """Keep each guide's current text by fingerprint, and mark the ones that changed (#6012).
+
+        A guide met for the first time is only recorded, and one no longer served is
+        forgotten. A failed write changes nothing, so the next start compares again."""
+        try:
+            with self._lock, self._conn:
+                self._conn.executemany(
+                    "INSERT INTO guide_texts (topic, fingerprint) VALUES (?, ?)"
+                    " ON CONFLICT(topic) DO UPDATE SET"
+                    " fingerprint = excluded.fingerprint, changed_at = ?"
+                    " WHERE fingerprint != excluded.fingerprint",
+                    [
+                        (topic, fingerprint, datetime.now(UTC).isoformat())
+                        for topic, fingerprint in fingerprints.items()
+                    ],
+                )
+                marks = ",".join("?" for _ in fingerprints)
+                self._conn.execute(
+                    f"DELETE FROM guide_texts WHERE topic NOT IN ({marks})", tuple(fingerprints)
+                )
+        except sqlite3.Error as exc:
+            log.warning("guide texts not recorded: %s", exc)
+
+    def add_guide_notes(
+        self, chat_ids: Sequence[str], since: datetime, text_for: Callable[[str], str]
+    ) -> None:
+        """Add a note for each guide changed after ``since`` and after the chat began (#6012).
+
+        One per chat and change, by the note's id. It replaces the same guide's older note
+        that still waits, so a chat holds at most one per guide."""
+        try:
+            with self._lock, self._conn:
+                marks = ",".join("?" for _ in chat_ids)
+                rows = self._conn.execute(
+                    "SELECT g.topic, g.changed_at, c.chat_id FROM guide_texts AS g"
+                    f" JOIN chats AS c ON c.chat_id IN ({marks}) AND c.created_at < g.changed_at"
+                    " WHERE g.changed_at >= ? ORDER BY g.changed_at, g.topic",
+                    (*chat_ids, since.isoformat()),
+                ).fetchall()
+                for topic, changed_at, chat_id in rows:
+                    event_id = f"{GUIDE_NOTE_PREFIX}{topic}:{changed_at}:{chat_id}"
+                    text = text_for(str(topic))
+                    added = self._conn.execute(
+                        "INSERT OR IGNORE INTO pending_events (id, chat_id, text, created_at)"
+                        " VALUES (?, ?, ?, ?)",
+                        (event_id, chat_id, text, datetime.now(UTC).isoformat()),
+                    ).rowcount
+                    if added:
+                        self._conn.execute(
+                            "DELETE FROM pending_events WHERE chat_id = ? AND text = ?"
+                            " AND id != ? AND action_id IS NULL",
+                            (chat_id, text, event_id),
+                        )
+        except sqlite3.Error as exc:
+            log.warning("guide notes not added: %s", exc)
+
     def claim_pending_events(
         self, chat_ids: Sequence[str], action_id: str, fits: Callable[[list[str]], bool]
     ) -> list[str]:
@@ -4766,8 +4845,13 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
             return []
         return [{"id": row[0], "text": row[1], "created_at": row[2]} for row in rows]
 
-    def prune_pending_events(self, delivered_before: datetime) -> None:
-        """Forget delivered notes older than ``delivered_before``; waiting ones stay."""
+    def prune_pending_events(
+        self, delivered_before: datetime, guides_before: datetime | None = None
+    ) -> None:
+        """Forget delivered notes older than ``delivered_before``; waiting ones stay.
+
+        A guide's note stays until ``guides_before``: its id is what keeps that change from
+        being told to the chat again (#6012)."""
         try:
             with self._lock, self._conn:
                 # A Work's notice (#5227) keeps its id while its message is stored: the id is
@@ -4776,8 +4860,13 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
                     "DELETE FROM pending_events WHERE claimed_at IS NOT NULL AND claimed_at < ?"
                     " AND NOT (id LIKE 'work-notice:%' AND EXISTS (SELECT 1 FROM"
                     " scheduled_messages AS m WHERE pending_events.id LIKE"
-                    " 'work-notice:' || m.id || ':%'))",
-                    (delivered_before.isoformat(),),
+                    " 'work-notice:' || m.id || ':%'))"
+                    " AND NOT (id LIKE ? AND claimed_at >= ?)",
+                    (
+                        delivered_before.isoformat(),
+                        f"{GUIDE_NOTE_PREFIX}%",
+                        (guides_before or delivered_before).isoformat(),
+                    ),
                 )
                 self._conn.execute(
                     "DELETE FROM pending_event_claims WHERE claimed_at < ?",
@@ -5081,18 +5170,22 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
     def load_work_actions(self, work_id: str, limit: int = 20) -> tuple[WorkActionPress, ...]:
         """The Work's newest presses, newest first.
 
-        A chat message posted to the issue (#2416), or a reviewer's comment (#2814), shares the
-        ledger but is not a press on the Work: it is left out before the limit, so it can
-        neither stand for the Work's last action nor push a Merge out of the double-press window.
-        The Work Controller's attempts (``wc-`` ids, #5822) are not presses either.
+        The ledger also keeps the deck's own writes: a chat message posted to the issue (#2416),
+        a reviewer's comment (#2814), the Work Controller's attempts (``wc-`` ids, #5822), an
+        issue's copy of a question (#5995). Only an action with a label is a press, so a new kind
+        of write stays out by itself. The rest is left out before the limit, so it can neither
+        stand for the Work's last action nor push a Merge out of the double-press window.
         """
+        from .work_actions import LABELS
+
+        marks = ", ".join("?" * len(LABELS))
         try:
             with self._lock:
                 rows = self._conn.execute(
                     f"SELECT {self._WORK_ACTION_COLUMNS} FROM work_actions WHERE work_id = ?"
-                    " AND action NOT IN (?, ?) AND substr(action_id, 1, 3) != 'wc-'"
+                    f" AND action IN ({marks}) AND substr(action_id, 1, 3) != 'wc-'"
                     " ORDER BY reserved_at DESC, rowid DESC LIMIT ?",
-                    (work_id, ISSUE_POST_ACTION, REVIEWER_COMMENT_ACTION, limit),
+                    (work_id, *LABELS, limit),
                 ).fetchall()
         except sqlite3.Error as exc:
             log.debug("work action read failed: %s", exc)
@@ -7337,6 +7430,110 @@ class Db(WorkKeeperStore, QuestionAnswerStore, EpicPreviewStore):
         return bool(
             self._query("SELECT 1 FROM chat_notes WHERE instr(body_html, ?) > 0 LIMIT 1", (text,))
         )
+
+    # What the Work page's timeline is told from (#5948), each read by its work_id index.
+    _TIMELINE_READS = {
+        "lifecycle": "SELECT event, at, detail FROM work_lifecycle WHERE work_id = ? ORDER BY seq",
+        "links": "SELECT pull, target, event, at FROM work_pull_links WHERE work_id = ?"
+        " ORDER BY seq",
+        "ready": "SELECT seq, pulls, at FROM work_ready WHERE work_id = ? ORDER BY seq",
+        "actions": "SELECT action_id, action, reserved_at, settled_at, outcome, result"
+        " FROM work_actions WHERE work_id = ? ORDER BY reserved_at LIMIT 2000",
+        "status": "SELECT at, section, kind, headline, why FROM work_status_log"
+        " WHERE work_id = ? ORDER BY id LIMIT 5000",
+        "live": "SELECT live_check_result, live_check_note, live_check_at FROM work_metadata"
+        " WHERE work_id = ?",
+        # The wake-ons delivered to the chats the Controller started for it (#5950).
+        "wakes": "SELECT updated_at, message FROM scheduled_messages"
+        " WHERE chat_id IN (SELECT json_extract(detail, '$.chat_id') FROM work_lifecycle"
+        " WHERE work_id = ? AND event = 'started') AND id GLOB 'wake-on:*'"
+        " AND +state = 'delivered' ORDER BY updated_at LIMIT 500",
+    }
+
+    def work_timeline_rows(self, work_id: str, repository: str, number: int) -> dict[str, list]:
+        """The raw rows ``work_timeline.build`` tells the Work's story from (#5948).
+
+        Raises ``sqlite3.Error``: a failed read must leave the timeline out, not show a
+        Work with nothing in it."""
+        rows = {
+            name: self._query_or_raise(sql, (work_id,))
+            for name, sql in self._TIMELINE_READS.items()
+        }
+        rows["notes"] = self._query_or_raise(
+            "SELECT author, chat_id, url, substr(body, 1, 1200), created_at FROM chat_notes"
+            " WHERE repository = ? AND number = ? AND is_pull = 0"
+            " ORDER BY comment_id DESC LIMIT 200",
+            (repository.casefold(), int(number)),
+        )
+        return rows
+
+    def work_timeline_mark(self, work_id: str, repository: str, number: int) -> tuple | None:
+        """A value that moves whenever the Work's timeline would (#5948): the newest row of
+        each table it reads, by index. ``None`` when the database cannot answer."""
+        try:
+            rows = self._query_or_raise(
+                "SELECT (SELECT MAX(seq) FROM work_lifecycle WHERE work_id = ?),"
+                " (SELECT MAX(seq) FROM work_pull_links WHERE work_id = ?),"
+                " (SELECT MAX(seq) FROM work_ready WHERE work_id = ?),"
+                " (SELECT MAX(reserved_at) || COUNT(settled_at) FROM work_actions"
+                " WHERE work_id = ?),"
+                " (SELECT MAX(id) FROM work_status_log WHERE work_id = ?),"
+                " (SELECT live_check_at FROM work_metadata WHERE work_id = ?),"
+                " (SELECT MAX(updated_at) || COUNT(*) FROM chat_notes"
+                " WHERE repository = ? AND number = ? AND is_pull = 0),"
+                " (SELECT MAX(updated_at) || COUNT(*) FROM scheduled_messages"
+                " WHERE chat_id IN (SELECT json_extract(detail, '$.chat_id')"
+                " FROM work_lifecycle WHERE work_id = ? AND event = 'started')"
+                " AND id GLOB 'wake-on:*' AND +state = 'delivered')",
+                (*(work_id,) * 6, repository.casefold(), int(number), work_id),
+            )
+        except sqlite3.Error:
+            return None
+        return tuple(rows[0]) if rows else None
+
+    def epic_part_rows(self, parts: Sequence[tuple[str, str, int]]) -> dict[str, list]:
+        """What an epic's page shows of its parts (#5958), in indexed reads: ``pulls``
+        (work_id, pull, at, merged) from the Controller's links and the older merged-pull
+        record, ``merges`` (work_id, pull, settled_at) of the Controller's merges,
+        ``lifecycle`` (work_id, event, at), and ``notes`` (repository, number, newest comment
+        time) of each part's issue. ``parts`` are (work_id, repository, number); at most 100.
+
+        Raises ``sqlite3.Error``: the page then shows the parts without sizes or times."""
+        parts = list(dict.fromkeys(parts))[:100]
+        ids = [work_id for work_id, _repository, _number in parts]
+        if not ids:
+            return {"pulls": [], "merges": [], "lifecycle": [], "notes": []}
+        marks = ",".join("?" * len(ids))
+        rows = {
+            "pulls": self._query_or_raise(
+                "SELECT work_id, pull, MAX(at), MAX(merged) FROM ("
+                " SELECT work_id, pull, at, 0 AS merged FROM work_pull_links l"
+                f" WHERE work_id IN ({marks}) AND event = 'add' AND NOT EXISTS ("
+                " SELECT 1 FROM work_pull_links r"
+                " WHERE r.work_id = l.work_id AND r.pull = l.pull AND r.seq > l.seq)"
+                " UNION ALL SELECT work_id, pull, merged_at, 1 FROM work_merged_pulls"
+                f" WHERE work_id IN ({marks})"
+                ") GROUP BY work_id, lower(pull)",
+                (*ids, *ids),
+            ),
+            "merges": self._query_or_raise(
+                "SELECT work_id, json_extract(result, '$.pull'), settled_at FROM work_actions"
+                f" WHERE work_id IN ({marks}) AND action = 'wc_merge' AND outcome = 'done'",
+                tuple(ids),
+            ),
+            "lifecycle": self._query_or_raise(
+                f"SELECT work_id, event, at FROM work_lifecycle WHERE work_id IN ({marks})",
+                tuple(ids),
+            ),
+            "notes": [],
+        }
+        for _work_id, repository, number in parts:
+            rows["notes"] += self._query_or_raise(
+                "SELECT repository, number, MAX(created_at) FROM chat_notes"
+                " WHERE repository = ? AND number = ? AND is_pull = 0",
+                (repository.casefold(), number),
+            )
+        return rows
 
     def close(self) -> None:
         with self._readers_guard:

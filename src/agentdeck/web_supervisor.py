@@ -16,7 +16,7 @@ from pathlib import Path
 
 from .config import config_path, load_config
 from .error_reporting import initialize_error_reporting
-from .local_bin import ensure_local_bin_on_path
+from .local_bin import ensure_local_bin_on_path, raise_open_file_limit
 from .web_idle import IDLE_EXIT_CODE
 
 _LOG = logging.getLogger(__name__)
@@ -368,6 +368,7 @@ def main() -> None:
     initialize_error_reporting("web-supervisor")
     # The web worker inherits this PATH, and every `gh` call it makes needs it.
     ensure_local_bin_on_path()
+    raise_open_file_limit()
     listener = _open_listener()
     WebSupervisor(listener, pid_file=_pid_file()).run()
 

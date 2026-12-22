@@ -116,6 +116,14 @@ class WorkStore:
         )
         return sorted(str(r[0]) for r in rows)
 
+    def completed_works(self) -> set[str]:
+        """Every Work whose last event is its completion: over until it is reopened."""
+        rows = self._rows(
+            "SELECT work_id FROM work_lifecycle WHERE event = 'completed' AND seq IN"
+            " (SELECT MAX(seq) FROM work_lifecycle GROUP BY work_id)"
+        )
+        return {str(r[0]) for r in rows}
+
     def lifecycle(self, work_id: str) -> tuple[p.LifecycleEvent, ...]:
         return tuple(
             p.LifecycleEvent(int(seq), str(event), _load(detail))
@@ -191,8 +199,11 @@ class WorkStore:
             _lifecycle(c, work_id, "reopened", detail)
         return True
 
-    def complete(self, work_id: str, membership_seq: int, merges: Mapping[str, str]) -> bool:
-        """Record the completion, and with it the close it owes, if nothing moved meanwhile."""
+    def complete(
+        self, work_id: str, membership_seq: int, merges: Mapping[str, str], epic: str = ""
+    ) -> bool:
+        """Record the completion, and with it the close it owes, if nothing moved meanwhile.
+        ``epic`` is the issue's parent read at completion: its chat is told once (#5910)."""
         with self._tx() as c:
             last = c.execute(
                 "SELECT event FROM work_lifecycle WHERE work_id = ? ORDER BY seq DESC LIMIT 1",
@@ -200,7 +211,7 @@ class WorkStore:
             ).fetchone()
             if last is None or last[0] == "completed" or _membership(c, work_id) != membership_seq:
                 return False
-            detail = {"merges": dict(merges), "membership_seq": membership_seq}
+            detail = {"merges": dict(merges), "membership_seq": membership_seq, "epic": epic}
             _lifecycle(c, work_id, "completed", detail)
         return True
 
@@ -296,25 +307,39 @@ class WorkStore:
         membership_seq: int,
         considered: frozenset[str],
         attestation: str,
+        *,
+        previous: int,
+        bases: Mapping[str, str] | None = None,
+        carry_press: bool = False,
     ) -> None:
         """Store one Ready; the latest one counts, so a repeated Ready is harmless (#5838). A
         membership that moved since it was checked is refused."""
         with self._tx() as c:
             if _membership(c, work_id) != membership_seq:
                 raise Refused("the Work's pull requests changed meanwhile; send it again")
-            c.execute(
+            latest = c.execute(
+                "SELECT coalesce(max(seq), 0) FROM work_ready WHERE work_id = ?", (work_id,)
+            ).fetchone()[0]
+            if latest != previous:
+                raise Refused("another Ready arrived meanwhile; check the heads and send it again")
+            # Keep the original head and branch positions for older readers and the timeline.
+            recorded = {k: [*v, (bases or {}).get(k, "")] for k, v in pulls.items()}
+            cursor = c.execute(
                 "INSERT INTO work_ready(work_id, chat, pulls, membership_seq, considered,"
                 " attestation, at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
                     work_id,
                     chat,
-                    json.dumps({k: list(v) for k, v in pulls.items()}, sort_keys=True),
+                    json.dumps(recorded, sort_keys=True),
                     membership_seq,
                     json.dumps(sorted(considered)),
                     attestation,
                     _now(),
                 ),
             )
+
+            if carry_press:
+                _carry_press(c, work_id, previous, int(cursor.lastrowid))
 
     def ready(self, work_id: str) -> p.Ready | None:
         rows = self._rows(
@@ -325,13 +350,27 @@ class WorkStore:
         if not rows:
             return None
         seq, chat, pulls, membership, considered = rows[0]
+        recorded = _load(pulls)
         return p.Ready(
             int(seq),
             str(chat),
-            {k: (str(v[0]), str(v[1])) for k, v in _load(pulls).items()},
+            {k: (str(v[0]), str(v[1])) for k, v in recorded.items()},
             int(membership),
             frozenset(json.loads(considered or "[]")),
+            {k: str(v[2]) for k, v in recorded.items() if len(v) > 2},
         )
+
+    def handed_over(self, work_id: str, head: str) -> bool:
+        """Whether the Work's latest Ready names ``head`` for one of its pull requests: its
+        agent has handed that commit over (#5953). The deck's one answer to it: a pull
+        request's draft flag is a GitHub fact to show, never this."""
+        rows = self._rows(
+            "SELECT pulls FROM work_ready WHERE work_id = ? COLLATE NOCASE"
+            " ORDER BY seq DESC LIMIT 1",
+            (work_id.strip(),),
+        )
+        named = {str(v[0]).lower() for v in _load(rows[0][0]).values()} if rows else set()
+        return bool(head) and head.lower() in named
 
     def note_findings(self, attempt: str, token: str, text: str) -> str:
         """A reviewer's findings, kept on its attempt until its verdict carries them. Empty
@@ -361,6 +400,20 @@ class WorkStore:
                 same = result.get("verdict") == verdict
                 return "again" if same else "this review already has another result"
             _settle(c, attempt, "done", {"verdict": verdict})
+            return "recorded"
+
+    def record_revised(self, attempt: str, token: str, text: str) -> str:
+        """A design reviewer's revised design settles its ask's own row (#5943): ``recorded``,
+        ``again`` (the same text replayed), or why it is refused. Checked as a verdict is."""
+        text = text[:16000]
+        with self._tx() as c:
+            why, outcome, result = _speaker(c, attempt, token)
+            if why:
+                return why
+            if outcome is not None:
+                same = result.get("revised") == text
+                return "again" if same else "this design review already has its revised design"
+            _settle(c, attempt, "done", {"revised": text})
             return "recorded"
 
     def review_open(self, token: str) -> bool:
@@ -468,7 +521,7 @@ class WorkStore:
             pulls = _load(latest[2])
             if int(latest[3]) != _membership(c, work_id) or (pulls.get(pull) or [""])[0] != head:
                 return False
-            pulls[pull] = [new_head, pulls[pull][1]]
+            pulls[pull] = [new_head, pulls[pull][1], result.get("target_sha") or ""]
             cursor = c.execute(
                 "INSERT INTO work_ready(work_id, chat, pulls, membership_seq, considered,"
                 " attestation, at) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -483,15 +536,7 @@ class WorkStore:
                 ),
             )
             seq = int(cursor.lastrowid or 0)
-            pressed = c.execute(
-                "SELECT 1 FROM work_actions WHERE action_id = ? AND outcome = 'done'",
-                (p.press_intent(work_id, source_seq),),
-            ).fetchone()
-            if pressed is not None:
-                # The owner's press approved this Ready; the deck's clean update keeps it.
-                press = p.press_intent(work_id, seq)
-                _insert(c, press, work_id, "wc_press", {"ready_seq": seq, "carried": source_seq})
-                _settle(c, press, "done", {})
+            _carry_press(c, work_id, source_seq, seq)
             result.update(carried_to=new_head, carried_seq=seq)
             c.execute(
                 "UPDATE work_actions SET result = ? WHERE action_id = ?",
@@ -667,6 +712,25 @@ class WorkStore:
             )
         return True
 
+    def unsend(self, attempt: str) -> bool:
+        """Put a sent start back to ``new`` after a refusal that wrote nothing, so a later pass
+        sends it (#6022). False when it is settled or a chat holds its token."""
+        with self._tx() as c:
+            row = c.execute(
+                "SELECT outcome, result FROM work_actions WHERE action_id = ?", (attempt,)
+            ).fetchone()
+            result = _load(row[1]) if row else {}
+            token = str(result.get("token") or attempt)
+            bound = c.execute("SELECT 1 FROM session_tokens WHERE token = ?", (token,)).fetchone()
+            if row is None or row[0] is not None or result.get("phase") != "sent" or bound:
+                return False
+            result["phase"] = "new"
+            c.execute(
+                "UPDATE work_actions SET result = ? WHERE action_id = ?",
+                (json.dumps(result), attempt),
+            )
+        return True
+
     def settle(self, attempt: str, outcome: str, detail: Mapping | None = None) -> None:
         with self._tx() as c:
             _settle(c, attempt, outcome, detail or {})
@@ -702,6 +766,41 @@ class WorkStore:
         work_id, outcome, result = rows[0]
         return str(work_id), _attempt(attempt, outcome, result)
 
+    def planned_resets(self) -> dict[str, datetime]:
+        """Each account's planned reset still ahead (``Db.planned_resets``'s read), for the
+        account choice of a start (#5928)."""
+        moment = datetime.now(UTC)
+        plans: dict[str, datetime] = {}
+        for account, value in self._rows("SELECT account_key, reset_at FROM planned_resets"):
+            try:
+                at = datetime.fromisoformat(str(value))
+            except ValueError:
+                continue
+            if at.tzinfo is not None and at > moment:
+                plans[str(account)] = at
+        return plans
+
+    def mirrors(self, work_id: str, action="question-mirror") -> list[p.Attempt]:
+        return [
+            _attempt(*row)
+            for row in self._rows(
+                "SELECT action_id, outcome, result FROM work_actions"
+                " WHERE work_id = ? AND action = ?"
+                " AND (action = 'question-mirror' OR outcome IS NULL) ORDER BY rowid",
+                (work_id, action),
+            )
+        ]
+
+    def note_mirror(self, attempt: str, **fields) -> None:
+        """Keep the post id even if the web restarts before the label or edit."""
+        with self._tx() as c:
+            row = self.attempt(attempt)
+            if row:
+                c.execute(
+                    "UPDATE work_actions SET result = ? WHERE action_id = ?",
+                    (json.dumps({**row[1].result, **fields}), attempt),
+                )
+
     def attempts(self, work_id: str) -> dict[str, p.Attempt]:
         """``intent -> attempt`` of the Work, in the order they were reserved."""
         return {
@@ -726,22 +825,32 @@ class WorkStore:
         )
         return (str(rows[0][0]), str(rows[0][1] or "")) if rows else None
 
-    def press_merge(self, work_id: str, ready_seq: int) -> bool:
+    def press_merge(self, work_id: str, ready_seq: int, *, offered: bool = False) -> bool:
         """Record the owner's Merge press for the Ready they saw; False when it already
         stands. A press for a Ready that is no longer the latest is refused (#5825)."""
         intent = p.press_intent(work_id, ready_seq)
         with self._tx() as c:
             latest = c.execute(
-                "SELECT max(seq) FROM work_ready WHERE work_id = ?", (work_id,)
+                "SELECT seq, membership_seq FROM work_ready WHERE work_id = ?"
+                " ORDER BY seq DESC LIMIT 1",
+                (work_id,),
             ).fetchone()
             if latest is None or latest[0] is None or int(latest[0]) != ready_seq:
                 raise Refused("the Work has a newer Ready than the page showed; look again")
+            active = c.execute(
+                "SELECT event FROM work_lifecycle WHERE work_id = ? ORDER BY seq DESC LIMIT 1",
+                (work_id,),
+            ).fetchone()
+            if not active or active[0] == "completed" or latest[1] != _membership(c, work_id):
+                raise Refused("the Work changed; look again")
             if not _insert(c, intent, work_id, "wc_press", {"ready_seq": ready_seq}):
                 return False
+            if not offered:
+                raise Refused("Merge is not offered for this Ready; look again")
             return _settle(c, intent, "done", {})
 
     def starts_bound_since(self, since: str) -> list[tuple[str, str]]:
-        """``(attempt, work id)`` of each Work start a token's bind settled at or after
+        """``(attempt, work id)`` of each Work start or open review bound at or after
         ``since`` (#5880), for the pass that shows it."""
         return [
             (str(attempt), str(work_id))
@@ -751,7 +860,12 @@ class WorkStore:
                 (since,),
             )
             if _load(result).get("bound")
-        ]
+        ] + self._rows(
+            "SELECT a.action_id, a.work_id FROM work_actions a JOIN session_tokens t"
+            " ON t.token = json_extract(a.result, '$.token')"
+            " WHERE a.action = 'wc_review' AND a.outcome IS NULL AND t.created_at >= ?",
+            (since,),
+        )
 
     def open_test_jobs(self) -> dict[str, set[str]]:
         """``work id -> job ids`` of each test run sent to the queue and not settled (#5893)."""
@@ -810,6 +924,17 @@ def start_on_bind(c: sqlite3.Connection, token: str, session_key: str, chat: str
         _settle(c, str(attempt), "done", {"session_key": session_key, "bound": True})
         return str(work_id)
     return ""
+
+
+def _carry_press(c: sqlite3.Connection, work_id: str, source_seq: int, seq: int) -> None:
+    pressed = c.execute(
+        "SELECT 1 FROM work_actions WHERE action_id = ? AND outcome = 'done'",
+        (p.press_intent(work_id, source_seq),),
+    ).fetchone()
+    if pressed is not None:
+        press = p.press_intent(work_id, seq)
+        _insert(c, press, work_id, "wc_press", {"ready_seq": seq, "carried": source_seq})
+        _settle(c, press, "done", {})
 
 
 def _attempt(action_id: str, outcome: str | None, result: str | None) -> p.Attempt:

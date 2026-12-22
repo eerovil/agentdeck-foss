@@ -209,8 +209,9 @@ class KeyedWorkerHost(Protocol):
 
         ``automated`` says no person sent this message — a revival, a restart nudge,
         a job notice — so a host with an account-local cap holds even a person's own
-        chat to it (#3009). ``past_cap`` is a Continue, which starts past the cap whatever
-        its role (#5598). A host with no such cap ignores both.
+        chat to it (#3009). ``past_cap`` is a Continue or a New work press
+        (#6022), which starts past the cap whatever its role (#5598). A host with no
+        such cap ignores both.
         """
         ...
 

@@ -88,7 +88,12 @@ class QuestionAnswerStore:
         raise NotImplementedError
 
     def claim_answers(
-        self, chat_id: str, answers: dict[str, NewClaim], now: datetime | None = None
+        self,
+        chat_id: str,
+        answers: dict[str, NewClaim],
+        now: datetime | None = None,
+        *,
+        board_id: str = "",
     ) -> tuple[Claim | None, dict[str, NewClaim]]:
         """Claim every question in ``answers`` (by question key) at once.
 
@@ -101,7 +106,8 @@ class QuestionAnswerStore:
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             self._conn.execute(
-                "DELETE FROM question_answer_claims WHERE claimed_at < ?",
+                "DELETE FROM question_answer_claims WHERE claimed_at < ?"
+                " AND answer_digest NOT LIKE 'board-answer:%'",
                 ((now - KEEP).isoformat(),),
             )
             written = {}
@@ -120,10 +126,23 @@ class QuestionAnswerStore:
                     " WHERE chat_id = ? AND question_key = ?",
                     (chat_id, key),
                 ).fetchone()
-                if row is not None and row[0] != digest:
+                if row is not None and (board_id or row[0] != digest):
                     return Claim(str(row[1]), _when(row[2])), {}
                 if row is None:
                     written[key] = claim
+            if board_id:
+                # The inbox and all its question claims cross the send boundary together.
+                # A local retry with identical text must not match this operation.
+                if not self._conn.execute(
+                    "UPDATE work_actions SET result=json_set(result, '$.phase', 'sent')"
+                    " WHERE action_id=? AND action='board-answer' AND outcome IS NULL"
+                    " AND json_extract(result, '$.phase')='new'"
+                    " AND (SELECT event FROM work_lifecycle WHERE work_id=work_actions.work_id"
+                    " ORDER BY seq DESC LIMIT 1) IN ('started', 'reopened')",
+                    (board_id,),
+                ).rowcount:
+                    raise sqlite3.IntegrityError("board answer already claimed")
+                written = {k: c._replace(digest=board_id) for k, c in written.items()}
             self._conn.executemany(
                 "INSERT OR IGNORE INTO question_answer_claims"
                 " (chat_id, question_key, answer_digest, answer, claimed_at, question, question_id)"
@@ -161,6 +180,14 @@ class QuestionAnswerStore:
                 " WHERE chat_id = ? AND question_key = ? AND answer_digest = ?",
                 [(chat_id, key, claim.digest) for key, claim in answers.items()],
             )
+
+            for operation in {claim.digest for claim in answers.values()}:
+                if operation.startswith("board-answer:"):
+                    self._conn.execute(
+                        "UPDATE work_actions SET result=json_set(result, '$.phase', 'new')"
+                        " WHERE action_id=? AND outcome IS NULL",
+                        (operation,),
+                    )
 
     def put_question_advice(
         self,

@@ -20,6 +20,7 @@ from typing import Any
 from .config import AppConfig
 from .git_context import GitContext, GitContextResolver, GitContexts
 from .models import (
+    BACKGROUND_ACTIVITIES,
     PendingInteraction,
     Session,
 )
@@ -206,7 +207,8 @@ class AssistantService:
         ) as subscription:
             while True:
                 await subscription.get()
-                # A report rewords a card, and opening a chat clears its card.
+                # A report rewords a card, and opening a chat clears its card unless
+                # a box is open.
                 # Neither moves the session revision, so bypass the periodic
                 # throttle to show either one straight away.
                 changed = subscription.changed_topics()
@@ -538,7 +540,9 @@ class AssistantService:
         its own or a delegated child's — is newer than the last time it was
         opened (#2599). That is read from the deck every pass; nothing records a
         card, and nothing but opening the chat or the chat working again clears
-        one. Looking is a field read on state the collector has already computed, so
+        one. An open question box or approval is the exception: it keeps its card,
+        opened or not, until it is answered or dismissed (#5998).
+        Looking is a field read on state the collector has already computed, so
         every eligible chat is looked at every time.
         """
         # First, as the one wait in here before the cards: all that follows reads one moment.
@@ -600,13 +604,23 @@ class AssistantService:
 
         cards: list[tuple[AssistantInsight, datetime]] = []
         for key, session in by_key.items():
-            if key in working_now:
+            interaction = self._interaction(session)
+            # A chat that stopped on an open box waits for the person even while a job it
+            # queued or a helper it started still runs (#5998), as its own page says (#1878).
+            # A Claude chat reads as thinking for its own background work after its turn ended.
+            stopped_on_box = (
+                interaction is not None
+                and (not session.thinking or session.activity in BACKGROUND_ACTIVITIES)
+                and not self.state.session_awaiting_reply(session)
+            )
+            if key in working_now and not stopped_on_box:
                 continue
             stamp = activity.get(key)
             if stamp is None or stamp <= ATTENTION_CUTOFF:
                 continue
             opened_at = self.state.chat_last_opened(key, chats)
-            if opened_at is not None and stamp <= opened_at:
+            # Reading a question box does not answer it, so an open one keeps its card (#5998).
+            if interaction is None and opened_at is not None and stamp <= opened_at:
                 continue
             report = self._reported_attention(key)
             # ``stopped_card`` reads chat state only, so the words always say
@@ -614,7 +628,7 @@ class AssistantService:
             # request can recolour a card but never create one.
             card = stopped_card(
                 session,
-                self._interaction(session),
+                interaction,
                 reported_state=report.state if report is not None else None,
                 reported_detail=report.detail if report is not None else "",
             )

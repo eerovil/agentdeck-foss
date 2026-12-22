@@ -38,8 +38,11 @@ def create_services_app(
     config: AppConfig,
     *,
     watchdog: bool = True,
+    config_file: Path | None = None,
 ) -> FastAPI:
-    """The services process's app."""
+    """The services process's app. ``config_file``, the file ``config`` was read from, is
+    read again when saved so the Work Controller's settings apply without a restart
+    (#5918)."""
     feed = runtime_feed.ChangeFeed()
 
     @asynccontextmanager
@@ -68,8 +71,10 @@ def create_services_app(
             from .services_link import SCHEDULED
             from .work_controller import runner
 
+            settings = runner.Settings(config, config_file)
             app.state.controller, controller_web = runner.build(
                 config,
+                settings=settings,
                 notify=lambda: feed.bump(SCHEDULED),
                 # What a Work's screens show moved: the web rebuilds its cards (#5826).
                 shown=lambda: feed.bump(WORK_INPUTS),
@@ -84,6 +89,7 @@ def create_services_app(
                         relations=jobs.subscribe(runtime_feed.RELATIONS),
                         # A Work's test job ended: its run settles at once (#5893).
                         jobs=jobs.subscribe(runtime_feed.JOBS),
+                        settings=settings,
                     ),
                     name="work-controller",
                 )
@@ -215,7 +221,8 @@ def main(argv: list[str]) -> None:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     initialize_error_reporting("services")
-    config = load_config(config_path())
+    path = config_path()
+    config = load_config(path)
     socket = services_socket_path(config)
     socket.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     # A second process would unlink the first one's socket and both would route, merge and run
@@ -231,7 +238,7 @@ def main(argv: list[str]) -> None:
         raise SystemExit(4)
     socket.unlink(missing_ok=True)
     os.umask(0o077)
-    app = create_services_app(config)
+    app = create_services_app(config, config_file=path)
     server = uvicorn.Server(uvicorn.Config(app, uds=str(socket), log_level="info", loop=EVENT_LOOP))
     handle_exit = server.handle_exit
 

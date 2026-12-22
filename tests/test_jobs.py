@@ -1253,7 +1253,7 @@ async def test_a_pod_whose_temp_space_filled_up_is_retried_here_and_names_no_fai
     first, retry = await verify(lane_defaulted=True)
     named, again = await verify()
     # A checkout this host cannot run it from keeps its one retry, in a pod: a bare pytest
-    # needs the checkout's virtualenv, and so does the path select_suite.py prints.
+    # needs the checkout's virtualenv.
     local.unlink()
     bare = await verify(lane_defaulted=True)
     await queue.stop()

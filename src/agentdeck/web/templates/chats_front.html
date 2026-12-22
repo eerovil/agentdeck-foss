@@ -13,6 +13,9 @@
 
 {% block content %}
 {% include "partials/session_sidebar_head.html" %}
+{#- New work first, on a row of its own that scrolls away (#6041): in the pinned line it
+    crowded the project tabs (#5324). #}
+{% include "partials/new_work.html" %}
 <section class="front-sec ch-stars" id="chats-starred" aria-label="Starred">
   <div class="ch-strip" id="works-chats-starred" sse-swap="works-chats-starred" hx-swap="keyed-works">
     {{- chat_stars }}
@@ -42,12 +45,14 @@
   </div>
 </div>
 <p class="front-find-note" id="front-find-note" aria-live="polite" hidden></p>
-<section class="front-sec ch-list" id="front-chats" aria-label="Works">
+<section class="front-sec ch-list" id="front-chats" data-ch-quiet-fold aria-label="Works">
   {#- Under the Unread chip only, for the rows it lists (`chats_front.js`). #}
   <p class="ch-read" id="chats-read" hidden><button type="button" class="ch-chip" data-ch-read>Mark all read</button></p>
   <div class="front-rows" id="works-chats" sse-swap="works-chats" hx-swap="keyed-works">
     {{- chat_list }}
   </div>
+  {#- The rows nothing has moved on for two days (#6047); `chats_front.js` counts them. #}
+  <button type="button" class="ch-quiet" id="chats-quiet" data-ch-fold aria-expanded="false" aria-controls="works-chats" hidden></button>
   {#- The search's current Works past the list's limit (#5885), from `/works/finished`. #}
   <div class="front-rows front-found-rows" id="front-found-rows"></div>
   <p class="ch-none" id="chats-none" hidden>Nothing here right now.</p>
@@ -79,8 +84,10 @@
 <script src="/static/chats_front.js?v={{ asset_ver }}"></script>
 <script>if (window.AgentDeckFront) AgentDeckFront.apply();</script>
 {% include "partials/new_chat.html" %}
-{% include "partials/new_work.html" %}
 <footer class="front-board" id="front-board" sse-swap="works-board" hx-swap="innerHTML">
   {%- set part = "board" %}{% include "partials/work_front.html" %}
 </footer>
+{#- How Works are tested (#5922, #5908): outside the board, so its live update keeps it;
+   short enough for one line on a phone or in the chats column, the long form as its title. #}
+<p class="front-tests" title="Tests: each Work's agent runs its own; the whole suite runs every night at 03:00.">Tests: agents run their own; full suite nightly at 03:00.</p>
 {% endblock %}

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 from test_work_actions import _Gh
 from test_work_ui import WORK, _app
@@ -98,6 +100,51 @@ async def test_steps_left_for_a_person_show_as_a_count_on_the_front_page_row(age
     record.update(state="closed", closedAt="2026-12-03T05:00:00Z")
     await app.state.work_overview.refresh()
     assert 'class="fr-person"' not in client.get("/", params={"chats": "0"}).text
+
+
+@pytest.mark.asyncio
+async def test_a_question_asked_while_its_chat_works_counts_and_shows(agent_deck, monkeypatch):
+    """#6045: an agent asked and carried on. The Work stays in Working, its row's ✋ counts the
+    open questions with the stored ones, and its page shows the box; both go when answered."""
+    from agentdeck.models import (
+        OPEN_QUESTIONS_PREFIX,
+        InteractionQuestion,
+        PendingInteraction,
+    )
+    from agentdeck.providers import PROVIDERS
+
+    app, _record, _gh = agent_deck
+    client = _client(app)
+    questions = tuple(InteractionQuestion(f"r.{n}", "Scope", f"Ask {n}?") for n in range(2))
+    box = PendingInteraction(
+        id=OPEN_QUESTIONS_PREFIX + "x", kind="question", thread_id="worker", turn_id=None,
+        title="Claude is asking", questions=questions,
+    )
+    pending = [box]
+    monkeypatch.setattr(
+        PROVIDERS["claude_code"], "pending_interaction", lambda account, session: pending[0]
+    )
+    app.state.control_db.set_person_steps(WORK.work_id, "chat-1", ["login"], [])
+
+    async def row():
+        await app.state.work_overview.refresh()
+        front = (await app.state.work_overview.current()).front
+        (found,) = front.active
+        assert not front.needs_you
+        return found.card.for_person, found.card.for_person_count
+
+    assert await row() == ("1 step, 2 questions", 3)
+    page = client.get(work_href(WORK.work_id)).text
+    assert "data-wd-questions" in page and "worker:r.0" in page
+    assert "A question below, while it works on" in page and "Nothing needed" not in page
+    boxes = client.get(work_href(WORK.work_id) + "/questions").text
+    assert "Ask 0?" in boxes and "Ask 1?" in boxes
+    # A permission prompt is no question.
+    pending[0] = replace(box, kind="permission")
+    assert await row() == ("1 step", 1)
+    pending[0] = None
+    assert await row() == ("1 step", 1)
+    assert "data-wd-questions" not in client.get(work_href(WORK.work_id)).text
 
 
 @pytest.mark.asyncio

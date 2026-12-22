@@ -24,7 +24,9 @@ from public_copy import private_feature
 
 from agentdeck import chat_review as _chat_review
 from agentdeck.chat_use import ChatUse
+from agentdeck.job_view import build_view
 from agentdeck.models import (
+    BACKGROUND_AGENT_ACTIVITY,
     BACKGROUND_TASK_ACTIVITY,
     IssueRef,
     PullRequestRef,
@@ -36,6 +38,7 @@ from agentdeck.poller_ops import BoardScope, BoardView
 from agentdeck.triage import AssistantInsight, AssistantView
 from agentdeck.web.render import SESSION_FRAGMENTS_BY_NAME, SessionView
 from agentdeck.work import WorkRef
+from agentdeck.work_controller.view import Blocker, ControllerView
 from agentdeck.work_overview import (
     VerificationSummary,
     WorkChat,
@@ -46,6 +49,7 @@ from agentdeck.work_overview import (
     summarize_verification,
     work_href,
 )
+from agentdeck.work_story import ATTENTION, CHAT_ACTION, CHAT_QUESTION, work_status
 from agentdeck.work_workspace import (
     RepositoryRole,
     RunVerification,
@@ -265,6 +269,66 @@ async def test_one_chat_in_two_works_shows_on_both_but_owns_neither_attention(tm
     assert _card_of(overview, OTHER).attention == ()
     projection = app.state.app_state.work_projection()
     assert attribute_insights([_insight(shared)], projection, {}) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "shown", "background"),
+    [
+        ("question", CHAT_QUESTION, None),
+        ("command", CHAT_ACTION, None),
+        # Claude's own background work keeps the chat thinking after its turn ended.
+        ("question", CHAT_QUESTION, BACKGROUND_AGENT_ACTIVITY),
+        ("question", CHAT_QUESTION, BACKGROUND_TASK_ACTIVITY),
+    ],
+)
+async def test_an_open_box_of_a_chat_in_two_works_waits_on_both(
+    tmp_path, monkeypatch, kind, shown, background
+):
+    """#5998: the chat registered a second issue, and its open box vanished from both Works,
+    which said Waiting for the agent and Nothing needed."""
+    from agentdeck.models import InteractionQuestion, PendingInteraction
+    from agentdeck.providers import PROVIDERS
+    from agentdeck.triage import CAUSE_PENDING_INTERACTION
+
+    app = _app(tmp_path)
+    shared = _add(app, "claude_code:test:shared", WORK, OTHER)
+    box = PendingInteraction(
+        id="box-1", kind=kind, thread_id="shared", turn_id=None, title="Claude is asking",
+        questions=(InteractionQuestion("q1", "Scope", "Fix only the retry?"),),
+    )
+    pending = [box]
+    monkeypatch.setattr(
+        PROVIDERS["claude_code"], "pending_interaction", lambda account, session: pending[0]
+    )
+    # The chat stopped on the box with a test job it queued still running, as #5998's did.
+    state = app.state.app_state
+    session = replace(state.sessions[shared], question="Fix only the retry?")
+    state.update_session(
+        replace(session, thinking=True, activity=background) if background else session
+    )
+    state.set_job_queue(build_view([
+        {"id": "j1", "state": "running", "command": ["pytest"], "session_key": shared,
+         "submitted_at": 1.0, "started_at": 1.0},
+    ]))
+    app.state.assistant.config.enabled = True
+    await app.state.assistant.refresh()
+    assert [card.cause for card in app.state.assistant.view.insights] == [CAUSE_PENDING_INTERACTION]
+    blocker = Blocker("no pull request", WORK.work_id, "agent", "Open a PR")
+    view = ControllerView(known=True, status="blocked", blockers=(blocker,))
+
+    overview = await _overview(app)
+    for ref in (WORK, OTHER):
+        status = work_status(replace(_card_of(overview, ref), controller=view))
+        assert (status.tone, status.kind) == (ATTENTION, shown)
+        assert "Fix only the retry?" in status.summary
+
+    pending[0] = None  # answered or dismissed, and its job is done
+    state.update_session(replace(session, question=None))
+    state.set_job_queue(build_view([]))
+    _attention(app)
+    status = work_status(replace(_card_of(await _overview(app), WORK), controller=view))
+    assert status.headline == "Waiting for the agent"
 
 
 @pytest.mark.asyncio
@@ -879,7 +943,7 @@ async def test_a_work_opens_from_the_last_front_page_pass(tmp_path, monkeypatch)
     client.get(url)
     assert len(built) == 3
     # A press since the pass is never shown undone.
-    app.state.control_db.reserve_work_action("press-5785", WORK.work_id, "star")
+    app.state.control_db.reserve_work_action("press-5785", WORK.work_id, "later")
     client.get(url)
     assert len(built) == 4
     # Nor is one made before the pass that had not ended when it began.
@@ -924,7 +988,7 @@ def test_the_work_page_answers_the_operators_questions_in_order(tmp_path):
     # else (#5785): the owner had these taken off the page, so it opens fast.
     sections = re.findall(r'id="work-sec-([a-z]+)"', html)
     assert sections == [
-        "status", "questions", "tree", "result", "screenshots", "issue", "resolution"
+        "status", "questions", "tree", "result", "timeline", "screenshots", "issue", "resolution"
     ]
     for gone in (
         "work-message", "work-new-chat", "work-keeper", "work-chats", "work-inspector",
@@ -1683,6 +1747,7 @@ def test_the_older_slices_routes_are_the_work_page_now(tmp_path):
         "/api/works/{work_id:path}/message",  # another Work's agent changing its request (#3908)
         "/api/work-controller/works/{work_id:path}",  # the Controller's decision, read-only (#5822)
         "/api/works/{work_id:path}/map-layout",  # a wayfinder map's moved boxes (#3627)
+        "/api/works/{work_id:path}/presentation",  # PR sections, no workspace (#6024)
         "/api/works/{work_id:path}/question",  # its question boxes, for agents (#3481)
         "/works/{work_id:path}/title",  # the Work's own name on this deck (#2328)
         "/works/{work_id:path}/new-chat",  # a side chat for the Work (#2388)
@@ -3137,10 +3202,9 @@ async def test_a_front_page_row_grows_to_fit_its_title_and_detail_line(tmp_path)
 @pytest.mark.browser
 @pytest.mark.asyncio
 async def test_the_house_reaches_the_front_page_from_a_chat_opened_over_a_work(tmp_path):
-    """A chat opened from a Work page layers over that Work. On a phone its arrow goes to the
-    front page, skipping the Work (#2878); on a desktop the house goes there: it used to be
-    swallowed as "reveal the list", which was already showing, so the tap did nothing
-    (#2266)."""
+    """A chat opened from a Work page layers over that Work. The house goes to the front page,
+    skipping the Work: it used to be swallowed as "reveal the list", which was already
+    showing, so the tap did nothing (#2266)."""
     from conftest import async_playwright
     from test_web import _live_server
 
@@ -3166,9 +3230,7 @@ async def test_the_house_reaches_the_front_page_from_a_chat_opened_over_a_work(t
                 await page.wait_for_function(
                     "document.body.classList.contains('mobile-session-stack-ready')"
                 )
-                await page.locator("a.back").click()
-            else:
-                await page.locator("a.brand").click()
+            await page.locator("a.brand").click()
             await page.wait_for_function(
                 "location.pathname === '/' && !!document.body"
                 " && !document.body.classList.contains('session-page')"
@@ -3931,8 +3993,7 @@ async def _open_worker_chat_over_the_work(page, base, work_path):
 async def test_back_after_a_reload_over_a_work_shows_the_work(tmp_path):
     """A chat opened over a Work, then reloaded — a deploy, the phone restoring the app — is
     a chat page of its own, whose built-in list is the chats view. Back used to reveal that
-    list under another page's address (#2281); it loads the front page, skipping the Work
-    the chat took the place of (#2878)."""
+    list under another page's address (#2281); it loads the Work."""
     from conftest import async_playwright
     from test_web import _live_server
 
@@ -3951,35 +4012,12 @@ async def test_back_after_a_reload_over_a_work_shows_the_work(tmp_path):
         assert await page.evaluate("location.pathname") == chat_path
         await page.go_back()
         await page.wait_for_function(
-            "location.pathname === '/' && !!document.body"
-            " && !document.body.classList.contains('session-page')"
+            "path => location.pathname === path && document.readyState === 'complete'"
+            " && !!document.querySelector('body.work-page main.work-main')"
+            " && !document.querySelector('.session-detail')",
+            arg=work_path,
         )
-        await page.locator("#front-needs").wait_for(state="attached")
         assert await page.locator('.session-sidebar[data-list-path="/chats"]').count() == 0
-        await browser.close()
-
-
-@pytest.mark.browser
-@pytest.mark.asyncio
-async def test_back_from_a_chat_opened_over_a_work_reaches_the_front_page(tmp_path):
-    """#2878: on a phone, Back from a chat opened over a Work is the front page, not the
-    Work. (Before, it closed in place to the Work, whose ← had to stay visible, #2281.)"""
-    from conftest import async_playwright
-    from test_web import _live_server
-
-    app = _browser_app(tmp_path)
-    work_path = work_href(WORK.work_id)
-    async with _live_server(app) as base, async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        page = await browser.new_page(viewport={"width": 390, "height": 844},
-                                      service_workers="block")
-        await _open_worker_chat_over_the_work(page, base, work_path)
-        await page.go_back()
-        await page.wait_for_function(
-            "location.pathname === '/' && !!document.body"
-            " && !document.body.classList.contains('session-page')"
-        )
-        await page.locator("#front-needs").wait_for(state="attached")
         await browser.close()
 
 
@@ -4066,6 +4104,7 @@ def test_the_work_page_names_the_chat_a_desktop_opens_beside_it(tmp_path):
     html = client.get(work_href(UNSTARTED.work_id)).text
     assert "data-open-chat" not in html
     assert "wd-open-chat" not in html
+    assert 'value="start"' in html and "Start agent" in html
 
 
 async def test_a_front_page_row_names_the_chat_its_work_opens_into(tmp_path, monkeypatch):
@@ -4097,12 +4136,24 @@ async def test_a_front_page_row_names_the_chat_its_work_opens_into(tmp_path, mon
         found = re.search(rf'<article[^>]*data-work-id="{re.escape(work.work_id)}"[^>]*>', html)
         return found.group(0) if found else ""
 
+    chats = _client(app).get("/?front=chats").text
+    assert 'id="works-chats"' in chats
+    for html in (front, inbox, chats):
+        row = re.search(
+            rf'<article[^>]*data-work-id="{re.escape(UNSTARTED.work_id)}".*?</article>', html, re.S
+        ).group(0)
+        assert 'data-front-action="start"' in row and "Start agent" in row
+        assert f'hx-post="{work_href(UNSTARTED.work_id)}/action"' in row
     assert "data-inbox" not in article(UNSTARTED, front)
     assert "data-inbox" in article(UNSTARTED, inbox) and not article(WORK, inbox)
     card = re.search(
         rf'<article[^>]*data-work-id="{re.escape(UNSTARTED.work_id)}".*?</article>', inbox, re.S
     ).group(0)
-    assert 'aria-expanded="false"' in card and 'data-front-action="close"' in card
+    assert 'aria-expanded="false"' in card
+    # Close issue is not the suggested step here: apart from the main buttons (#6067).
+    main, quiet = card.split('<div class="ib-quiet">')
+    assert 'data-front-action="start"' in main and 'data-front-action="close"' not in main
+    assert 'data-front-action="close"' in quiet
     assert 'data-front-action="answer"' not in card
     # Idle two days, it still needs you and its card still opens in place.
     from agentdeck import work_story
@@ -4387,8 +4438,8 @@ async def test_a_phone_opens_a_shared_chat_with_the_work_it_tapped(tmp_path):
 async def test_a_phone_opens_a_works_chat_straight_from_the_front_page(tmp_path):
     """#2512: on a phone almost every visit to a Work is to its chat. A row opens its Work's
     chat over the front page, without a page load; the chat's header reaches the Work page,
-    at no extra height; Back from the chat, and from the Work its header reaches, is the
-    front page (#2878). A Work with no chat yet still opens its page."""
+    at no extra height; Back from the chat is the front page, and from the Work its header
+    reaches the chat (#6040). A Work with no chat yet still opens its page."""
     from conftest import async_playwright
     from test_web import _live_server
 
@@ -4434,7 +4485,7 @@ async def test_a_phone_opens_a_works_chat_straight_from_the_front_page(tmp_path)
         assert (await head.bounding_box())["height"] == with_link
         await link.evaluate("el => { el.hidden = false; el.style.display = ''; }")
 
-        # Back is the front page, in place: the Work is not in between (#2878).
+        # Back is the front page, in place: the Work is not in between.
         await page.go_back()
         await page.wait_for_function(
             "location.pathname === '/' && document.body.classList.contains('mobile-list-open')"
@@ -4457,8 +4508,8 @@ async def test_a_phone_opens_a_works_chat_straight_from_the_front_page(tmp_path)
         )
         assert not await page.locator("body.work-page").count()
 
-        # The chat's header reaches the Work page, and Back from that Work is the front
-        # page, not the chat again (#2878).
+        # The chat's header reaches the Work page, and Back from that Work is the chat again,
+        # then the front page (#6040).
         await page.go_forward()
         await page.wait_for_function(
             "path => location.pathname === path && !!document.querySelector('.session-detail')"
@@ -4475,6 +4526,12 @@ async def test_a_phone_opens_a_works_chat_straight_from_the_front_page(tmp_path)
         )
         if screenshot_dir:
             await page.screenshot(path=str(Path(screenshot_dir) / "issue-2878-work-page.png"))
+        await page.go_back()
+        await page.wait_for_function(
+            "path => location.pathname === path && document.readyState === 'complete'"
+            " && document.body.classList.contains('mobile-session-stack-ready')",
+            arg=opens,
+        )
         await page.go_back()
         await page.wait_for_function(
             "location.pathname === '/' && !document.querySelector('.session-detail')"
@@ -4495,6 +4552,11 @@ async def test_a_phone_opens_a_works_chat_straight_from_the_front_page(tmp_path)
         work_link = page.locator("[data-fr-panel] .fr-panel-links a", has_text="Work page")
         await work_link.wait_for()
         assert await body.get_attribute("aria-expanded") == "true"
+        # Close issue is not the suggested step: small, and only on the open card (#6067).
+        small = page.locator('.ib-card.fr-open .ib-quiet [data-front-action="close"]')
+        assert await small.evaluate("el => getComputedStyle(el).backgroundColor") == (
+            "rgba(0, 0, 0, 0)"
+        )
         if screenshot_dir:
             await page.screenshot(path=str(Path(screenshot_dir) / "issue-5341-open-row.png"))
         await body.click()
@@ -4524,6 +4586,7 @@ async def test_a_phone_opens_a_works_chat_straight_from_the_front_page(tmp_path)
 
         await page.route("**/action", answer)
         page.on("dialog", lambda dialog: asyncio.ensure_future(dialog.accept()))
+        assert await card.locator('button[data-front-action="close"]').is_hidden()
         start = card.locator('button[data-front-action="start"]')
         await start.click()
         await page.wait_for_function("() => !document.querySelector('form.htmx-request')")
@@ -4548,14 +4611,14 @@ async def test_a_phone_opens_a_works_chat_straight_from_the_front_page(tmp_path)
         assert await card.get_attribute("data-fr-taken") is None and await start.is_enabled()
         await start.focus()
         await page.keyboard.press("Enter")
-        await card.locator(".fr-taken", has_text="✓ Agent started").wait_for(state="attached")
+        await card.locator(".fr-taken", has_text="✓ Start requested").wait_for(state="attached")
         assert await start.count() == 0 and await card.get_attribute("data-fr-taken") == ""
         # Pressed from the keyboard, the shut card's head keeps its place: its buttons are hidden.
         assert await body.evaluate("el => document.activeElement === el")
         assert await card.evaluate("el => getComputedStyle(el).opacity") == "0.45"
         assert await card.evaluate(
             "el => getComputedStyle(el.querySelector('.ib-age'), '::before').content"
-        ) == '"✓ Agent started"'
+        ) == '"✓ Start requested"'
         if screenshot_dir:
             await card.screenshot(path=str(Path(screenshot_dir) / "issue-5383-taken-shut.png"))
         # Open, it is the reader's: it is not greyed, but the words stand for the button.
@@ -5033,7 +5096,7 @@ async def test_a_phone_answers_a_chats_question_in_its_open_row(tmp_path, monkey
 @pytest.mark.asyncio
 async def test_a_phone_steps_back_from_a_linked_chat_to_the_front_page(tmp_path):
     """#2878: a chat a phone opens from outside the deck (a notification, a shared link)
-    steps back to the front page, and so does a Work opened over one of its chats."""
+    steps back to the front page (#6040: a Work it is opened from comes first)."""
     from conftest import async_playwright
     from test_web import _live_server
 
@@ -5060,7 +5123,7 @@ async def test_a_phone_steps_back_from_a_linked_chat_to_the_front_page(tmp_path)
         await page.close()
 
         # A Work opened from its own link, then a chat from that Work's page: Back from the
-        # chat skips the Work too, and a Work linked straight in steps back to the front page.
+        # chat is the Work, and a Work linked straight in steps back to the front page.
         page = await browser.new_page(viewport={"width": 390, "height": 844},
                                       service_workers="block")
         await page.goto(base + work_path)
@@ -5072,6 +5135,13 @@ async def test_a_phone_steps_back_from_a_linked_chat_to_the_front_page(tmp_path)
             " && !!document.querySelector('.session-layout > .session-detail')",
             arg=chat_path,
         )
+        await page.go_back()
+        await page.wait_for_function(
+            "path => location.pathname === path"
+            " && document.body.classList.contains('mobile-list-open')",
+            arg=work_path,
+        )
+        assert await page.locator("a.back").is_visible()
         await page.go_back()
         await page.wait_for_function(
             "location.pathname === '/' && !!document.querySelector('[data-work-id] a.fr-body')"
@@ -5086,7 +5156,7 @@ async def test_a_phone_steps_back_from_a_linked_chat_to_the_front_page(tmp_path)
 @pytest.mark.asyncio
 async def test_the_house_skips_the_work_beneath_a_phones_chat(tmp_path):
     """#2876: the house is the front page: it closes a phone's chat in place, whether the
-    chat came from a row or from a link, and leaves no Work beneath (#2878)."""
+    chat came from a row or from a link, and leaves no Work beneath."""
     from conftest import async_playwright
     from test_web import _live_server
 
@@ -5126,13 +5196,13 @@ async def test_the_house_skips_the_work_beneath_a_phones_chat(tmp_path):
         assert not await page.locator("body.work-page").count()
         if screenshot_dir:
             await page.screenshot(path=str(Path(screenshot_dir) / "issue-2876-house-to-front.png"))
-        # The chat is one step forward: nothing was added.
-        await page.go_forward()
+        # Back does nothing there: neither the chat nor the Work beneath it comes back.
+        await page.go_back()
+        await page.wait_for_timeout(200)
         await page.wait_for_function(
-            "path => location.pathname === path"
-            " && !document.body.classList.contains('mobile-list-open')",
-            arg=opens,
+            "location.pathname === '/' && document.body.classList.contains('mobile-list-open')"
         )
+        assert await page.evaluate("window.__samePage") is True
         await page.close()
 
         # A chat opened from a link has the same entries beneath it.
@@ -5389,7 +5459,7 @@ def _tree_app(tmp_path):
 def test_a_sub_issue_and_its_parent_open_as_works_with_no_agent(tmp_path):
     """#3622: the parent's page lists its sub-issues and each opens, a never-started one
     included (it is reached only from its parent's page), and it says what it is part of.
-    Its arrow, and Back beneath it, lead to the parent's Work; the parent's to `/` (#3691)."""
+    Its arrow links to the parent's Work, the parent's to `/` (#3691)."""
     parent, child = WorkRef("eerovil/agentdeck", 40), WorkRef("eerovil/agentdeck", 50)
     client = _client(_tree_app(tmp_path))
 
@@ -5407,67 +5477,16 @@ def test_a_sub_issue_and_its_parent_open_as_works_with_no_agent(tmp_path):
 @pytest.mark.browser
 @pytest.mark.asyncio
 async def test_back_from_a_sub_issues_work_is_its_parents_work(tmp_path):
-    """#3691: on a phone, a sub-issue's Work opened from anywhere steps back to its parent's
-    Work, then the front page; opened from its parent, Back is the parent once, no loop. On a
-    desktop the same history holds across the front page's columns."""
+    """#3691: on a desktop, a sub-issue's Work steps back to its parent's Work, then the front
+    page. (A phone goes to the page before, whatever it was: #6040, the routes below.)"""
     from conftest import async_playwright
     from test_web import _live_server
 
     app = _tree_app(tmp_path)
     parent_path = work_href(WorkRef("eerovil/agentdeck", 40).work_id)
     child_path = work_href(WorkRef("eerovil/agentdeck", 50).work_id)
-    loaded = (
-        "path => location.pathname === path && document.readyState === 'complete'"
-        " && !!document.querySelector('main.work-main')"
-    )
     async with _live_server(app) as base, async_playwright() as playwright:
         browser = await playwright.chromium.launch()
-        page = await browser.new_page(viewport={"width": 390, "height": 844},
-                                      service_workers="block")
-        # From a link: the parent's Work is beneath it, and the front page beneath that.
-        await page.goto(base + child_path)
-        await page.wait_for_function(loaded, arg=child_path)
-        assert await page.locator("a.back").get_attribute("href") == parent_path
-        await page.go_back()
-        await page.wait_for_function(loaded, arg=parent_path)
-        assert await page.locator("a.back").get_attribute("href") == "/"
-        await page.go_back()
-        await page.wait_for_function(
-            "location.pathname === '/' && document.readyState === 'complete'"
-        )
-        # The arrow goes to the parent too.
-        await page.goto(base + child_path)
-        await page.wait_for_function(loaded, arg=child_path)
-        await page.locator("a.back").click()
-        await page.wait_for_function(loaded, arg=parent_path)
-
-        # From the parent: Back is the parent, once.
-        await page.goto(base + parent_path)
-        await page.wait_for_function(loaded, arg=parent_path)
-        await page.locator(f'[data-work-tree-child] a[href="{child_path}"]').first.click()
-        await page.wait_for_function(loaded, arg=child_path)
-        await page.go_back()
-        await page.wait_for_function(loaded, arg=parent_path)
-        await page.go_back()
-        await page.wait_for_function(
-            "location.pathname === '/' && document.readyState === 'complete'"
-        )
-
-        # From the front page: the parent's Work, then that front page's own entry, once.
-        await page.goto(base + "/")
-        await page.wait_for_function("document.readyState === 'complete'")
-        await page.evaluate("history.replaceState({marker: 'front'}, '', '/')")
-        await page.evaluate(f"location.href = {child_path!r}")
-        await page.wait_for_function(loaded, arg=child_path)
-        await page.go_back()
-        await page.wait_for_function(loaded, arg=parent_path)
-        await page.go_back()
-        await page.wait_for_function(
-            "location.pathname === '/' && document.readyState === 'complete'"
-        )
-        assert await page.evaluate("history.state && history.state.marker") == "front"
-        await page.close()
-
         # A desktop: the Work opens beside the front page, and Back walks the same way.
         page = await browser.new_page(viewport={"width": 1400, "height": 900},
                                       service_workers="block")
@@ -5485,6 +5504,230 @@ async def test_back_from_a_sub_issues_work_is_its_parents_work(tmp_path):
         )
         await page.go_back()
         await page.wait_for_function("location.pathname === '/'")
+        await browser.close()
+
+
+# --- a phone's Back (#6040) --------------------------------------------------------------------
+
+
+_PHONE_SHOWS = """path => location.pathname + location.search === path
+    && document.readyState === 'complete' && !!history.state
+    && typeof history.state.agentdeckDepth === 'number'
+    && (/^\\/(chats|sessions)\\/./.test(path)
+      ? document.body.classList.contains('mobile-session-stack-ready')
+        && !document.body.classList.contains('mobile-list-open')
+      : path !== '/' ? !!document.querySelector('main')
+        && (!document.querySelector('.session-detail')
+          || document.body.classList.contains('mobile-list-open'))
+      : document.body.classList.contains('front-page')
+        && history.state.agentdeckFront === 'hold'
+        && (!document.querySelector('.session-detail')
+          || document.body.classList.contains('mobile-list-open')))"""
+
+
+async def _phone_shows(page, path):
+    from playwright.async_api import Error
+
+    try:
+        await page.wait_for_function(_PHONE_SHOWS, arg=path, timeout=10000)
+    except Error as error:
+        raise AssertionError(f"expected {path}, at {page.url}") from error
+
+
+async def _phone_link(page, path):
+    """A tap on a link to ``path`` in the page's text."""
+    await page.evaluate("""path => { const a = document.createElement('a'); a.href = path;
+        document.querySelector('.session-detail, main').append(a); a.click(); }""", path)
+    await _phone_shows(page, path)
+
+
+@pytest.mark.browser
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["back", "arrow"])
+async def test_a_phones_back_goes_to_the_page_before(tmp_path, how):
+    """#6040: on a phone, Back and ← go to the page shown before, whatever it was; a page a
+    notification opened has the front page beneath it; and no step returns to a page left."""
+    from conftest import async_playwright
+    from test_web import _live_server
+
+    app = _browser_app(tmp_path)
+    await app.state.work_overview.refresh()
+    chat, manual = "/sessions/claude_code:test:worker", "/sessions/claude_code:test:manual"
+    work, other = work_href(WORK.work_id), work_href(OTHER.work_id)
+    listed = "/works?project=agentdeck"
+    # Each route is opened by a link per page; the first page is loaded, and then every step
+    # back must show the page before it, down to the front page.
+    routes = {
+        "inbox to a chat": ["/", "/inbox", chat],
+        "inbox to a Work": ["/", "/inbox", work],
+        "a filtered list": ["/", listed, work],
+        "a chat to its Work": ["/", chat, work],
+        "a chat to another chat and Work": ["/", chat, manual, other],
+        "Work to Work to a chat": ["/", work, other, chat],
+        "settings to accounts": ["/", chat, "/settings", "/accounts"],
+        # Loaded with nothing beneath, as a notification does.
+        "a chat opened cold": [chat],
+        "a Work opened cold": [work, other],
+        "the inbox opened cold": ["/inbox", chat],
+        "settings opened cold": ["/settings"],
+    }
+
+    async def walk(browser, base, name, pages):
+        page = await browser.new_page(viewport={"width": 390, "height": 844},
+                                      service_workers="block")
+        try:
+            await page.goto(base + pages[0])
+            await _phone_shows(page, pages[0])
+            for path in pages[1:]:
+                await _phone_link(page, path)
+            beneath = pages[:-1] if pages[0] == "/" else ["/", *pages[:-1]]
+            for path in reversed(beneath):
+                if how == "back":
+                    await page.go_back()
+                else:
+                    await page.locator("a.back").first.click()
+                await _phone_shows(page, path)
+            # On the front page Back does nothing, however it was reached.
+            await page.go_back()
+            await page.wait_for_timeout(200)
+            await _phone_shows(page, "/")
+        except AssertionError as error:
+            raise AssertionError(f"{name}: {error}") from error
+        finally:
+            await page.close()
+
+    async with _live_server(app) as base, async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        for name, pages in routes.items():
+            await walk(browser, base, name, pages)
+        await browser.close()
+
+
+@pytest.mark.browser
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["back", "arrow"])
+async def test_a_phones_back_from_a_sub_issues_work_is_the_page_before(tmp_path, how):
+    """#6040: on a phone, a sub-issue's Work steps back to where it was opened from, not to
+    its parent's Work (#3691), though its ← still links there."""
+    from conftest import async_playwright
+    from test_web import _live_server
+
+    app = _tree_app(tmp_path)
+    parent = work_href(WorkRef("eerovil/agentdeck", 40).work_id)
+    child = work_href(WorkRef("eerovil/agentdeck", 50).work_id)
+    async with _live_server(app) as base, async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        for pages in (["/", child], ["/", parent, child], [child]):
+            page = await browser.new_page(viewport={"width": 390, "height": 844},
+                                          service_workers="block")
+            await page.goto(base + pages[0])
+            await _phone_shows(page, pages[0])
+            for path in pages[1:]:
+                await _phone_link(page, path)
+            assert await page.locator("a.back").first.get_attribute("href") == parent
+            for path in reversed(pages[:-1] or ["/"]):
+                if how == "back":
+                    await page.go_back()
+                else:
+                    await page.locator("a.back").first.click()
+                await _phone_shows(page, path)
+            await page.close()
+        await browser.close()
+
+
+@pytest.mark.browser
+@pytest.mark.asyncio
+async def test_a_phones_back_does_nothing_on_the_front_page(tmp_path):
+    """#6040: Back on the front page leaves it as it is, scroll and typed text included, and
+    adds no steps; a row still opens its chat and Back returns once. The house reaches the
+    front page past a chat opened from another. A reload, a notification over an open chat and
+    an entry with no number keep Back on a real page."""
+    from conftest import async_playwright
+    from test_web import _live_server
+
+    app = _browser_app(tmp_path)
+    await app.state.work_overview.refresh()
+    chat, manual = "/sessions/claude_code:test:worker", "/sessions/claude_code:test:manual"
+    work = work_href(WORK.work_id)
+    async with _live_server(app) as base, async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        page = await browser.new_page(viewport={"width": 390, "height": 500},
+                                      service_workers="block")
+        await page.goto(base + "/")
+        await _phone_shows(page, "/")
+        await page.evaluate("""() => { window.__same = true;
+            const box = document.createElement('textarea'); box.id = 'typed';
+            document.querySelector('main').append(box); box.value = 'half a thought';
+            const tall = document.createElement('div'); tall.style.height = '2000px';
+            document.querySelector('main').append(tall); scrollTo(0, 120); }""")
+        as_left = "() => [window.__same, document.getElementById('typed')?.value, scrollY]"
+        entries = await page.evaluate("history.length")
+        for _ in range(3):
+            await page.go_back()
+            await page.wait_for_timeout(200)
+            await _phone_shows(page, "/")
+            assert await page.evaluate(as_left) == [True, "half a thought", 120]
+        assert await page.evaluate("history.length") == entries
+
+        row = page.locator(f'[data-work-id="{WORK.work_id}"] a.fr-body').first
+        await row.click()
+        await page.wait_for_function(
+            "!!document.querySelector('.session-detail') && location.pathname !== '/'")
+        await page.go_back()
+        await _phone_shows(page, "/")
+        await page.go_back()
+        await page.wait_for_timeout(200)
+        await _phone_shows(page, "/")
+        assert (await page.evaluate(as_left))[:2] == [True, "half a thought"]
+
+        # The house, from a chat opened from another chat, and from a Work.
+        for pages in ((chat, manual), (chat, work), (work, chat)):
+            for path in pages:
+                await _phone_link(page, path)
+            await page.locator("header.topbar a.brand").click()
+            await _phone_shows(page, "/")
+            await page.go_back()
+            await page.wait_for_timeout(200)
+            await _phone_shows(page, "/")
+
+        # ...and past the entry pocket mode leaves beneath a chat opened under it, which
+        # copies the number of the chat it lay over.
+        await page.evaluate("path => AgentDeckSessionNavigation.open(path)", chat)
+        await _phone_shows(page, chat)
+        await page.evaluate("AgentDeckPocketMode.enter()")
+        await page.wait_for_function("document.documentElement.classList.contains('pocket-on')")
+        await page.evaluate("path => AgentDeckSessionNavigation.open(path)", manual)
+        await _phone_shows(page, manual)
+        await page.evaluate("AgentDeckPocketMode.leave()")
+        await page.locator("header.topbar a.brand").click()
+        await _phone_shows(page, "/")
+        await page.go_back()
+        await page.wait_for_timeout(200)
+        await _phone_shows(page, "/")
+
+        # A notification over an open chat, then a reload there: Back is that chat still.
+        await _phone_link(page, chat)
+        await page.goto(base + manual)
+        await _phone_shows(page, manual)
+        await page.reload()
+        await _phone_shows(page, manual)
+        await page.go_back()
+        await _phone_shows(page, chat)
+        await page.locator("a.back").first.click()
+        await _phone_shows(page, "/")
+        await page.reload()
+        await _phone_shows(page, "/")
+        await page.go_back()
+        await page.wait_for_timeout(200)
+        await _phone_shows(page, "/")
+
+        # An entry from before the numbers: ← is the front page.
+        await _phone_link(page, "/inbox")
+        await page.evaluate("history.replaceState({agentdeckMobileLayer: 'list'}, '')")
+        await page.reload()
+        await _phone_shows(page, "/inbox")
+        await page.locator("a.back").first.click()
+        await _phone_shows(page, "/")
         await browser.close()
 
 

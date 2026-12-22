@@ -56,27 +56,29 @@ enabled = false
 # generated once and stored in the DB, never here.
 subject = ""                       # e.g. "mailto:you@example.com"
 
-# Who reviews each new ready head of a Work's pull request (#3640). "chatgpt" needs a
-# [chat_board] review-chat repository and is read as "off" without one; "off" leaves the
-# review to a person's Merge press. "claude" or "codex" starts a deck-owned review chat in a
-# throwaway checkout of the head, beside the Work chat's checkout, and its verdict and
-# findings reach the Work through `agentdeck deck-request`.
-# Either one with `pool_account` runs every code review as one prepared call with no tools over
-# the whole Work, in every repository; this needs Linux with a systemd user session. The pool
-# turns on by itself within minutes of a restart, unless [chat_board] names a repository: then
-# it waits for a step by hand, and the deck says so. Without a pool a code review can only be a
-# chat, and none starts while `chat_reviews` is false, whatever `reviewer` names. Setting it to
-# true deliberately turns on review chats without a pool; one can use many times the tokens of
-# a prepared call.
-# Design reviews, and a review a person starts by hand, are chats with or without it.
-# [review]
-# reviewer = "claude"                    # or "codex"
-# pool_account = "claude_code:personal"  # "<provider>:<label>" of one [[accounts]] entry of
-#                                        # that provider; "codex:<label>" with "codex"
-# chat_reviews = false  # true deliberately allows review chats without a pool (see above)
-# account = ""          # only this account reviews; empty: the project's own accounts, and the
-#                       # pool's for a repository no project names
-# max_reviewers = 2     # host-wide cap; unset (the default) runs every review at once
+# The Work Controller runs Works: it starts an agent on each open issue with one of the labels,
+# has its pull request reviewed, and merges it. Nothing starts or merges while it is off, or for a
+# repository not listed here. `agentdeck-init` writes this for the first repository; add a block
+# for each further one, and restart agentdeck-services after switching it on.
+#[work_controller]
+#enabled = true
+#dispatch = true
+#[[work_controller.repositories]]
+#repository = "you/agent-tasks"
+#checkout = "~/agent-tasks"          # its main checkout here; each Work gets a worktree in it
+#base = "main"
+#account = "claude_code:main"        # preferred while it has room; "<provider>:<label>"
+#merge_method = "squash"             # or "merge", "rebase"
+#review_only = true                  # the review and your Merge press are enough. Without it,
+#                                    # name required_checks = ["<CI check>"] or tests
+#live_check = false                  # true: the agent checks each merge where it is deployed
+
+# Every pull request the Work Controller runs is reviewed by an agent of its own before it can
+# merge, with the skill `rate-my-pr` (scripts/install-skills.sh): on a Claude account, or on
+# Codex when the deck has no Claude account.
+#[review]
+#account = ""          # try this account first; empty: the one with the most room
+#max_reviewers = 2     # unset (the default) runs every review at once
 
 [assistant]
 enabled = false

@@ -748,12 +748,10 @@ class Outcome:
     #: ``merged`` / ``closed`` for a pull request; "" when unknown.
     state: str = ""
     #: Whether it is surely CI: a check run, check suite or workflow run. A deploy reports as
-    #: a deployment status or, like Vercel, as a commit status, so neither is CI here; only
-    #: surely-CI green on a ready head is the deck's own to settle (#4253, ``CI_EVENTS``).
+    #: a deployment status or, like Vercel, as a commit status, so neither is CI here
+    #: (``CI_EVENTS``).
     ci: bool = False
-    #: The names of the commit statuses the result rests on. In a repository whose manifest
-    #: names its deploy status, a pull request's or a push's build is CI too (#4726,
-    #: ``status_is_ci``).
+    #: The names of the commit statuses the result rests on.
     statuses: tuple[str, ...] = ()
     #: Whether a check run is among the results too: a read at the timeout may find a named
     #: wait's check runs beside its commit statuses (#5105 helper checks).
@@ -809,44 +807,6 @@ def match(request: WakeRequest, delivery: Delivery) -> Outcome | None:
         ci=delivery.event in CI_EVENTS,
         statuses=(name,) if delivery.event == "status" else (),
     )
-
-
-#: The last word of a commit status that reports a build of a pull request or of a push.
-BUILD_ENDS = (["pr"], ["push"])
-#: The last word of a commit status that reports a pull request's own build: the test the
-#: merge waits for. A push build may make the image a preview or a tester needs (#5105).
-PULL_BUILD_END = ["pr"]
-
-
-def merge_test_wait(name: str, statuses: tuple[str, ...], runs: bool = False) -> bool:
-    """Whether a green result ``statuses`` brought to a commit wait named ``name`` is only
-    the test the deck's merge waits for, so the wait was for the merge (#5105).
-
-    A wait naming no check waited for CI as a whole. A wait naming a check waits for that
-    check: only a pull request's build (``continuous-integration/drone/pr``) is the merge's
-    test. One naming a push build, an image build or any check run may be for work the merge
-    does not do, such as a preview copy or a tester's hand-over, so its result wakes. So
-    does one whose result has a check run in it (``runs``), beside any status."""
-    if not name.strip():
-        return True
-    pull_builds = all(_words(status)[-1:] == PULL_BUILD_END for status in statuses)
-    return not runs and bool(statuses) and pull_builds
-
-
-def status_is_ci(deploy_name: str, context: str) -> bool:
-    """Whether the commit status ``context`` is surely CI in a repository whose production
-    deploy reports as the status ``deploy_name`` (``[[repos]] deploy_name``, #4726).
-
-    Drone reports its pull-request and push builds as commit statuses
-    (``continuous-integration/drone/pr``, ``…/push``), and its deploys too
-    (``…/drone/promote/production``, ``…/drone/promote/staging``). Only a status whose name
-    ends in the word ``pr`` or ``push`` is a build; every other one (a promotion, or another
-    service's such as Vercel's) may be a deploy and still wakes the chat, and so does one that
-    carries the deploy name, however long the manifest writes it. Without a deploy name
-    nothing is sure, so none is CI, as before."""
-    have = _words(context)
-    named = deploy_name.strip().lower()
-    return bool(_words(named)) and named not in context.lower() and have[-1:] in BUILD_ENDS
 
 
 _WORD_RE = re.compile(r"[^\W_]+")
@@ -2588,19 +2548,6 @@ def register(
     return registry.add(request)
 
 
-def settled_head(row: dict, sha: str) -> bool:
-    """Whether a cached pull-request row's head is ``sha`` and the release settles its green
-    CI (#4253): the head of an open, non-draft pull request it will merge, or of one it
-    merged, whose deploy wait and live check it now carries. Green CI landing after the
-    merge is the same result, so it wakes nobody either (#4253 review); a pull request
-    closed without a merge settles nothing."""
-    if not sha or not str(row.get("headRefOid") or "").lower().startswith(sha.lower()):
-        return False
-    if row.get("mergedAt") or str(row.get("state") or "").lower() == "merged":
-        return True
-    return str(row.get("state") or "").lower() == "open" and not row.get("isDraft")
-
-
 def register_deck_wait(
     registry: WakeOnRegistry,
     streams_root: Path | str,
@@ -2679,8 +2626,6 @@ class WakeOnService:
         | None = None,
         ask_review: Callable[[str, int, str], Awaitable[str]] | None = None,
         recover_review: Callable[[str, int], Awaitable[str]] | None = None,
-        ready_head: Callable[[WakeRequest], bool] = lambda request: False,
-        deploy_name: Callable[[str], str] = lambda repository: "",
         release_notices: Callable[[str, datetime], Iterable[str]] = lambda chat_id, since: (),
         owns_pull: Callable[[WakeRequest], bool] = lambda request: False,
         check_env: Callable[[str], dict[str, str]] = lambda session_key: {},
@@ -2707,10 +2652,8 @@ class WakeOnService:
         # The routine wakes the deck settles itself (#4253). ``live_read`` reads a timed-out
         # merge or CI wait from GitHub (``read_live``); ``ask_review`` asks for a fresh review
         # of a pull request whose review chat closed with no verdict, answering "" when asked
-        # (or already asked) and the refusal in words otherwise; ``ready_head`` says, from
-        # cached rows alone, whether a commit wait's commit is the head of an open, non-draft
-        # pull request the release merges, or of one it merged (``settled_head``);
-        # ``release_notices`` lists the release's message ids stored for a chat since a time.
+        # (or already asked) and the refusal in words otherwise; ``release_notices`` lists
+        # the release's message ids stored for a chat since a time.
         # None of the reads blocks the event loop.
         self._live_read = live_read
         self._ask_review = ask_review
@@ -2719,10 +2662,6 @@ class WakeOnService:
         # deadline it moved the wait to, by wait id.
         self._recover_review = recover_review
         self._review_progress = review_progress
-        self._ready_head = ready_head
-        # The commit status a repository's manifest names as its production deploy, or ""
-        # (#4726): its other green statuses on a ready head are CI the deck settles too.
-        self._deploy_name = deploy_name
         self._release_notices = release_notices
         # Whether a merge wait's chat owns the Work of its pull request, in a repository the
         # release merges (#4753): the release then tells it of the merge itself, so the wake
@@ -3657,26 +3596,14 @@ class WakeOnService:
         self.registry.mark_failed_told(request.id, request.failed_at)
 
     def _deliver(self, request: WakeRequest, outcome: Outcome, *, read: bool = False) -> None:
-        """Wake the chat with a result, unless the deck already settles it (#4253): green CI
-        on the head of a ready pull request the release merges or merged, on a wait for the
-        merge's own tests (a deploy's result, or a named check the merge does not wait for,
-        at that head still wakes it, #5105), or a merge the release's own
-        notice told the chat of in the last ``MERGE_TOLD_S``."""
+        """Wake the chat with a result, unless the deck already settles it (#4253): a merge
+        the release's own notice told the chat of in the last ``MERGE_TOLD_S``."""
         if request.held_text:
             return  # held already: a delivery read again changes nothing
         quiet = ""
         hold = False
         try:
-            if (
-                request.kind == KIND_COMMIT
-                and outcome.state == "success"
-                and (outcome.ci or outcome.statuses)
-                and self._ready_head(request)
-                and self._surely_ci(request, outcome)
-                and merge_test_wait(request.name, outcome.statuses, outcome.ci or outcome.runs)
-            ):
-                quiet = "green on the head of a ready pull request the deck merges"
-            elif request.kind == KIND_PULL_REQUEST and outcome.state == "merged":
+            if request.kind == KIND_PULL_REQUEST and outcome.state == "merged":
                 since = datetime.now(UTC) - timedelta(seconds=MERGE_TOLD_S)
                 ids = self._release_notices(request.chat_id, since)
                 if merge_notice_told(ids, f"{request.repository}#{request.number}"):
@@ -3689,15 +3616,6 @@ class WakeOnService:
             log.info(
                 "wake-on: ended %s's wait on %s: %s", request.session_key, request.target, quiet
             )
-            if request.kind == KIND_COMMIT:
-                # Green CI at a ready head is news the agent need not act on (#4306): once
-                # per chat and commit, however many of its waits it ends.
-                self._keep_note(
-                    request,
-                    f"wake-on:ci-green:{request.chat_id}:{request.repository}@{request.sha}",
-                    f"AgentDeck: CI passed at {request.sha[:12]} in {request.repository}, the"
-                    " head of a ready pull request the deck merges; your wait on it ended.",
-                )
             self._retry_at.pop(request.id, None)
             self.registry.remove([request.id])
             self._forget(request.id)
@@ -3737,14 +3655,6 @@ class WakeOnService:
         claimed = self.registry.claim_held(request.id)
         if claimed is not None:
             self._fire(claimed, claimed.pending_text)
-
-    def _surely_ci(self, request: WakeRequest, outcome: Outcome) -> bool:
-        """Whether a green result is CI and no deploy: check runs alone (``Outcome.ci``), or
-        commit statuses that are all CI by the repository's deploy name (#4726)."""
-        if not outcome.statuses:
-            return outcome.ci
-        name = self._deploy_name(request.repository)
-        return bool(name) and all(status_is_ci(name, status) for status in outcome.statuses)
 
     def _keep_note(self, request: WakeRequest, note_id: str, text: str) -> bool:
         """Keep ``text`` for ``request``'s chat's next message, waking nothing (#4306). A note

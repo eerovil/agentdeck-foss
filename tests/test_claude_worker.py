@@ -2047,6 +2047,104 @@ async def test_message_closes_open_question_before_reaching_the_chat(tmp_path):
     await host.stop()
 
 
+async def test_a_question_marked_to_keep_working_lets_the_turn_go_on(tmp_path):
+    # #6045: the marked call returns at once and its question stays open; every other call
+    # holds its turn as before.
+    from agentdeck.providers.claude_code.worker import QUESTION_KEEP_WORKING
+
+    host, spawned = _host(tmp_path)
+    await host.deliver("issue-1", "start", cwd=str(tmp_path), delegated=False)
+    proc = spawned[0]["process"]
+    both = [{"question": p, "header": "h", "options": [{"label": "a"}]} for p in ("A?", "B?")]
+
+    async def ask(request_id, metadata, questions=both, tool="AskUserQuestion"):
+        tool_input = {"questions": questions, "metadata": metadata}
+        proc.stdout.emit({"type": "control_request", "request_id": request_id, "request": {
+            "subtype": "can_use_tool", "tool_name": tool, "input": tool_input}})
+        await _settle()
+
+    def worker():
+        return host.snapshot()["workers"]["issue-1"]
+
+    def answers_to(request_id):
+        return [
+            line["response"]["response"] for line in proc.stdin.lines
+            if line["type"] == "control_response"
+            and line["response"]["request_id"] == request_id
+        ]
+
+    mark = {"source": "keep-working"}
+    await ask("k1", mark)
+    assert answers_to("k1") == [{"behavior": "deny", "message": QUESTION_KEEP_WORKING}]
+    assert worker()["pending_interaction"] is None and worker()["turn_active"]
+    box = worker()["open_questions"]
+    assert [q["id"] for q in box["questions"]] == ["k1.0", "k1.1"]
+    # The answer reaches the running turn as one message, however often it is tapped.
+    for _ in range(2):
+        await host.answer("issue-1", box["id"], answers={"k1.0": ["a"]}, decision="accept")
+    sent = [line for line in proc.stdin.lines if line["type"] == "user"]
+    assert len(sent) == 2 and "«A?»: a" in sent[-1]["message"]["content"][-1]["text"]
+    assert len(answers_to("k1")) == 1
+    assert [q["id"] for q in worker()["open_questions"]["questions"]] == ["k1.1"]
+
+    for n, other in enumerate((None, "keep-working", {}, {"source": "Keep"}, {"source": [1]})):
+        await ask(f"held{n}", other)
+        assert answers_to(f"held{n}") == []
+        assert worker()["pending_interaction"]["id"] == f"held{n}"
+    # Nothing to show, so nobody could answer it later; and never a permission prompt.
+    await ask("empty", mark, questions=[])
+    await ask("gate", mark, tool="Bash")
+    assert answers_to("empty") == answers_to("gate") == []
+    await host.stop()
+
+
+async def test_a_keep_working_release_is_claimed_before_it_is_written(tmp_path, monkeypatch):
+    # #6045: a write that reached nothing leaves the question held, one that may have reached
+    # the CLI is not repeated, and an answer given meanwhile goes in as a message.
+    from agentdeck.providers.claude_code.worker import WorkerError
+
+    host, spawned = _host(tmp_path)
+    await host.deliver("issue-1", "start", cwd=str(tmp_path), delegated=False)
+    proc, live = spawned[0]["process"], host._live["issue-1"]
+    write = host._write
+    fail: list = []
+
+    async def failing(target, payload, **kwargs):
+        if payload["type"] == "control_response" and fail:
+            assert live.pending_interaction is None, "claimed before the write"
+            raise fail.pop()
+        await write(target, payload, **kwargs)
+
+    monkeypatch.setattr(host, "_write", failing)
+
+    async def ask(request_id):
+        proc.stdout.emit({"type": "control_request", "request_id": request_id, "request": {
+            "subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": {
+                "questions": [{"question": f"{request_id}?", "options": [{"label": "a"}]}],
+                "metadata": {"source": "keep-working"}}}})
+        await _settle()
+
+    fail.append(WorkerError("gone"))
+    await ask("unsent")
+    assert live.pending_interaction["request_id"] == "unsent"
+    result = await host.answer("issue-1", "unsent", answers={"0": ["a"]}, decision="accept")
+    assert result.accepted
+    assert proc.stdin.lines[-1]["response"]["response"]["behavior"] == "allow"
+
+    fail.append(WorkerError("drain", write_started=True))
+    await ask("unsure")
+    assert live.pending_interaction is None
+    lines = len(proc.stdin.lines)
+    box = host.snapshot()["workers"]["issue-1"]["open_questions"]
+    await host.answer("issue-1", box["id"], answers={"unsure.0": ["a"]}, decision="accept")
+    assert [line["type"] for line in proc.stdin.lines[lines:]] == ["user"]
+    # The reader lives on, and a log read again after a restart opens nothing twice.
+    await ask("unsure")
+    assert host.snapshot()["workers"]["issue-1"]["open_questions"] is None
+    assert live.pending_interaction is None
+    await host.stop()
+
+
 async def test_open_questions_stack_and_are_answered_one_at_a_time(tmp_path):
     # Several questions stay open at once, and any one of them can be answered or
     # dismissed on its own (#3451).
@@ -2080,6 +2178,12 @@ async def test_open_questions_stack_and_are_answered_one_at_a_time(tmp_path):
     await _settle()
     assert [q["id"] for q in view()["questions"]] == ["r2.0", "r2.1", "r1.0"]
     assert view()["dismissible"] is True
+    # A board answer must still cover the whole asking.
+    before = view()
+    result = await host.answer(
+        "issue-1", before["id"], answers={"r1.0": ["a"]}, decision="answer-all"
+    )
+    assert not result.accepted and view() == before
     # Only the older question answered while the turn waits inside the newer one: the
     # whole submit goes back as the newer one's tool answer, naming what stays open.
     await host.answer("issue-1", view()["id"], answers={"r1.0": ["a"]}, decision="accept")

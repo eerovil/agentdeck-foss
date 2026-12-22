@@ -27,6 +27,9 @@
 # bundled create-skill skill says never to write there. ~/.cursor/skills is the
 # personal skill root, and unlike ~/.claude/skills and ~/.codex/skills — which
 # cursor-agent also scans — it needs no third-party-extensibility opt-in.
+#
+# Named skills (`install-skills.sh rate-my-pr`) install alone, without the lessons:
+# `agentdeck-init` puts only the review skill in a new user's folders.
 set -euo pipefail
 
 SRC_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../skills" && pwd)"
@@ -93,6 +96,7 @@ install_flavour() {  # <skill> <flavour-subdir> <dest-skills-root>
 for skill_dir in "$SRC_ROOT"/*/; do
   skill_dir="${skill_dir%/}"
   skill="${skill_dir##*/}"
+  if [ "$#" -gt 0 ] && [[ " $* " != *" $skill "* ]]; then continue; fi
   echo "$skill:"
   for cdir in $CLAUDE_SKILL_DIRS; do
     install_flavour "$skill" claude "$cdir"
@@ -108,7 +112,7 @@ done
 # AGENTS.md. A copy, not an import: Codex has no @import. Only the text between the
 # markers is ever rewritten; a person's own rules around it are left alone.
 LESSONS="$SRC_ROOT/../docs/agents/lessons.md"
-if [ -f "$LESSONS" ]; then
+if [ "$#" -eq 0 ] && [ -f "$LESSONS" ]; then
   echo "lessons:"
   targets=()
   for cdir in $CLAUDE_SKILL_DIRS; do

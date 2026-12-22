@@ -56,6 +56,11 @@ def quote_operator_text(text: str, *, cut_note: str = "the whole answer is in th
     text = text.strip()
     if len(text) > MAX_TEXT:
         text = text[:MAX_TEXT].rstrip() + f"\n\n[… cut here; {cut_note}]"
+    return quote_lines(text)
+
+
+def quote_lines(text: str) -> str:
+    """Quote every line without cutting a structured question in half."""
     lines = text.replace("<!--", "&lt;!--").splitlines()
     return "\n".join(f"> {line}" if line.strip() else ">" for line in lines)
 

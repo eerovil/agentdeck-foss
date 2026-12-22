@@ -20,6 +20,7 @@ from httpx import ASGITransport, AsyncClient
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import expect
 
+from agentdeck import app as app_module
 from agentdeck import mac_runner
 from agentdeck.app import create_app
 from agentdeck.assistant import AssistantInsight, AssistantView
@@ -3013,9 +3014,13 @@ async def test_restarting_screen_replaces_a_gateway_error_on_navigation(tmp_path
                     };
                     const mockCaches = { open: async () => cache, keys: async () => [],
                                          match: async () => null, delete: noop };
-                    const cachedAsset = new Response('CACHED ASSET');
+                    const cachedAsset = new Response('CACHED ASSET', {
+                        headers: { 'cache-control': opts.cacheControl || 'public, no-cache' } });
                     if (opts.url.includes('/static/') && opts.cachedAsset) {
-                        cache.match = async () => cachedAsset;
+                        // Like the real cache: another `?v=` matches only with ignoreSearch.
+                        cache.match = async (req, how) => (
+                            (how && how.ignoreSearch) || !opts.otherVersion
+                                ? cachedAsset : undefined);
                     }
                     let aborted = false;
                     const mockFetch = async (req, init) => {
@@ -3060,6 +3065,9 @@ async def test_restarting_screen_replaces_a_gateway_error_on_navigation(tmp_path
                 }
 
                 const NAV = 'https://deck.example/sessions/claude_code:test:sid1';
+                const KEPT = { url: 'https://deck.example/static/app.css?v=abc', mode: 'no-cors',
+                               status: 200, body: 'FROM THE SERVER', cachedAsset: true,
+                               cacheControl: 'public, max-age=31536000, immutable' };
                 return {
                     proxy502: await run({ url: NAV, mode: 'navigate', status: 502,
                                           body: '502 Bad Gateway' }),
@@ -3084,6 +3092,10 @@ async def test_restarting_screen_replaces_a_gateway_error_on_navigation(tmp_path
                     slowAsset: await run({ url: 'https://deck.example/static/htmx.min.js',
                                            mode: 'no-cors', status: 200, body: 'FULL SCRIPT',
                                            slowBody: true, cachedAsset: true }),
+                    // #6046: the server said this address never changes, so it is not asked.
+                    keptAsset: await run({ ...KEPT }),
+                    keptAssetOfAnotherVersion: await run({ ...KEPT, otherVersion: true }),
+                    askedAsset: await run({ ...KEPT, cacheControl: 'public, no-cache' }),
                     // No cached copy (a file outside the precache, or the first
                     // load after a deploy): a late answer is still waited for.
                     lateUncachedAsset: await run({
@@ -3123,6 +3135,9 @@ async def test_restarting_screen_replaces_a_gateway_error_on_navigation(tmp_path
     assert results["hungAsset"]["aborted"] is True
     assert results["slowAsset"]["body"] == "FULL SCRIPT"
     assert results["slowAsset"]["aborted"] is False
+    assert results["keptAsset"]["body"] == "CACHED ASSET"
+    assert results["keptAssetOfAnotherVersion"]["body"] == "FROM THE SERVER"
+    assert results["askedAsset"]["body"] == "FROM THE SERVER"
     assert results["lateUncachedAsset"]["body"] == "LATE SCRIPT"
     assert results["lateUncachedAsset"]["aborted"] is False
 
@@ -3483,8 +3498,6 @@ async def test_a_page_left_open_installs_a_deploys_worker_and_reloads(
 ):
     """A deploy changes `/sw.js` under a page that never navigates: shown again, or its
     stream open again, the page installs the new worker and reloads (#4645)."""
-    from agentdeck.web import routes_pwa
-
     app = _continuable_session_app(tmp_path, monkeypatch)
     async with _live_server(app) as base, async_playwright() as playwright:
         browser = await playwright.chromium.launch()
@@ -3492,7 +3505,7 @@ async def test_a_page_left_open_installs_a_deploys_worker_and_reloads(
         page = await _settled_worker_page(context, f"{base}/chats")
         # Past the load's own check and any of the streams' (CHECK_GAP_MS).
         await page.wait_for_timeout(2500)
-        monkeypatch.setattr(routes_pwa, "cache_stamp", lambda: "the-next-deploy")
+        app.state.templates.env.globals["asset_ver"] = "the-next-deploy"
         await page.wait_for_timeout(1000)
         assert await page.evaluate("() => window.__preReload") is True
         await page.evaluate("name => document.dispatchEvent(new Event(name))", event)
@@ -8293,6 +8306,7 @@ async def test_opening_session_card_acknowledges_and_times_navigation(tmp_path):
 
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
     action_script = (static_dir / "action_timing.js").read_text()
+    stack_script = (static_dir / "mobile_session_stack.js").read_text()
     navigation_script = (static_dir / "session_navigation.js").read_text()
     htmx_script = (static_dir / "htmx.min.js").read_text()
     sse_script = (static_dir / "sse.js").read_text()
@@ -8347,6 +8361,10 @@ async def test_opening_session_card_acknowledges_and_times_navigation(tmp_path):
                 elif path == "/static/action_timing.js":
                     await route.fulfill(
                         status=200, content_type="text/javascript", body=action_script
+                    )
+                elif path == "/static/mobile_session_stack.js":
+                    await route.fulfill(
+                        status=200, content_type="text/javascript", body=stack_script
                     )
                 elif path == "/static/session_navigation.js":
                     await route.fulfill(
@@ -9205,7 +9223,11 @@ async def test_direct_session_navigation_is_timed_and_compressed(tmp_path):
     assert "total;dur=" in response.headers["server-timing"]
 
 
-async def test_static_assets_are_compressed_and_always_revalidated(tmp_path):
+async def test_a_browser_keeps_only_this_deploys_own_static_files(tmp_path, monkeypatch):
+    static = tmp_path / "static"
+    shutil.copytree(app_module._STATIC_DIR, static)
+    monkeypatch.setattr(app_module, "_STATIC_DIR", static)
+    monkeypatch.setattr("agentdeck.web.routes_pwa._STATIC_DIR", static)
     app = _app_with_state(tmp_path)
     asset_version = app.state.templates.env.globals["asset_ver"]
     async with _client(app) as client:
@@ -9218,9 +9240,30 @@ async def test_static_assets_are_compressed_and_always_revalidated(tmp_path):
 
         # A diagram frame has no origin, so only the vendored libraries are CORS-readable.
         vendored = await client.get("/static/vendor/mermaid-elk/mermaid-layout-elk.esm.min.mjs")
+        vendored_versioned = await client.get(
+            f"/static/vendor/mermaid-elk/mermaid-layout-elk.esm.min.mjs?v={asset_version}"
+        )
+        unchanged = await client.get(
+            f"/static/app.css?v={asset_version}",
+            headers={"If-None-Match": unversioned.headers["etag"]},
+        )
+        # A deploy puts new files on disk while the old process still answers (#6046).
+        (static / "app.css").write_text("body { color: red }")
+        half_deployed = await client.get(f"/static/app.css?v={asset_version}")
+        untouched = await client.get(f"/static/sse.js?v={asset_version}")
+        worker = await client.get("/sw.js")
 
+    kept = "public, max-age=31536000, immutable"
     assert versioned.headers["content-encoding"] == "gzip"
-    assert versioned.headers["cache-control"] == "public, no-cache"
+    assert versioned.headers["cache-control"] == kept
+    assert (unchanged.status_code, unchanged.headers["cache-control"]) == (304, kept)
+    assert untouched.headers["cache-control"] == kept
+    # The worker changes with the process, not the disk, so a page loaded now reloads then.
+    assert f"agentdeck-static-{asset_version}'" in worker.text
+    assert half_deployed.text == "body { color: red }"
+    assert half_deployed.headers["cache-control"] == "public, no-cache"
+    # The version does not cover subfolders, so a version in the address proves nothing there.
+    assert vendored_versioned.headers["cache-control"] == "public, no-cache"
     assert unversioned.headers["cache-control"] == "public, no-cache"
     assert stale_version.headers["cache-control"] == "public, no-cache"
     assert vendored.headers["access-control-allow-origin"] == "*"
@@ -9256,6 +9299,7 @@ async def test_closing_a_session_restores_the_live_list_without_reloading_it(tmp
 
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
     scripts = {
+        "/static/mobile_session_stack.js": (static_dir / "mobile_session_stack.js").read_text(),
         "/static/session_navigation.js": (static_dir / "session_navigation.js").read_text(),
         "/static/htmx.min.js": (static_dir / "htmx.min.js").read_text(),
         "/static/sse.js": (static_dir / "sse.js").read_text(),
@@ -13188,13 +13232,15 @@ async def test_account_detail_back_returns_to_its_source_page(tmp_path):
         await page.locator("[data-account-back]").click()
         await page.wait_for_url(base + f"/sessions/{key}")
 
-        # A direct entry has no usable source and follows the fallback href.
-        direct = await browser.new_page(
-            viewport={"width": 320, "height": 800}, service_workers="block"
-        )
-        await direct.goto(base + "/accounts/claude_code%3Atest")
-        await direct.locator("[data-account-back]").click()
-        await direct.wait_for_url(base + "/accounts")
+        # A direct entry has no page before it: on a phone the front page (#6040), on a
+        # desktop the fallback href.
+        for width, lands in ((320, "/"), (1200, "/accounts")):
+            direct = await browser.new_page(
+                viewport={"width": width, "height": 800}, service_workers="block"
+            )
+            await direct.goto(base + "/accounts/claude_code%3Atest")
+            await direct.locator("[data-account-back]").click()
+            await direct.wait_for_url(base + lands)
         await browser.close()
 
 

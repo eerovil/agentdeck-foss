@@ -135,6 +135,10 @@ class CodexRuntimeClient(RuntimeSocketClient):
     def interaction(self, thread_id: str) -> PendingInteraction | None:
         return _interaction(self._state.get(thread_id, {}).get("interaction"))
 
+    def pending_ids(self, thread_id: str) -> set[str] | None:
+        ids = self._state.get(thread_id, {}).get("pending_ids")
+        return set(ids) if isinstance(ids, list) else None
+
     def forget_interaction(self, thread_id: str, question_ids: Iterable[str] = ()) -> None:
         """Take an answer held for the runtime out of the copy kept here (#4106).
 

@@ -432,6 +432,7 @@ async def dashboard(request: Request) -> Response:
     from .work_view import (
         StepTimes,
         chats_front,
+        chats_starred,
         front_row_html,
         opened_rows,
         render_chat_rows,
@@ -463,7 +464,9 @@ async def dashboard(request: Request) -> Response:
         chats = chats_front(request.app, work_overview)
         listed = {
             "chat_list": render_chat_rows(templates, chats, "list", renders=renders),
-            "chat_stars": render_chat_rows(templates, chats, "starred", renders=renders),
+            "chat_stars": render_chat_rows(
+                templates, chats_starred(work_overview), "starred", renders=renders
+            ),
             "chat_more": render_chats_more(templates, work_overview) if work_overview else "",
         }
     else:
@@ -951,8 +954,8 @@ async def starting_chat(request: Request, token: str) -> RedirectResponse:
     the chat list on its own — but the link itself outlives the page: a Continue handoff
     writes it into a message for a person to click later, and the machine callbacks
     answer with it. So it forwards to the chat once the token names one. A start still under
-    way is waited for a little first (#5891): a New work receipt links here, and opens it
-    by itself, about two seconds before the chat is named. One that never binds lands on
+    way is waited for a little first (#5891): a New work receipt links here
+    about two seconds before the chat is named. One that never binds lands on
     the chat list, where a chat that is running would be visible anyway.
     """
     from .routes_works import WORK_CHAT_POLL_S, WORK_CHAT_WAIT_S

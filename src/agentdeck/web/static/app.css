@@ -629,12 +629,6 @@ body.usage-open .limit-bars { display: flex; }
 .card-latest .latest-scroll { display: block; }
 .card-latest .latest-line { display: block; margin-bottom: 2px; }
 .card-latest .latest-line.agent { color: var(--remote); }
-/* typewriter caret — a blinking bar shown while a reply is being revealed */
-.type-caret { display: inline-block; width: 1px; height: 1em; margin-left: 2px;
-  vertical-align: text-bottom; background: currentColor;
-  animation: type-caret-blink 1s steps(1) infinite; }
-@keyframes type-caret-blink { 50% { opacity: 0; } }
-@media (prefers-reduced-motion: reduce) { .type-caret { animation: none; } }
 @media (prefers-reduced-motion: reduce) { .card-latest.marquee .latest-scroll { animation: none; } }
 .latest-arrow { margin-right: 4px; opacity: .7; }
 /* Trailing question from the agent's last reply — the session is awaiting an
@@ -1098,8 +1092,6 @@ details.ev.deck-notice > .ev-text, details.deck-notes > .ev-text { margin-top: 4
   font-size: 12.5px; padding: 5px 10px;
   box-shadow: 0 2px 10px color-mix(in srgb, #000 35%, transparent); }
 .ev.tool-wait + .ev.tool-wait { display: none; }
-.tool-wait-label::after { content: ''; display: inline-block; width: 1.1em; text-align: left;
-  animation: think-dots 1.4s steps(1, end) infinite; }
 .tool-wait-label { display: block; flex: 1; min-width: 0; overflow: hidden;
   text-overflow: ellipsis; white-space: nowrap; }
 .tool-wait-elapsed { flex: none; margin-left: 8px; color: var(--muted);
@@ -1562,6 +1554,11 @@ details.ev.deck-notice > .ev-text, details.deck-notes > .ev-text { margin-top: 4
 .inject-form button:disabled, .new-chat button:disabled,
 .deck-setting button:disabled, .fork-form button:disabled { opacity: .55; }
 .fork-form button.fork-cancel { color: var(--fg); background: var(--panel2); }
+.repository-pick { display: flex; gap: 6px; }
+.repository-pick select { flex: 1 1 auto; min-width: 0; }
+.repository-pick .show-all-repositories { flex: none; padding: 0 10px; color: var(--fg);
+  background: var(--panel2); font-size: 12px; }
+.repository-pick .show-all-repositories[hidden] { display: none; }
 .composer-actions { display: flex; align-items: center; justify-content: space-between;
   gap: 10px; margin-top: 8px; }
 .composer-hint { flex: 1; min-width: 0; overflow: hidden; color: var(--muted);
@@ -1727,7 +1724,7 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
    a chip-sized line while closed, the row's full width once opened. */
 .new-work-check { display: flex; align-items: center; gap: 6px; }
 .new-work [hidden] { display: none; }
-.new-chat .new-work-check input { width: auto; margin: 0; padding: 0; }
+.new-chat .new-work-check input, .wd-draft-only input { width: auto; margin: 0; padding: 0; }
 .new-work-note { margin: 2px 0 0; color: var(--muted); font-size: 11px; }
 .new-work .composer-actions > span { color: var(--muted); font-size: 11px; }
 .new-work-receipt { margin: 0; font-size: 13px; }
@@ -1796,7 +1793,8 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
 .deck-setting-error { margin: 2px 0 0; color: var(--crit); font-size: 12px; }
 
 .pending-interaction { margin: 14px 0; padding: 14px; border: 1px solid #d79b27;
-  border-radius: 12px; background: color-mix(in srgb, #d79b27 10%, var(--panel)); }
+  border-radius: 12px; background: color-mix(in srgb, #d79b27 10%, var(--panel));
+  overflow-wrap: anywhere; }
 .pending-interaction:empty { display: none; }
 .pending-interaction:not(:has(h2)):not(.fr-panel-box) { display: none; }
 .question-advice { margin: 8px 0; padding: 7px 10px; border-left: 3px solid var(--ok, #4ec9a3);
@@ -1829,7 +1827,8 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
 .pending-interaction p { margin: 7px 0; }
 .pending-interaction pre { overflow-x: auto; margin: 9px 0; padding: 9px;
   border-radius: 7px; background: var(--panel2); white-space: pre-wrap; }
-.pending-interaction fieldset { margin: 12px 0; padding: 0; border: 0; }
+/* A fieldset grows to its widest unbreakable content unless told not to (#6018). */
+.pending-interaction fieldset { min-width: 0; margin: 12px 0; padding: 0; border: 0; }
 .pending-interaction legend { display: grid; gap: 3px; width: 100%; margin-bottom: 3px;
   font-weight: 600; }
 .pending-interaction legend span { color: var(--muted); font-size: .72rem;
@@ -2311,6 +2310,9 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
 .ch-strip::-webkit-scrollbar { display: none; }
 .ch-strip:not(:has(> .fr)) { display: none; }
 .front-page .fr:is(.ch-row, .ch-star) { display: block; padding: 0; }
+.front-page .fr.ch-row:has(> .op-form) { display: flex; align-items: center; }
+.ch-row:has(> .op-form) .ch-body { flex: 1; min-width: 0; }
+.ch-row > .op-form { flex: none; }
 .front-page .fr:is(.ch-row, .ch-star)[hidden] { display: none; }
 .front-page .fr:is(.ch-row, .ch-star)::before { content: none; }
 .front-page .fr.ch-star { flex: none; width: 68px; border: 0; }
@@ -2328,6 +2330,9 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
 .ch-try .ch-badge { background: var(--try); font-size: 8px; }
 .ch-done .ch-badge { background: var(--run); }
 .ch-tidy .ch-badge { background: var(--muted); }
+/* The face with the issue number under it (#5913); the column keeps the row's height. */
+.ch-lead { flex: none; display: grid; justify-items: center; gap: 3px; }
+.ch-num { color: var(--muted); font-size: 11px; line-height: 1; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .ch-main { flex: 1; min-width: 0; display: block; }
 .ch-top, .ch-under { display: flex; align-items: baseline; gap: 8px; }
 .front-page .ch-row .ch-name { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
@@ -2369,6 +2374,11 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
 .ch-list[data-ch-show="park"] .ch-row:not([data-ch-group="park"]),
 .ch-list[data-ch-show="done"] .ch-row:not([data-ch-group="done"]),
 .ch-list:not([data-ch-show="all"]) .front-older-bar { display: none; }
+/* Quiet rows fold under All (#6047); the Work open beside the list stays. */
+.ch-list[data-ch-quiet-fold] #works-chats > .ch-row[data-ch-quiet]:not(.is-open) { display: none; }
+.ch-quiet { display: block; width: 100%; min-height: 44px; margin: 0; padding: 0 12px; border: 0; background: none;
+  color: var(--muted); font: inherit; font-size: 13.5px; text-align: center; cursor: pointer; }
+.ch-quiet[hidden] { display: none; }
 .ch-none { margin: 0; padding: 18px 12px; color: var(--muted); }
 .ch-read { margin: 0; padding: 4px 0 8px; text-align: right; }
 .ch-read[hidden] { display: none; }
@@ -2383,6 +2393,10 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
 
 .front-switch { margin: 1rem 0; font-size: .85rem; }
 .front-switch a { color: var(--muted); }
+/* How Works are tested (#5922): one small muted line below the board, never two
+   on a phone (the issue's limit). */
+.front-tests { margin: .5rem 0; font-size: .72rem; color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* What voice mode's fast helper heard and said in one chat (#3475). */
 body.voice-log-page main { width: min(800px, 100%); }
@@ -3175,6 +3189,11 @@ a.fr-group-note:hover, a.fr-group-note:focus-visible { color: var(--fg); }
    button, at the button's size so nothing moves. */
 .ib-actions .op-form .fr-action.fr-taken { background: transparent; color: var(--fg);
   box-shadow: inset 0 0 0 1px var(--line); cursor: default; }
+/* An action that is not the suggested step (#6067): plain words under the opened card. */
+.ib-quiet { display: none; }
+.ib-card.fr-open > .ib-quiet { display: flex; justify-content: flex-end; order: 4; padding: 0 12px 6px; }
+.ib-quiet .fr-action { min-height: 44px; padding: 0 4px; border: 0; background: none; color: var(--muted);
+  font-size: 14px; font-weight: 400; }
 .ib-card > .fr-panel { margin: 0; padding: 0 12px 12px; font-size: 14px; line-height: 1.45; }
 .ib-card .fr-panel-said { margin: 8px 0; padding-left: 10px; border-left: 3px solid var(--line); font-size: 14px; }
 .ib-card .fr-panel-summary summary { min-height: 40px; display: flex; align-items: center; color: var(--remote); }
@@ -3215,11 +3234,24 @@ a.fr-tree:hover, a.fr-tree:focus-visible { color: var(--fg); text-decoration: un
 .wd-tree-item > a { flex: 1 1 12rem; min-width: 0; color: var(--fg); text-decoration: none; overflow-wrap: anywhere; }
 .wd-tree-item > a:hover, .wd-tree-item > a:focus-visible { text-decoration: underline; }
 .wd-tree-item.is-closed > a { color: var(--muted); }
-.wd-tree-finished { margin-top: .35rem; }
-.wd-tree-finished > summary { cursor: pointer; color: var(--muted); font-size: .85rem; padding: .25rem 0; }
 .wd-tree-ref { font-family: ui-monospace, monospace; font-size: .75rem; color: var(--muted); }
 .wd-tree-status { color: var(--muted); font-size: .78rem; overflow-wrap: anywhere; }
 .wd-tree-item.is-needs-you .wd-tree-status { color: var(--warn); }
+/* An epic's page (#5958): each part's dot, size and age, and the status card's progress. */
+.wd-tree-meta { display: flex; flex-wrap: wrap; gap: 0 .55rem; align-items: baseline; font-size: .75rem; color: var(--muted); }
+.ep-dot { display: inline-block; width: .55rem; height: .55rem; margin-right: .3rem; border-radius: 50%; background: var(--line); }
+.ep-progress { display: flex; gap: 2px; height: 10px; margin: .3rem 0 .2rem; }
+.ep-progress > span { flex: 1; border-radius: 3px; background: var(--line); }
+.ep-dot.is-done, .ep-progress > .is-done { background: color-mix(in oklab, var(--live) 70%, var(--panel2)); }
+.ep-dot.is-working, .ep-progress > .is-working { background: var(--remote); }
+.ep-dot.is-waiting, .ep-progress > .is-waiting { background: var(--muted); }
+.ep-dot.is-you, .ep-progress > .is-you { background: var(--warn); }
+.ep-counts { display: flex; flex-wrap: wrap; gap: 0 .7rem; margin: 0 0 .2rem; font-size: .75rem; color: var(--muted); }
+.ep-counts b { color: var(--fg); font-weight: 600; }
+.ep-counts .is-you b { color: var(--warn); }
+.ep-size { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ep-add { color: var(--live); }
+.ep-del { color: var(--crit); }
 .front-page .fr-line > .fr-when { display: inline-flex; float: right; margin-left: .5rem; line-height: inherit; }
 .fr-what { flex: 0 100 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .fr-when { flex: none; min-width: 0; max-width: 62%; margin-left: auto; display: flex; align-items: baseline;
@@ -3339,6 +3371,7 @@ a.fr-tree:hover, a.fr-tree:focus-visible { color: var(--fg); text-decoration: un
 .wd-resolution-text > :last-child { margin-bottom: 0; }
 /* The issue's own text (#4101). Shut, a long one shows three lines in its summary, whose
    small capitals it must not take; `work_view.ISSUE_PREVIEW_LINES` says the same three. */
+.wd-draft-only { margin: .6rem 0; font-size: .85rem; color: var(--muted); }
 .wd-issue-text { overflow-wrap: anywhere; }
 .wd-issue-text pre { overflow-x: auto; }
 .wd-issue-text > :first-child { margin-top: 0; }
@@ -3441,6 +3474,70 @@ a.fr-tree:hover, a.fr-tree:focus-visible { color: var(--fg); text-decoration: un
 .wd-shots-row { display: flex; gap: .5rem; overflow-x: auto; padding-bottom: .25rem; }
 .wd-shots-row a { flex: 0 0 auto; }
 .wd-shots-row img { display: block; height: 7.5rem; width: auto; max-width: 16rem; object-fit: cover; object-position: top left; border: 1px solid var(--line); border-radius: 4px; }
+/* Large, one at a time (`work_shots.js`, #6017): the pictures in a row that stops at each. */
+.shots-dialog { box-sizing: border-box; width: 100vw; height: 100vh; height: 100dvh; max-width: none; max-height: none; margin: 0;
+  padding: env(safe-area-inset-top, 0) env(safe-area-inset-right, 0) env(safe-area-inset-bottom, 0) env(safe-area-inset-left, 0);
+  border: 0; color: #eee; background: #111; overflow: hidden; touch-action: pan-x pan-y; }
+/* On a page wider than the phone the window is a little larger than the view: no page shows there. */
+.shots-dialog::backdrop { background: #111; }
+.shots-dialog[open] { display: flex; flex-direction: column; }
+.shots-bar { display: flex; align-items: center; gap: 12px; padding: 4px 4px 4px 14px; font-size: 14px; }
+.shots-count { flex: 1; font-variant-numeric: tabular-nums; }
+.shots-original { color: #bbb; }
+.shots-dialog button { min-width: 44px; min-height: 44px; padding: 0; border: 0; border-radius: 8px; color: #fff;
+  background: rgb(0 0 0 / .55); font-size: 20px; line-height: 1; cursor: pointer; }
+.shots-track { flex: 1; min-height: 0; display: flex; overflow-x: auto; overflow-y: hidden; scroll-snap-type: x mandatory;
+  overscroll-behavior: contain; scrollbar-width: none; }
+.shots-track::-webkit-scrollbar { display: none; }
+.shots-slide { flex: 0 0 100%; box-sizing: border-box; width: 100%; height: 100%; display: flex; overflow: hidden;
+  scroll-snap-align: start; scroll-snap-stop: always; }
+.shots-slide img { display: block; margin: auto; max-width: 100%; max-height: 100%; object-fit: contain; cursor: zoom-in; }
+.shots-slide.zoomed { overflow: auto; }
+.shots-slide.zoomed img { flex: none; max-width: none; max-height: none; cursor: zoom-out; }
+.shots-dialog .shots-step { position: absolute; top: 50%; width: 44px; height: 64px; margin-top: -32px; font-size: 32px; }
+.shots-dialog .shots-step[hidden] { display: none; }
+.shots-dialog .shots-step:disabled { opacity: .25; cursor: default; }
+.shots-previous { left: 6px; }
+.shots-next { right: 6px; }
+.shots-caption { margin: 0; padding: 8px 14px 12px; max-height: 5.5em; overflow-y: auto; color: #ccc; font-size: 13px; text-align: center; }
+.shots-caption:empty { display: none; }
+/* The Work's timeline (#5948): who had it, then what happened in order. */
+.wd-timeline > summary > span { text-transform: none; letter-spacing: 0; }
+.tl-ballbar { display: flex; height: 12px; margin-top: .35rem; border-radius: 6px; overflow: hidden; background: var(--panel2); }
+.tl-ball { display: block; min-width: 1px; }
+.tl-ball.is-agent, .tl-key.is-agent i { background: var(--remote); }
+.tl-ball.is-idle, .tl-key.is-idle i { background: color-mix(in oklab, var(--remote) 40%, var(--panel2)); }
+.tl-ball.is-review, .tl-key.is-review i { background: var(--wt-cloud); }
+.tl-ball.is-deck, .tl-key.is-deck i { background: var(--muted); }
+.tl-ball.is-you, .tl-key.is-you i { background: var(--warn); }
+.tl-ball.is-unknown, .tl-key.is-unknown i { background: var(--line); }
+.tl-ballaxis { display: flex; justify-content: space-between; font-size: .72rem; color: var(--muted); margin-top: .15rem; }
+.tl-legend { display: flex; flex-wrap: wrap; gap: .2rem .8rem; font-size: .75rem; color: var(--muted); margin: .2rem 0 0; }
+.tl-key i { display: inline-block; width: .6rem; height: .6rem; border-radius: 2px; margin-right: .25rem; vertical-align: -1px; }
+.tl { list-style: none; margin: .3rem 0 0; padding: 0; position: relative; }
+.tl::before { content: ""; position: absolute; left: 3.35rem; top: 0; bottom: 0; width: 2px; background: var(--line); }
+.tl-day { font-size: .72rem; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: .5rem 0 .2rem; padding-left: 4.4rem; }
+.tl-gap { font-size: .72rem; color: var(--muted); padding: .1rem 0 .1rem 4.4rem; font-style: italic; }
+.tl-ev { display: grid; grid-template-columns: 2.6rem 1.5rem 1fr; gap: .3rem; align-items: start; padding: .22rem 0; }
+.tl-ev time { font-size: .75rem; color: var(--muted); text-align: right; padding-top: .15rem; font-variant-numeric: tabular-nums; }
+.tl-dot { width: 1.4rem; height: 1.4rem; border-radius: 50%; background: var(--panel2); border: 1px solid var(--line); display: grid; place-items: center; font-size: .7rem; position: relative; z-index: 1; }
+.tl-ev.tone-ok .tl-dot { border-color: var(--live); color: var(--live); }
+.tl-ev.tone-bad .tl-dot { border-color: var(--crit); color: var(--crit); }
+.tl-ev.tone-warn .tl-dot { border-color: var(--warn); color: var(--warn); }
+.tl-body { min-width: 0; font-size: .85rem; }
+/* Inline, so a long label wraps beside its badge rather than dropping under it. */
+.tl-head { display: block; }
+.tl-head > * { margin-right: .3rem; }
+.tl-head a { color: var(--fg); }
+.tl-who { font-size: .62rem; font-weight: 700; padding: 0 .3rem; border-radius: 4px; background: var(--panel2); color: var(--muted); }
+.who-agent .tl-who { color: var(--remote); }
+.who-reviewer .tl-who { color: var(--wt-cloud); }
+.who-person .tl-who { color: var(--warn); }
+.tl-took { font-size: .72rem; color: var(--muted); }
+.tl-sub, .tl-more summary { font-size: .78rem; color: var(--muted); overflow-wrap: anywhere; }
+.tl-more summary { cursor: pointer; list-style: none; }
+.tl-text { white-space: pre-wrap; font-size: .78rem; color: var(--muted); overflow-wrap: anywhere; margin-top: .2rem; }
+.tl-ev.is-msg .tl-head { color: var(--muted); }
 .wd-title-xs { margin: .5rem 0 .2rem; font-size: .72rem; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); }
 /* /processes: who is using the host's CPU (#2663). */
 .processes { padding: 0 12px 24px; max-width: 960px; }
@@ -3595,4 +3692,45 @@ html.nav-pending body::before {
   .front-lane .fr-group { position: sticky; top: 0; z-index: 1; margin-top: 0; padding-top: .55rem;
     background: var(--panel); cursor: default; }
   .front-cols .fr-chev { display: none; }
+}
+
+/* A Work's changes, one continuous page outside the live Result section. */
+.wd-changes { border: 0; background: none; padding: 0 .4rem; color: light-dark(#125a99,#80bcff); font: inherit;
+  letter-spacing: normal; text-transform: none; cursor: pointer; }
+body:has(.work-presentation[open]) { overflow: hidden; }
+.work-presentation { padding: 0; border: 0; background: var(--bg); color: var(--fg);
+  width: min(100%, 46rem); max-width: 100%; height: 100dvh; max-height: 100dvh;
+  font: 1rem/1.48 system-ui; overflow-wrap: anywhere; overscroll-behavior: contain; }
+.work-presentation::backdrop { background: #080b10cc; }
+.work-presentation header { display: flex; position: sticky; top: 0; z-index: 1; align-items: center;
+  justify-content: space-between; padding: .5rem .85rem; background: var(--bg); border-bottom: 1px solid var(--line); }
+.work-presentation button { border: 0; border-radius: .65rem; background: var(--panel2);
+  color: var(--fg); padding: .55rem .75rem; min-height: 42px; font: 600 .9rem system-ui; cursor: pointer; }
+.work-presentation > div { max-width: 41rem; margin: auto; padding: 1rem 1rem calc(2rem + env(safe-area-inset-bottom)); }
+.work-presentation h1 { font: 750 clamp(1.55rem,5vw,2.25rem)/1.12 system-ui; margin: .4rem 0 1rem; letter-spacing: -.03em; }
+.work-presentation h2 { font: 700 1.25rem/1.2 system-ui; margin: .4rem 0 .75rem; }
+.work-presentation p { margin: .55rem 0 1rem; }
+.work-presentation p:empty { display: none; }
+.work-presentation small { display: block; color: var(--muted); font: 500 .82rem/1.45 system-ui; }
+.work-presentation .eyebrow { font-weight: 700; color: light-dark(#11695d,#95e1cf); }
+.work-presentation nav button { display: flex; gap: .75rem; align-items: center; text-align: left; width: 100%;
+  border-radius: 0; padding: .65rem 0; background: none; border-bottom: 1px solid var(--line); font-size: 1rem; }
+.work-presentation nav span:first-of-type { flex: 1; }
+.work-presentation article { scroll-margin-top: 4.5rem; border: 1px solid var(--line); border-radius: 1rem;
+  padding: 1rem; margin: 1rem 0; background: var(--panel); }
+.work-presentation [data-work-shot] { display: block; cursor: zoom-in; text-decoration: none; margin: .75rem -.45rem; }
+.work-presentation img { display: block; max-width: 100%; height: auto; margin: 0 auto .5rem; border-radius: .4rem; }
+.work-presentation .example { padding: .8rem; background: var(--panel2); border-radius: .6rem; }
+.work-presentation .gap { color: var(--muted); }
+.work-presentation summary { font-weight: 600; cursor: pointer; }
+.work-presentation article > a { display: inline-block; margin-top: .75rem; font-size: .9rem; }
+
+/* Status marks that turn for as long as an agent works stand still on a phone (#6046):
+   while one runs, the browser draws every frame, and on the phone measured that took its
+   processor load from 20 % to 31 % on the front page and 41 % in a chat. The word or icon
+   beside them says the same. Marks that end by themselves (sending, loading) or show an
+   open microphone keep moving; tests/test_phone_animations.py lists them. */
+@media (hover: none) and (pointer: coarse) {
+  .dot.thinking, .subagent-hint.working, .ch-typing i,
+  .subagent-row.working .subagent-state, .subagent-row.quiet .subagent-state { animation: none; }
 }

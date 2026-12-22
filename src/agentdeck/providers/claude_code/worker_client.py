@@ -503,6 +503,16 @@ class ClaudeWorkerClient(RuntimeSocketClient):
             return pending
         return entry.get("open_questions") or pending
 
+    def pending_ids(self, session_id: str) -> set[str] | None:
+        row = self._owned.get(session_id)
+        if not row or "open_questions" not in row:
+            return None
+        return {
+            box["id"]
+            for box in (row["open_questions"], self.pending_interaction(session_id))
+            if box and box.get("id")
+        }
+
     def live_questions(self) -> dict[str, str]:
         """The question each chat's turn is inside now, as its request id by session id
         (#4927); empty from a runtime that cannot turn one down for voice mode."""

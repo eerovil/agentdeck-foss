@@ -259,6 +259,7 @@
     searching = !!query();
   }
 
+  var unsent = false;  // typed or emptied, and not sent yet
   var narrowed = null;  // the tabs' choice before "more in other projects", put back on close
 
   function openSearch() {
@@ -277,12 +278,16 @@
     var button = document.querySelector('[data-find-open]');
     var box = document.getElementById('front-find-input');
     if (!form || !button || !box) return;
-    var searched = query();
+    var searched = query() || unsent;
     box.value = '';
     form.hidden = true;
     searching = false;
     button.setAttribute('aria-expanded', 'false');
     button.focus();
+    // htmx hears that the box is empty too: else the same words typed again are "unchanged" to
+    // it and never sent.
+    if (searched) box.dispatchEvent(new Event('input', {bubbles: true}));
+    unsent = false;
     apply();
     // Emptied, the finished rows it brought go too; a closed empty field leaves Show older's.
     if (searched) resetOlder();
@@ -292,7 +297,14 @@
   }
 
   document.addEventListener('input', function (e) {
-    if (e.target && e.target.id === 'front-find-input') { apply(); holdOlder(); }
+    if (e.target && e.target.id === 'front-find-input') { unsent = true; apply(); holdOlder(); }
+  });
+  // What the box still had to send when the search closed: its answer would replace the rows Show
+  // older has loaded since (#6038). Stopped here, before `hx-sync` aborts a Show older on its way.
+  document.addEventListener('htmx:confirm', function (e) {
+    if (!e.target || e.target.id !== 'front-find-input') return;
+    // Opened again before then, an empty box nobody has emptied has nothing to send either.
+    if (e.target.form.hidden || (!unsent && !query())) e.preventDefault(); else unsent = false;
   });
   document.addEventListener('keydown', function (e) {
     if (!e.target || e.target.id !== 'front-find-input') return;

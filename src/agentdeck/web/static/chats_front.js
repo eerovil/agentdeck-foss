@@ -20,6 +20,7 @@
   // itself (`data-ch-group`), so the link's count and the list agree.
   var LINKED = ['wait', 'test', 'live', 'park', 'done'];
   var show = 'all';
+  var quietOpen = false;  // the quiet rows (#6047) are shown, until the page is loaded again
 
   function each(selector, run) { Array.prototype.forEach.call(document.querySelectorAll(selector), run); }
 
@@ -73,6 +74,17 @@
     if (read) read.hidden = show !== 'unread' || !unreadRows().length;
     // The search says itself when it finds nothing, unless a chip leaves out what it found.
     var bar = document.getElementById('front-bar');
+    // Quiet rows fold only in the whole list: a chip and the search look among them too.
+    var whole = show === 'all' && !(bar && bar.classList.contains('finding'));
+    list.toggleAttribute('data-ch-quiet-fold', whole && !quietOpen);
+    var fold = document.getElementById('chats-quiet');
+    if (fold) {
+      var quiet = rows.filter(function (row) { return row.hasAttribute('data-ch-quiet'); }).length;
+      var words = (quietOpen ? 'Hide ' : 'Show ') + quiet + (quiet === 1 ? ' quiet chat' : ' quiet chats');
+      fold.hidden = !whole || !quiet;
+      fold.setAttribute('aria-expanded', quietOpen ? 'true' : 'false');
+      if (fold.textContent !== words) fold.textContent = words;
+    }
     var none = document.getElementById('chats-none');
     if (none) {
       none.hidden = (show === 'all' && bar && bar.classList.contains('finding')) || !!document.querySelector('[data-ch-loading]')
@@ -328,6 +340,7 @@
   document.addEventListener('click', function (e) {
     var chip = e.target.closest && e.target.closest('[data-ch-pick]');
     if (chip) { pick(chip.getAttribute('data-ch-pick')); return; }
+    if (e.target.closest && e.target.closest('[data-ch-fold]')) { quietOpen = !quietOpen; apply(); return; }
     var read = e.target.closest && e.target.closest('[data-ch-read]');
     if (read) { readAll(read); return; }
     var link = e.target.closest && e.target.closest('.fr:is(.ch-row, .ch-star) a.fr-body');

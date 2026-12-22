@@ -175,6 +175,11 @@ MODEL_CHANGED = "this chat already runs on another model, so it was not switched
 MODEL_UNCONFIRMED = "Codex did not confirm the switch; sending it again is safe"
 
 
+#: Sent with every message put into a running turn, so its own item can be told from
+#: the message that started the turn (#6026).
+STEERED_CLIENT_ID = "agentdeck-steer"
+
+
 class AppServerError(RuntimeError):
     """The Codex app-server could not complete a request."""
 
@@ -326,7 +331,7 @@ def _mcp_bearer_token_env_vars(account_root: Path) -> tuple[str, ...]:
 
 def _turn_input(message: str, images: list[Path] | None = None) -> list[dict[str, str]]:
     """Build app-server user input items."""
-    items = [{"type": "text", "text": message}]
+    items = [{"type": "text", "text": message}] if message else []
     items.extend({"type": "localImage", "path": str(path)} for path in images or [])
     return items
 
@@ -494,6 +499,11 @@ class CodexAppServer:
         self._on_drained: Callable[[], None] | None = None
         self._shutdown_eof = False
         self._stop_requested: dict[str, str] = {}
+        # The turn a steered message was written into, until the agent acts after it, and
+        # the turn a person stopped (#6026).
+        self._unread_steers: dict[str, str] = {}
+        self._person_stops: dict[str, str] = {}
+        self._unread_tasks: set[asyncio.Task] = set()
         self._started_here: set[str] = set()
         self._turn_started_waiters: dict[str, asyncio.Future] = {}
         self._turn_waiters: dict[str, asyncio.Future] = {}
@@ -1262,6 +1272,9 @@ class CodexAppServer:
                     waiter.set_result(turn)
                 else:
                     self._completed_turns[turn_id] = turn
+                self._follow_up_unread(thread_id, turn_id)
+        elif method == "item/started" and isinstance(thread_id, str):
+            self._note_steer_read(thread_id, params)
         elif method == "item/completed" and isinstance(thread_id, str):
             item = params.get("item")
             self._note_async_questions(thread_id, item)
@@ -1274,6 +1287,49 @@ class CodexAppServer:
                     del self._interactions[token]
         if isinstance(thread_id, str):
             self._on_change(thread_id)
+
+    def _note_steer_read(self, thread_id: str, params: dict[str, Any]) -> None:
+        """Whether the running turn holds a steered message the agent has not acted on."""
+        item = params.get("item")
+        turn_id = params.get("turnId")
+        if not isinstance(item, dict) or not isinstance(turn_id, str):
+            return
+        if item.get("type") == "userMessage":
+            if item.get("clientId") == STEERED_CLIENT_ID:
+                self._unread_steers[thread_id] = turn_id
+        elif item.get("type") != "contextCompaction":
+            self._unread_steers.pop(thread_id, None)
+
+    def _follow_up_unread(self, thread_id: str, turn_id: str) -> None:
+        """Start a turn for a steered message whose own turn ended before it was read.
+
+        Codex keeps such a message in the thread but does nothing with it, so a message
+        sent just before Stop would go unanswered (#6026). A stop of the runtime's own
+        (a parked or released worker, a shutdown) wants the chat quiet.
+        """
+        unread = self._unread_steers.pop(thread_id, None) == turn_id
+        by_person = self._person_stops.pop(thread_id, None) == turn_id
+        stopped = self._stop_requested.get(thread_id) == turn_id
+        if not unread or self._shutdown is not None or (stopped and not by_person):
+            return
+        task = asyncio.create_task(
+            self._answer_unread(thread_id), name=f"codex-unread-{thread_id}"
+        )
+        self._unread_tasks.add(task)
+        task.add_done_callback(self._unread_tasks.discard)
+
+    async def _answer_unread(self, thread_id: str) -> None:
+        """One turn with no text of its own: the message is already in the thread."""
+        try:
+            async with self._thread_operation_lock(thread_id):
+                if self.active_turn(thread_id) is not None:
+                    return  # a later message's turn reads this one too
+                result = await self._start_turn_unlocked(thread_id, "", wait=False)
+            reason = None if result.accepted else result.reason
+        except Exception as exc:  # noqa: BLE001 - never tried twice: it may have started
+            reason = str(exc) or type(exc).__name__
+        if reason is not None:
+            log.warning("codex thread %s: an unread message has no turn: %s", thread_id, reason)
 
     def _server_request(self, request_id: int | str, method: str, params: dict[str, Any]) -> None:
         thread_id = params.get("threadId")
@@ -1466,6 +1522,16 @@ class CodexAppServer:
         if thread_id not in self._owned:
             return None
         return self._open_questions.interaction(thread_id)
+
+    def pending_ids(self, thread_id: str) -> list[str]:
+        ids = [
+            r.interaction.id
+            for r in self._interactions.values()
+            if r.interaction.thread_id == thread_id
+        ]
+        if box := self._open_questions.interaction(thread_id):
+            ids.append(box.id)
+        return ids
 
     def blocking_interaction(self, thread_id: str) -> PendingInteraction | None:
         """A server request the running turn waits on; async questions block nothing."""
@@ -2243,7 +2309,12 @@ class CodexAppServer:
         require_idle: bool = False,
         still_current: Callable[[], bool] | None = None,
     ) -> InjectResult:
-        """Wait for the active turn, then start one ordinary follow-up turn."""
+        """Send a message: into the running turn, or as a turn of its own.
+
+        The agent reads a steered message at its next step instead of after its whole
+        answer, and a burst together (#6026). A message that sets the effort, compacts
+        first or meets a turn being stopped waits for this one to end.
+        """
         await self.start()
         if self._is_web_only(thread_id):
             return InjectResult(False, WEB_ONLY_TURN_REFUSAL)
@@ -2253,7 +2324,26 @@ class CodexAppServer:
             if active is not None:
                 if require_idle:
                     return InjectResult(False, "active_turn")
-                await self._wait_for_turn(active)
+                refused = False
+                stopping = self._stop_requested.get(thread_id) == active
+                if effort is None and not maintain_context and not stopping:
+                    if before_start is not None:
+                        before_start()
+                        before_start = None
+                    if await self._steer_queued(thread_id, active, message, images):
+                        if on_started is not None:
+                            on_started(active)
+                        return InjectResult(True)
+                    refused = True
+                # A refused steer may mean the turn has just ended, and its result can
+                # already be taken: waiting for that one would never return.
+                if self.active_turn(thread_id) == active:
+                    try:
+                        await self._wait_for_turn(active)
+                    except AppServerError as exc:
+                        if not refused:
+                            raise
+                        return InjectResult(False, str(exc))  # nothing was written
             if maintain_context:
                 maintained = await self._compact_unlocked(thread_id)
                 if after_maintenance is not None:
@@ -2275,6 +2365,23 @@ class CodexAppServer:
                 still_current=still_current,
                 on_started=on_started,
             )
+
+    async def _steer_queued(
+        self, thread_id: str, turn_id: str, message: str, images: list[Path] | None
+    ) -> bool:
+        """Whether the running turn took the message. False: Codex wrote nothing.
+
+        It answers with an error for a compaction's turn, or one that just ended. No
+        answer at all raises, as the message may be in the thread.
+        """
+        try:
+            result = await self._steer_unlocked(thread_id, turn_id, message, images)
+        except AppServerError as exc:
+            if exc.rpc_error is None:
+                raise
+            log.info("codex thread %s: message waits for its own turn: %s", thread_id, exc)
+            return False
+        return result.accepted
 
     async def _compact_unlocked(self, thread_id: str) -> InjectResult:
         if thread_id not in self._owned:
@@ -2359,6 +2466,7 @@ class CodexAppServer:
                 "threadId": thread_id,
                 "expectedTurnId": turn_id,
                 "input": _turn_input(message, images),
+                "clientUserMessageId": STEERED_CLIENT_ID,
             },
         )
         return InjectResult(True)
@@ -2368,11 +2476,15 @@ class CodexAppServer:
         self._stop_requested[thread_id] = turn_id
         await self._request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id})
 
-    async def interrupt(self, thread_id: str) -> InjectResult:
+    async def interrupt(self, thread_id: str, *, by_person: bool = False) -> InjectResult:
+        """Stop the running turn. After a person's stop, a message it had not read is
+        answered in a new one (#6026)."""
         await self.start()
         turn_id = self.active_turn(thread_id)
         if thread_id not in self._owned or turn_id is None:
             return InjectResult(False, "there is no agentdeck-owned active turn")
+        if by_person:
+            self._person_stops[thread_id] = turn_id
         await self._interrupt_turn(thread_id, turn_id)
         return InjectResult(True)
 
@@ -2386,6 +2498,15 @@ class CodexAppServer:
     ) -> InjectResult:
         request = self._interactions.get(interaction_id)
         if request is None and interaction_id.startswith(OPEN_QUESTIONS_PREFIX):
+            if decision == "answer-all":
+                box = self.interaction(thread_id)
+                if (
+                    not box
+                    or box.id != interaction_id
+                    or {q.id for q in box.questions} != set(answers)
+                ):
+                    return InjectResult(False, "question set changed")
+                decision = None
             return await self._answer_open_questions(thread_id, answers, decision)
         if request is None or request.interaction.thread_id != thread_id:
             return InjectResult(False, "this interaction is no longer pending")
@@ -2438,8 +2559,9 @@ class CodexAppServer:
 
         The questions close and the answer is kept for sending in one save, before
         anything is sent, so a second answer finds them gone and a restart cannot lose
-        it. The answer then goes the way a typed message does: queued behind any
-        running turn (``_send_pending_answer``). The request does not wait for that.
+        it. The answer then goes the way a typed message does: into the running
+        turn, or as a turn of its own (``_send_pending_answer``). The request
+        does not wait for that.
         """
         if thread_id not in self._owned:
             return InjectResult(False, "agentdeck does not own this Codex thread")
@@ -2481,8 +2603,9 @@ class CodexAppServer:
             self._send_pending_answer(thread_id, entry)
 
     async def cancel_answers(self) -> None:
-        """Stop the answer sends; each stays pending on disk for ``resume_answers``."""
-        tasks = list(self._answer_tasks.values())
+        """Stop the answer sends; each stays pending on disk for ``resume_answers``.
+        Turns for unread messages stop too."""
+        tasks = [*self._answer_tasks.values(), *self._unread_tasks]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)

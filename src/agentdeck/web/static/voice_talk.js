@@ -76,7 +76,20 @@
   function store(key, yes) {
     try { if (yes) localStorage.setItem(key, '1'); else localStorage.removeItem(key); } catch (e) { /* this page only */ }
   }
-  function detail() { return document.querySelector('.session-detail[data-deck-chat]'); }
+  function detail() { return document.querySelector('.session-detail[data-deck-chat], .session-detail[data-family-talk]'); }
+  function family() { return detail() && detail().dataset.familyTalk; }
+  function night() { return family() && window.agentdeckVoiceMode.quietNight(); }
+  function checkNight() {
+    if (!talk || !talk.family) return;
+    if (night()) voiceMode('');
+    else if (Date.now() >= talk.nightAt) {
+      // The tablet slept through the night. Start over waiting for the name.
+      stop('');
+      if (!start()) voiceMode('');
+    }
+  }
+  document.addEventListener('visibilitychange', checkNight);
+  window.addEventListener('pageshow', checkNight);
   function part(selector) {
     var chat = detail();
     return chat && chat.querySelector('form.inject-form ' + selector);
@@ -88,8 +101,8 @@
     var side = window.agentdeckSidePanel;  // words for the side chat are voice mode's
     return !!(shared && Context && window.AudioWorkletNode && window.WebSocket &&
       part('.voice-control[data-host-speech] [data-voice-button]') &&
-      !document.querySelector('[data-kiosk]') && !(hold && hold.heldAbove()) &&
-      !(side && side.mode() === 'side') && !stored(OFF_KEY));
+      (family() ? !night() : !document.querySelector('[data-kiosk]')) && !(hold && hold.heldAbove()) &&
+      !(side && side.mode() === 'side') && (family() || !stored(OFF_KEY)));
   }
 
   // ---- what the page shows --------------------------------------------------
@@ -113,7 +126,7 @@
       button.setAttribute('aria-pressed', on ? 'true' : 'false');
       if (on) button.setAttribute('data-voice-state', mode);
       else button.removeAttribute('data-voice-state');
-      button.title = on ? 'Talking with the deck chat · tap to stop' : 'Read replies aloud';
+      button.title = family() ? 'Puhetila' : on ? 'Talking with the deck chat · tap to stop' : 'Read replies aloud';
     }
     if (mic) {
       mic.toggleAttribute('data-voice-hears', hears);
@@ -130,8 +143,8 @@
   function resting() {
     if (!talk) return;
     if (!talk.hears) return;
-    if (talk.rests && !talk.muted) { show('waiting', 'Say “Hey Jarvis” or tap 🎤'); return; }
-    show(talk.playing.length ? 'speaking' : 'listening', talk.muted ? 'Microphone off · tap 🎤' : 'Listening');
+    if (talk.rests && !talk.muted) { show('waiting', talk.family ? 'Sano Alexa tai napauta 🎧' : 'Say “Hey Jarvis” or tap 🎤'); return; }
+    show(talk.playing.length ? 'speaking' : 'listening', talk.muted ? 'Microphone off · tap 🎤' : talk.family ? 'Kuuntelen' : 'Listening');
   }
 
   function beep(mine, freq) {
@@ -161,19 +174,25 @@
     var mode = window.agentdeckVoiceMode;
     if (mode && mode.off) mode.off();
     var mine = talk = {
-      id: resume || '', key: detail().dataset.sessionKey, audio: audio, gain: audio.createGain(),
+      family: family(), id: resume || '', key: detail().dataset.sessionKey, audio: audio, gain: audio.createGain(),
       playing: [], nextAt: 0, era: 0, chain: Promise.resolve(), hears: false, muted: false,
       lostAt: 0, deadline: 0, saidAt: 0, micAsk: 0, ends: [],
       rests: false, held: [], after: 0
     };
+    if (mine.family) {
+      var remaining = window.agentdeckVoiceMode.untilNight();
+      mine.nightAt = remaining ? Date.now() + remaining : Infinity;
+      if (remaining) mine.nightTimer = setTimeout(checkNight, remaining);
+    }
     mine.gain.connect(audio.destination);
-    show('starting', 'Starting…');
+    show('starting', mine.family ? 'Käynnistyy…' : 'Starting…');
     keep();
     wake();
     if (IN_APP) hum(mine);
     var running = audio.resume ? audio.resume() : Promise.resolve();
     setTimeout(function () {
-      if (talk === mine && audio.state !== 'running') show('starting', 'Paused · tap 🎧 to go on');
+      if (talk === mine && mine.family && audio.state !== 'running') voiceMode('');
+      else if (talk === mine && audio.state !== 'running') show('starting', 'Paused · tap 🎧 to go on');
     }, START_MS);
     running.then(function () {
       return audio.audioWorklet.addModule(worklet = worklet ||
@@ -182,7 +201,7 @@
       if (talk !== mine) return;
       mine.ready = true;
       goOn(mine);
-    }).catch(function () { if (talk === mine) stop('Voice can’t play audio here'); });
+    }).catch(function () { if (talk === mine) { if (mine.family) voiceMode(''); else stop('Voice can’t play audio here'); } });
     return true;
   }
 
@@ -210,6 +229,7 @@
     var mine = talk;
     if (!mine) return;
     talk = null;
+    clearTimeout(mine.nightTimer);
     tell(mine, { type: 'end' });
     onLine(mine);
     closeLine(mine);
@@ -232,7 +252,7 @@
   }
 
   function keep() {
-    if (!talk) return;
+    if (!talk || talk.family) return;
     try { sessionStorage.setItem(KEPT_KEY, JSON.stringify({ id: talk.id, at: Date.now() })); } catch (e) { /* this page only */ }
   }
 
@@ -325,6 +345,7 @@
 
   function hear(mine, sound) {
     if (!mine.hears || !mine.line) return;
+    if (mine.family && Date.now() >= mine.nightAt) { checkNight(); return; }
     if (mine.line.bufferedAmount > MAX_WAITING) { lost(mine); return; }
     if (mine.rests) {
       mine.held.push(sound);
@@ -386,10 +407,11 @@
   function connect(mine) {
     closeLine(mine);
     mine.deadline = mine.deadline || setTimeout(function () {
-      if (talk === mine) stop('Connection lost · voice is off');
+      if (talk === mine && mine.family) voiceMode('');
+      else if (talk === mine) stop('Connection lost · voice is off');
     }, LOST_MS);
     var query = new URLSearchParams({ session: mine.key, resume: mine.id, mic: mine.mic });
-    var line = mine.line = new WebSocket(location.origin.replace(/^http/, 'ws') + '/api/voice/talk?' + query);
+    var line = mine.line = new WebSocket(location.origin.replace(/^http/, 'ws') + (mine.family || '/api/voice/talk') + '?' + query);
     line.onopen = function () {
       tell(mine, { type: 'interrupts', on: !stored(OVER_KEY) });
       // No sound comes to count its eight seconds in: the server goes by the clock.
@@ -445,15 +467,15 @@
     else if (kind === 'stop') silence(mine);
     else if (kind === 'hearing') {
       mine.gain.gain.value = message.duck ? 0.25 : 1;
-      if (message.on) show('listening', 'Hearing you');
-      else if (!mine.playing.length) show('listening', 'Thinking…');
+      if (message.on) show('listening', mine.family ? 'Kuuntelen' : 'Hearing you');
+      else if (!mine.playing.length) show('listening', mine.family ? 'Mietin…' : 'Thinking…');
     }
     else if (kind === 'you') status('“' + message.text + '”');
     else if (kind === 'status') {
       resting();  // no words in it, so no answer comes
       if (message.text === 'other_voice') status('That was not your voice');
     }
-    else if (kind === 'sent') status('Sent to the deck chat');
+    else if (kind === 'sent') status(mine.family ? 'Lähetetty' : 'Sent to the deck chat');
     else if (kind === 'cancelled') status('Not sent');
     else if (kind === 'ended') {
       stop([ENDED[message.reason], message.text].filter(Boolean).join(' · '));
@@ -588,10 +610,10 @@
       return which === 'button' && !document.documentElement.classList.contains('voice-on') && start();
     }
     if (mine.audio.state !== 'running') { mine.audio.resume(); return true; }
-    if (which === 'button') stop('');
+    if (which === 'button' && !mine.family) stop('');
     else if (mine.paused) goOn(mine);
     else if (mine.hears && mine.rests && !mine.muted) tell(mine, { type: 'listen' });
-    else if (mine.hears) mute(mine);
+    else if (mine.hears && !mine.family) mute(mine);
     return true;
   }
 
@@ -636,6 +658,7 @@
     // The conversation a page load left, taken up again here, or voice mode where this
     // page is another chat. True when it took over from voice mode's own start.
     takeUp: function () {
+      if (family()) return start();
       var kept = null;
       try { kept = JSON.parse(sessionStorage.getItem(KEPT_KEY) || 'null'); } catch (e) { kept = null; }
       try { sessionStorage.removeItem(KEPT_KEY); } catch (e) { /* not stored */ }

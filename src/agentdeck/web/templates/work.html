@@ -8,8 +8,8 @@
    (`data-hold-in-use`, work_list.js). The top bar keeps its own small stream. #}
 {% block body_sse %}sse-connect="{{ stream_url }}"{% endblock %}
 {% block topbar_sse %} sse-connect="/events/topbar"{% endblock %}
-{#- A sub-issue's arrow, and Back beneath it, lead to its parent's Work (#3691);
-    session_navigation.js reads `data-parent-work` for Back. #}
+{#- On a desktop a sub-issue's Back leads to its parent's Work (#3691); session_navigation.js
+    reads `data-parent-work` for it. On a phone Back and ← are the page before (#6040). #}
 {%- set parent = detail.tree.parent if detail.tree else None %}
 {% block topbar_nav %}{% if parent %}<a class="back" href="{{ parent.href }}" aria-label="back to {{ parent.label }}">←</a>{% else %}<a class="back" href="/" aria-label="back to the dashboard">←</a>{% endif %}{% endblock %}
 

@@ -739,116 +739,51 @@ async def test_only_a_green_run_that_proves_its_commit_wakes_nobody(
         assert ("named with --workspace are not credited" in note) is ("workspaces" in fields)
 
 
-_OPEN = {"state": "open", "isDraft": False}
-_DRAFT = {"state": "OPEN", "isDraft": True}
-
-
-@pytest.mark.parametrize(
-    ("pulls", "unnamed", "waits"),
-    [
-        # The stalled Work of #4556: both of its pull requests still drafts.
-        ([(_DRAFT, True), (_DRAFT, True)], [], True),
-        ([(_OPEN, True)], [], False),
-        # The webhook's spelling and ``gh``'s, an earlier round merged long ago.
-        ([({"state": "MERGED", "isDraft": False}, False), (_OPEN, True)], [], False),
-        ([(_OPEN, True), (_DRAFT, True)], [], True),
-        ([({"state": "MERGED"}, True), ({"state": "CLOSED", "isDraft": True}, True)], [], True),
-        ([], [], True),
-        ([(_OPEN, True), (None, False)], [], True),
-        ([("not a row", True)], [], True),
-        ([(_OPEN, True), ({"isDraft": False}, True)], [], True),
-        # Read ready too long ago: it may have been turned back to a draft since.
-        ([(_OPEN, False)], [], True),
-        # A registration that named no Work may be another Work's: it wakes, never silences.
-        ([], [(_OPEN, True)], True),
-        ([(_OPEN, True)], [(_DRAFT, False)], True),
-        # Unknown, so waiting (#4557 review): an unnamed one stale or never read, and an
-        # open one whose draft flag is missing.
-        ([(_OPEN, True)], [(_OPEN, False)], True),
-        ([(_OPEN, True)], [(None, False)], True),
-        ([({"state": "OPEN"}, True)], [], True),
-        ([(_OPEN, True)], [({"state": "MERGED"}, False), (_OPEN, True)], False),
-    ],
-    ids=[
-        "drafts",
-        "ready",
-        "merged-and-ready",
-        "one-still-draft",
-        "none-open",
-        "none-registered",
-        "one-unread",
-        "odd-row",
-        "no-state",
-        "ready-read-long-ago",
-        "only-unnamed-ready",
-        "unnamed-draft",
-        "unnamed-read-long-ago",
-        "unnamed-unread",
-        "no-draft-flag",
-        "unnamed-merged-and-ready",
-    ],
-)
-def test_a_chat_waits_on_its_proof_until_its_pull_requests_are_ready(pulls, unnamed, waits):
-    from agentdeck.jobs import awaits_ready
-
-    assert awaits_ready(pulls, unnamed) is waits
-
-
-def test_the_runtime_reads_the_chats_own_pulls_of_this_work_from_the_cache(tmp_path):
-    """#4556 with the real stores: the control database's registrations of the job's chat for
-    its Work, under every leg of the chat, and the draft flag the webhooks wrote into the
-    shared GitHub cache."""
-    from agentdeck.db import Db
-    from agentdeck.github_cache import GitHubMetadata, GitHubMetadataCache
+def test_a_green_run_wakes_its_chat_until_its_work_reports_ready_at_that_commit(tmp_path):
+    """#5953: the deck opens every Work pull request ready, so only the Work's latest Ready
+    says its agent handed a commit over. A run whose commit no Ready names wakes its chat."""
     from agentdeck.jobs import Job
-    from agentdeck.models import PullRequestRef
     from agentdeck.runtime import chat_waits_on_proof
+    from agentdeck.work_controller.store import WorkStore
 
-    db = Db(tmp_path / "control.db")
-    cache = GitHubMetadataCache(tmp_path / "github.sqlite3")
-    old, key = "claude_code:main:old", "claude_code:main:sid"
-    db.append_chat_leg(old, key)
-    other = "github_issue:eerovil/agentdeck#1"
-    # Registered on the chat's earlier leg, with the Work's id in another case.
-    db.record_session_pull_request(old, PullRequestRef("Eerovil/Agentdeck", 7, WORK.upper()))
-    db.record_session_pull_request(key, PullRequestRef("eerovil/agentdeck", 8, other))
-    db.record_session_pull_request("claude_code:main:else", PullRequestRef("eerovil/x", 9, WORK))
-    for number, draft in ((7, True), (8, True), (9, False)):
-        repository = "eerovil/x" if number == 9 else "eerovil/agentdeck"
-        cache.offer(
-            f"pr-ref:v1:{repository}:{number}",
-            GitHubMetadata({"state": "open", "isDraft": draft}),
+    store = WorkStore(tmp_path / "deck.db")
+    head, older = "8efd340c735c919a5ed9595fb97c570cec7a5f10", "a" * 40
+    row = {
+        "id": "b1719298d880", "command": ["true"], "cwd": str(tmp_path), "log_path": "",
+        "submitted_at": 0.0, "session_key": "claude_code:main:sid", "work_id": WORK,
+        "purpose": VERIFICATION, "state": "done", "result_class": "success",
+        "tested_workspace": _clean(head), "verified_workspace": _clean(head),
+        "tested_workspaces": {"r": _clean(head)}, "verified_workspaces": {"r": _clean(head)},
+    }
+    job = Job.from_dict(row)
+    assert job is not None
+
+    def ready(*heads: str) -> None:
+        pulls = {f"eerovil/agentdeck#{n}": (h, "master") for n, h in enumerate(heads, 1)}
+        prior = store.ready(WORK)
+        store.store_ready(
+            WORK,
+            "claude_code:main:sid",
+            pulls,
+            0,
+            frozenset(),
+            "checked",
+            previous=prior.seq if prior else 0,
         )
-    job = Job(
-        id="j",
-        command=["true"],
-        cwd=str(tmp_path),
-        log_path="",
-        submitted_at=0.0,
-        session_key=key,
-        work_id=WORK,
-        purpose=VERIFICATION,
-    )
 
-    assert chat_waits_on_proof(db, job, cache) is True
-    ready = GitHubMetadata({"state": "open", "isDraft": False})
-    cache.offer("pr-ref:v1:eerovil/agentdeck:7", ready)
-    # Another Work's draft and another chat's pull request say nothing about this one.
-    assert chat_waits_on_proof(db, job, cache) is False
-    # #5068: rows older than their freshness. The chat's own run waits on them; the deck's own
-    # run at a head, which often outlasts that, takes the draft flag the webhooks keep current.
-    cache.OPEN_TTL_S = 0.0
-    deck = replace(job, cwd=str(tmp_path / "verify-head-370facff8aaa"))
-    assert chat_waits_on_proof(db, job, cache) is True
-    assert chat_waits_on_proof(db, deck, cache) is False
-    cache.offer("pr-ref:v1:eerovil/agentdeck:7", GitHubMetadata(_DRAFT))
-    assert chat_waits_on_proof(db, deck, cache) is True
-    cache.offer("pr-ref:v1:eerovil/agentdeck:7", ready)
-    cache.OPEN_TTL_S = GitHubMetadataCache.OPEN_TTL_S
-    # A draft the chat registered with no Work may be this one's: it wakes the chat.
-    db.record_session_pull_request(key, PullRequestRef("eerovil/agentdeck", 10))
-    cache.offer("pr-ref:v1:eerovil/agentdeck:10", GitHubMetadata(_DRAFT))
-    assert chat_waits_on_proof(db, job, cache) is True
+    # The Work of #5953: its pull request open and not a draft, no Ready yet.
+    assert chat_waits_on_proof(store, job) is True
+    # A Ready at an earlier commit: the agent pushed since and waits on this run.
+    ready(older)
+    assert chat_waits_on_proof(store, job) is True
+    # The latest Ready names this commit, on any of its pull requests, in any case.
+    ready(older, head.upper())
+    assert chat_waits_on_proof(store, job) is False
+    # Another Work's Ready says nothing about this one.
+    assert chat_waits_on_proof(store, replace(job, work_id=WORK + "0")) is True
+    # A run that proves no commit is never taken for handed over.
+    unproved = Job.from_dict({**row, "verified_workspace": _clean(older)})
+    assert unproved is not None and chat_waits_on_proof(store, unproved) is True
 
 
 def test_a_jobs_notice_follows_its_chat_to_a_leg_added_after_it(tmp_path):

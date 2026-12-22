@@ -177,6 +177,10 @@ def test_posts_share_the_ledger_but_never_stand_for_a_press_on_the_work(tmp_path
     db.reserve_work_action("press-merge-01", TARGET.work_id, "merge")
     for number in range(3):
         db.reserve_work_action(f"post-{number:04d}", TARGET.work_id, ISSUE_POST_ACTION)
+    # The deck's own writes: a question copied to the issue, its answer, a helper's receipt (#5995).
+    for action in ("question-mirror", "board-answer", "helper-receipt", "reviewer_comment"):
+        db.reserve_work_action(f"deck-{action}", TARGET.work_id, action)
+        db.settle_work_action(f"deck-{action}", "done", '{"id": "questions-1", "body": "raw"}')
 
     assert [press.action for press in db.load_work_actions(TARGET.work_id, limit=1)] == ["merge"]
     posts = db.load_issue_posts(TARGET.work_id, 5)

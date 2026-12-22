@@ -88,8 +88,8 @@
     }
 
     // Whether this document was already controlled. A *first* claim replaces
-    // nothing: no worker served this document, and the fetch handler is
-    // network-first, so its assets are already the current generation's.
+    // nothing: no worker served this document, and its assets carry the
+    // version in the page's own HTML, so they are already that generation's.
     // Reloading a second or two after load would only wipe what the user has
     // already opened, chosen or typed —
     // the New chat form, say, which the message-draft guard below does not
@@ -301,6 +301,8 @@
   <script src="/static/side_chat.js?v={{ asset_ver }}" defer></script>
   <script src="/static/side_chat_panel.js?v={{ asset_ver }}" defer></script>
   <script src="/static/rollback.js?v={{ asset_ver }}" defer></script>
+  <script src="/static/work_shots.js?v={{ asset_ver }}" defer></script>
+  <script src="/static/work_presentations.js?v={{ asset_ver }}" defer></script>
   <script src="/static/session_navigation.js?v={{ asset_ver }}" defer></script>
   <script src="/static/chats_front.js?v={{ asset_ver }}" defer></script>
   <script src="/static/inbox_rows.js?v={{ asset_ver }}" defer></script>

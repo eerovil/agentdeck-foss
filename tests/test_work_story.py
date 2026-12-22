@@ -68,6 +68,17 @@ def _verified(run_id: str = "gen-1") -> VerificationSummary:
     )
 
 
+def test_a_draft_shows_its_status_without_an_instruction():
+    from dataclasses import replace
+
+    from agentdeck.work_controller.view import Blocker, ControllerView
+
+    draft = Blocker("draft", "org/widgets#9", "agent", "")
+    ctl = ControllerView(known=True, status="blocked", blockers=(draft,))
+    status = work_status(replace(_work(pull=True), controller=ctl))
+    assert status.summary == "draft (org/widgets#9)." and not status.next
+
+
 def test_a_pass_on_a_commit_the_pull_request_moved_past_names_that_commit():
     """#2327: still a pass, but on the commit it tested, not on what would merge."""
     from dataclasses import replace
@@ -1401,9 +1412,9 @@ def test_a_star_takes_no_place_from_a_bounded_group_and_is_never_cut():
     assert front.starred == () and front.quiet == 1
 
 
-def test_a_star_folded_under_a_parent_brings_the_parent_row_to_starred():
-    """#4121: a sub-issue has no row of its own, so its star lifts the row it is shown in, into
-    Starred and still in its own group (#4745)."""
+def test_a_star_folded_under_a_parent_is_its_own_row_in_starred():
+    """#6055: Starred lists the starred sub-issue itself, never its unstarred parent, which
+    could not be taken out from its own page."""
     from dataclasses import replace
 
     from starlette.templating import Jinja2Templates
@@ -1411,9 +1422,11 @@ def test_a_star_folded_under_a_parent_brings_the_parent_row_to_starred():
     from agentdeck import app as app_mod
     from agentdeck.web import render as render_mod
     from agentdeck.web.work_view import WorkOverview, population_rows, render_work_front
-    from agentdeck.work_story import front_sections
+    from agentdeck.work_story import front_sections, idle_deadline
     from agentdeck.work_tree import fold
 
+    templates = Jinja2Templates(directory=str(app_mod._TEMPLATES_DIR))
+    render_mod.register_filters(templates)
     rows, parents = _tree_rows()
     parent_id = rows[10].card.work_id
     rows[12] = _star(rows[12])
@@ -1432,17 +1445,41 @@ def test_a_star_folded_under_a_parent_brings_the_parent_row_to_starred():
     }
     assert listed[rows[11].card.work_id] == ("folded", "needs_answer")
     assert listed[rows[12].card.work_id] == ("folded", "")
-    assert _ids(front.starred) == [parent_id]
+    child_id = rows[12].card.work_id
+    assert _ids(front.starred) == [child_id]
+    # Its parent stays unmarked, and neither is lost when the parent itself is quiet.
+    alone = fold([rows[10], replace(rows[13], card=replace(rows[13].card, starred=True))],
+                 parents=parents)
+    kept = front_sections(alone)
+    assert _ids(kept.idle) == [parent_id] and _ids(kept.starred) == [rows[13].card.work_id]
+    # The parent's row chimes for a folded stop, so its copy here has no stop time.
+    stop = replace(_star(rows[11]), stopped_at=datetime.now(UTC))
+    (copy,) = front_sections(fold([rows[10], stop], parents=parents)).starred
+    assert copy.card.work_id == stop.card.work_id and copy.stopped_at is None
+    # A quiet one is one line with its age there (#4633), even under an epic that moves, and
+    # the page wakes when that age grows.
+    now = datetime.now(UTC)
+    old = _star(rows[13])
+    old = replace(old, card=replace(old.card, last_activity=now - timedelta(days=5, hours=1)))
+    busy = replace(rows[10], card=replace(rows[10].card, last_activity=now))
+    aged = front_sections(fold([busy, old], parents=parents), now=now)
+    (line,) = aged.starred
+    assert line.idle_days == 5 and aged.idle[0].idle_days == 0
+    assert idle_deadline(aged.rows, now) == now + timedelta(hours=23)
+    assert 'class="fr-idle-age">5d<' in render_work_front(
+        templates, WorkOverview(front=aged), "starred"
+    )
     assert [_ids(group.rows) for group in front.groups_in("start")] == [[parent_id]]
 
-    templates = Jinja2Templates(directory=str(app_mod._TEMPLATES_DIR))
-    render_mod.register_filters(templates)
     overview = WorkOverview(front=front)
     html = render_work_front(templates, overview, "starred")
     assert 'data-front-group="starred"' in html and 'data-front-in="starred"' in html
-    assert 'class="fr-star"' in html
-    assert '<span class="fr-title"><span class="fr-emoji" aria-hidden="true">🦊</span>' in html
-    assert 'aria-label="1 step for you"' in html and "✋1<" in html
+    assert 'class="fr-star"' in html and f'data-work-id="{child_id}"' in html
+    assert f'data-work-id="{parent_id}"' not in html
+    needs = render_work_front(templates, overview, "needs")
+    assert 'class="fr-star"' not in needs
+    assert '<span class="fr-title"><span class="fr-emoji" aria-hidden="true">🦊</span>' in needs
+    assert 'aria-label="1 step for you"' in needs and "✋1<" in needs
     # Two questions-only lists add up without claiming steps: the label says "items".
     asked = dict(rows)
     for key in (11, 12):
@@ -1453,8 +1490,9 @@ def test_a_star_folded_under_a_parent_brings_the_parent_row_to_starred():
     assert (parent.card.for_person, parent.card.for_person_count) == ("2 items", 2)
     # Under one header, the row names the category a group's header would have said.
     label = rows[11].attention.label
-    assert f'<span class="fr-headline">{label}</span>' in html
-    needs = render_work_front(templates, overview, "needs")
+    asking = WorkOverview(front=front_sections([_star(rows[11])]))
+    named = render_work_front(templates, asking, "starred")
+    assert f'<span class="fr-headline">{label}</span>' in named
     assert f'data-work-id="{parent_id}"' in needs and 'data-front-in="starred"' not in needs
     assert f'<span class="fr-headline">{label}</span>' not in needs
     # What the page says when nothing is starred: nothing, no empty header.
@@ -1986,7 +2024,7 @@ def test_the_parent_row_and_the_work_page_draw_the_tree():
     # Its Recently stopped shortcut opens the same chat (review of 0a2d65c).
     stopped = replace(with_chat, lead=shown, stopped_at=datetime.now(UTC))
     front = front_sections([stopped], now=datetime.now(UTC))
-    assert front.stopped == (stopped,)
+    assert _ids(front.stopped) == [stopped.card.work_id]
     page = render_work_front(templates, WorkOverview(front=front), "stopped")
     assert 'class="fr fr-stopped' in page and 'data-chat-href="/chats/child"' in page
     assert 'data-chat-href="/chats/x"' not in page
@@ -2011,14 +2049,44 @@ def test_the_parent_row_and_the_work_page_draw_the_tree():
     assert "Sub-issues" in section and "1/2 done" in section
     assert 'data-work-tree-child="github_issue:eerovil/agentdeck#11"' in section
     assert "Needs you · " in section and "store#5" in section and "Closed" in section
-    # The closed child folds shut under the open one (#4990).
-    shown, folded = section.split("data-work-tree-finished", 1)
-    assert "#11" in shown and "store#5" not in shown
-    assert "store#5" in folded and "1 finished" in folded and "<details" in shown[-200:]
-    assert ' open' not in shown[shown.rindex("<details"):]
-    open_only = replace(tree, children=tree.children[:1])
-    section = dict(render_work_sections(templates, replace(detail, tree=open_only)))["tree"]
-    assert "data-work-tree-finished" not in section and "#11" in section
+    # One list, newest chat first, the closed child dimmed in it, not folded (owner, #5958).
+    assert "data-work-tree-finished" not in section and "<details" not in section
+    assert section.index("#11") < section.index("store#5")
+    assert 'is-done is-closed" data-work-tree-child="github_issue:eerovil/store#5"' in section
+    # E1: a part with a newer chat moves above, one with no time known stays last.
+    now = datetime.now(UTC)
+    newer = replace(tree.children[1], last=now)
+    older = replace(tree.children[0], last=now - timedelta(hours=1))
+    unknown = work_tree.tree_line(WorkRef("eerovil/agentdeck", 14), home, title="Unknown",
+                                  state="open", row=None, href="#")
+    ordered = replace(tree, children=(older, unknown, newer))
+    assert [c.label for c in ordered.parts] == ["store#5", "#11", "#14"]
+    # E2: each part's size; a part with no pull request says so, a closed one says nothing.
+    sized = replace(ordered, children=(
+        replace(newer, size=(128, 2, 3), pulls=1), replace(older, size=None),
+        unknown,
+    ))
+    section = dict(render_work_sections(templates, replace(detail, tree=sized)))["tree"]
+    assert "+128</span>/<span class=\"ep-del\">−2</span> · 3 files" in section
+    assert section.count("no PR yet") == 1 and section.index("no PR yet") > section.index("#14")
+    assert 'datetime="' in section
+    # E3: the epic's status card counts its parts instead of saying "no pull request".
+    from agentdeck.work_controller.view import Blocker, ControllerView
+
+    lead = Blocker("no pull request", "x", "agent", "open one with the create command")
+    ctl = ControllerView(known=True, status="waiting", blockers=(lead,))
+    epic = replace(detail, tree=sized, card=replace(detail.card, controller=ctl))
+    status = dict(render_work_sections(templates, epic))["status"]
+    assert "1 part needs you · 1 of 3 parts done" in status and "data-wd-epic" in status
+    assert "Nothing needed" not in status and "1 part below needs you" in status
+    assert status.count('<span class="is-') >= 3 and "+128" in status and "in 1 PR" in status
+    assert "open one with the create command" not in status
+    result = dict(render_work_sections(templates, epic))["result"]
+    assert "No pull request or verification" not in result
+    # A Work with its own pull request keeps its own card.
+    own = replace(epic, card=replace(epic.card, outputs=rows[11].card.outputs))
+    assert own.epic is None
+    assert "data-wd-epic" not in dict(render_work_sections(templates, own))["status"]
     # Finished goes by the child's own front-page row when it has one (helper check on #4991):
     # a closed issue whose Work still runs stays out, an open one whose Work finished folds.
     def line(n, state, section):
@@ -2468,7 +2536,9 @@ def test_a_changed_question_box_redraws_the_work_pages_questions(tmp_path):
             "codex:test:thread-1", "Chat", "needs_input", "/sessions/x", asks=True,
             question="Which colour?", interaction="question", question_ids=ids,
         )
-        card = SimpleNamespace(work_id=WORK.work_id, attention=(ask,), href="/works/x")
+        card = SimpleNamespace(
+            work_id=WORK.work_id, attention=(ask,), href="/works/x", working_box=None
+        )
         return WorkDetail(card, None, (), ())
 
     def drawn(d):

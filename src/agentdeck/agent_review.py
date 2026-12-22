@@ -414,8 +414,10 @@ guide (`AGENTS.md`, or `CLAUDE.md` where there is none). This review is read-onl
 edit, commit or push, do not merge or deploy, and do not comment on GitHub.
 - {DIAGRAM_NOTE}
 {given}- Check the code against the reviewed `**Design:**`, every correction and applicable \
-amendment on the issue. Read current comments for edits. Flag unresolved gaps or missing \
-decisions. A design finding names the line it breaks, or says the design missed the case. \
+amendment on the issue, and any `**Revised design:**` a design reviewer posted there; the \
+agent may have kept its own way where the revised one differs. Read current comments for \
+edits. Flag unresolved gaps or missing decisions. A design finding names the line it breaks, \
+or says the design missed the case. \
 {NOT_FOR_REVIEW_NOTE}
 - Start a finding with `Design finding:` only for a problem an earlier review of this Work \
 raised that came back after its fix: quote that earlier finding and say why it is the same \
@@ -441,6 +443,59 @@ already exist. A bigger fix is reviewed again, and so is {MINOR_REVIEWED_TEXT}.
 - Finish by saying in a few sentences what you found and why you gave that verdict.
 {f"{chr(10)}{release}" if release else ""}{f"{chr(10)}{copy.text}" if copy else ""}\
 {f"{chr(10)}{epic[1]}" if epic[1] else ""}"""
+
+
+def design_brief(
+    *, name: str, issue: str, design_url: str, base: str, token: str, copy: IssueCopy | None
+) -> str:
+    """The first message of a design reviewer's chat (#5943). It opens like every reviewer's,
+    so the chat list leaves it out. The owner's choice (2026-12-20): the reviewer writes a
+    revised design, not a pass or gap verdict. ``token`` is its own session token, which the
+    deck asks of the revised design (a Codex shell has no variable for it)."""
+    repository, _, number = issue.partition("#")
+    tag = token_tag(token, 12)
+    if copy is not None and design_url in copy.comments:
+        reading = (
+            "Read the issue and that comment at the end of this message, where the deck put"
+            " the issue and its comments: do not fetch them again."
+        )
+        ending = f"\n{copy.text}"
+    else:
+        reading = (
+            "Read the issue and that comment:"
+            f" `gh issue view {number} --repo {repository} --comments`."
+        )
+        ending = ""
+    return f"""You are AgentDeck's {name} reviewer. The deck started you to review the design \
+of the Work {issue} before its code is written: the comment {design_url}. This directory is a \
+throwaway checkout of `{base}`, the code as it is now, made for you; the deck removes it when \
+you stop.
+
+- {reading} Read the code here only as far as the design needs. Take about 10 to 15 minutes. \
+Do not edit, commit or push.
+- This Work gets one design review. Find every material gap: two things racing for one row, \
+a step a crash leaves half done, a retry that runs something twice, a part nobody owns, a \
+missing row read as the safe answer, a case the design leaves open or gets wrong, a fix in \
+the wrong place (a rule kept in two places, a step nobody needs, a patch on a part that is \
+itself wrong: fix the cause instead, #5956). Wording, tests, names, code style and \
+function-level details are not gaps.
+- Write the revised design: the whole design with every gap fixed, at the level of parts, \
+rows, locks, data and failure paths, and a few concrete acceptance cases. Keep the owner's \
+decisions; where one is missing, write the exact question the agent must ask the owner \
+instead of inventing an answer. With no gaps, it is the design as it stands, saying so.
+- Post it on the issue as one comment whose first line is exactly `**Revised design:**`: \
+write it to `/var/tmp/design-{tag}.md` and run \
+`gh issue comment {number} --repo {repository} --body-file /var/tmp/design-{tag}.md`.
+- Then send it to the deck, which hands it to the Work's agent once and lets the code review \
+start: write `/var/tmp/design-{tag}-deck.md` whose first line is exactly \
+`/claude Revised design of {issue}`, whose second line is the comment's URL, and whose rest is \
+the revised design, and send it with
+    `{DECK_REQUEST} {issue} --session-token {token} --body-file /var/tmp/design-{tag}-deck.md`
+  with a 10-minute timeout, never in the background. The deck's answer is the delivery. If \
+the command fails or its answer is unclear, run the same command once more: a repeat is the \
+same request.
+- {ONE_CHAT.removeprefix("- ")}- Finish by saying in a few sentences what you changed and why.
+{ending}"""
 
 
 class Starter(Protocol):
@@ -1032,6 +1087,56 @@ class AgentReviewer:
             if status in ("prepared", "dispatching"):
                 raise ReviewBusy("Review admission awaiting reconciliation")
             return status not in ("waiting", "refused", "cancelled"), "Review held for admission"
+
+    async def start_design(
+        self,
+        issue: str,
+        design_url: str,
+        *,
+        token: str,
+        checkout: str = "",
+        astra: dict | None = None,
+    ) -> Started:
+        """Start the design reviewer of ``issue``'s comment ``design_url`` under ``token``,
+        the Work Controller's ask (#5943): Codex on ``astra``'s account and model when given,
+        else this reviewer's kind. It reads a throwaway checkout of the default branch, kept in
+        the ledger until the ask's record settles. A start tried again after a crash reuses
+        the checkout its ledger line names. Raises ``ReviewBusy`` and ``ReviewError`` as
+        ``start`` does."""
+        repository, _, number = issue.partition("#")
+        comment = design_url.rpartition("#issuecomment-")[2]
+        if not token or not repository or not number.isdigit() or not comment.isdigit():
+            raise ReviewError(f"cannot review the design {design_url!r} of {issue!r}")
+        async with self._lock:
+            running = await self.sweep()
+            line = next((x for x in running if x.get("token") == token), None)
+            if line is None and self._max is not None and len(running) >= self._max:
+                raise ReviewBusy(f"{len(running)} agent reviews already run (the cap)")
+            copy = issue_copy(issue, await self._issue_facts(issue))
+            if line is not None and line.get("base") and Path(str(line.get("path"))).is_dir():
+                path, root, base = Path(line["path"]), Path(line["root"]), str(line["base"])
+            else:
+                path, root, base = await self._checkout_default(repository, number, token, checkout)
+                head = f"comment-{comment}"
+                line = {**_line(token, f"design:{issue}", head, path, root, self._clock())}
+                line["base"] = base
+                self._write([*[x for x in self._read() if x.get("token") != token], line])
+            kind = CODEX if astra else self.kind
+            name = NAMES[kind]
+            text = design_brief(
+                name=name, issue=issue, design_url=design_url, base=base, token=token, copy=copy
+            )
+            try:
+                options = {"astra": astra} if astra else {}
+                accepted, refusal = await self._start(kind, path, text, token, **options)
+            except Exception as exc:  # noqa: BLE001 - nothing started: give the place back
+                accepted, refusal = False, str(exc) or type(exc).__name__
+            if not accepted:
+                await self._remove({"path": str(path), "root": str(root)})
+                self._write([x for x in self._read() if x.get("token") != token])
+                raise ReviewError(f"the {name} design reviewer did not start: {refusal}")
+        log.info("agent review: a %s design reviewer started on %s", name, design_url)
+        return Started((), f"a {name} reviewer started on the design {design_url}")
 
     async def _checkout_default(
         self, repository: str, number: str, token: str, checkout: str

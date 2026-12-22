@@ -628,6 +628,7 @@ def test_the_workspace_is_served_only_inside_the_work_page(tmp_path):
         # The Work Controller's last decision (#5822); read-only, no workspace.
         "/api/work-controller/works/{work_id:path}",
         "/api/works/{work_id:path}/map-layout",
+        "/api/works/{work_id:path}/presentation",  # PR sections, no workspace (#6024)
         "/api/works/{work_id:path}/question",
         # Rename (#2328) stores this deck's own name for the Work; no workspace.
         "/works/{work_id:path}/title",

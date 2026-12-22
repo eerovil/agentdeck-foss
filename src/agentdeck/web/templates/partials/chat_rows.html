@@ -1,7 +1,7 @@
 {# The chats front page's rows (#5763, `work_chats.ChatRow`), built once per revision by
    `render_chat_rows`: keyed like every Work row, so a push keeps the ones it does not change.
-   `row` is a chat in the list, `star` a face in the strip above it. The whole row is the link,
-   and has no buttons: every action is in the chat or on the Work page. #}
+   `row` is a chat in the list, `star` a face in the strip above it. Start agent sits beside the link on an unstarted issue. #}
+{%- from "partials/work_actions.html" import control -%}
 {%- macro face(item) -%}
 {%- set badge = {"ask": "?", "stuck": "?", "try": "▶", "done": "✓", "tidy": "✓"}.get(item.state, "") -%}
 <span class="ch-face ch-{{ item.state }}" aria-hidden="true">{{ item.emoji or "▫️" }}{% if badge %}<span class="ch-badge">{{ badge }}</span>{% endif %}</span>
@@ -13,6 +13,7 @@
 {%- macro row(item, revision, older=false, open=false) -%}
 <article class="fr ch-row{% if item.unread %} ch-unread{% endif %}" data-work-id="{{ item.work_id }}" data-work-rev="{{ revision }}"
          data-ch-state="{{ item.state }}"{% if item.group %} data-ch-group="{{ item.group }}"{% endif %}
+         {%- if item.quiet and not older %} data-ch-quiet{% endif %}
          {%- if item.unread %} data-ch-unread="{{ item.newest.isoformat() if item.newest else '' }}"{% endif %}
          {%- if item.finish %} data-ch-finish="{{ item.finish }}"{% endif %}
          {%- if older %} data-front-in="older"{% endif %}
@@ -22,7 +23,9 @@
          {%- if item.unseen %} data-work-unseen="{{ item.stopped_at.isoformat() if item.stopped_at else '' }}"{% endif %}
          {%- if item.category %} data-op-category="{{ item.category }}"{% endif %}>
   <a class="fr-body ch-body" href="{{ item.href }}" title="{{ item.source }}"{{ chat(item, older) }}>
-    {{ face(item) }}
+    {#- The issue number under the face, always (#5913): the owner tells Works by it. -#}
+    {%- set number = item.source.rpartition("#")[2] if "#" in item.source else "" %}
+    <span class="ch-lead">{{ face(item) }}{% if number %}<span class="ch-num">#{{ number }}</span>{% endif %}</span>
     <span class="ch-main">
       <span class="ch-top"><span class="fr-title ch-name">{{ item.title }}</span>
         {%- if item.at %} <time class="ch-time" datetime="{{ item.at.isoformat() }}" data-list-time>{{ item.at | list_time }}</time>{% endif %}</span>
@@ -36,6 +39,7 @@
       {%- endif %}
     </span>
   </a>
+  {%- if item.start and not older %}{{ control({"href": item.start_href}, item.start) }}{% endif %}
 </article>
 {%- endmacro -%}
 {%- macro more(front) -%}

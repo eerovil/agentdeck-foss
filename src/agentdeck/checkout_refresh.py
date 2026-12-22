@@ -27,9 +27,7 @@ log = logging.getLogger(__name__)
 #: One Git step's limit; a fetch over a slow link is the longest.
 GIT_TIMEOUT_S = 60.0
 
-#: A folder only an AgentDeck checkout holds: its deploy timer moves it, never this. A folder,
-#: not a script's name, so `scripts/select_suite.py` does not read this module as running
-#: that script (which would tie the poller engine's tests to every Work start test).
+#: A folder only an AgentDeck checkout holds: its deploy timer moves it, never this.
 DECK_MARKER = Path("src", "agentdeck")
 
 #: Checkouts being refreshed now, so two Work starts never move one at once.

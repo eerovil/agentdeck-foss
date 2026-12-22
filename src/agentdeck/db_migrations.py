@@ -186,6 +186,27 @@ def _widen_chat_review_heads(connection: sqlite3.Connection) -> None:
     connection.execute("RELEASE widen_chat_review_heads")
 
 
+def _register_joined_pulls(connection: sqlite3.Connection) -> None:
+    """Pull requests that joined a Work and are on no chat's list (#6016): the route that
+    joins them did not register them. A removed one, or one any chat registered, is left."""
+    if not _columns(connection, "work_pull_links") or not _columns(
+        connection, "session_pull_requests"
+    ):
+        return
+    added = connection.execute(
+        "INSERT OR IGNORE INTO session_pull_requests"
+        "(session_key, repository, number, added_at, work_id)"
+        " SELECT by_chat, substr(pull, 1, instr(pull, '#') - 1),"
+        " CAST(substr(pull, instr(pull, '#') + 1) AS INTEGER), at, work_id"
+        " FROM work_pull_links l"
+        " WHERE event = 'add' AND by_chat != '' AND instr(pull, '#') > 0"
+        " AND NOT EXISTS (SELECT 1 FROM work_pull_links n WHERE n.pull = l.pull AND n.seq > l.seq)"
+        " AND NOT EXISTS (SELECT 1 FROM session_pull_requests r"
+        " WHERE lower(r.repository) || '#' || r.number = lower(l.pull))"
+    ).rowcount
+    log.info("db migration: listed %d joined pull requests on their chats", added)
+
+
 MIGRATIONS = (
     Migration(
         1,
@@ -361,6 +382,7 @@ MIGRATIONS = (
         ),
     ),
     Migration(30, "the chat that set a Work's date", (("work_hidden", "set_by", "TEXT"),)),
+    Migration(31, "list joined pull requests on their chats", (), _register_joined_pulls),
 )
 
 

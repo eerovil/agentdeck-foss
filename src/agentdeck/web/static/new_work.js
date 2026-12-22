@@ -1,8 +1,7 @@
 // The New work form (#2415): which repository it starts on, whether it offers Spec only, and
-// clearing it once a filing is known to have landed, then opening its agent's chat when one
-// started. Everything else — the draft kept across reloads, file chips, paste-a-screenshot,
-// the press's action id — is the deck's own composer code, which applies because the form
-// has the composer's shape.
+// clearing it once a filing is known to have landed. Everything else — the draft kept across
+// reloads, file chips, paste-a-screenshot, the press's action id — is the deck's own composer
+// code, which applies because the form has the composer's shape.
 (function () {
   'use strict';
 
@@ -14,6 +13,39 @@
 
   function remember(value) {
     try { localStorage.setItem(LAST_KEY, value); } catch (_) {}
+  }
+
+  // The repository picker shows only the most used ones until Show all (#6015). A guess, the
+  // project tab or the last filed-to repository may still land on one left out: it joins.
+  function fold(select) {
+    if (select._allOptions) return;
+    offer(select, '');
+    if (select.selectedIndex < 0) select.selectedIndex = 0;
+    var button = showAllButton(select);
+    if (button) button.hidden = select.options.length === select._allOptions.length;
+  }
+
+  function offer(select, value) {
+    var shown = select._allOptions ? Array.from(select.options) : [];
+    keepOnly(select, function (option) {
+      // Selected first of all is only the browser's automatic pick, no one's choice.
+      return !option.hasAttribute('data-less-used') || option.defaultSelected
+        || (option.selected && option.index > 0) || option.value === value || shown.indexOf(option) !== -1;
+    });
+  }
+
+  function showAllButton(select) {
+    return select.parentElement.querySelector('[data-show-all-repositories]');
+  }
+
+  // Every repository, shown or not: what a guess and the project tab choose from.
+  function everyOption(select) {
+    return select._allOptions || Array.from(select.options);
+  }
+
+  function pick(select, value) {
+    offer(select, value);
+    select.value = value;
   }
 
   function sync(form) {
@@ -76,6 +108,8 @@
         if (select) select.value = '';
       });
     syncProvider(form);
+    var draft = form.querySelector('input[name="draft_only"]');
+    if (draft) draft.checked = false;
   }
 
   // Leaves only the options ``wanted`` keeps. They are taken out, not hidden: mobile Safari
@@ -138,8 +172,8 @@
     var select = form.querySelector('[data-new-work-repository]');
     if (!select) return;
     var wanted = form.getAttribute('data-new-work-default') || lastRepository();
-    if (wanted && Array.from(select.options).some(function (o) { return o.value === wanted; })) {
-      select.value = wanted;
+    if (wanted && everyOption(select).some(function (o) { return o.value === wanted; })) {
+      pick(select, wanted);
       form._newWorkChosen = true;
     }
     followFilter(form);
@@ -157,12 +191,11 @@
     if (!project || !select) return;
     var current = kept(select);
     if (current && current.getAttribute('data-project') === project) return;
-    var options = Array.from(select.options).filter(function (o) {
+    var options = everyOption(select).filter(function (o) {
       return o.getAttribute('data-project') === project;
     });
     if (!options.length) return;
-    var pick = projectPick(options);
-    select.value = pick.value;
+    pick(select, projectPick(options).value);
     form._newWorkChosen = true;
     sync(form);
   }
@@ -189,6 +222,8 @@
   }
 
   function init(root) {
+    var lists = root.querySelectorAll ? root.querySelectorAll('select[data-short-list]') : [];
+    Array.prototype.forEach.call(lists, fold);
     var forms = root.querySelectorAll ? root.querySelectorAll('form[data-new-work]') : [];
     Array.prototype.forEach.call(forms, function (form) {
       if (form._newWorkReady) return;
@@ -224,7 +259,7 @@
     var best = null;
     var bestAt = Infinity;
     var wholeName = false;
-    Array.prototype.forEach.call(select.options, function (option) {
+    everyOption(select).forEach(function (option) {
       [option.getAttribute('data-project') || '', option.value].forEach(function (name, index) {
         if (name.length < 3) return;
         var match = new RegExp('(^|[^a-z0-9_-])' + escaped(name.toLowerCase()) + '($|[^a-z0-9_/-])')
@@ -240,7 +275,7 @@
     var project = best.getAttribute('data-project');
     var current = kept(select);
     if (current && current.getAttribute('data-project') === project) return current;
-    var inProject = Array.prototype.filter.call(select.options, function (o) {
+    var inProject = everyOption(select).filter(function (o) {
       return o.getAttribute('data-project') === project;
     });
     return projectPick(inProject);
@@ -249,9 +284,9 @@
   function choose(form, value) {
     var select = form.querySelector('[data-new-work-repository]');
     if (!select || !value || !guessable(form)) return;
-    if (!Array.from(select.options).some(function (o) { return o.value === value; })) return;
+    if (!everyOption(select).some(function (o) { return o.value === value; })) return;
     if (select.value !== value) {
-      select.value = value;
+      pick(select, value);
       sync(form);
     }
     form._newWorkChosen = true;
@@ -264,7 +299,7 @@
     var input = form.querySelector('textarea[name="message"]');
     // Switched off on /settings ("Guess for me"), the picker is never moved for you.
     if (!form.hasAttribute('data-guess-project')) return;
-    if (!select || !input || select.options.length < 2 || !guessable(form)) return;
+    if (!select || !input || everyOption(select).length < 2 || !guessable(form)) return;
     var text = input.value.trim();
     var option = named(select, text);
     if (option) {
@@ -293,6 +328,17 @@
     if (!form || !form.matches('form[data-new-work]') || event.target.name !== 'message') return;
     clearTimeout(form._guessTimer);
     form._guessTimer = setTimeout(function () { guess(form); }, GUESS_PAUSE_MS);
+  });
+
+  document.addEventListener('click', function (event) {
+    var button = event.target.closest && event.target.closest('[data-show-all-repositories]');
+    if (!button) return;
+    var select = button.parentElement.querySelector('select');
+    keepOnly(select, function () { return true; });
+    button.hidden = true;
+    select.focus();
+    // Open the full list at once where the browser can; elsewhere it opens on a tap.
+    try { select.showPicker(); } catch (_) {}
   });
 
   document.addEventListener('change', function (event) {
@@ -339,10 +385,7 @@
         files.value = '';
         files.dispatchEvent(new Event('change', { bubbles: true }));
       }
-      // Its agent started: the person goes straight to its chat (#5891). The link waits on
-      // the server for a chat still starting, so it never lands on the chat list early.
-      var chat = xhr.getResponseHeader('X-AgentDeck-Open-Chat');
-      if (chat && chat.charAt(0) === '/' && chat.charAt(1) !== '/') window.location.assign(chat);
+      // The page stays where it is (#6041): the receipt links the Work's chat.
       return;
     }
     // No answer at all — the connection dropped, the phone slept, the deck restarted. The

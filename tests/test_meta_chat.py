@@ -99,6 +99,7 @@ def test_the_chat_view_hides_the_brief_behind_a_mark():
     first = meta_chat.with_brief("What is running?")
     # #3481: answers follow the question API's answer_with, a box never by chat message.
     brief = meta_chat.brief()
+    assert meta_chat.WORK_START_CHECK in brief
     assert "/question and follow each question's answer_with" in brief
     assert "chat message only where it says message" in brief
     # #5564: and quotes the owner's own words, so the Work takes them as their answer.
@@ -169,6 +170,7 @@ async def test_the_deck_chat_guide_names_each_endpoint_with_its_shape(tmp_path):
     for endpoint in (
         "GET /api/works/needs-you",
         "GET /api/works/population",
+        "GET /works/<owner>/<repo>/<n>/chat",
         "GET /api/works/envelope",
         "POST /api/works/envelope/seen",
         "GET /api/issues",

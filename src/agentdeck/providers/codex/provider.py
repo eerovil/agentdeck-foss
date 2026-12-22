@@ -731,6 +731,12 @@ class CodexProvider(SessionProvider):
             return None
         return client.interaction(thread_id)
 
+    def pending_ids(self, account, session):
+        client = self._clients.get(account.key)
+        if client and self._refresh_ok.get(account.key, True) and client.owns(session.session_id):
+            return client.pending_ids(session.session_id)
+        return None
+
     def _last_seen_interaction(
         self, account: Account, thread_id: str
     ) -> PendingInteraction | None:

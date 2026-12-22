@@ -663,6 +663,10 @@ def test_the_owners_answer_is_refused_without_their_own_recent_words(
     assert (retry.status_code, retry.json()) == (status, answer.json())
     detail = answer.json()["detail"]
     assert why in detail
+    if "is not your reply" in detail:
+        # It names the reply the deck holds, which a voice answer may give as not the newest.
+        held = " ".join((said.whole_reply or said.reply).split())
+        assert (f'begins "{held[:160]}"' if held else "holds no reply") in detail
     if "your reply the owner answered" in detail:
         # It is told to ask again by the full name, as the owner chose.
         assert "as acme/games#102 with no link" in detail

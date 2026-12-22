@@ -1608,7 +1608,7 @@ async def run_bench(checkout: str, base_tip: str, head: str) -> tuple[int | None
 
 async def _pull_view(pull: str) -> dict | None:
     # gh_cli straight, not review_refs: that one imports chat_review and work, and this
-    # module is imported by every test through work_release (tests/test_select_suite.py).
+    # module is imported by every test through work_release.
     from . import gh_cli
 
     repository, _, number = pull.partition("#")

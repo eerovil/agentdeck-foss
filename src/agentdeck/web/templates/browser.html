@@ -1,0 +1,131 @@
+{% extends "base.html" %}
+{#- The sign-in page of the shared agent browser (routes_browser.py, #5942): the browser's
+    tab live, with the owner's taps, scrolls, typing and keys passed to it. #}
+{% block title %}Browser sign-in{% endblock %}
+{% block content %}
+<style>
+  .browser-signin { max-width: 1400px; margin: 0 auto; padding: .5rem; }
+  .browser-signin img { width: 100%; height: auto; border: 1px solid var(--border, #ccc);
+    touch-action: manipulation; cursor: pointer; display: block; background: #fff; }
+  .browser-signin .browser-bar { display: flex; flex-wrap: wrap; gap: .4rem; margin: .5rem 0; align-items: center; }
+  .browser-signin .browser-bar input[type=password], .browser-signin .browser-bar input[type=text] {
+    flex: 1 1 12rem; min-width: 0; font-size: 16px; padding: .4rem; }
+  .browser-signin .browser-note { margin: .3rem 0; }
+</style>
+<section class="browser-signin" aria-label="Browser sign-in">
+{% if not login %}
+  <h1>Browser sign-in</h1>
+  <p class="browser-note">No sign-in is open. When an agent needs you to sign in to a site, it runs
+  <code>browser.py login &lt;address&gt;</code> and sends you here.</p>
+{% else %}
+  <p class="browser-note">Sign in on the picture below: tap fields and buttons, and type in the box,
+  then press <strong>Send</strong>. Open until {{ until }}. Press <strong>Done</strong> when signed in.</p>
+  <div class="browser-bar">
+    <input id="browser-text" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"
+           placeholder="Text for the tapped field" aria-label="Text to type">
+    <label><input id="browser-show" type="checkbox"> show</label>
+    <button type="button" data-send>Send</button>
+    <button type="button" data-key="Enter">Enter</button>
+    <button type="button" data-key="Backspace">⌫</button>
+    <button type="button" data-key="Tab">Tab</button>
+    <button type="button" data-scroll="-1">▲</button>
+    <button type="button" data-scroll="1">▼</button>
+    <button type="button" data-done>Done</button>
+    <span id="browser-status" role="status"></span>
+  </div>
+  <img id="browser-screen" alt="The agent browser's tab">
+{% endif %}
+</section>
+{% if login %}
+<script>
+(() => {
+  const img = document.getElementById('browser-screen');
+  const text = document.getElementById('browser-text');
+  const status = document.getElementById('browser-status');
+  const send = async (body) => {
+    status.textContent = '…';
+    try {
+      const r = await fetch('/browser/input', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                                body: JSON.stringify(body)});
+      const data = await r.json().catch(() => ({}));
+      status.textContent = r.ok ? '' : (data.detail || ('error ' + r.status));
+    } catch (e) { status.textContent = 'not sent: ' + e; }
+  };
+  const at = (ev) => {
+    const box = img.getBoundingClientRect();
+    return {x: (ev.clientX - box.left) / box.width, y: (ev.clientY - box.top) / box.height};
+  };
+  img.addEventListener('click', (ev) => send({kind: 'click', ...at(ev)}));
+  img.addEventListener('wheel', (ev) => { ev.preventDefault(); send({kind: 'scroll', dy: ev.deltaY, ...at(ev)}); },
+                       {passive: false});
+  // Frames come as one multipart stream. Browsers do not reliably draw such a stream in an
+  // <img> (headless Chromium and iOS Safari show nothing), so read it here and show each
+  // JPEG as its own picture. The stream breaks when the network drops: open it again a few
+  // times, then stop.
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+  const SEP = enc.encode('\r\n\r\n');
+  const find = (buf, pat, from) => {
+    outer: for (let i = from; i + pat.length <= buf.length; i++) {
+      for (let j = 0; j < pat.length; j++) if (buf[i + j] !== pat[j]) continue outer;
+      return i;
+    }
+    return -1;
+  };
+  let shown = null;
+  const show = (jpeg) => {
+    const url = URL.createObjectURL(new Blob([jpeg], {type: 'image/jpeg'}));
+    img.src = url;
+    if (shown) URL.revokeObjectURL(shown);
+    shown = url;
+  };
+  let retries = 0;
+  const watch = async () => {
+    try {
+      const r = await fetch('/browser/stream', {cache: 'no-store'});
+      if (!r.ok) { status.textContent = 'The sign-in time is over. Reload the page.'; return; }
+      const reader = r.body.getReader();
+      let buf = new Uint8Array(0);
+      for (;;) {
+        const {value, done} = await reader.read();
+        if (done) break;
+        const next = new Uint8Array(buf.length + value.length);
+        next.set(buf); next.set(value, buf.length); buf = next;
+        for (;;) {
+          const end = find(buf, SEP, 0);
+          if (end < 0) break;
+          const head = dec.decode(buf.subarray(0, end));
+          const m = /Content-Length:\s*(\d+)/i.exec(head);
+          if (!m) { buf = buf.subarray(end + SEP.length); continue; }
+          const start = end + SEP.length, size = Number(m[1]);
+          if (buf.length < start + size) break;
+          show(buf.slice(start, start + size));
+          retries = 0;
+          buf = buf.slice(start + size);
+        }
+      }
+    } catch (e) { /* the network dropped: try again below */ }
+    if (++retries > 5) { status.textContent = 'The picture stopped. Reload the page.'; return; }
+    setTimeout(watch, 2000);
+  };
+  watch();
+  document.getElementById('browser-show').addEventListener('change', (ev) => {
+    text.type = ev.target.checked ? 'text' : 'password';
+  });
+  const sendText = () => { if (text.value) { send({kind: 'text', text: text.value}); text.value = ''; } };
+  document.querySelector('[data-send]').addEventListener('click', sendText);
+  text.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') { ev.preventDefault(); if (text.value) sendText(); else send({kind: 'key', key: 'Enter'}); }
+  });
+  document.querySelectorAll('[data-key]').forEach((b) => b.addEventListener('click',
+    () => send({kind: 'key', key: b.dataset.key})));
+  document.querySelectorAll('[data-scroll]').forEach((b) => b.addEventListener('click',
+    () => send({kind: 'scroll', dy: Number(b.dataset.scroll), x: 0.5, y: 0.5})));
+  document.querySelector('[data-done]').addEventListener('click', async () => {
+    await fetch('/browser/done', {method: 'POST'});
+    location.reload();
+  });
+})();
+</script>
+{% endif %}
+{% endblock %}

@@ -35,6 +35,18 @@ log = logging.getLogger(__name__)
 #: How long a delivered note is kept for the record. A waiting one is kept until it goes.
 KEEP_DELIVERED = timedelta(days=7)
 
+#: How long after a separate guide changed a chat is still told (#6012). Its delivered notes
+#: are kept as long, since they are the record of who was told.
+GUIDE_NOTE_WINDOW = timedelta(days=30)
+
+
+def guide_note(topic: str) -> str:
+    """What an old chat reads when the guide ``topic`` changed: where to read it, not its text."""
+    return (
+        f"The deck's separate guide `{topic}` has changed. If you are relying on it, read"
+        f" `GET $AGENTDECK_URL/api/guide/{topic}` again."
+    )
+
 
 def carries_notes(message: str) -> bool:
     """Can ``message`` carry notes? Not a slash command: anything in front of the slash
@@ -70,6 +82,10 @@ def refused_before_write(outcome: object) -> bool:
 class Store(Protocol):
     def add_pending_event(self, event_id: str, chat_id: str, text: str) -> bool: ...
 
+    def add_guide_notes(
+        self, chat_ids: Sequence[str], since: datetime, text_for: Callable[[str], str]
+    ) -> None: ...
+
     def claim_pending_events(
         self, chat_ids: Sequence[str], action_id: str, fits: Callable[[list[str]], bool]
     ) -> list[str]: ...
@@ -80,7 +96,9 @@ class Store(Protocol):
 
     def carried_pending_events(self, action_id: str) -> list[str]: ...
 
-    def prune_pending_events(self, delivered_before: datetime) -> None: ...
+    def prune_pending_events(
+        self, delivered_before: datetime, guides_before: datetime | None = None
+    ) -> None: ...
 
 
 class PendingEvents:
@@ -123,6 +141,9 @@ class PendingEvents:
         except Exception:  # noqa: BLE001 - unread: the message goes out bare
             log.warning("pending events: no chat for %s", session_key, exc_info=True)
             chats = []
+        if chats:
+            # Made here, not at the deploy, so chats that never get another message cost nothing.
+            self.store.add_guide_notes(chats, datetime.now(UTC) - GUIDE_NOTE_WINDOW, guide_note)
         notes = self.store.claim_pending_events(chats, action_id, fits)
         if notes:
             log.info(
@@ -143,4 +164,5 @@ class PendingEvents:
         return self.store.pending_events(chat_id)
 
     def prune(self, now: datetime | None = None) -> None:
-        self.store.prune_pending_events((now or datetime.now(UTC)) - KEEP_DELIVERED)
+        now = now or datetime.now(UTC)
+        self.store.prune_pending_events(now - KEEP_DELIVERED, now - GUIDE_NOTE_WINDOW)

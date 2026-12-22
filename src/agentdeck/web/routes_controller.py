@@ -13,19 +13,23 @@ Two kinds of route:
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hmac
 import logging
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
+from ..inject import AT_CAPACITY
+from ..models import PullRequestRef
+from ..pending_events import refused_before_write
 from ..services_link import (
     ServicesUnavailable,
     ServicesUncertain,
     SocketTransport,
     services_socket_path,
 )
-from ..work_controller.policy import SUPPORTED_PROVIDER
+from ..work_controller.accounts import review_provider
 from ..work_controller.runner import KEY_HEADER, WEB_PREFIX, caller_key_path
 from ..work_controller.store import WorkStore
 from .deps import (
@@ -97,7 +101,8 @@ async def start_chat(request: Request) -> dict:
 
     The attempt goes from ``new`` to ``sent`` here, just before the runtime gets it: an
     attempt another call already sent is not sent again. ``refused`` means the deck refused
-    it before anything was written, so the services process may record it as refused."""
+    it before anything was written, so the services process may record it as refused. A Work
+    start the runtime refused because the account is full goes back to ``new`` (#6022)."""
     _caller(request)
     body = await _body(request)
     attempt = str(body.get("attempt") or "")
@@ -120,12 +125,14 @@ async def start_chat(request: Request) -> dict:
             "started": False,
             "why": f"no {account_key or 'account'} on this deck",
         }
-    # Helps the agent: the deck's reviewer runs on Claude only, so a review never starts on
-    # an account it cannot run on. A Work agent runs on its project's account (#5823).
-    if role != "work" and account.provider_id != SUPPORTED_PROVIDER:
-        why = (
-            f"{account.key} is a {account.provider_id} account; reviews run on {SUPPORTED_PROVIDER}"
-        )
+    # Helps the agent: reviews run on one provider (Claude, or Codex on a deck without it,
+    # #6064), so a review never starts on an account it cannot run on. A Work agent
+    # runs on its project's account (#5823); a design reviewer on Astra runs on Codex (#5943,
+    # the owner's ``astra_design``).
+    astra = role == "design" and bool(body.get("model"))
+    reviews_on = review_provider(a.key for a in get_accounts(request))
+    if role != "work" and not astra and account.provider_id != reviews_on:
+        why = f"{account.key} is a {account.provider_id} account; reviews run on {reviews_on}"
         return {"sent": False, "refused": True, "started": False, "why": why}
     from ..providers import PROVIDERS
 
@@ -137,10 +144,17 @@ async def start_chat(request: Request) -> dict:
 
     work = found[0] if found and role == "work" else ""
     options = start_options(request, account, issue_of(work).partition("#")[0] if work else "")
+    if astra:
+        options = {"model": str(body["model"]), "effort": str(body.get("effort") or "") or None}
+    # Helps the agent (#6003): a runtime that is restarting refuses before the attempt is
+    # spent, so the Controller tries it again. Nothing is awaited from here to the start.
+    injector = get_injector(request)
+    if why := injector.start_refusal(provider, account):
+        return {"sent": False, "refused": True, "started": False, "why": why}
     if not controller_store(request).mark_sent(attempt):
         return {"sent": False, "started": None, "why": "already sent"}
     try:
-        result = await get_injector(request).start_new(
+        result = await injector.start_new(
             account,
             provider,
             cwd,
@@ -151,16 +165,34 @@ async def start_chat(request: Request) -> dict:
             session_token=token,
             role="work" if role == "work" else None,
         )
+        if result.accepted and role == "work":
+            # Only queued so far: the runtime can still refuse it (#6022).
+            result = await injector.new_start_answer(account.key)
     except Exception as exc:  # noqa: BLE001 - it may have started: the binding tells
         log.exception("work controller: start of %s gave no answer", attempt)
         return {"sent": True, "started": None, "why": f"{type(exc).__name__}"}
+    if result is None:
+        return {"sent": True, "started": None, "why": "the runtime gave no answer"}
     if result.accepted:
         started = True
-    elif getattr(result, "write_uncertain", False):
+    elif not refused_before_write(result):
         started = None  # the runtime may have begun it: the token's binding tells
     else:
         started = False  # a refusal that wrote nothing
+        why = str(result.reason or "")
+        if role == "work" and why == AT_CAPACITY and controller_store(request).unsend(attempt):
+            why = f"{account.key} has every chat place taken ({why})"
+            return {"sent": False, "refused": True, "started": False, "why": why}
     return {"sent": True, "started": started, "why": str(result.reason or "")}
+
+
+@router.post(f"{WEB_PREFIX}/questions")
+async def sync_questions(request: Request) -> dict:
+    from .question_mirror import reconcile
+
+    _caller(request)
+    await reconcile(request, controller_store(request), **await _body(request))
+    return {}
 
 
 @router.post(f"{WEB_PREFIX}/status")
@@ -221,15 +253,30 @@ def chat_of(request: Request, session_key: str) -> tuple[str, str]:
 )
 async def work_pull_request(request: Request, session_key: str) -> dict:
     """Create a pull request of the Work and join it to the Work (``head``, ``title``,
-    ``body``, and ``repository`` when it is not the issue's), or join one that exists
-    (``attach``). A Work may hold several, in any repository the deck manages (§5)."""
+    ``body``, ``draft`` to open it as one, and ``repository`` when it is not the issue's), or
+    join one that exists (``attach``). A Work may hold several, in any repository the deck
+    manages (§5).
+
+    It goes on the chat's own list too (#6016): agents are told this route joins it already.
+    Sending the same call again adds it when an earlier answer was lost."""
     body = await _body(request)
     key, chat_id = chat_of(request, session_key)
     if body.get("attach"):
-        return await controller_call(
+        joined = await controller_call(
             request, "attach_pull", session_key=key, chat_id=chat_id, pull=str(body["attach"])
         )
-    return await controller_call(
+        return _registered(request, key, joined)
+    # A misspelled destination would silently send the create to the default repo (#5972).
+    if "repo" in body:
+        raise HTTPException(
+            status_code=400,
+            detail='Use "repository": "owner/repo" instead of "repo". The deck chooses the base.',
+        )
+    draft = body.get("draft", False)
+    if not isinstance(draft, bool):
+        # Read as false, it would open for review what was meant to wait (#6035).
+        raise HTTPException(status_code=400, detail='"draft" must be true or false')
+    joined = await controller_call(
         request,
         "create_pull",
         session_key=key,
@@ -238,7 +285,18 @@ async def work_pull_request(request: Request, session_key: str) -> dict:
         head=str(body.get("head") or ""),
         title=str(body.get("title") or ""),
         body=str(body.get("body") or ""),
+        draft=draft,
     )
+    return _registered(request, key, joined)
+
+
+def _registered(request: Request, key: str, joined: dict) -> dict:
+    """Put a pull request the Work took on the calling chat's list, for that Work (#6016)."""
+    ref = PullRequestRef.parse(str(joined["pull"]))
+    if ref is not None:
+        ref = dataclasses.replace(ref, work_id=str(joined.get("work_id") or ""))
+        get_state(request).add_pull_request(key, ref)
+    return joined
 
 
 @router.delete(
@@ -246,9 +304,13 @@ async def work_pull_request(request: Request, session_key: str) -> dict:
 )
 async def work_pull_request_remove(request: Request, session_key: str, pull: str) -> dict:
     key, chat_id = chat_of(request, session_key)
-    return await controller_call(
+    removed = await controller_call(
         request, "remove_pull", session_key=key, chat_id=chat_id, pull=pull
     )
+    ref = PullRequestRef.parse(pull)
+    if ref is not None:
+        get_state(request).remove_pull_request(key, ref)
+    return removed
 
 
 async def ready(request: Request, session_key: str) -> dict:
@@ -282,6 +344,20 @@ async def review_request(request: Request, session_key: str) -> dict:
         command_id=str(body.get("command_id") or ""),
         pulls=[str(x) for x in body.get("pulls") or []],
         note=str(body.get("note") or ""),
+    )
+
+
+async def design_review(request: Request, session_key: str) -> dict:
+    """The agent's ask for the review of its ``**Design:**`` comment (#5943)."""
+    body = await _body(request)
+    key, chat_id = chat_of(request, session_key)
+    return await controller_call(
+        request,
+        "design_review",
+        session_key=key,
+        chat_id=chat_id,
+        command_id=str(body.get("command_id") or ""),
+        comment=str(body.get("comment") or ""),
     )
 
 

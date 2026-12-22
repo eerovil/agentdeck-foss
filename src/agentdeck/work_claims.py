@@ -40,10 +40,8 @@ def mine(assignee: str, *, person: str, takes_unassigned: bool) -> bool:
 
 
 def own_assignee(repository: str, claims: Callable[[str, str], bool] | None) -> str:
-    """Who to assign an issue this deck starts or files itself to, or ``""`` for nobody.
+    """Who to assign a new issue to where another deck takes unassigned issues.
 
-    Where this deck leaves unassigned issues to another deck, its Start agent and its New
-    work assign the issue to this deck's person, or the other deck would start it.
     ``claims`` is ``mine`` bound to this deck's settings (``app.state.deck_claims``).
     """
     from .poller_engine.github_authority import deck_person
@@ -78,35 +76,15 @@ async def start_issue(
     repository: str,
     number: int,
     start_label: str,
-    claims: Callable[[str, str], bool] | None,
     *,
-    label: str = "Start agent",
     timeout: float = 30.0,
 ) -> tuple[str, str]:
-    """Start an agent on an issue: its ownership label, assigned first where needed.
-
-    The Start button (#3558) and a wayfinder ticket whose last blocker closed (#3764) both
-    write this. Where another deck takes unassigned issues, it would start this one (#3731), so
-    the issue is assigned first and the label's delivery already shows whose it is. Answers
-    ``("done", what happened)`` or the failed write's outcome and why.
-    """
-    issue = f"{repository}#{number}"
-    done = f"Started {issue}: it has the {start_label} label, so an agent starts on it"
-    assignee = own_assignee(repository, claims)
-    if assignee:
-        outcome, text = await run_gh_write(
-            [gh, "issue", "edit", str(number), "--repo", repository, "--add-assignee", assignee],
-            repository,
-            label,
-            timeout=timeout,
-        )
-        if outcome != "done":
-            return outcome, text
-        done += f"; it is assigned to {assignee}"
+    """Request intake for an issue this deck already handles. Never change its assignee."""
+    done = f"Start requested for {repository}#{number} with the {start_label} label"
     outcome, text = await run_gh_write(
         [gh, "issue", "edit", str(number), "--repo", repository, "--add-label", start_label],
         repository,
-        label,
+        "Start agent",
         timeout=timeout,
     )
     return (outcome, done) if outcome == "done" else (outcome, text)

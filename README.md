@@ -53,7 +53,8 @@ Threat model in one line: anyone who can reach the port is you.
 
 ## Install
 
-Requires Python >= 3.12 and [uv](https://docs.astral.sh/uv/). Clone it to `~/agentdeck`:
+Requires Python >= 3.12, [uv](https://docs.astral.sh/uv/) and, for Works, GitHub's command line
+tool [`gh`](https://cli.github.com). Clone it to `~/agentdeck`:
 the systemd units and some instructions the deck gives its agents expect that path. The
 public copy is [eerovil/agentdeck-foss](https://github.com/eerovil/agentdeck-foss).
 

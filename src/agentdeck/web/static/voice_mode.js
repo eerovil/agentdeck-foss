@@ -1708,7 +1708,7 @@
   };
 
   // The one night rule (#4368): a listener nobody tapped for — waiting for the name,
-  // or over a reading (`unasked`) — hears nothing at a kiosk's night, however long
+  // after a reply or over a reading (`unasked`) — hears nothing at a kiosk's night, however long
   // it has run: no sound joins a phrase, and nothing it holds goes to the detector
   // or Whisper. A tap's listener, and the reply read aloud, go on as by day.
   HostRecognition.prototype.hushed = function () {
@@ -2804,6 +2804,11 @@
     // After replies (#5628): the agent has spoken, so it listens without the name.
     var opens = afterReplies(v) && !once &&
       (asked ? !!v.due : v.due === 'now' || (purpose === 'answer' && !!v.due));
+    // A reply to a night-time tap must not invite the room to speak.
+    if (opens && quietNight()) {
+      v.due = false;
+      opens = false;
+    }
     if (opens && purpose === 'wake') purpose = working() ? 'turn' : 'answer';
     if (asked && v.hears && !opens) purpose = 'wake';
     else if (purpose === 'question' && !once && !v.hears) {
@@ -2830,15 +2835,20 @@
     dropEarly(v, 'not sent: listening started over');
     // The night starts or ends while it waits: it looks again then.
     clearTimeout(v.nightTimer);
-    var night = purpose === 'wake' && quietHours();
+    v.followUp = opens;
+    var night = (opens || purpose === 'wake') && quietHours();
     if (night) {
       var quiet = quietNow(night);
       v.nightTimer = setTimeout(function () {
+        if (voice === v && quiet && v.idled && v.mode === 'resting' &&
+            document.querySelector('[data-family-talk]') && conversation && conversation.start()) return;
+        if (voice === v && v.followUp && v.mode === 'listening' && quietNight()) return listen('wake');
         if (voice === v && v.purpose === 'wake' && (quiet ? v.mode === 'resting' && v.idled
           : v.mode === 'waiting')) listen('wake');
-      }, untilMinute(night[quiet ? 1 : 0]) + 1000);
+      }, untilMinute(night[quiet ? 1 : 0]) + (opens ? 50 : 1000));
       if (quiet) {
-        rest(QUIET_LINE[v.always || 'en'].replace('{to}', night[2]), true);
+        var label = QUIET_LINE[v.always || 'en'].replace('{to}', night[2]);
+        rest(document.querySelector('[data-family-talk]') ? label.replace('🎤', '🎧') : label, true);
         return;
       }
     }
@@ -2919,7 +2929,7 @@
     var rec = new HostRecognition(v);
     // A listener let go of mid-phrase never ends: its phrase is not this one's.
     v.hearing = false;
-    rec.unasked = v.purpose === 'wake';
+    rec.unasked = v.purpose === 'wake' || v.followUp;
     v.rec = rec;
     v.startedAt = Date.now();
     rec.onresult = function (event) {
@@ -5694,7 +5704,10 @@
     // in any state a tap starts reading, or goes on from a rest, and never hushes a
     // reply being read or turns reading off.
     if (button.hasAttribute('data-voice-resume-only')) {
-      if (paused(v) || v.mode === 'resting') resumeFromPause(v);
+      if (paused(v) || v.mode === 'resting') {
+        if (button.closest('[data-family-talk]') && quietNight()) v.once = true;
+        resumeFromPause(v);
+      }
       else if (!v.reads) startReading(v);
       return;
     }
@@ -5828,6 +5841,11 @@
   // `off`, `carry` and `start` are the voice conversation's (#5767): what it ends as it
   // starts, and what goes on with 🎧 and 🎤 both on once it ends by itself.
   window.agentdeckVoiceMode = {
+    quietNight: quietNight,
+    untilNight: function () {
+      var hours = quietHours();
+      return hours && untilMinute(hours[0]) + 50;
+    },
     off: function () { stopDictation(); off(''); },
     carry: bothOn,
     start: function () { bothOn(); carryOn(); },
@@ -5894,7 +5912,7 @@
     var kept = carried();
     try {
       sessionStorage.setItem(CARRY_KEY, JSON.stringify({
-        reads: true, hears: true, room: !(kept && kept.hears && kept.room === false), key: ''
+        reads: true, hears: true, room: !document.querySelector('[data-family-talk]') && !(kept && kept.hears && kept.room === false), key: ''
       }));
     } catch (e) { /* not stored: nothing starts */ }
   }

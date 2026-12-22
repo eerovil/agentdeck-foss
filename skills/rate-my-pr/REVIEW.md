@@ -116,9 +116,11 @@ a lane is still reading. So pin the revision now:
   is, also record a fingerprint of the uncommitted half, which covers staged,
   unstaged and untracked contents:
   `{ git diff HEAD; git ls-files --others --exclude-standard -z | xargs -0 -r sha256sum; } | sha256sum`.
-- **State** — in PR mode, if `state` is not `OPEN` (or `mergedAt` is set), the
-  change has already landed. Review it if asked, but say so in the report's first
-  line: these findings are history, not a merge decision.
+- **State** — in PR mode, check `state` before any deep reading, and again after
+  any interruption or restart: a review of a pull request that closed meanwhile is
+  wasted. If it is not `OPEN` (or `mergedAt` is set), stop and say so, unless you
+  were asked to review it as it is; then say in the report's first line that these
+  findings are history, not a merge decision.
 
 Carry the reviewed sha into every sub-reviewer brief and print it in the report
 header. Step 4.5 re-checks it before anything ships.

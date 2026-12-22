@@ -61,8 +61,6 @@ DEFAULT_SKIP_COMMANDS: tuple[str, ...] = (
     "uv sync",
     "ruff",
     "mypy",
-    "scripts/select_suite.py",
-    "python scripts/select_suite.py",
     "~/agentdeck/.venv/bin/agentdeck job",
     "npm test",
     "npx playwright",

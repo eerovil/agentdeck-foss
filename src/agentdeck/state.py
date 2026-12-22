@@ -293,6 +293,7 @@ class AppState:
         self.db = db
         self.budget_db = budget_db if budget_db is not None else db
         self.sessions: dict[str, Session] = {}
+        self.observe_questions: Callable[[Session], None] | None = None
         # Which chats stay live in memory (#2841). Off until the app sets the window
         # from config, so a bare state keeps every chat a scan gives it.
         self.live_window = LiveWindow()
@@ -509,6 +510,8 @@ class AppState:
         # One chat mapping read for the announcement, not one per chat (#1310).
         chats = self.chat_snapshot()
         for key in changed:
+            if self.observe_questions and (session := self.sessions.get(key)):
+                self.observe_questions(session)
             self._session_revisions[key] = self._session_revisions.get(key, 0) + 1
             topics.add(chat_topic(self.chat_identity_key(key, chats)))
         self.bus.publish("sessions", frozenset(changed))
@@ -3036,6 +3039,9 @@ class AppState:
             if session != before:
                 changed.append(session)
                 idle.append((before, session))
+            elif self.observe_questions:
+                # A replacement box can have exactly the same displayed question.
+                self.observe_questions(session)
         if changed:
             self.sessions_changed(session.key for session in changed)
         self._publish_worker_idle(idle)

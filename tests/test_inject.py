@@ -9,6 +9,7 @@ import re
 import socket
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -1790,6 +1791,34 @@ async def test_new_session_releases_continue_only_before_session_allocation(
     await service._new_tasks[account.key]
 
     assert releases == (["reserved-token"] if released else [])
+    await service.stop()
+
+
+async def test_start_refusal_says_what_start_new_would_refuse_now(tmp_path):
+    from types import SimpleNamespace
+
+    from agentdeck.inject import ALREADY_STARTING, RUNTIME_UNREACHABLE
+
+    up = [False]
+    release = asyncio.Event()
+
+    async def start_session(*_args, **_kwargs):
+        await release.wait()
+        return InjectResult(True, session_id="one")
+
+    provider = SimpleNamespace(
+        can_start_session=lambda account: up[0],
+        offers_new_session=lambda account: True,
+        start_session=start_session,
+    )
+    service = InjectionService(InjectConfig(enabled=True))
+    account = Account("claude_code:test", "claude_code", "test", tmp_path)
+    for why in (RUNTIME_UNREACHABLE, "", ALREADY_STARTING):
+        assert service.start_refusal(provider, account) == why
+        result = await service.start_new(account, provider, tmp_path, "go")
+        assert (result.accepted, result.reason or "") == (not why, why)
+        up[0] = True
+    release.set()
     await service.stop()
 
 
@@ -5445,8 +5474,8 @@ async def test_first_service_worker_claim_leaves_the_new_chat_form_alone(tmp_pat
     page a second or two after load. base.html used to reload on that claim,
     which wipes the open <details>, the chosen account/model and the typed
     working directory — everything except the message draft it guards (#720).
-    A first claim replaces nothing: no worker served this document, and the
-    fetch handler is network-first, so its assets are already the current
+    A first claim replaces nothing: no worker served this document, and its
+    assets carry the version in the page's own HTML, so they are already that
     generation's.
     """
     app = _web_app(tmp_path)
@@ -7870,13 +7899,14 @@ async def test_question_prompt_renders_markdown_e2e(tmp_path, monkeypatch):
     session.capabilities = frozenset(
         {Capability.TRANSCRIPT, Capability.INJECT, Capability.INTERACT}
     )
+    long_link = "https://example.test/issues/6016#issuecomment-" + "7924111486" * 8
     question = _question_interaction(
         "tok-md",
         "Merge #165",
         "**[#164](https://example.test/164)** is finished and waiting on you."
-        " Ship it?\n```\na\n\n  b\n```\n\nNine errors.",
+        " Ship it?\n```\na\n\n  b\n```\n\nNine errors. " + long_link,
         "Ship it",
-        "Hold",
+        long_link,
     )
     from agentdeck.providers import PROVIDERS
 
@@ -7916,12 +7946,24 @@ async def test_question_prompt_renders_markdown_e2e(tmp_path, monkeypatch):
               };
             }"""
         )
+        # On a phone a long link wraps inside the box instead of stretching it (#6018).
+        await page.set_viewport_size({"width": 360, "height": 720})
+        too_wide = await page.evaluate(
+            """() => {
+              const box = document.querySelector('.pending-interaction');
+              const edge = box.getBoundingClientRect().right;
+              return [...box.querySelectorAll('*')]
+                .filter(el => [...el.getClientRects()].some(r => r.right > edge))
+                .map(el => el.tagName + '.' + el.className);
+            }"""
+        )
         await browser.close()
 
+    assert too_wide == []
     assert rendered == {
         "bold": True,
         "code": "a\n\n  b",
-        "context": "Nine errors.",
+        "context": "Nine errors. " + long_link,
         "href": "https://example.test/164",
         "linkText": "#164",
         "rawSyntax": False,
@@ -10644,3 +10686,424 @@ async def test_new_chat_takes_the_spare_cli_booted_for_exactly_that_start(
     await app.state.injector.stop()
 
 
+async def test_issue_question_round_trip(tmp_path, monkeypatch):
+    import base64
+    import json
+    from types import SimpleNamespace
+
+    from agentdeck import work_questions as wire
+    from agentdeck.providers import PROVIDERS
+    from agentdeck.web import question_mirror as mirror
+    from agentdeck.web import routes_controller
+    from agentdeck.work_controller.runner import HttpWeb, _comments
+
+    app = _web_app(tmp_path, max_message_chars=2000)
+    state = app.state.app_state
+    leg = state.sessions["codex:test:sid"]
+    state.update_session(replace(leg, capabilities=leg.capabilities | {Capability.INTERACT}))
+    box = _question_interaction("b1", "Spec", "Build it?", "Yes", "No")
+    provider = PROVIDERS["codex"]
+    monkeypatch.setattr(provider, "_actionable_interaction", lambda a, s: box)
+    covered = set()
+    monkeypatch.setattr(
+        provider, "pending_ids", lambda a, s: covered | ({box.id} if box else set())
+    )
+    monkeypatch.setattr(wire, "deck_person", lambda: "operator")
+    monkeypatch.setattr(mirror, "authority_for", lambda owner: SimpleNamespace(login="bot"))
+    key = tmp_path / "key"
+    key.write_text("test")
+    monkeypatch.setattr(routes_controller, "caller_key_path", lambda _: key)
+    web = HttpWeb("http://test", "test", ASGITransport(app=app))
+    snap = SimpleNamespace(
+        work_id="github_issue:example/project#7",
+        main_session=leg.key,
+        issue_labels=set(),
+        state="started",
+        repo=SimpleNamespace(copy_questions=False),
+    )
+    comments, sent, labels = [], [], []
+
+    async def send(a, s, token, *, answers, decision):
+        sent.append((token, answers))
+        return InjectResult(True, "")
+
+    async def github(ref, method, path, payload=None):
+        if method == "GET":
+            return [comments]
+        if path == "7/comments":
+            comments.append(dict(id=len(comments) + 1, user=dict(login="bot"), **payload))
+            if len(comments) == 1:
+                raise TimeoutError("lost reply")
+            return comments[-1]
+        if method == "PATCH":
+            comments[int(path.split("/")[1]) - 1].update(payload)
+        elif method == "DELETE":
+            snap.issue_labels.remove("kysymys")
+        elif path == "labels":
+            labels.append(payload)
+        else:
+            assert path == "7/labels"
+            if labels:
+                snap.issue_labels.update(payload["labels"])
+            return labels
+
+    monkeypatch.setattr(provider, "answer_interaction", send)
+    monkeypatch.setattr(mirror, "github", github)
+    from agentdeck.work_controller.store import WorkStore
+
+    app.state.controller_store = WorkStore(tmp_path / "history.db")
+    app.state.controller_store.record_started(
+        snap.work_id, "test", leg.key, state.chat_identity_key(leg.key)
+    )
+    await web.sync_questions(snap)
+    assert not comments and not labels and not app.state.controller_store.mirrors(snap.work_id)
+    snap.repo.copy_questions = True
+    with pytest.raises(TimeoutError, match="lost reply"):
+        await web.sync_questions(snap)
+    app.state.controller_store.close()
+    app.state.controller_store = None
+    await web.sync_questions(snap)
+    assert len(comments) == 1 and snap.issue_labels == {"kysymys"}
+    body = comments[0]["body"]
+    assert "Build it?" in body and "**Yes** — a" in body and wire.marker("b1") in body
+    data = json.loads(base64.urlsafe_b64decode(body.splitlines()[-1].split()[2]))
+    assert data == dict(
+        v=1,
+        id="b1",
+        questions=[
+            dict(
+                id="spec",
+                header="Spec",
+                prompt="Build it?",
+                allow_other=True,
+                multiselect=False,
+                options=[dict(label="Yes", description="a"), dict(label="No", description="b")],
+            )
+        ],
+    )
+    await web.sync_questions(snap)
+    assert len(comments) == 1
+    for role, label in [("admin", "Yes"), ("requester", "No")]:
+        answer = dict(
+            v=1,
+            id="b1",
+            by="user@example.org",
+            role=role,
+            answers={"spec": dict(labels=[label], other="")},
+        )
+        code = base64.urlsafe_b64encode(json.dumps(answer).encode()).decode().rstrip("=")
+        comments.append(
+            dict(
+                id=len(comments) + 1,
+                user=dict(login="Operator"),
+                body=f"/claude\n{label}\n<!-- {wire.PREFIX}:question-answer={code} -->"
+                f"\n<!-- {wire.PREFIX}:board-post=abc -->",
+            )
+        )
+
+    def ingest(batch, **changes):
+        def event(c):
+            payload = dict(
+                issue=dict(number=7),
+                action="created",
+                repository=dict(full_name="example/project"),
+                comment=c,
+            )
+            payload.update(changes)
+            return SimpleNamespace(
+                event="issue_comment",
+                stream="Example/project",
+                delivery_id=str(c["id"]),
+                payload=payload,
+            )
+
+        inbox = SimpleNamespace(
+            deliveries=lambda: map(event, batch), reset_in_last_read=(), commit=lambda: None
+        )
+        _comments(
+            SimpleNamespace(store=app.state.controller_store, repos={"example/project": None}),
+            inbox,
+        )
+
+    ingest(comments[1:], action="edited")
+    ingest(comments[1:], issue=dict(number=7, pull_request={}))
+    ingest(comments[1:], repository=dict(full_name="other/project"))
+    assert not app.state.controller_store.mirrors(snap.work_id, "board-answer")
+    ingest(comments[1:])
+    ingest(comments[1:])
+    await web.sync_questions(snap)
+    await web.sync_questions(snap)
+    assert sent == [("b1", {"spec": ["Yes"]})]
+    assert (await _answer(app, {"interaction_id": "b1", "other__spec": "Yes"})).status_code == 409
+    assert len(sent) == 1
+    assert not snap.issue_labels and "agentdeck-question-closed id=b1" in comments[0]["body"]
+    late = app.state.scheduled_messages.load_scheduled_message
+    assert late("board-answer:example/project:2") is None
+    assert "Late GitHub comment" in late("board-answer:example/project:3").text
+    # #6005: no issue event or scan. Even a box with identical text wakes its Work.
+    changes = state.observe_questions = mirror.QuestionChanges(app)
+    calls = []
+
+    async def call(target, method, args, kwargs):
+        calls.append((target, method, args, kwargs))
+        await web.sync_questions(snap)
+
+    changes.link.call = call
+
+    async def refresh():
+        calls.clear()
+        for _ in range(2):
+            state.apply_session_changes([state.sessions[leg.key]], lambda s: None)
+        await asyncio.gather(*changes.tasks)
+        chat = state.chat_for_session(leg.key)
+        assert calls == [
+            (
+                "controller",
+                "questions_changed",
+                (),
+                {"session_key": leg.key, "chat_id": chat.chat_id if chat else ""},
+            )
+        ]
+
+    box = replace(box, id="b2")
+    await refresh()
+    assert snap.issue_labels
+    covered.add("b2")
+    old = box
+    box = replace(box, id="approval", kind="command_approval")
+    await refresh()
+    assert "Closed" not in comments[-1]["body"] and snap.issue_labels
+    covered.clear()
+    box = old
+    monkeypatch.setattr(provider, "runtime_unreachable", lambda a, s: True)
+    box = replace(box, id="b3")
+    await web.sync_questions(snap)
+    assert "Closed" not in comments[-1]["body"]
+    monkeypatch.setattr(provider, "runtime_unreachable", lambda a, s: False)
+    await refresh()
+    assert "Closed" in comments[-2]["body"] and snap.issue_labels
+    # A click first, with the old provider snapshot still visible.
+    assert (await _answer(app, {"interaction_id": "b3", "other__spec": "Yes"})).status_code == 200
+    answer.update(id="b3", answers={"spec": dict(labels=["Yes"], other="")})
+    code = base64.urlsafe_b64encode(json.dumps(answer).encode()).decode()
+    comments.append(
+        dict(
+            id=6,
+            user=dict(login="operator"),
+            body=f"/claude\nYes\n<!-- {wire.PREFIX}:question-answer={code} -->"
+            f"\n<!-- {wire.PREFIX}:board-post=def -->",
+        )
+    )
+    ingest(comments[-1:])
+    await web.sync_questions(snap)
+    assert len(sent) == 2 and not late("board-answer:example/project:6")
+    box = None
+    await refresh()
+    state.observe_questions = None
+    assert "Closed" in comments[-2]["body"] and not snap.issue_labels
+    assert late("board-answer:example/project:6").text.endswith("\nYes")
+    # A new comment on a closed box must still pass the original option check.
+    answer.update(answers={"spec": dict(labels=["Unknown"])})
+    bad = base64.urlsafe_b64encode(json.dumps(answer).encode()).decode()
+    ingest([dict(comments[-1], id=7, body=comments[-1]["body"].replace(code, bad))])
+    await web.sync_questions(snap)
+    assert not late("board-answer:example/project:7")
+    # A lost provider response is never retried, even as a late message.
+    box = _question_interaction("b4", "Spec", "Build it?", "Yes", "No")
+    await web.sync_questions(snap)
+    answer.update(id="b4", answers={"spec": dict(labels=["Yes"])})
+    lost = base64.urlsafe_b64encode(json.dumps(answer).encode()).decode()
+    ingest([dict(comments[-2], id=8, body=comments[-2]["body"].replace(code, lost))])
+
+    async def uncertain(*args, **kwargs):
+        sent.append("uncertain")
+        return InjectResult(False, write_uncertain=True)
+
+    monkeypatch.setattr(provider, "answer_interaction", uncertain)
+    await web.sync_questions(snap)
+    await web.sync_questions(snap)
+    box = None
+    await web.sync_questions(snap)
+    assert sent.count("uncertain") == 1 and not late("board-answer:example/project:8")
+    first = _question_interaction("a", "Spec", "Build it?", "Yes", "No")
+    box = first
+    await web.sync_questions(snap)
+    posted = comments[-1]
+    box = replace(
+        first, id="a+b", questions=(*first.questions, replace(first.questions[0], id="b"))
+    )
+    await web.sync_questions(snap)
+    assert "Closed" in posted["body"] and snap.issue_labels
+    count = len(comments)
+    box = first
+    await web.sync_questions(snap)
+    assert len(comments) == count and "Closed" not in posted["body"]
+    assert "Closed" in comments[-1]["body"] and snap.issue_labels
+    # #5989: the repository no longer copies. The box is still open in the chat, but its copy
+    # is closed, the label goes, and neither a new box nor a refused or lost post is sent.
+    snap.repo.copy_questions = False
+    await web.sync_questions(snap)
+    assert "Closed" in posted["body"] and not snap.issue_labels
+    store = app.state.controller_store
+    row = next(r.result for r in store.mirrors(snap.work_id) if r.result["id"] == "a")
+    refused, lost = f"mirror:{snap.work_id}:refused", f"mirror:{snap.work_id}:lost"
+    for attempt, name in ((refused, "refused"), (lost, "lost")):
+        fresh = {k: row[k] for k in ("box", "chat", "bot")}
+        store.reserve(
+            attempt, snap.work_id, "question-mirror", {**fresh, "id": name, "body": f"Q {name}"}
+        )
+    assert store.mark_sent(lost)
+    comments.append(dict(id=len(comments) + 1, user=dict(login="bot"), body="Q lost"))
+    covered.update({"refused", "lost"})
+    box = replace(first, id="new")
+    await web.sync_questions(snap)
+    assert len(comments) == count + 1 and "Closed" in comments[-1]["body"]
+    assert store.attempt(refused)[1].phase == "new" and not snap.issue_labels
+    # A caller that does not say copying is allowed gets none.
+    monkeypatch.setattr(web, "_post", partial(_without_copy, web._post))
+    snap.repo.copy_questions = True
+    await web.sync_questions(snap)
+    assert len(comments) == count + 1 and not snap.issue_labels
+    await web.aclose()
+
+
+async def _without_copy(post, path, body, timeout):
+    body.pop("copy")
+    return await post(path, body, timeout)
+
+
+def test_issue_choice_contract(monkeypatch):
+    import base64
+    import json
+
+    from agentdeck import work_questions as wire
+
+    box = _question_interaction("token", "Spec", "Build?", "Yes", "No")
+    q = replace(box.questions[0], allow_other=False)
+    for bad in (replace(q, secret=True), replace(q, options=())):
+        assert not wire.publishable(replace(box, questions=(q, bad)))
+    assert not wire.publishable(replace(box, kind="command_approval"))
+    monkeypatch.setattr(wire, "deck_person", lambda: "person")
+    data = dict(
+        id="token",
+        by="user@example.org",
+        v=1,
+        role="requester",
+        answers={"spec": {"labels": ["Yes"], "other": ""}},
+    )
+
+    def body(**fields):
+        encoded = base64.urlsafe_b64encode(json.dumps({**data, **fields}).encode()).decode()
+        return (
+            f"/claude\n<!-- {wire.PREFIX}:question-answer={encoded} -->"
+            f"\n<!-- {wire.PREFIX}:board-post=x -->"
+        )
+
+    def read(text, login="person"):
+        return wire.answer(dict(body=text, user=dict(login=login)))
+
+    assert read(body()) == data
+    assert not read(body(), "stranger")
+    for bad in (
+        body(role="staff"),
+        body(v=True),
+        body(by=""),
+        body().splitlines()[1],
+        body().replace("/claude", ""),
+        body().replace("answer=", "answer=!!"),
+        body().replace("board-post", "other"),
+        body() + "\nmore",
+    ):
+        assert not read(bad)
+    for labels, other in [(["Bad"], ""), (["Yes", "No"], ""), ([], "Other"), ([], ""), ("Yes", "")]:
+        data["answers"]["spec"] = dict(labels=labels, other=other)
+        assert not wire.choices(replace(box, questions=(q,)), data)
+    data["answers"]["spec"] = dict(labels=["Yes", "No"], other="More")
+    assert wire.choices(
+        replace(box, questions=(replace(q, allow_other=True, multiselect=True),)), data
+    ) == {"spec": ["Yes", "No", "More"]}
+
+
+@pytest.mark.parametrize("provider_id", ["claude_code", "codex"])
+async def test_question_wakes_from_runtime_snapshots(tmp_path, monkeypatch, provider_id):
+    from dataclasses import asdict
+    from unittest.mock import AsyncMock
+
+    import httpx
+
+    from agentdeck.providers import PROVIDERS
+    from agentdeck.providers.claude_code.worker_client import ClaudeWorkerClient
+    from agentdeck.providers.codex.runtime_client import CodexRuntimeClient
+
+    config = AppConfig(
+        history=HistoryConfig(db_path=str(tmp_path / "history.db")),
+        accounts=[AccountConfig(provider=provider_id, label="test", config_dir=str(tmp_path))],
+    )
+    config.work_controller.enabled = config.github_webhook.enabled = True
+    app = create_app(config)
+    state = app.state.app_state
+    account = app.state.accounts[0]
+    key = f"{account.key}:sid"
+    state.update_session(Session(key, account.key, "sid", SessionStatus.IDLE, cwd=tmp_path))
+    provider = PROVIDERS[provider_id]
+    changes = state.observe_questions
+    changes.link.call = AsyncMock()
+    row = {}
+    payload = {}
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json=payload))
+    if provider_id == "codex":
+        payload["threads"] = {"sid": row}
+        client = CodexRuntimeClient(
+            account,
+            transport=transport,
+            on_change=lambda sid: provider._runtime_changed(account, state, sid),
+        )
+        monkeypatch.setitem(provider._clients, account.key, client)
+        monkeypatch.setitem(provider._states, account.key, state)
+        monkeypatch.setitem(provider._refresh_ok, account.key, True)
+    else:
+        payload["workers"] = {"worker": row}
+        client = ClaudeWorkerClient(
+            account,
+            transport=transport,
+            on_change=lambda: provider._runtime_changed(account, state),
+        )
+        monkeypatch.setitem(provider._workers, account.key, client)
+
+    for count, token in enumerate(("first", "replacement", "replacement", "replacement", None), 1):
+        box = asdict(_question_interaction(token, "Spec", "Build?", "Yes", "No")) if token else None
+        if count in (3, 4):
+            box["questions"][0]["prompt"] = "Build now?"
+        if count == 4:
+            # Unknown followed by the same data must wake again, never close on failure.
+            with monkeypatch.context() as patch:
+                patch.setattr(provider, "pending_ids", lambda a, s: None)
+                state.sessions_changed([key])
+                assert not changes.tasks
+            state.sessions_changed([key])
+        if count == 5:
+            # Holding an answer clears the local cache while the runtime is away.
+            if provider_id == "codex":
+                provider._refresh_result(account, client, RuntimeError("offline"))
+            else:
+                client.available = False
+            client.forget_interaction("sid", ())
+            assert not changes.tasks
+        if provider_id == "codex":
+            row.update(interaction=box, pending_ids=[token] if token else [], active_turn="turn-1")
+        else:
+            row.update(session_id="sid", live=True, turn_active=True, open_questions=box)
+        await client.refresh()
+        if provider_id == "codex":
+            provider._refresh_result(account, client, None)
+        await client.refresh()
+        await asyncio.gather(*changes.tasks)
+        chat = state.chat_for_session(key)
+        changes.link.call.assert_awaited_with(
+            "controller",
+            "questions_changed",
+            (),
+            {"session_key": key, "chat_id": chat.chat_id if chat else ""},
+        )
+        assert changes.link.call.await_count == count
+    await client.stop()

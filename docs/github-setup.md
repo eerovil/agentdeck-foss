@@ -82,6 +82,12 @@ account, which an App cannot give a board, leave the `[board]` table out and mov
 (your login) and its label settings to the top level: that absence is how a manifest says it
 has no board, and the poller then keeps each card's status in a `status:*` label on its issue.
 
+The poller only watches. The **Work Controller** starts the agents, has their pull requests
+reviewed and merges them, so also list each repository under `[work_controller]` in
+`~/.config/agentdeck/config.toml` (`config.example.toml` has a block to copy) and run
+`systemctl --user restart agentdeck-services agentdeck`. Without it **New work** only files an
+issue.
+
 With that alone, the poller notices new issues, labels and reviews on its timer: a few
 minutes after they happen.
 

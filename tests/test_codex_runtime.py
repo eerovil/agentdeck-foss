@@ -967,6 +967,9 @@ def test_runtime_snapshot_serializes_owned_turn_and_interaction(tmp_path):
         def thread_status(self, thread_id):
             return "active"
 
+        def pending_ids(self, thread_id):
+            return ["approval-1", "questions-1"]
+
         def interaction(self, thread_id):
             return PendingInteraction(
                 id="approval-1",
@@ -994,6 +997,7 @@ def test_runtime_snapshot_serializes_owned_turn_and_interaction(tmp_path):
         "active_turn": "turn-1",
         "status": "active",
         "interaction": asdict(FakeClient().interaction("thread-1")),
+        "pending_ids": ["approval-1", "questions-1"],
         "permission_prompts": False,
         "permission_prompts_available": True,
         "bypass_permissions": False,

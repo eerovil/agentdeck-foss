@@ -1,3 +1,138 @@
+// A phone's Back, and the ← in the top bar, go to the page shown before, whatever it was,
+// and do nothing on the front page (#6040; replaces #2878 and, on a phone, #3691).
+//
+// Each entry is numbered with how many deck pages lie beneath it in this window, so ← knows
+// whether there is one to go back to. A page of the deck opened with none beneath (a
+// notification, a shared link) gets the front page put there. The front page is two entries,
+// `base` and `hold`: it shows on `hold`, and Back onto `base` steps forward again. A page in
+// the deck chat's frame gets neither: there Back has to close the frame.
+(function () {
+  'use strict';
+
+  var DEPTH = 'agentdeckDepth';
+  var FRONT = 'agentdeckFront';
+  var STATE_KEY = 'agentdeckMobileLayer';
+  var STORE = 'agentdeck-back-depth';
+  // Not a file's page: a chat opens it in a tab of its own, which Back closes.
+  var DECK_PAGE = new RegExp('^/(sessions|chats|works|inbox|meta|chat-board|settings|' +
+    'accounts|pollers|processes|browser)(/|$)');
+  var mobile = window.matchMedia('(max-width: 999px)');
+  var framed = window.top !== window;
+
+  function depth() {
+    var known = history.state && history.state[DEPTH];
+    // More pages than the window has entries: the number came from another window.
+    return typeof known === 'number' ? Math.min(known, history.length - 1) : 0;
+  }
+
+  // The number of the page shown, for the next page this window loads.
+  function note(number) {
+    if (framed) return;
+    try { sessionStorage.setItem(STORE, String(number)); } catch (_) { /* unknown: 0 */ }
+  }
+
+  function noted() {
+    try {
+      var last = parseInt(sessionStorage.getItem(STORE), 10);
+      return isNaN(last) ? null : last;
+    } catch (_) { return null; }
+  }
+
+  function stamp(state, number, front) {
+    var next = Object.assign({}, state || {});
+    next[DEPTH] = number;
+    if (front) next[FRONT] = front;
+    else delete next[FRONT];
+    return next;
+  }
+
+  // The front page's two entries, the first in place of the entry shown.
+  function holdFront(state, number, path) {
+    history.replaceState(stamp(state, number, 'base'), '', path);
+    history.pushState(stamp(state, number, 'hold'), '', path);
+  }
+
+  // A page opened in place, one deeper than the one shown.
+  function push(state, path) {
+    var number = depth() + 1;
+    history.pushState(stamp(state, number), '', path);
+    if (mobile.matches && !framed && new URL(path, location.href).pathname === '/') {
+      holdFront(state, number, path);
+    }
+    note(depth());
+  }
+
+  var bouncing = false;
+  function leaveBase() {
+    // With the front page already showing, the step forward changes nothing on it.
+    var detail = document.querySelector('.session-layout > .session-detail');
+    bouncing = document.body.classList.contains('front-page') &&
+      (!detail || document.body.classList.contains('mobile-list-open'));
+    history.forward();
+  }
+
+  // Captured, and registered first, so no other script acts on the front page's own steps.
+  window.addEventListener('popstate', function (event) {
+    var front = event.state && event.state[FRONT];
+    var bounced = bouncing;
+    bouncing = false;
+    if (front === 'base') {
+      event.stopImmediatePropagation();
+      leaveBase();
+      return;
+    }
+    // A jump within the page (`#part`) makes an entry of its own, with no state.
+    if (!event.state && mobile.matches && !framed) {
+      history.replaceState(stamp(null, (noted() || 0) + 1), '', location.href);
+    }
+    note(depth());
+    if (bounced && front === 'hold') event.stopImmediatePropagation();
+  }, true);
+  window.addEventListener('pageshow', function (event) { if (event.persisted) note(depth()); });
+
+  document.addEventListener('click', function (event) {
+    var link = event.target.closest && event.target.closest('a.back');
+    if (!link || !mobile.matches || event.button !== 0 || event.metaKey || event.ctrlKey ||
+        event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (framed || depth() > 0) history.back();
+    else {
+      note(-1);  // The page opened takes this one's place, so nothing lies beneath it either.
+      location.replace(link.href);
+    }
+  }, true);
+
+  function start() {
+    if (!mobile.matches || framed) return;
+    var here = location.pathname + location.search + location.hash;
+    var state = history.state || {};
+    if (state[FRONT] === 'base') { leaveBase(); return; }
+    // An entry from before the numbers keeps its place, with nothing known beneath it.
+    if (typeof state[DEPTH] !== 'number') {
+      var last = state[STATE_KEY] ? null : noted();
+      var number = last === null ? 0 : Math.min(last + 1, history.length - 1);
+      if (!number && !state[STATE_KEY] &&
+          DECK_PAGE.test(location.pathname)) {
+        var list = {};
+        list[STATE_KEY] = 'list';
+        list.agentdeckPath = '/';
+        holdFront(list, 0, '/');
+        history.pushState(stamp(null, 1), '', here);
+      } else {
+        history.replaceState(stamp(state, number), '', here);
+      }
+    }
+    if (location.pathname === '/' && history.state[FRONT] !== 'hold') {
+      holdFront(Object.assign({agentdeckPath: '/'}, history.state), depth(), here);
+    }
+    note(depth());
+  }
+
+  window.AgentDeckPhoneBack = {push: push, depth: depth};
+  start();
+})();
+
 (function () {
   'use strict';
 
@@ -58,56 +193,21 @@
   function initialize() {
     if (initialized || !mobile.matches) return;
     initialized = true;
-    // A direct deep link needs a same-document list entry beneath the chat.
-    // The navigation module recognizes this state and does not duplicate it.
-    // The entry carries the sidebar's own address — the chats view — not `/`,
-    // which is the Works (#2256). Back from the chat is that list: the front page for a
-    // chat page, never its Work (#2878).
+    // Session navigation tells a chat's entry from a list's by this mark.
     if (!(history.state && history.state[STATE_KEY])) {
-      var chatPath = location.pathname + location.search + location.hash;
-      var listState = Object.assign({}, history.state || {});
-      listState[STATE_KEY] = 'list';
-      history.replaceState(listState, '', sidebar.dataset.listPath || '/');
-      var chatState = Object.assign({}, listState);
+      var chatState = Object.assign({}, history.state || {});
       chatState[STATE_KEY] = 'chat';
-      history.pushState(chatState, '', chatPath);
+      history.replaceState(chatState, '', location.href);
     }
     back.removeAttribute('data-agentdeck-action');
     body.classList.add('mobile-session-stack-ready');
     showLayer('chat');
   }
 
-  // The house stands in for the back arrow only while the chat covers the front
-  // page itself — the same rule as session_navigation.js (#2266). Over the chats
-  // view or a Work, or with the list already showing, it is a plain link to `/`.
-  function brandClosesInPlace() {
-    return !body.classList.contains('mobile-list-open') &&
-      new URL(sidebar.dataset.listPath || '/', location.href).pathname === '/';
-  }
-
   function openList() {
     if (!initialized || !mobile.matches || body.classList.contains('mobile-list-open')) return;
     history.back();
   }
-
-  document.addEventListener('click', function (event) {
-    var home = event.target.closest('a.back[href="/"], a.brand[href="/"]');
-    if (!mobile.matches || !home) return;
-    // With the list already showing, the arrow (a Work's, #2281) and the house are plain
-    // links to `/`: there is nothing left to close.
-    if (body.classList.contains('mobile-list-open')) return;
-    if (home.classList.contains('brand') &&
-        (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey ||
-         event.altKey || (home.target && home.target !== '_self') ||
-         !brandClosesInPlace())) return;
-    // Only claim the tap while this module can actually move the layers.
-    // Swallowing it before then makes the arrow a dead control; leaving it
-    // alone lets the navigation module close the chat instead (#2047).
-    if (!initialized) return;
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    openList();
-  }, {capture: true, signal: signal});
 
   window.addEventListener('popstate', function (event) {
     var layer = event.state && event.state[STATE_KEY];

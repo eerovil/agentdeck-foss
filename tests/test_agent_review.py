@@ -688,3 +688,55 @@ async def test_evidence_gaps_read_a_head_the_checkout_lacks(tmp_path, monkeypatc
     assert await gaps() == []
     assert await gaps(final=True) == ["Final review evidence could not be checked"]
     assert deck.started == [] and not (tmp_path / "agent-reviews.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_design_reviewer_reads_the_default_branch_and_a_retry_reuses_its_checkout(
+    tmp_path,
+):
+    """#5943: the Work Controller's design reviewer reads a checkout of the default branch,
+    is told to post a revised design and send it under its own token, runs on Codex with the
+    Astra choice, and a start tried again after a crash reuses the checkout of its line."""
+    deck = _Deck(tmp_path)
+    astra = {"account": "codex:codex", "model": "gpt-6.3-astra", "effort": "low"}
+    calls: list[dict] = []
+
+    async def start(kind, cwd, text, token, **options):
+        calls.append(options)
+        return await deck.start(kind, cwd, text, token)
+
+    deck_start, deck.start = deck.start, start
+    reviewer = deck.reviewer(tmp_path, cap=None)
+    deck.start = deck_start
+    url = "https://github.com/owner/repo/issues/3#issuecomment-55"
+    token = "wc-review:github_issue:owner/repo#3:design:d1." + "0" * 32
+
+    deck.accept = False
+    with pytest.raises(ReviewError, match="design reviewer did not start"):
+        await reviewer.start_design("owner/repo#3", url, token=token, astra=astra)
+    assert json.loads((tmp_path / "agent-reviews.json").read_text()) == []
+
+    deck.accept = True
+    await reviewer.start_design("owner/repo#3", url, token=token, astra=astra)
+    kind, path, text, sent = deck.started[-1]
+    assert (kind, sent, calls[-1]) == ("codex", token, {"astra": astra})
+    assert text.startswith("You are AgentDeck's Codex reviewer.")
+    assert agent_review.is_reviewer_prompt(text)
+    assert "`**Revised design:**`" in text and "/claude Revised design of owner/repo#3" in text
+    assert f"--session-token {token}" in text and url in text
+    assert "a fix in the wrong place (a rule kept in two places" in " ".join(text.split())
+    assert ("worktree", "add", "--detach", str(path), "origin/main") in deck.git_calls
+    (line,) = json.loads((tmp_path / "agent-reviews.json").read_text())
+    assert (line["pull"], line["head"], line["base"]) == (
+        "design:owner/repo#3",
+        "comment-55",
+        "main",
+    )
+
+    # A crash after the start: the next try finds its line and checkout, and adds none.
+    path.mkdir(parents=True)
+    adds = sum(1 for call in deck.git_calls if call[:2] == ("worktree", "add"))
+    await reviewer.start_design("owner/repo#3", url, token=token)
+    assert sum(1 for call in deck.git_calls if call[:2] == ("worktree", "add")) == adds
+    assert deck.started[-1][0] == "claude" and calls[-1] == {}
+    assert len(json.loads((tmp_path / "agent-reviews.json").read_text())) == 1

@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from ..config import WorkControllerRepository
 
@@ -56,6 +56,20 @@ def ask_review_intent(work_id: str, command_id: str, pull: str) -> str:
     return f"{ask_prefix(work_id)}{command_id}:{pull}"
 
 
+def design_prefix(work_id: str) -> str:
+    return f"wc-review:{work_id}:design:"
+
+
+def design_intent(work_id: str, command_id: str) -> str:
+    """One ask for the review of the Work's ``**Design:**`` comment (#5943). A newer ask
+    replaces one with no revised design yet; once one came, no other is taken."""
+    return f"{design_prefix(work_id)}{command_id}"
+
+
+def is_design(attempt: str) -> bool:
+    return attempt.startswith("wc-review:") and ":design:" in attempt
+
+
 def test_prefix(work_id: str, pull: str, test: str, head: str) -> str:
     return f"wc-test:{work_id}:{pull}:{test}:{head}:"
 
@@ -88,6 +102,8 @@ def slot_name(pull: str, target: str) -> str:
 #: How long an accepted update may take to show its new head before the slot is freed:
 #: ``work_release``'s update grace, counted from the send on ordinary passes (#5825).
 UPDATE_GRACE_S = 600.0
+#: How long the code review waits for a design reviewer that does not answer (#5943).
+DESIGN_WAIT_S = 2700.0
 #: GitHub's compare of the target with the head: up to date, or missing target commits.
 UP_TO_DATE = frozenset({"identical", "ahead"})
 OUT_OF_DATE = frozenset({"behind", "diverged"})
@@ -99,6 +115,10 @@ def close_intent(work_id: str, completed_seq: int) -> str:
 
 def delivery_intent(work_id: str, kind: str, source: str) -> str:
     return f"wc-msg:{work_id}:{kind}:{source}"
+
+
+def comment_intent(work_id: str, comment_id: int | str) -> str:
+    return delivery_intent(work_id, "comment", str(comment_id))
 
 
 def work_name(issue: str, repo: WorkControllerRepository | None = None) -> str:
@@ -152,8 +172,12 @@ def unsupported(repo: WorkControllerRepository) -> str:
 
 #: Live-check results that let the Work complete; ``work_resolution.LIVE_RESULTS`` names all.
 LIVE_PASSED = frozenset({"verified", "nothing_to_check"})
-#: Blockers with their own message to the agent, so ``_tell_agent`` sends nothing more.
-TOLD_DIRECTLY = frozenset({"live check pending", "live check failed"})
+#: Blockers ``_tell_agent`` never sends. The live-check ones have their own message. "needs
+#: Ready" follows the agent's own push or new pull request, which it reports Ready on anyway,
+#: or findings, told on their own: all 32 sent before #5952 were followed by that Ready, most
+#: within seconds, and drew repeat Readies. The Work page still shows it (owner, #5952).
+#: Draft may be deliberate. Show it without asking the agent to undo it (#5982).
+NO_BLOCKER_MESSAGE = frozenset({"live check pending", "live check failed", "needs Ready", "draft"})
 
 
 # --- facts -------------------------------------------------------------------------------
@@ -181,6 +205,7 @@ class PullFact:
     head: str
     base: str
     merge_sha: str = ""
+    base_sha: str = ""
 
 
 @dataclass(frozen=True)
@@ -199,6 +224,7 @@ class Ready:
     pulls: Mapping[str, tuple[str, str]]
     membership_seq: int
     considered: frozenset[str]
+    bases: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -228,6 +254,8 @@ class Snapshot:
     #: ``open``/``closed``; ``None`` when it could not be read.
     issue_state: str | None = None
     issue_labels: frozenset[str] | None = None
+    question_sync: bool = False
+    has_mirrors: bool = False
     #: The issue's first assignee (``""`` for nobody) and whether that makes it this deck's
     #: under today's rule (``work_claims``); ``None`` when it could not be read.
     issue_assignee: str = ""
@@ -266,6 +294,9 @@ class Snapshot:
     #: ``commit -> its parents`` for a head that moved after the deck's update; ``None``
     #: when unreadable.
     parents: Mapping[str, tuple[str, ...] | None] = field(default_factory=dict)
+    #: The epic of the Work's newest completion and the epic Work's lifecycle; ``None`` when
+    #: the completion names none (#5910).
+    epic: tuple[str, tuple[LifecycleEvent, ...]] | None = None
 
     @property
     def issue(self) -> str:
@@ -333,6 +364,11 @@ class Settle:
 
 
 @dataclass(frozen=True)
+class SyncQuestions:
+    """[Help] Mirror the chat's current choice box while the issue is readable."""
+
+
+@dataclass(frozen=True)
 class RecordStarted:
     attempt_id: str
     session_key: str
@@ -344,6 +380,14 @@ class RequestReview:
     pull: str
     head: str
     note: str = ""
+
+
+@dataclass(frozen=True)
+class StartDesignReview:
+    """Start the design reviewer of one ask (#5943): Astra on Codex when the deck says so."""
+
+    attempt_id: str
+    comment: str  # the ``**Design:**`` comment's URL
 
 
 @dataclass(frozen=True)
@@ -363,6 +407,8 @@ class RunTest:
 class Deliver:
     attempt_id: str
     text: str
+    #: Another Work whose main chat gets the message (an epic, #5910); ``""`` for this one.
+    to_work: str = ""
 
 
 @dataclass(frozen=True)
@@ -435,6 +481,7 @@ class Decision:
     status: str
     actions: tuple = ()
     blockers: tuple[Blocker, ...] = ()
+    early_merge: bool = False
 
 
 # --- deciding ----------------------------------------------------------------------------
@@ -444,6 +491,7 @@ class Decision:
 class _Answer:
     actions: list = field(default_factory=list)
     blockers: list[Blocker] = field(default_factory=list)
+    early_merge: bool = False
 
     def block(self, cause: str, subject: str, party: str, next_step: str) -> None:
         self.blockers.append(Blocker(cause, subject, party, next_step))
@@ -452,6 +500,21 @@ class _Answer:
 def decide(s: Snapshot) -> Decision:
     """What the Work needs now. Independent actions are all returned; only the merge waits
     for every gate."""
+    decision = _progress(s)
+    # A background mirror must not turn a blocked Work into a working one.
+    if (
+        s.repo
+        and s.main_session
+        and s.question_sync
+        and s.issue_labels is not None
+        # Off for this repository, only copies already posted are tidied away (#5989).
+        and (s.has_mirrors or (s.repo.copy_questions and s.issue_ours and s.state != "completed"))
+    ):
+        return replace(decision, actions=(*decision.actions, SyncQuestions()))
+    return decision
+
+
+def _progress(s: Snapshot) -> Decision:
     if s.repo is None:
         return Decision("not managed")
     answer = _Answer()
@@ -460,6 +523,7 @@ def decide(s: Snapshot) -> Decision:
         answer.block("unsupported policy", s.repo.repository, "owner", why)
         return _done(answer, "blocked")
     if s.state == "completed":
+        _comments(s, answer)
         _warn_merged_outside(s, answer)
         _slots(s, answer, None)
         return _completed(s, answer)
@@ -467,8 +531,10 @@ def decide(s: Snapshot) -> Decision:
         _start(s, answer)
         return _done(answer, "starting" if answer.actions else "waiting to start")
     _deliveries(s, answer)
+    _comments(s, answer)
     _warn_merged_outside(s, answer)
-    _reviews(s, answer)
+    if not _design(s, answer):
+        _reviews(s, answer)
     status = _release(s, answer)
     _tell_agent(s, answer)
     return _done(answer, status)
@@ -477,7 +543,7 @@ def decide(s: Snapshot) -> Decision:
 def _done(answer: _Answer, status: str) -> Decision:
     if answer.blockers and status != "completed" and not answer.actions:
         status = "blocked"
-    return Decision(status, tuple(answer.actions), tuple(answer.blockers))
+    return Decision(status, tuple(answer.actions), tuple(answer.blockers), answer.early_merge)
 
 
 def eligibility(s: Snapshot) -> list[Blocker]:
@@ -518,8 +584,12 @@ def _start(s: Snapshot, answer: _Answer) -> None:
         # Nothing was sent, so sending is safe; one refused before the send says why.
         blockers = eligibility(s)
         answer.blockers.extend(blockers)
-        if found is not None and found.reason:
-            answer.block("start refused", s.work_id, "owner", f"{found.reason}; tried each pass")
+        if found is not None and found.result.get("waits"):
+            # Helps the owner (#5928): no account has room, so the start waits for one.
+            answer.block("no account has room", s.work_id, "deck", str(found.result["waits"]))
+        elif found is not None and found.reason:
+            party = str(found.result.get("party") or "owner")
+            answer.block("start refused", s.work_id, party, f"{found.reason}; tried each pass")
         if not blockers:
             answer.actions.append(StartAgent(intent))
     elif found.outcome == "failed":
@@ -544,7 +614,7 @@ def _outstanding(s: Snapshot) -> list[Link]:
     ]
 
 
-def ready_covers(s: Snapshot, unknown: frozenset[str] = frozenset()) -> tuple[bool, str]:
+def _ready_heads(s: Snapshot, unknown: frozenset[str] = frozenset()) -> tuple[bool, str]:
     """Whether the latest Ready still counts, and why not. Only the latest ever counts.
     Pull requests in ``unknown`` (unread, or an update not proven yet) are left out, so a
     mismatch is reported only from facts actually read (#5825, amendment 1 point 6)."""
@@ -564,7 +634,14 @@ def ready_covers(s: Snapshot, unknown: frozenset[str] = frozenset()) -> tuple[bo
     covered = {pull: tuple(v) for pull, v in ready.pulls.items() if pull in wanted}
     if covered != wanted:
         return False, "a pull request's head or target moved after the last Ready"
-    if any(r.verdict in ACTIONABLE and r.attempt_id not in ready.considered for r in s.results):
+    return True, ""
+
+
+def ready_covers(s: Snapshot, unknown: frozenset[str] = frozenset()) -> tuple[bool, str]:
+    ok, why = _ready_heads(s, unknown)
+    if not ok or not s.ready:
+        return ok, why
+    if any(r.verdict in ACTIONABLE and r.attempt_id not in s.ready.considered for r in s.results):
         return False, "review findings arrived after the last Ready"
     return True, ""
 
@@ -594,10 +671,64 @@ def _reviews(s: Snapshot, answer: _Answer) -> None:
         if found is not None and (found.outcome is not None or found.phase == "sent"):
             continue  # a verdict, a refusal or a running review
         fact = s.pulls.get(pull)
-        # A draft is not reviewed: its own blocker asks the agent to mark it ready.
+        # A draft waits without starting a review.
         if fact is not None and fact.state == "OPEN" and not fact.draft and fact.head:
             note = str(found.result.get("note") or "") if found else ""
             answer.actions.append(RequestReview(intent, pull, fact.head, note))
+
+
+def _design(s: Snapshot, answer: _Answer) -> bool:
+    """The design review the agent asked for (#5943, owner's choice): its reviewer starts
+    once, its revised design reaches the agent once, and the code review waits for it.
+    Returns whether the code review waits. A Work that asked for none waits for nothing."""
+    asks = [a for i, a in s.attempts.items() if i.startswith(design_prefix(s.work_id))]
+    if not asks:
+        return False
+    revised = next((a for a in asks if a.result.get("revised")), None)
+    if revised is not None:
+        _send(
+            s,
+            answer,
+            delivery_intent(s.work_id, "revised-design", revised.action_id),
+            f"The design reviewer posted the revised design of {s.issue} on the issue. Use what"
+            " helps; the code review reads it too.\n\n"
+            f"{revised.result['revised']}",
+        )
+        return False
+    newest = asks[-1]
+    if newest.outcome == "failed":
+        # Helps the agent: the code review does not wait for a reviewer that never ran.
+        _send(
+            s,
+            answer,
+            delivery_intent(s.work_id, "design-refused", newest.action_id),
+            f"The design review of {s.issue} could not start: {newest.reason or 'refused'}."
+            " Go on with your own design.",
+        )
+        return False
+    if newest.outcome is None and newest.phase == "new":
+        answer.actions.append(StartDesignReview(newest.action_id, str(newest.result["comment"])))
+    asked = newest.result.get("asked_at")
+    if asked is not None and s.now - float(asked) >= DESIGN_WAIT_S:
+        # Helps the agent: a reviewer that never answers holds no Work, and the agent need
+        # not keep time to ask again. A revised design that comes later still reaches it.
+        _send(
+            s,
+            answer,
+            delivery_intent(s.work_id, "design-late", newest.action_id),
+            f"The design reviewer of {s.issue} posted no revised design within"
+            f" {DESIGN_WAIT_S / 60:.0f} minutes. Go on with your own design; the code review"
+            " no longer waits for it.",
+        )
+        return False
+    answer.block(
+        "design review pending",
+        newest.action_id,
+        "reviewer",
+        "the code review starts once the design reviewer posts its **Revised design:** on the"
+        f" issue, or after {DESIGN_WAIT_S / 60:.0f} minutes without one",
+    )
+    return True
 
 
 #: The one message each Work imported at the cutover gets (#5827).
@@ -659,7 +790,8 @@ def _deliveries(s: Snapshot, answer: _Answer) -> None:
                 answer,
                 reopen_intent(s.work_id, completed),
                 f"{s.issue} was reopened. Read its newest comments, do the follow-up, and open a"
-                " new pull request for it; the Work completes again once that merges.",
+                " new pull request for it; the Work completes again once that merges. If it needs"
+                " no pull request, the owner can close the issue on GitHub to finish the Work.",
             )
     for result in s.results:
         if result.verdict in ACTIONABLE:
@@ -671,6 +803,15 @@ def _deliveries(s: Snapshot, answer: _Answer) -> None:
                 " justify each finding, push, then report Ready again and say in its"
                 f" attestation how you handled each.\n\n{result.body}",
             )
+
+
+def _comments(s: Snapshot, answer: _Answer) -> None:
+    """People's ``/claude`` comments, each once; after the Work completes too, since a person
+    who writes then waits for an answer as well (issues#2304)."""
+    prefix = comment_intent(s.work_id, "")
+    for intent, attempt in s.attempts.items():
+        if intent.startswith(prefix):
+            _send(s, answer, intent, str(attempt.result.get("text") or ""))
 
 
 def _warn_merged_outside(s: Snapshot, answer: _Answer) -> None:
@@ -705,11 +846,11 @@ def _merged_outside(s: Snapshot, link: Link, fact: PullFact) -> bool:
     )
 
 
-def _send(s: Snapshot, answer: _Answer, intent: str, text: str) -> None:
+def _send(s: Snapshot, answer: _Answer, intent: str, text: str, to_work: str = "") -> None:
     found = s.attempts.get(intent)
     if found is None or found.outcome is None:
         # Message delivery dedups by its id, so an unsettled one is sent again.
-        answer.actions.append(Deliver(intent, text))
+        answer.actions.append(Deliver(intent, text, to_work))
     elif found.outcome == "failed":
         answer.block("message not delivered", intent, "deck", found.reason)
 
@@ -720,16 +861,20 @@ def _tell_agent(s: Snapshot, answer: _Answer) -> None:
     if s.ready is None or any(isinstance(a, CarryReady) for a in answer.actions):
         return  # the Ready moves on in this pass: told once, on the carried one (#5825)
     for b in answer.blockers:
-        if b.party != "agent" or b.cause in TOLD_DIRECTLY:
+        if b.party != "agent" or b.cause in NO_BLOCKER_MESSAGE:
             continue
+        if b.cause == "no pull request" and _reopened_without_pull(s):
+            continue  # the Ready is the earlier round's; the reopen message asks (#6016)
         # A new head, reason or Ready is a new message; the same one is sent once. A blocker
-        # of the whole Work (needs Ready) moves with every pull request's head, except a
-        # membership mismatch: that one moves only with the membership (#5825).
+        # of the whole Work moves with every pull request's head, except a membership
+        # mismatch: that one moves only with the membership (#5825).
         pulls = [b.subject.partition(":")[0]] if b.subject != s.work_id else sorted(s.pulls)
         heads = ",".join(f.head for f in (s.pulls.get(x) for x in pulls) if f is not None)
         if b.subject == s.work_id and s.ready.membership_seq != s.membership_seq:
             heads = f"membership {s.membership_seq}"
-        key = f"{b.next_step}|{heads}|{s.ready.seq}"
+        # Keep the pre-#5978 delivery ID so updated advice cannot wake an agent twice.
+        step = "open one with the create command" if b.cause == "no pull request" else b.next_step
+        key = f"{step}|{heads}|{s.ready.seq}"
         why = hashlib.sha256(key.encode()).hexdigest()[:12]
         text = f"The Work cannot merge yet: {b.cause} ({b.subject}). {b.next_step}."
         _send(
@@ -737,12 +882,25 @@ def _tell_agent(s: Snapshot, answer: _Answer) -> None:
         )
 
 
+NO_PULL_STEP = (
+    "Open a PR if changes need merging. If the work is done without a PR, "
+    "the owner can close the issue on GitHub to finish the Work. Otherwise leave it open"
+)
+
+
+def _reopened_without_pull(s: Snapshot) -> bool:
+    """The Work was reopened and its pull requests have not changed since."""
+    last = s.lifecycle[-1] if s.lifecycle else None
+    return (
+        last is not None
+        and last.event == "reopened"
+        and s.membership_seq == int(last.detail.get("membership_seq") or 0)
+    )
+
+
 def _release(s: Snapshot, answer: _Answer) -> str:
     """Gate the merges, then complete. Returns the display status."""
-    reopened = s.lifecycle[-1] if s.lifecycle and s.lifecycle[-1].event == "reopened" else None
-    if not s.links or (
-        reopened is not None and s.membership_seq == int(reopened.detail.get("membership_seq") or 0)
-    ):
+    if not s.links or _reopened_without_pull(s):
         if s.issue_state == "closed":
             # A Work with no pull request completes when its issue closes, with no live
             # check (owner, 2026-12-19); reopening the issue continues it. A reopened Work
@@ -751,7 +909,7 @@ def _release(s: Snapshot, answer: _Answer) -> str:
             answer.actions.append(Complete(s.membership_seq, {}))
             return "completing"
         # Stops a wrong release: a reopened Work never completes again on what it merged before.
-        answer.block("no pull request", s.work_id, "agent", "open one with the create command")
+        answer.block("no pull request", s.work_id, "agent", NO_PULL_STEP)
         _slots(s, answer, None)
         return "working"
     ready_seq = s.ready.seq if s.ready else 0
@@ -798,7 +956,7 @@ def _release(s: Snapshot, answer: _Answer) -> str:
             gate.append(Blocker("target changed", link.pull, "agent", why))
         else:
             if fact.draft:
-                gate.append(Blocker("draft", link.pull, "agent", "mark it ready for review"))
+                gate.append(Blocker("draft", link.pull, "agent", ""))
             if _update(s, answer, gate, link, fact):
                 unknown.add(link.pull)
             outstanding.append((link, fact))
@@ -826,8 +984,10 @@ def _release(s: Snapshot, answer: _Answer) -> str:
         if why:
             gate.append(Blocker("unsupported policy", repository, "owner", why))
             continue
-        if not repo.required_checks and not repo.tests and not repo.review_only:
+        proof = repo.required_checks or repo.tests or repo.review_only or repo.agent_tests
+        if not proof:
             # Stops a wrong release: with nothing required, nothing would prove the head.
+            # The agent's own tests count where the owner chose them (#5908).
             why = "configure the required CI or tests"
             gate.append(Blocker("no required checks", repository, "owner", why))
             continue
@@ -852,13 +1012,29 @@ def _release(s: Snapshot, answer: _Answer) -> str:
         if found is not None and found.outcome == "failed":
             why = f"GitHub refused it: {found.reason}; fix it if needed and report Ready again"
             gate.append(Blocker("merge refused", link.pull, "agent", why))
-    if outstanding and not gate and _needs_press(s, outstanding):
+    if outstanding and _needs_press(s, outstanding):
         found = s.attempts.get(press_intent(s.work_id, ready_seq))
         if found is None or found.outcome != "done":
             # Stops wrong code: on a project that needs it, only the owner's press approves.
-            answer.block(NEEDS_PRESS, s.work_id, "owner", "press Merge on the Work page")
-            _slots(s, answer, _selected(s))
-            return "waiting for Merge"
+            if not gate:
+                answer.block(NEEDS_PRESS, s.work_id, "owner", "press Merge on the Work page")
+                _slots(s, answer, _selected(s))
+                return "waiting for Merge"
+            # [Help] Offer the same press from the first running code review without
+            # turning pending checks into an owner blocker (#6008).
+            open_pulls = {link.pull for link, _ in outstanding}
+            answer.early_merge = (
+                not unknown
+                and len(outstanding) == len(_outstanding(s))
+                and all(s.repo_of(link.pull) for link, _ in outstanding)
+                and (ok or _ready_heads(s)[0])
+                and any(
+                    (intent in s.bound or attempt.result.get("verdict"))
+                    and attempt.result.get("pull") in open_pulls
+                    for intent, attempt in s.attempts.items()
+                    if intent.startswith("wc-review:") and not is_design(intent)
+                )
+            )
     answer.blockers.extend(gate)
     held = _slots(s, answer, _selected(s), take=bool(outstanding) and not gate)
     if gate:
@@ -1068,7 +1244,7 @@ def _tests(
             read = f"read it with `~/agentdeck/.venv/bin/agentdeck job logs {job}`; " if job else ""
             why = f"{said[:300]}; {read}fix it and push, or send Ready again to rerun it"
             gate.append(Blocker("test failed", subject, "agent", why.lstrip("; ")))
-        else:  # the agent hears "needs Ready" or "draft"; this only holds the gate
+        else:  # draft and missing Ready both wait silently (#5952, #5982)
             gate.append(Blocker("tests not started", subject, "deck", "start after the next Ready"))
 
 
@@ -1131,8 +1307,40 @@ def _live_check(s: Snapshot, answer: _Answer, merges: Mapping[str, str]) -> bool
     return True
 
 
+def epic_intent(work_id: str, completed_seq: int) -> str:
+    return delivery_intent(work_id, "epic-done", str(completed_seq))
+
+
+def _tell_epic(s: Snapshot, answer: _Answer) -> None:
+    """Helps the epic's agent (#5910): it waits for its parts to finish, and nothing else
+    tells it. Sent once per completion, to the epic Work's chat only while that Work runs and
+    began before the part completed: a later or finished epic gets no stale news."""
+    if s.epic is None:
+        return
+    epic, lifecycle = s.epic
+    done = s.lifecycle[-1]
+    if not lifecycle or lifecycle[-1].event == "completed" or work_id_of(epic) == s.work_id:
+        return
+    if lifecycle[-1].seq > done.seq:
+        return
+    merges = done.detail.get("merges") or {}
+    how = (
+        "merged " + ", ".join(sorted(merges)) if merges else "its issue closed with no pull request"
+    )
+    _send(
+        s,
+        answer,
+        epic_intent(s.work_id, done.seq),
+        f"Part {s.issue} of your epic {epic} finished: its Work completed ({how}). Read its"
+        f" closing comments on {s.issue} for the result, then measure against the epic's goal"
+        " and file or start the next part if one is needed.",
+        to_work=work_id_of(epic),
+    )
+
+
 def _completed(s: Snapshot, answer: _Answer) -> Decision:
     """Close the issue once. Open again after that close: the Work continues (§2)."""
+    _tell_epic(s, answer)
     intent = close_intent(s.work_id, s.lifecycle[-1].seq)
     found = s.attempts.get(intent)
     #: Completed because its issue closed with no pull request: the deck owes no close.

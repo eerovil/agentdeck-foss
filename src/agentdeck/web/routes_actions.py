@@ -1860,6 +1860,8 @@ async def _answer_interaction(
     box_content=None,
     displayed=None,
     submitted=None,
+    exact_box=None,
+    board_id="",
 ):
     """Answer the chat's pending interaction; (its session, the questions still open,
     whether the answer is held for a runtime that is restarting).
@@ -1909,6 +1911,8 @@ async def _answer_interaction(
 
     if epic:
         interaction = check_step()
+    if exact_box is not None and (restarting or interaction != exact_box):
+        raise HTTPException(409, "Question changed")
     if restarting and not epic and _repeats_held_answer(
         request, session, interaction, interaction_id, decision, values, voice_line, spoken_free
     ):
@@ -2014,9 +2018,8 @@ async def _answer_interaction(
     gate = await step_questions.admit(
         get_control_db(request),
         claimed_by,
-        step_questions.answer_claims(
-            interaction, answers, session.key, dismissed, given_for
-        ),
+        step_questions.answer_claims(interaction, answers, session.key, dismissed, given_for),
+        board_id=board_id,
     )
     try:
         if epic:
@@ -2037,12 +2040,34 @@ async def _answer_interaction(
                     f"“{gate.first.answer}”; this answer was not sent"
                 ),
             )
+        if exact_box is not None and (
+            len(gate.written) != len(exact_box.questions)
+            or resolve_current_leg(request, session.key)[1].key != session.key
+            or any(
+                item.state != "failed"
+                and (held_answer := item.interaction_answer)
+                and held_answer.session_key == session.key
+                and held_answer.still_open_in(exact_box)
+                for item in _held_rows(request, session.key)
+            )
+            or provider.pending_interaction(account, session) != exact_box
+        ):
+            gate.release()
+            raise HTTPException(409, "Question changed or answered")
+        if board_id and interaction.dismissible:
+            given_decision = "answer-all"
         held = restarting
         if not restarting:
             with timing_span(request, "runtime"):
                 result = await provider.answer_interaction(
                     account, session, interaction.id, answers=answers, decision=given_decision
                 )
+            if board_id and (result.runtime_unreachable or result.write_uncertain):
+                # The durable inbox owns this operation. Never replay it by wording.
+                if not result.write_uncertain and not result.accepted:
+                    gate.release()
+                    raise HTTPException(503, "runtime unavailable")
+                raise HTTPException(504, DELIVERY_UNKNOWN)
             held = result.runtime_unreachable
             if not result.accepted and not held:
                 # Released only on a refusal that wrote nothing: an uncertain write may

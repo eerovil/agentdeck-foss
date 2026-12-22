@@ -121,6 +121,9 @@ def _submitted_message(message: str, files: list[Path] | None) -> str:
     return display_message(message) if files else message
 
 
+#: The runtime's refusal when every running-chat place of the account is taken.
+AT_CAPACITY = "at_capacity"
+
 # A refusal for now only: the deck's own retries match it to ask again later (#3285).
 RUNTIME_UNREACHABLE = (
     "this account's runtime is not reachable right now (it may be restarting); "
@@ -133,6 +136,17 @@ def _cannot_start(provider, account) -> str:
     if provider.offers_new_session(account):
         return RUNTIME_UNREACHABLE
     return "this provider cannot start sessions"
+
+
+ALREADY_STARTING = "a new session is already starting for this account"
+
+
+def temporary_refusal(why: str) -> bool:
+    """Was a start refused only for now (#2964, #3285)? The account's runtime is not
+    answering, as while it restarts, another new chat of the account is still starting, or
+    all its running-chat places are taken (#6022):
+    the same start can go through shortly, unlike a refusal about the chat itself."""
+    return any(x in why for x in (RUNTIME_UNREACHABLE, ALREADY_STARTING, AT_CAPACITY))
 
 
 def _delivery_text_matches(sent: str, durable: str | None) -> bool:
@@ -1682,6 +1696,16 @@ class InjectionService:
         item.reason = None
         self._snapshot(session.key)
 
+    def start_refusal(self, provider: SessionProvider, account: Account) -> str:
+        """Why ``account`` can start no chat this second, or empty. Nothing is written, so a
+        caller that spends a one-time attempt on a start asks this first (#6003)."""
+        if not provider.can_start_session(account):
+            return _cannot_start(provider, account)
+        running = self._new_tasks.get(account.key)
+        if running is not None and not running.done():
+            return ALREADY_STARTING
+        return ""
+
     async def start_new(
         self,
         account: Account,
@@ -1729,7 +1753,7 @@ class InjectionService:
             return InjectResult(False, "working directory does not exist")
         running = self._new_tasks.get(account.key)
         if running is not None and not running.done():
-            return InjectResult(False, "a new session is already starting for this account")
+            return InjectResult(False, ALREADY_STARTING)
         self._new_status[account.key] = InjectionStatus("running")
         if session_token:
             self._record_start(
@@ -1849,7 +1873,7 @@ class InjectionService:
                 kwargs["effort"] = effort
             if allow_over_budget:
                 kwargs["allow_over_budget"] = True
-            # Only the Continue button asks for this (#5598).
+            # Only the Continue button (#5598) and a New work press (#6022) ask for this.
             if past_cap:
                 kwargs["past_cap"] = True
             # Only a side chat sends these (#2485), so every other start keeps

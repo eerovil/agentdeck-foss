@@ -136,7 +136,7 @@ class Gate:
                 del _locks[key]
 
 
-async def admit(db: Any, chat_id: str, claims: dict[str, NewClaim]) -> Gate:
+async def admit(db: Any, chat_id: str, claims: dict[str, NewClaim], *, board_id: str = "") -> Gate:
     """Wait for these questions' locks, then claim them; call ``done()`` after the send."""
     gate = Gate(db, chat_id, tuple((chat_id, key) for key in sorted(claims)))
     taken: list[tuple[str, str]] = []
@@ -158,7 +158,9 @@ async def admit(db: Any, chat_id: str, claims: dict[str, NewClaim]) -> Gate:
         raise
     if claims:
         try:
-            gate.first, gate.written = db.claim_answers(chat_id, claims)
+            gate.first, gate.written = db.claim_answers(
+                chat_id, claims, **({"board_id": board_id} if board_id else {})
+            )
         except sqlite3.Error:
             gate.failed = True
     return gate

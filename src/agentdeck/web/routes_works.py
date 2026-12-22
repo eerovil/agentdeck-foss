@@ -47,7 +47,7 @@ from ..work import WorkRef
 from ..work_actions import STAR, UNSTAR, WorkActionPress, finish_question
 from ..work_attention import FINISH, ISSUE_CLOSED
 from ..work_chats import chat_row
-from ..work_claims import own_assignee, run_gh_write
+from ..work_claims import own_assignee, run_gh_write, start_issue
 from ..work_date import WorkDate, parse_time
 from ..work_facts import _stamp as stamp_at
 from ..work_hidden import LATER, asked_now
@@ -70,6 +70,7 @@ from ..work_status_log import flaps
 from ..work_story import waiting_attention
 from ..work_wording import plain_words
 from ..work_workspace import parse_work_id
+from . import routes_presentations
 from .deps import (
     get_accounts,
     get_config,
@@ -113,6 +114,7 @@ from .work_view import (
     render_work_sections,
     row_renders,
     row_stub,
+    run_evidence_mark,
     runtime_queue,
     sessions_scanned,
     start_chat_title,
@@ -138,6 +140,7 @@ def _release_worktrees(request: Request, *work_ids: str) -> None:
 
 
 router = APIRouter(dependencies=[Depends(require_access)])
+router.include_router(routes_presentations.router)
 # A Work page slower than this logs where its time went (#2654).
 SLOW_WORK_PAGE_MS = 1000.0
 logger = logging.getLogger(__name__)
@@ -1526,7 +1529,8 @@ def _dates(app) -> dict[str, WorkDate]:
 
 def _own_records(app, ref: WorkRef, card: Any = None) -> tuple:
     """What only this Work's page shows from the control database: its resolution, live check,
-    last action press, date and screenshots. Each a small read, so a key read stays cheap."""
+    last action press, date, screenshots and timeline. Each a small read, so a key read stays
+    cheap."""
     control = getattr(app.state, "control_db", None)
     if control is None:
         return ()
@@ -1543,6 +1547,10 @@ def _own_records(app, ref: WorkRef, card: Any = None) -> tuple:
         # The strip itself (#4992), so it follows an edit, a delete or a late rendering of
         # whichever comment it comes from (#4993 helpers).
         work_screenshots(app, ref),
+        # The newest row of each record the timeline tells (#5948), so it follows them.
+        control.work_timeline_mark(ref.work_id, ref.repository, ref.number),
+        # And its finished test runs, kept in a file beside the job queue (#5950).
+        run_evidence_mark(app, ref.work_id),
     )
 
 
@@ -2100,8 +2108,10 @@ async def _write(
     gh = shutil.which("gh")
     if gh is None:
         return "failed", "gh is not available on this host"
-    # Only the close reaches here. It carries no one's authority, so it goes out as the
-    # repository owner's non-human authority, like every other deck write.
+    if step.kind == "start":
+        return await start_issue(gh, step.repository, step.number, step.body, timeout=_GH_TIMEOUT_S)
+    if step.kind != "close":
+        return "failed", "Unknown Work action"
     argv = [
         gh,
         "issue",
@@ -2378,10 +2388,6 @@ def _new_work_receipt(
         # An agent that started has the words, so a press again would start a second one.
         # What `new_work.js` clears the form on: only a filing known to have landed.
         response.headers["X-AgentDeck-New-Work"] = "filed"
-    if state == "sent" and chat_url:
-        # Filed with its agent started: `new_work.js` opens that agent's chat at once (#5891).
-        # A create that failed or got no answer keeps the receipt and its retry instead.
-        response.headers["X-AgentDeck-Open-Chat"] = chat_url
     return response
 
 
@@ -2408,8 +2414,12 @@ def new_work_form(
     if not options:
         return None
     current = new_work.target_for(options, repository)
+    since = datetime.now(UTC) - timedelta(days=new_work.SHORT_LIST_DAYS)
+    counts = request.app.state.db.works_per_repository(since.isoformat())
     return {
         "targets": options,
+        # The rest wait behind the picker's "Show all" (#6015).
+        "short_list": new_work.short_list(options, counts),
         **_new_work_start_options(request, options),
         "default": current.repository if current else new_work.default_repository(options, issues),
         "session_key": session_key,
@@ -2624,7 +2634,15 @@ async def file_new_work(request: Request) -> HTMLResponse:
             "labels": new_work.labels_for(target, spec_only),
             "assignee": assignee,
         }
-        holder = new_work_start.begin(request, store, *early, action_id, fields, body)
+        holder = new_work_start.begin(
+            request,
+            store,
+            *early,
+            action_id,
+            fields,
+            body,
+            spec_only=bool(spec_only and target.spec_only_label),
+        )
 
     outcome = await new_work.file(
         target,
@@ -2636,6 +2654,7 @@ async def file_new_work(request: Request) -> HTMLResponse:
         chat_url=_new_work_chat_url(request, request.query_params.get("from", "")),
         assignee=assignee,
         on_body=start_early if early is not None else None,
+        draft_only=form.get("draft_only") == "1",
     )
     issues_url = f"https://github.com/{target.repository}/issues"
     if holder:
@@ -3739,11 +3758,18 @@ async def post_work_message(
         # Heard read aloud, only a part of the reply is ``said.reply`` (#5767).
         replies = [(reply or "").split() for reply in (said.whole_reply or said.reply, said.reply)]
         if body.answered_reply.split() not in replies:
+            # Name the reply it holds (#5961): in a voice conversation it may not be the newest.
+            held = " ".join(replies[0])
+            which = (
+                f' The deck holds the reply that begins "{held[:160]}" as the one they answered.'
+                if held
+                else " The deck holds no reply of yours as the one they answered: ask them again."
+            )
             raise HTTPException(
                 status_code=409,
                 detail="answered_reply is not your reply the owner's newest message answered"
                 " (you asked again since, or it was retyped); nothing was sent. Pass that"
-                " reply exactly as you wrote it, if that is the turn you pass on",
+                " reply exactly as you wrote it, if that is the turn you pass on." + which,
             )
         # Both name it: what they heard, and the whole reply the deck chat takes it to answer.
         unnamed = reply_names_only(said.reply or "", ref) or (

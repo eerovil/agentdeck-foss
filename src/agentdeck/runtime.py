@@ -9,7 +9,7 @@ import shutil
 import time
 import uuid
 from collections import defaultdict
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
@@ -39,10 +39,8 @@ from .jobs import (
     JobError,
     JobQueue,
     NotifyOutcome,
-    awaits_ready,
     checkout_at,
     configure_jobs_slice,
-    deck_head_run,
     rows_for_work,
 )
 from .models import (
@@ -50,8 +48,8 @@ from .models import (
     Account,
     ForkFrom,
     InjectResult,
-    PullRequestRef,
 )
+from .poller_engine.verification import proven_commit
 from .providers import PROVIDERS
 from .providers.base import unknown_account_detail
 from .providers.claude_code.worker import ClaudeWorkerHost
@@ -94,6 +92,7 @@ from .revival import (
 from .session_secrets import SessionSecretStore
 from .slot_leases import LeaseError, SlotLeases
 from .stray_db import merge_stray_db
+from .work_controller.store import WorkStore
 
 log = logging.getLogger(__name__)
 
@@ -368,7 +367,8 @@ class DeliverRequest(ActionRequest):
     # Start the fresh session as a copy of this one, cut after ``fork_at`` (#2485).
     fork_session_id: str | None = Field(default=None, max_length=256)
     fork_at: str | None = Field(default=None, max_length=256)
-    # A Continue: it starts past the account's running-chat cap whatever its role (#5598).
+    # A Continue (#5598) or a New work press (#6022): it starts past the account's
+    # running-chat cap whatever its role.
     past_cap: bool = False
     # Which Work and Run this delivery belongs to (#2142). Machine metadata: frozen onto the
     # delivery receipt before any provider write and echoed back, never put in the prompt.
@@ -1209,6 +1209,7 @@ class CodexRuntime:
         return {
             "active_turn": client.active_turn(thread_id),
             "status": client.thread_status(thread_id),
+            "pending_ids": client.pending_ids(thread_id),
             "interaction": asdict(interaction) if interaction is not None else None,
             "permission_prompts": self._budget_db.permission_prompts_allowed(
                 f"{account.key}:{thread_id}"
@@ -2345,41 +2346,16 @@ def job_review_pointer(db: Db, cache: GitHubMetadataCache, job: Job, message: st
         return message
 
 
-def chat_waits_on_proof(budget_db: Db, job: Job, cache: GitHubMetadataCache) -> bool:
-    """Whether ``job``'s chat has not marked its Work's pull requests ready yet (#4556).
+def chat_waits_on_proof(store: WorkStore, job: Job) -> bool:
+    """Whether ``job``'s chat may still be waiting on this run to report Ready (#4556, #5953).
 
-    Its registrations in the control database, under any leg of its chat, and each one's draft
-    flag as the shared GitHub cache holds it, which the webhooks keep current at no API cost.
-    A registration that named no Work can only wake it (``awaits_ready``).
+    The Work's latest Ready is the one record of its agent handing the work over (#5838): a
+    pull request's draft flag is not, as the deck opens every Work pull request ready. A run
+    whose commit no Ready names yet wakes its chat; one at the commit already reported Ready
+    is news it need not act on.
     """
-    from .git_context import _pull_cache_key
-
-    chat = budget_db.chat_for_session(job.session_key or "")
-    keys = set(chat.legs) if chat is not None else set()
-    keys.add(job.session_key or "")
-    registered = budget_db.load_session_pull_requests()
-    work = job.work_id.strip().casefold()
-    named: dict[tuple[str, int], PullRequestRef] = {}
-    unnamed: dict[tuple[str, int], PullRequestRef] = {}
-    for key in keys:
-        for ref in registered.get(key, ()):
-            if not ref.work_id.strip():
-                unnamed[ref.identity] = ref
-            elif ref.work_id.strip().casefold() == work:
-                named[ref.identity] = ref
-
-    # The deck's own run at a head trusts an older row: it often outlasts the row's freshness,
-    # and the webhooks keep its draft flag current (#5068).
-    held = deck_head_run(job)
-
-    def read(refs: Iterable[PullRequestRef]) -> list[tuple[Any, bool]]:
-        lookups = [cache.peek(_pull_cache_key(ref.repository, ref.number)) for ref in refs]
-        return [(lookup.value, lookup.complete or held) for lookup in lookups]
-
-    return awaits_ready(
-        read(named.values()),
-        read(ref for identity, ref in unnamed.items() if identity not in named),
-    )
+    head = proven_commit(job.to_dict())
+    return not (head and store.handed_over(job.work_id, head))
 
 
 def create_runtime_app(config: AppConfig) -> FastAPI:
@@ -2551,9 +2527,11 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
         return bool(chat_id) and budget_db.add_pending_event(note_id, chat_id, text)
 
     pull_cache = GitHubMetadataCache()
+    # The Work Controller's store, read for a Work's latest Ready (#5953).
+    work_store = WorkStore(config.history.db_path)
 
     def _chat_waits_on_proof(job: Job) -> bool:
-        return chat_waits_on_proof(budget_db, job, pull_cache)
+        return chat_waits_on_proof(work_store, job)
 
     def _ownership_label(repository: str) -> str:
         """The label that hands an issue in ``repository`` to a worker, from the manifests."""
@@ -3765,7 +3743,7 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
                 "stop",
                 label,
                 body.client_action_id,
-                lambda: runtime.client(label).interrupt(body.thread_id),
+                lambda: runtime.client(label).interrupt(body.thread_id, by_person=True),
             )
         )
 

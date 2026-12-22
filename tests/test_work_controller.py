@@ -56,6 +56,8 @@ class FakeGitHub:
         #: default (#5825).
         self.compares: dict[str, tuple | None] = {}
         self.parents_of: dict[str, tuple | None] = {}
+        #: ``issue -> its GitHub parent`` (an epic, #5910); none by default.
+        self.epics: dict[str, str] = {}
         self.update_answers: list[WriteOutcome] = []
         #: Whether an accepted update shows its new head at once, as GitHub's later push does.
         self.apply_updates = True
@@ -90,6 +92,10 @@ class FakeGitHub:
     async def issue(self, issue):
         return self.issues.get(issue)
 
+    async def parent(self, issue):
+        self.calls.append(("parent", issue))
+        return self.epics.get(issue, "")
+
     async def blocked_by(self, issue):
         return self.deps.get(issue, ())
 
@@ -110,7 +116,7 @@ class FakeGitHub:
         self.calls.append(("branch", repository, branch, base))
         return None if self.branch_pulls is None else list(self.branch_pulls)
 
-    async def create_pull(self, repository, head, base, title, body):
+    async def create_pull(self, repository, head, base, title, body, draft=False):
         self.calls.append(("create", repository, head, base))
         self.bodies.append(body)
         if self.create_gate is not None:
@@ -118,7 +124,7 @@ class FakeGitHub:
         answer = self.create_answer or WriteOutcome("done", {"pull": PULL})
         if answer.state == "done":
             self.pulls[answer.detail["pull"]] = p.PullFact(
-                answer.detail["pull"], "OPEN", False, HEAD, base
+                answer.detail["pull"], "OPEN", draft, HEAD, base
             )
         return answer
 
@@ -158,7 +164,7 @@ class FakeWeb:
         self.unreachable = False
         self.chats: dict[str, str] = {}
 
-    async def start_chat(self, attempt, account, cwd, text, role, token=""):
+    async def start_chat(self, attempt, account, cwd, text, role, token="", model="", effort=""):
         if self.unreachable:
             raise Unreachable("down")
         if self.answer and self.answer.get("refused"):
@@ -189,6 +195,9 @@ class FakeReviewer:
         self.web = web
         self.started: list[tuple] = []
         self.tokens: dict[str, str] = {}
+        self.designs: list[tuple] = []
+        self.design_checkouts: list[str] = []
+        self.design_error: Exception | None = None
 
     async def start(self, pull, work, *, note, again, expected_head, token):
         attempt = p.attempt_of_token(token)
@@ -196,6 +205,16 @@ class FakeReviewer:
         self.started.append((pull, expected_head, attempt))
         self.tokens[attempt] = token
         await self.web.start_chat(attempt, "claude_code:alt", "/tmp", "review", "reviewer", token)
+
+    async def start_design(self, issue, design_url, *, token, checkout="", astra=None):
+        attempt = p.attempt_of_token(token)
+        assert attempt != token
+        if self.design_error is not None:
+            raise self.design_error
+        self.designs.append((issue, design_url, attempt, astra))
+        self.design_checkouts.append(checkout)
+        account = astra["account"] if astra else "claude_code:alt"
+        await self.web.start_chat(attempt, account, "/tmp", "design", "design", token)
 
 
 def _number_of(github: FakeGitHub, head: str) -> str:
@@ -399,6 +418,121 @@ async def test_a1_a2_a_labelled_issue_starts_one_agent_across_repeats_and_restar
     assert controller.store.active_works() == [WORK]
 
 
+@pytest.mark.parametrize("during", [True, False])
+async def test_issue_wakes_between_works_during_a_scan(deck, monkeypatch, tmp_path, during):
+    from types import SimpleNamespace
+
+    from agentdeck import webhook_tailer
+    from agentdeck.work_controller import runner
+
+    controller, github, web, _ = deck
+    fact = github.issues.pop(ISSUE)
+    for n in range(1, 5):
+        github.issues[f"{REPO}#{n}"] = fact
+        github.deps[f"{REPO}#{n}"] = ((f"{REPO}#9", "open"),)
+    wake, stop = asyncio.Event(), asyncio.Event()
+    order = []
+    reconcile = controller.reconcile
+
+    async def record(work_id):
+        order.append(work_id.rsplit("#", 1)[1])
+        result = await reconcile(work_id)
+        if during and work_id.endswith("#1"):
+            github.issues[ISSUE] = fact
+            wake.set()
+            raise OSError("failed Work")
+        if work_id.endswith("#4"):
+            stop.set()
+        return result
+
+    class Stream:
+        reads = 0
+
+        def subscribe(self):
+            return wake
+
+        def read(self):
+            self.reads += 1
+            if self.reads <= 2:
+                wake.set()  # another append during this batch
+            if self.reads == 1:
+                raise OSError("read failed")
+            return [
+                SimpleNamespace(stream=REPO, payload={"action": action, "issue": {"number": 7}})
+                for action in ("opened", "labeled")
+            ]
+
+        async def commit_off_loop(self):
+            pass
+
+        async def stop(self):
+            pass
+
+    if not during:
+        github.issues[ISSUE] = fact  # same issue also in the scan
+        wake.set()
+    stream = Stream()
+    monkeypatch.setattr(controller, "reconcile", record)
+    monkeypatch.setattr(webhook_tailer, "WebhookWatcher", lambda path: stream)
+    monkeypatch.setattr(webhook_tailer, "WebhookTailer", lambda path, consumer: stream)
+    config = SimpleNamespace(
+        work_controller=WorkControllerConfig(),
+        github_webhook=SimpleNamespace(enabled=True, path=tmp_path),
+    )
+    await runner.run(controller, config, stop)
+    if during:
+        assert order == ["1", "2", "7", "3", "7", "4"]
+    else:
+        assert order == ["1", "7", "2", "7", "3", "4", "7"]
+    assert len(web.starts) == 1
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_recovery_scan_keeps_its_deadline_under_continuous_wakes(deck, monkeypatch, enabled):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from agentdeck import webhook_tailer
+    from agentdeck.work_controller import runner
+
+    controller, github, web, _ = deck
+    controller.reviewer = None
+    fact = github.issues.pop(ISSUE)
+    wake, stop = asyncio.Event(), asyncio.Event()
+    wake.set()
+    clock = 0
+    waits = []
+    batches = []
+
+    async def batch(controller, tailer):
+        batches.append(clock)
+        wake.set()  # unrelated traffic, no delivery for ISSUE
+
+    async def wait(tasks, *, timeout, return_when):
+        nonlocal clock
+        waits.append(timeout)
+        github.issues[ISSUE] = fact  # missed notification after empty startup scan
+        clock += 5 if enabled else timeout
+        if len(waits) > 3 or web.starts:
+            stop.set()
+        return set(), tasks
+
+    watcher = SimpleNamespace(subscribe=lambda: wake, stop=AsyncMock())
+    monkeypatch.setattr(webhook_tailer, "WebhookWatcher", lambda path: watcher)
+    monkeypatch.setattr(webhook_tailer, "WebhookTailer", lambda path, consumer: None)
+    monkeypatch.setattr(runner, "_deliveries", batch)
+    monkeypatch.setattr(runner, "monotonic", lambda: clock)
+    monkeypatch.setattr(asyncio, "wait", wait)
+    config = SimpleNamespace(
+        work_controller=WorkControllerConfig(scan_interval_s=15),
+        github_webhook=SimpleNamespace(enabled=enabled, path=None),
+    )
+    await runner.run(controller, config, stop)
+    assert waits == ([15, 10, 5, 15] if enabled else [15, 15])
+    assert batches == ([0, 5, 10, 15, 15] if enabled else [])
+    assert len(web.starts) == 1
+
+
 async def test_a3_a_start_sent_without_a_binding_is_never_sent_again(deck):
     controller, github, web, _ = deck
     web.bind = False
@@ -549,12 +683,212 @@ async def test_a4_a_start_refused_before_the_send_is_tried_again_each_pass(deck)
     assert [s[0] for s in web.starts] == [START]
 
 
+async def test_a_start_refused_while_the_runtime_restarts_waits_on_the_deck(deck):
+    from agentdeck.inject import ALREADY_STARTING, AT_CAPACITY, RUNTIME_UNREACHABLE
+
+    controller, github, web, _ = deck
+    for why in (RUNTIME_UNREACHABLE, ALREADY_STARTING, AT_CAPACITY):
+        web.answer = {"sent": False, "refused": True, "started": False, "why": why}
+        await controller.scan()
+        await controller.scan()  # the view shows the decision before the pass's own refusal
+        blocker = controller.view(WORK)["blockers"][-1]
+        assert blocker["party"] == "deck" and why in blocker["next_step"]
+    web.answer = None
+    await controller.scan()
+    assert [s[0] for s in web.starts] == [START]
+
+
 async def test_a4_a_runtime_refusal_after_the_send_settles_failed(deck):
     controller, github, web, _ = deck
     web.answer = {"sent": True, "started": False, "why": "over budget"}
     await controller.scan()
     assert controller.store.attempt(START)[1].outcome == "failed"
     assert "by hand" in controller.view(WORK)["blockers"][0]["next_step"]
+
+
+# --- the account of a start (#5928) ---------------------------------------------------------
+
+C_MAIN, C_ALT, CODEX = "claude_code:main", "claude_code:alt", "codex:codex"
+
+
+def _usage(cache: Path, account: str, pct: float, hours: float = 48.0) -> None:
+    """A weekly reading for ``account``: at 100 % it refuses a turn until it resets."""
+    from datetime import timedelta
+
+    provider, _, label = account.partition(":")
+    now = datetime.now(UTC)
+    reading = {
+        "account": account,
+        "fetched_at": now.isoformat(),
+        "seven_day_pct": pct,
+        "seven_day_resets_at": (now + timedelta(hours=hours)).isoformat(),
+    }
+    (cache / f"usage-{provider}-{label}.json").write_text(json.dumps(reading))
+
+
+@pytest.fixture
+def choosing(deck, tmp_path):
+    """The deck with the real account choice over main, alt and Codex; main preferred."""
+    from agentdeck.work_controller.accounts import AccountChooser
+
+    controller = deck[0]
+    cache = tmp_path / "usage"
+    cache.mkdir()
+    controller.chooser = AccountChooser(
+        lambda: [C_MAIN, C_ALT, CODEX], lambda: cache, controller.store.planned_resets
+    )
+    controller.repos[REPO] = controller.repos[REPO].model_copy(update={"account": C_MAIN})
+    return (*deck, cache)
+
+
+async def test_a_start_goes_to_the_preferred_account_while_it_has_room(choosing):
+    controller, _github, web, _reviewer, cache = choosing
+    for account in (C_MAIN, C_ALT, CODEX):
+        _usage(cache, account, 40.0)
+    await controller.scan()
+    assert web.starts == [(START, C_MAIN, "work")]
+    assert controller.store.attempt(START)[1].result["account"] == C_MAIN
+
+
+async def test_a_start_skips_an_account_over_its_limit(choosing):
+    controller, _github, web, _reviewer, cache = choosing
+    _usage(cache, C_MAIN, 100.0)
+    _usage(cache, C_ALT, 40.0)
+    _usage(cache, CODEX, 60.0)
+    await controller.scan()
+    assert web.starts == [(START, C_ALT, "work")]
+
+
+async def test_with_every_account_full_the_start_waits_and_says_why(choosing):
+    controller, _github, web, _reviewer, cache = choosing
+    for account in (C_MAIN, C_ALT, CODEX):
+        _usage(cache, account, 100.0)
+    await controller.scan()
+    await controller.scan()  # the view shows the decision before the pass's own wait
+    assert web.starts == []
+    attempt = controller.store.attempt(START)[1]
+    assert (attempt.phase, attempt.result.get("account")) == ("new", None)
+    blocker = controller.view(WORK)["blockers"][-1]
+    assert blocker["cause"] == "no account has room" and "is full" in blocker["next_step"]
+    _usage(cache, CODEX, 30.0)
+    await controller.scan()
+    assert web.starts == [(START, CODEX, "work")]
+    assert "no account has room" not in str(controller.view(WORK)["blockers"])
+
+
+async def test_a_pinned_repository_starts_only_on_its_pin(choosing):
+    controller, _github, web, _reviewer, cache = choosing
+    controller.repos[REPO] = controller.repos[REPO].model_copy(update={"accounts": [C_MAIN]})
+    _usage(cache, C_MAIN, 100.0)
+    _usage(cache, C_ALT, 10.0)
+    await controller.scan()
+    assert web.starts == []  # full, and alt is not its to use: it waits
+    _usage(cache, C_MAIN, 50.0)
+    await controller.scan()
+    assert web.starts == [(START, C_MAIN, "work")]
+
+
+async def test_a_retried_start_reuses_the_recorded_account(choosing):
+    controller, _github, web, _reviewer, cache = choosing
+    _usage(cache, C_MAIN, 100.0)
+    _usage(cache, C_ALT, 40.0)
+    web.unreachable = True
+    await controller.scan()
+    assert controller.store.attempt(START)[1].result["account"] == C_ALT
+    # Alt filled and main cleared meanwhile: the retry still goes where it was recorded.
+    _usage(cache, C_MAIN, 10.0)
+    _usage(cache, C_ALT, 95.0)
+    web.unreachable = False
+    await controller.scan()
+    assert web.starts == [(START, C_ALT, "work")]
+
+
+async def test_a_start_refused_before_the_send_chooses_again(choosing):
+    controller, _github, web, _reviewer, cache = choosing
+    _usage(cache, C_MAIN, 40.0)
+    web.answer = {"sent": False, "refused": True, "started": False, "why": "no claude_code:main"}
+    await controller.scan()
+    attempt = controller.store.attempt(START)[1]
+    assert (attempt.phase, attempt.result["account"]) == ("new", "")
+    _usage(cache, C_MAIN, 100.0)
+    web.answer = None
+    await controller.scan()
+    assert web.starts[0][1] != C_MAIN
+
+
+def test_the_reviewer_takes_the_claude_account_with_room(tmp_path):
+    from types import SimpleNamespace
+
+    from agentdeck.work_controller.accounts import AccountChooser
+    from agentdeck.work_controller.runner import review_account
+
+    cache = tmp_path / "usage"
+    cache.mkdir()
+    _usage(cache, C_MAIN, 100.0, hours=48)
+    _usage(cache, C_ALT, 100.0, hours=10)
+    _usage(cache, CODEX, 10.0)
+    repos = {REPO: WorkControllerRepository(repository=REPO, account=C_MAIN)}
+    config = SimpleNamespace(
+        review=SimpleNamespace(account=""),
+        accounts=[
+            SimpleNamespace(provider=a.partition(":")[0], label=a.partition(":")[2])
+            for a in (C_MAIN, C_ALT, CODEX)
+        ],
+    )
+    chooser = AccountChooser(lambda: [C_MAIN, C_ALT, CODEX], lambda: cache)
+    # Both Claude accounts full: never Codex, and alt clears first.
+    assert review_account(config, repos, chooser) == C_ALT
+    _usage(cache, C_MAIN, 20.0)
+    assert review_account(config, repos, chooser) == C_MAIN
+
+
+async def test_a_reviewer_records_its_account_and_a_resend_reuses_it(deck, tmp_path):
+    from types import SimpleNamespace
+
+    from agentdeck.work_controller.runner import Settings, _reviewer
+    from agentdeck.work_controller.store import new_token
+
+    store = deck[0].store
+    cache = tmp_path / "usage"
+    cache.mkdir()
+    _usage(cache, C_MAIN, 100.0)
+    _usage(cache, C_ALT, 30.0)
+    config = SimpleNamespace(
+        review=SimpleNamespace(account="", max_reviewers=1, ledger_path=tmp_path / "l.json"),
+        accounts=[SimpleNamespace(provider="claude_code", label=x) for x in ("main", "alt")],
+        usage=SimpleNamespace(shared_cache_dir=str(cache)),
+    )
+    sent = []
+
+    class Web:
+        async def start_chat(self, attempt, account, cwd, text, role, token="", **model):
+            sent.append(account)
+            designs.append((role, model))
+            return {"sent": False, "refused": True, "why": "busy"}
+
+    designs = []
+
+    repos = {REPO: WorkControllerRepository(repository=REPO, account=C_MAIN, checkout="~/c")}
+    reviewer = _reviewer(Settings(config, None), store, Web(), lambda: repos)
+    # A code review looks its checkout up by pull request, a design review by repository.
+    home = Path("~/c").expanduser()
+    assert reviewer._checkout_of(PULL) == reviewer._checkout_of(REPO) == [home]
+    token = new_token(FIRST)
+    store.reserve(FIRST, WORK, "wc_review", {"token": token})
+    await reviewer._start("claude", tmp_path, "review", token)
+    assert store.attempt(FIRST)[1].result["account"] == C_ALT
+    _usage(cache, C_MAIN, 10.0)
+    _usage(cache, C_ALT, 95.0)
+    await reviewer._start("claude", tmp_path, "review", token)
+    assert sent == [C_ALT, C_ALT]
+    assert designs[-1] == ("reviewer", {})
+    # A design reviewer (#5943) starts on its row's Astra choice, with its model and effort.
+    design = p.design_intent(WORK, "d1")
+    astra = {"account": CODEX, "model": "gpt-6.3-astra", "effort": "low"}
+    store.reserve(design, WORK, "wc_design", {"token": new_token(design), "astra": astra})
+    await reviewer._start("codex", tmp_path, "design", token_of(deck[0], design), astra=astra)
+    assert sent[-1] == CODEX
+    assert designs[-1] == ("design", {"model": "gpt-6.3-astra", "effort": "low"})
 
 
 async def test_a5_open_dependencies_hold_the_start_only(deck):
@@ -593,7 +927,7 @@ async def test_a7_a8_create_pull_once_and_a_second_create_finds_the_open_one(dec
     controller, github, web, _ = deck
     await started(deck)
     answer = await controller.create_pull(MAIN, "agent/issue-7", "Widgets", "Refs #7")
-    assert answer == {"pull": PULL, "target": "main"}
+    assert answer == {"pull": PULL, "target": "main", "work_id": WORK}
     assert github.bodies == ["Refs #7"]
     # GitHub refuses a second open pull request from one branch: the open one is the answer.
     github.create_answer = WriteOutcome("refused", {"reason": "exists", "status": 422})
@@ -601,6 +935,19 @@ async def test_a7_a8_create_pull_once_and_a_second_create_finds_the_open_one(dec
     assert (await controller.create_pull(MAIN, "agent/issue-7", "Widgets"))["pull"] == PULL
     assert [link.pull for link in controller.store.links(WORK)[0]] == [PULL]
     await settle_tasks()
+
+
+async def test_a_pull_request_opened_as_a_draft_waits_until_it_leaves_draft(deck):
+    """#6035: a draft-only Work's pull request."""
+    controller, github, _web, reviewer = deck
+    await started(deck)
+    await controller.create_pull(MAIN, "", "Widgets", draft=True)
+    await ready(deck)
+    await controller.scan()
+    assert github.pulls[PULL].draft and not reviewer.started
+    github.pulls[PULL] = replace(github.pulls[PULL], draft=False)
+    await controller.scan()
+    assert reviewer.started and github.count("merge") == 0
 
 
 async def lost_create(deck):
@@ -651,7 +998,11 @@ async def test_a8_a_lost_create_with_nothing_open_is_not_sent_again(deck):
         await controller.create_pull(MAIN, "", "Widgets")
     assert github.count("create") == 1
     github.branch_pulls = [PULL]
-    assert await controller.create_pull(MAIN, "", "Widgets") == {"pull": PULL, "target": "main"}
+    assert await controller.create_pull(MAIN, "", "Widgets") == {
+        "pull": PULL,
+        "target": "main",
+        "work_id": WORK,
+    }
     assert github.count("create") == 1
     await settle_tasks()
 
@@ -747,6 +1098,32 @@ async def test_a11_a_stale_head_unknown_pull_or_other_chat_stores_no_ready(deck)
     assert controller.store.ready(WORK) is None
 
 
+async def test_last_pull_removed_keeps_the_original_message_id(deck):
+    import hashlib
+
+    controller, github, *_ = deck
+    await with_pull(deck)
+    await ready(deck)
+    github.pulls[PULL] = replace(github.pulls[PULL], state="CLOSED")
+    await controller.scan()
+    assert any("reopen it or remove it" in m for _, _, m in told(controller, WORK))
+    await controller.remove_pull(MAIN, PULL)
+    await settle_tasks()
+    await controller.scan()
+    await controller.scan()
+    snap = await controller.snapshot(WORK)
+    old = f"open one with the create command|membership {snap.membership_seq}|{snap.ready.seq}"
+    digest = hashlib.sha256(old.encode()).hexdigest()[:12]
+    expected = p.delivery_intent(WORK, "blocker", f"no pull request:{WORK}:{digest}")
+    messages = [(i, m) for i, _, m in told(controller, WORK) if "no pull request" in m]
+    [(identity, message)] = messages
+    assert identity == expected
+    assert "Open a PR if changes need merging" in message
+    assert "the owner can close the issue on GitHub" in message
+    assert "Otherwise leave it open" in message
+    assert github.count("close") == 0
+
+
 async def test_a13_a_membership_change_voids_the_ready(deck):
     controller, github, web, _ = deck
     await with_pull(deck)
@@ -773,6 +1150,140 @@ async def test_a14_a20_pass_and_green_checks_merge_once_complete_and_close(deck)
     assert github.count("close") == 1
     await controller.scan()
     assert github.count("merge") == 1 and github.count("close") == 1
+
+
+@pytest.mark.parametrize("busy", [False, True])
+async def test_first_bound_code_reviewer_offers_one_press_for_both_pulls(deck, busy, monkeypatch):
+    from agentdeck.work_controller import controller as module
+
+    monkeypatch.setattr(module, "WAKE_BUSY_RETRY_S", 0.01)
+    controller, github, web, _ = deck
+    controller.repos[REPO] = controller.repos[REPO].model_copy(update={"merge_press": True})
+    await with_pull(deck)
+    second = f"{REPO}#99"
+    github.pulls[second] = replace(github.pulls[PULL], pull=second, head=HEAD2)
+    await controller.attach_pull(MAIN, second)
+    await settle_tasks()
+    web.bind = False
+    await controller.ready(MAIN, {PULL: {"head": HEAD}, second: {"head": HEAD2}})
+    await settle_tasks()
+    await controller.scan()
+    seq = controller.store.ready(WORK).seq
+    assert controller.store.attempt(FIRST)[1].phase == "sent"
+    assert not controller.view(WORK)["early_merge"]
+    with pytest.raises(Refused, match="not offered"):
+        await controller.press_merge(WORK, seq)
+    if busy:
+        controller.store.claim(f"reconcile:{WORK}", "other", 600, controller.now[0])
+    runtime_bind(controller, token_of(controller, FIRST), "reviewer")
+    assert WORK in await controller.note_bound_starts()
+    if busy:
+        await asyncio.sleep(0)  # Let the bind wake encounter the outstanding claim.
+        controller.store.drop(f"reconcile:{WORK}", "other")
+    await settle_tasks()
+    assert controller.view(WORK)["early_merge"]
+    assert not (await controller.press_merge(WORK, seq))["already"]
+    await settle_tasks()
+    assert (await controller.press_merge(WORK, seq))["already"]
+    await settle_tasks()
+    assert github.count("merge") == 0
+
+
+async def test_early_press_cannot_skip_a_review_or_cross_an_intervening_ready(deck):
+    controller, github, *_ = deck
+    controller.repos[REPO] = controller.repos[REPO].model_copy(update={"merge_press": True})
+    await with_pull(deck)
+    await ready(deck)
+    await controller.scan()
+    store = controller.store
+    first = store.ready(WORK)
+    await controller.press_merge(WORK, first.seq)
+    await settle_tasks()
+    await controller.scan()
+    assert github.count("merge") == 0  # checks green, review running
+    # Another Ready wins while the old and new diffs are being compared.
+    args = (first.membership_seq, frozenset(), "checked")
+    store.store_ready(WORK, MAIN, {PULL: (HEAD2, first.pulls[PULL][1])}, *args, previous=first.seq)
+    with pytest.raises(Refused, match="another Ready"):
+        store.store_ready(WORK, MAIN, first.pulls, *args, previous=first.seq, carry_press=True)
+    await ready(deck)
+    await controller.scan()
+    assert controller.view(WORK)["early_merge"]
+    await controller.press_merge(WORK, store.ready(WORK).seq)
+    await verdict(deck, "pass")
+    await controller.scan()
+    assert github.count("merge") == 1
+
+
+async def test_early_merge_waits_for_review_and_checks_and_follows_identical_diff(deck, tmp_path):
+    import subprocess
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=tmp_path, text=True).strip()
+
+    git("init", "-q")
+
+    def commit(message):
+        git("add", "file")
+        git(
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-qm",
+            message,
+            "--allow-empty",
+        )
+        return git("rev-parse", "HEAD")
+
+    file = tmp_path / "file"
+    file.write_bytes(b"base")
+    controller, github, *_ = deck
+    controller.repos[REPO] = controller.repos[REPO].model_copy(update={"merge_press": True})
+    await with_pull(deck)
+    base = commit("base")
+    file.write_bytes(b"binary\0change")
+    head = commit("first")
+    github.pulls[PULL] = replace(github.pulls[PULL], head=head, base_sha=base)
+    github.checks_by_sha[head] = {"ci": "pending"}
+    await ready(deck, head)
+    await controller.scan()
+    from agentdeck.work_controller.view import parse
+
+    assert parse(controller.view(WORK)).press_offered
+    prior = controller.store.ready(WORK)
+    target = github.pulls[PULL].base
+    assert prior.bases == {PULL: base}
+    assert not await controller._same_diff(prior, {PULL: (head, target)}, {PULL: head})
+    assert not await controller._same_diff(prior, {PULL: (head, "other")}, prior.bases)
+    assert not await controller._same_diff(prior, {PULL: (HEAD2, target)}, prior.bases)
+    assert not await controller._same_diff(prior, {}, {})
+    seq = controller.store.ready(WORK).seq
+    await controller.press_merge(WORK, seq)
+    await ready(deck, head)
+    await controller.scan()
+    assert not controller.view(WORK)["early_merge"]
+    assert github.count("merge") == 0
+    await verdict(deck, "pass", head=head)
+    await controller.scan()
+    assert github.count("merge") == 0
+    for changed in (False, True):
+        if changed:
+            file.write_bytes(b"binary\0different")
+        new = commit("next")
+        github.pulls[PULL] = replace(github.pulls[PULL], head=new)
+        github.checks_by_sha[new] = {"ci": "pending"}
+        await ready(deck, new)
+        await controller.scan()
+        assert controller.view(WORK)["early_merge"] is changed
+    with pytest.raises(Refused, match="newer Ready"):
+        await controller.press_merge(WORK, seq)
+    await controller.press_merge(WORK, controller.store.ready(WORK).seq)
+    github.checks_by_sha[new] = {"ci": "success"}
+    await settle_tasks()
+    await controller.scan()
+    assert github.count("merge") == 1
 
 
 async def test_d3_a_merge_press_project_waits_for_the_owners_press_of_this_ready(deck):
@@ -862,6 +1373,17 @@ async def test_an_issue_only_repository_works_in_its_workspace(deck):
     brief = agent_brief(card, notes, widgets)
     assert "branch agent/issue-7-notes" in brief and f"into `{REPO}`'s `develop`" in brief
     assert "required checks (ci)" in brief
+    # The issue repository decides who reads questions, even before filing (#6000).
+    for issue in (card, ""):
+        for copy in (False, True):
+            source = notes.model_copy(update={"copy_questions": copy})
+            target = widgets.model_copy(update={"copy_questions": not copy})
+            text = agent_brief(issue, source, target, branch="agent/example", asked="Help")
+            assert ("Shop staff" in text) is copy
+            if copy:
+                assert "the person who filed the issue answers them" in text
+                assert "plain words" in text
+                assert "Leave out customer details and never quote private chat" in text
     # Its pull request goes into the workspace from the suffixed branch, by that repository's
     # rules.
     start = p.start_intent(p.work_id_of(card))
@@ -1027,15 +1549,117 @@ async def test_a19_no_required_checks_configured_never_merges(deck):
     await verdict(deck, "pass")
     await controller.scan()
     assert github.count("merge") == 0
+    assert "no required checks" in [b["cause"] for b in controller.view(WORK)["blockers"]]
+    # Where the owner set the agent to run its own tests (#5908), its Ready and the review
+    # are the proof: the same head merges, with no press where merge_press is off.
+    controller.repos[REPO] = controller.repos[REPO].model_copy(update={"agent_tests": True})
+    await controller.scan()
+    assert github.count("merge") == 1
+
+
+def _controller_toml(path: Path, checkout: Path, *, enabled=True, extra="") -> None:
+    path.write_text(
+        f"""[work_controller]
+enabled = {"true" if enabled else "false"}
+dispatch = true
+
+[[work_controller.repositories]]
+repository = "{REPO}"
+checkout = "{checkout}"
+account = "claude_code:alt"
+merge_press = false
+live_check = false
+{extra}
+""",
+        encoding="utf-8",
+    )
+
+
+async def test_a_saved_config_applies_at_once_and_a_bad_one_keeps_the_old_rules(deck, tmp_path):
+    # #5918: a change to config.toml applies on the next pass, with no restart; a file that
+    # does not load, validate or keep the Controller on changes nothing and says so.
+    from agentdeck.config import load_config
+    from agentdeck.work_controller import runner
+
+    controller, github, *_ = deck
+    path = tmp_path / "config.toml"
+    _controller_toml(path, tmp_path)
+    settings = runner.Settings(load_config(path), path)
+    assert not settings.pending()
+    assert runner.reload(controller, settings) is False  # nothing saved since the start
+    controller.repos[REPO] = controller.repos[REPO].model_copy(update={"required_checks": []})
+    await with_pull(deck)
+    await ready(deck)
+    await controller.scan()
+    await verdict(deck, "pass")
+    await controller.scan()
+    assert github.count("merge") == 0
+    for bad in (
+        "agent_tests = [",  # not TOML
+        'workspace = "acme/elsewhere"',  # fails validation
+    ):
+        _controller_toml(path, tmp_path, extra=f"agent_tests = true\n{bad}")
+        assert runner.reload(controller, settings) is False
+        await controller.scan()
+        assert github.count("merge") == 0 and not controller.repos[REPO].agent_tests
+        assert "did not load" in controller.settings_error
+        (shown,) = [
+            b for b in controller.view(WORK)["blockers"] if b["cause"] == "config.toml not applied"
+        ]
+        assert shown["party"] == "deck" and "still run" in shown["next_step"]
+    _controller_toml(path, tmp_path, enabled=False, extra="agent_tests = true")
+    assert runner.reload(controller, settings) is False
+    assert "needs a restart" in controller.settings_error
+    assert not controller.repos[REPO].agent_tests and controller.dispatch is True
+    # The owner's save that loads: the next pass merges under the new rule, the note goes.
+    _controller_toml(path, tmp_path, extra="agent_tests = true")
+    assert settings.pending()
+    assert runner.reload(controller, settings) is True
+    assert not settings.pending()
+    assert controller.settings_error == "" and settings.config.work_controller.enabled
+    await controller.scan()
+    assert github.count("merge") == 1
+    assert "config.toml not applied" not in [b["cause"] for b in controller.view(WORK)["blockers"]]
 
 
 async def test_a_draft_is_neither_reviewed_nor_merged(deck):
     controller, github, web, reviewer = deck
     await with_pull(deck, draft=True)
+    await controller.scan()
+    assert not reviewer.started and not outbox(controller)
+    github.pulls[PULL] = replace(github.pulls[PULL], draft=False)
+    await controller.scan()
+    assert "needs Ready" in blockers(controller) and github.count("merge") == 0
+    github.pulls[PULL] = replace(github.pulls[PULL], draft=True)
     await ready(deck)
     await controller.scan()
     assert reviewer.started == [] and github.count("merge") == 0
-    assert "draft" in [b["cause"] for b in controller.view(WORK)["blockers"]]
+    draft = next(b for b in controller.view(WORK)["blockers"] if b["cause"] == "draft")
+    assert not draft["next_step"] and not outbox(controller)
+    github.checks_by_sha[HEAD] = {"ci": "failure"}
+    await controller.scan()
+    assert len(outbox(controller)) == 1 and "check failure" in outbox(controller)[0][2]
+
+
+@pytest.mark.parametrize("paused", [True, False])
+async def test_return_to_draft_after_review_is_silent(deck, paused):
+    controller, github, *_ = deck
+    await passed(deck, {"ci": "pending"})
+    if paused:
+        issue = github.issues[ISSUE]
+        github.issues[ISSUE] = replace(issue, labels=issue.labels | {"paused"})
+    github.pulls[PULL] = replace(github.pulls[PULL], draft=True)
+    github.checks_by_sha[HEAD] = {"ci": "success"}
+    await controller.scan()
+    await controller.scan()
+    assert "draft" in blockers(controller) and github.count("merge") == 0
+    assert not any(":draft:" in row[0] for row in outbox(controller))
+    pull = github.pulls.pop(PULL)
+    await controller.scan()
+    assert "pull request unreadable" in blockers(controller) and github.count("merge") == 0
+    github.pulls[PULL] = replace(pull, draft=False)
+    await controller.scan()
+    assert github.count("merge") == 1
 
 
 # --- merge and completion -------------------------------------------------------------------
@@ -1212,7 +1836,7 @@ async def test_the_retest_checkout_is_detached_at_exactly_the_pull_head(tmp_path
 # --- the web's side -------------------------------------------------------------------------
 
 
-def _web_app(tmp_path, *, result=None, chats=None):
+def _web_app(tmp_path, *, result=None, chats=None, refusal="", answers=None):
     from types import SimpleNamespace
 
     from fastapi import FastAPI
@@ -1235,6 +1859,12 @@ def _web_app(tmp_path, *, result=None, chats=None):
             calls.append((account.key, cwd, kwargs))
             return result or InjectResult(True)
 
+        async def new_start_answer(self, account_key):
+            return answers.pop(0) if answers else InjectResult(True, session_id="s")
+
+        def start_refusal(self, provider, account):
+            return refusal
+
         def started_chat(self, token):
             return None
 
@@ -1256,6 +1886,131 @@ def _web_app(tmp_path, *, result=None, chats=None):
     app.state.injector = Injector()
     app.state.app_state = State()
     return TestClient(app), key, calls, config
+
+
+def test_pull_route_rejects_repo_before_creating_in_the_default_repository(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from agentdeck.web import routes_controller
+
+    client, *_ = _web_app(tmp_path)
+    monkeypatch.setattr(routes_controller, "chat_of", lambda request, key: (key, "chat"))
+    monkeypatch.setattr(routes_controller, "_registered", lambda request, key, joined: joined)
+    call = AsyncMock(return_value={"pull": PULL})
+    monkeypatch.setattr(routes_controller, "controller_call", call)
+    url = f"/api/sessions/{MAIN}/work/pull-requests"
+    body = {"head": "agent/issue-7", "title": "Widgets", "body": "Refs #7", "base": "other"}
+    for fields in (
+        {"repo": REPO},
+        {"repo": ""},
+        {"repo": None},
+        {"repo": REPO, "repository": REPO},
+        {"repo": REPO, "repository": GADGETS},
+    ):
+        response = client.post(url, json=body | fields)
+        assert response.status_code == 400
+        assert '"repository": "owner/repo"' in response.json()["detail"]
+    call.assert_not_called()
+
+    for fields in ({}, {"repository": REPO}):
+        assert client.post(url, json=body | fields).status_code == 200
+        assert call.await_args.args[1] == "create_pull"
+        assert call.await_args.kwargs["repository"] == fields.get("repository", "")
+        assert "base" not in call.await_args.kwargs
+        assert call.await_args.kwargs["draft"] is False
+    assert client.post(url, json=body | {"draft": "true"}).status_code == 400
+    assert client.post(url, json=body | {"draft": True}).status_code == 200
+    assert call.await_args.kwargs["draft"] is True
+    assert client.post(url, json={"attach": PULL, "repo": REPO}).status_code == 200
+    assert call.await_args.args[1] == "attach_pull"
+    assert call.await_args.kwargs["pull"] == PULL
+    assert call.await_count == 4
+
+
+async def test_a_joined_pull_request_is_on_the_chats_list_too(deck, tmp_path, monkeypatch):
+    # #6016: create and attach put it on both lists, a refusal on neither, a remove takes it
+    # off both. The answers are the real Controller's.
+    from types import SimpleNamespace
+
+    import httpx
+    from fastapi import FastAPI, HTTPException
+
+    from agentdeck import deck_bug, issue_post
+    from agentdeck.state import AppState
+    from agentdeck.web import routes_api, routes_controller
+
+    controller, github, *_ = deck
+    await started(deck)
+    state = AppState()
+
+    async def call(request, method, **kwargs):
+        try:
+            return await getattr(controller, method)(**kwargs)
+        except Refused as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+
+    monkeypatch.setattr(routes_controller, "controller_call", call)
+    monkeypatch.setattr(routes_controller, "chat_of", lambda request, key: (key, ""))
+    monkeypatch.setattr(routes_api, "resolve_chat_key", lambda request, key: (key, None))
+    reports = []
+    monkeypatch.setattr(
+        issue_post, "issue_post_target", lambda state, key: SimpleNamespace(work_id=WORK)
+    )
+    monkeypatch.setattr(
+        deck_bug, "report", lambda *_a, **kw: reports.append(kw["pull_request"]) or {}
+    )
+    app = FastAPI()
+    app.state.deck_bug_limiter = object()
+    app.include_router(routes_controller.router)
+    app.include_router(routes_api.router)
+    app.state.config = SimpleNamespace()
+    app.state.app_state = state
+    url = f"/api/sessions/{MAIN}/work/pull-requests"
+
+    def listed():
+        return [(f"{r.repository}#{r.number}", r.work_id) for r in state.pull_requests_for(MAIN)]
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+        refused = await client.post(url, json={"head": "someone-elses", "title": "Widgets"})
+        assert refused.status_code == 409 and listed() == []
+        # A lost answer adds nothing; the same create again finds the pull request and adds it.
+        github.create_answer = WriteOutcome("unknown", {"reason": "timeout"})
+        lost = await client.post(url, json={"title": "Widgets"})
+        assert lost.status_code == 409 and listed() == []
+        github.create_answer, github.branch_pulls = None, [PULL]
+        github.pulls[PULL] = p.PullFact(PULL, "OPEN", False, HEAD, "main")
+        made = await client.post(url, json={"title": "Widgets"})
+        assert made.status_code == 200 and github.count("create") == 1, made.text
+        pull = made.json()["pull"]
+        assert listed() == [(pull, WORK)]
+        bug = {"topic": "a_topic", "expected": "one", "observed": "two", "pull_request": pull}
+        reported = await client.post(f"/api/sessions/{MAIN}/deck-bug", json=bug)
+        assert reported.status_code == 200, reported.text
+        assert reports == [pull]
+        other = f"{REPO}#41"
+        github.pulls[other] = p.PullFact(other, "OPEN", False, HEAD2, "main")
+        for _ in range(2):
+            assert (await client.post(url, json={"attach": other})).status_code == 200
+        assert listed() == [(pull, WORK), (other, WORK)]
+        joined = {link.pull for link in controller.store.links(WORK)[0]}
+        assert joined == {pull, other}
+        shown = (await client.get(f"/api/sessions/{MAIN}/pull-requests")).json()
+        assert [row["number"] for row in shown["pull_requests"]] == [
+            int(x.partition("#")[2]) for x in (pull, other)
+        ]
+        assert (await client.delete(url, params={"pull": other})).status_code == 200
+        assert listed() == [(pull, WORK)]
+        assert {link.pull for link in controller.store.links(WORK)[0]} == {pull}
+        second = f"{GADGETS}#5"
+        controller.repos[GADGETS] = controller.repos[REPO].model_copy(
+            update={"repository": GADGETS}
+        )
+        github.create_answer = WriteOutcome("done", {"pull": second})
+        made = await client.post(url, json={"title": "Gadgets", "repository": GADGETS})
+        assert made.status_code == 200, made.text
+        assert listed() == [(pull, WORK), (second, WORK)]
+    await settle_tasks()
 
 
 def test_the_start_route_takes_only_the_services_key_and_sends_an_attempt_once(tmp_path):
@@ -1297,6 +2052,60 @@ def test_the_start_route_refuses_a_missing_account_before_sending(tmp_path):
     answer = client.post("/internal/controller/start_chat", json=body, headers={KEY_HEADER: key})
     assert answer.json()["refused"] is True and calls == []
     assert store.attempt(START)[1].phase == "new"
+    store.close()
+
+
+def test_the_start_route_keeps_the_attempt_while_the_runtime_restarts(tmp_path):
+    from agentdeck.inject import RUNTIME_UNREACHABLE
+    from agentdeck.work_controller.runner import KEY_HEADER
+
+    client, key, calls, config = _web_app(tmp_path, refusal=RUNTIME_UNREACHABLE)
+    store = WorkStore(config.history.db_path)
+    store.reserve(START, WORK, "start")
+    body = {"attempt": START, "account": "claude_code:alt", "cwd": str(tmp_path), "role": "work"}
+    answer = client.post("/internal/controller/start_chat", json=body, headers={KEY_HEADER: key})
+    assert answer.json()["refused"] is True and calls == []
+    assert answer.json()["why"] == RUNTIME_UNREACHABLE
+    assert store.attempt(START)[1].phase == "new"
+    store.close()
+
+
+def test_a_start_the_full_account_refused_is_sent_again_and_others_are_not(tmp_path):
+    """#6022: the runtime refuses after the start is queued. Only "account full" on a start no
+    chat holds goes back to ``new``; an unclear answer is never sent again."""
+    from agentdeck.models import InjectResult
+    from agentdeck.work_controller.runner import KEY_HEADER
+
+    full = InjectResult(False, "at_capacity")
+    answers = [
+        full,
+        InjectResult(True, session_id="s"),
+        InjectResult(False, "cwd_required"),
+        None,
+        InjectResult(False, "no answer", write_uncertain=True),
+        full,
+    ]
+    client, key, calls, config = _web_app(tmp_path, answers=answers)
+    store = WorkStore(config.history.db_path)
+
+    def start(attempt):
+        body = {"attempt": attempt, "account": "claude_code:alt", "cwd": str(tmp_path)}
+        body["role"] = "work"
+        url = "/internal/controller/start_chat"
+        answer = client.post(url, json=body, headers={KEY_HEADER: key}).json()
+        return answer["sent"], answer["started"], store.attempt(attempt)[1].phase
+
+    ids = [f"{START}{n}" for n in range(5)]
+    for attempt in ids:
+        store.reserve(attempt, WORK, "wc_start")
+    assert start(ids[0]) == (False, False, "new")
+    assert start(ids[0]) == (True, True, "sent")  # the next pass, under the same id
+    assert [c[2]["client_action_id"] for c in calls] == [ids[0]] * 2
+    assert start(ids[1]) == (True, False, "sent")  # settled failed by the Controller
+    assert start(ids[2]) == (True, None, "sent")
+    assert start(ids[3]) == (True, None, "sent")
+    bind(store, ids[4], MAIN)
+    assert start(ids[4]) == (True, False, "sent")
     store.close()
 
 
@@ -1351,10 +2160,12 @@ async def test_an_unstarted_review_whose_head_moved_reviews_the_new_head(deck):
     from agentdeck.review_refs import ReviewBusy
 
     controller, github, web, _ = deck
+    controller.repos[REPO] = controller.repos[REPO].model_copy(update={"merge_press": True})
     controller.reviewer = _BusyThenStart(web, [ReviewBusy("cap")] * 9)
     await with_pull(deck)
     await ready(deck)
     await controller.scan()
+    assert not controller.view(WORK)["early_merge"]
     first = FIRST
     assert controller.store.attempt(first)[1].phase == "new"
     github.pulls[PULL] = replace(github.pulls[PULL], head=HEAD2)
@@ -1363,6 +2174,27 @@ async def test_an_unstarted_review_whose_head_moved_reviews_the_new_head(deck):
     # The unsent row takes the new head and is sent under its own token (#5842).
     assert controller.store.attempt(first)[1].result["head"] == HEAD2
     assert controller.reviewer.started[-1] == (PULL, HEAD2, first)
+
+
+async def test_reviews_refused_while_the_runtime_restarts_are_sent_later(deck):
+    from agentdeck.inject import RUNTIME_UNREACHABLE
+    from agentdeck.review_refs import ReviewError
+
+    controller, _github, web, _ = deck
+    controller.reviewer = _BusyThenStart(web, [ReviewError(RUNTIME_UNREACHABLE)] * 9)
+    controller.reviewer.design_error = ReviewError(RUNTIME_UNREACHABLE)
+    await with_pull(deck)
+    await ready(deck)
+    await controller.scan()
+    first = controller.store.attempt(FIRST)[1]
+    assert (first.outcome, first.phase) == (None, "new")
+    controller.reviewer.errors = []
+    await controller.scan()
+    assert controller.reviewer.started[-1] == (PULL, HEAD, FIRST)
+    # A design review waits the same way.
+    await ask_design(deck)
+    await controller.scan()
+    assert not [row for row in outbox(controller) if ":design-refused:" in row[0]]
 
 
 async def test_a_review_that_cannot_start_is_failed_and_told_once(deck):
@@ -1628,14 +2460,27 @@ async def test_a_reopened_issue_continues_the_work_with_a_follow_up_pull(deck):
     await passed(deck)
     await controller.scan()
     assert controller.view(WORK)["status"] == "completed" and github.count("close") == 1
+    # A new process that has not come to it yet says so from the stored completion, pull
+    # request included (#6047); a pass of its own is what counts once there is one.
+    memo = controller._memo.pop(WORK)
+    stored = {"work_id": WORK, "status": "completed", "links": [PULL]}
+    assert await controller.views([WORK]) == {WORK: stored}
+    controller._memo[WORK] = memo
+    assert (await controller.views([WORK]))[WORK] == controller.view(WORK) != stored
     github.issues[ISSUE] = replace(github.issues[ISSUE], state="open")
     await controller.scan()
     await controller.scan()
     events = [e.event for e in controller.store.lifecycle(WORK)]
     assert events == ["started", "completed", "reopened"]
+    memo = controller._memo.pop(WORK)
+    assert await controller.views([WORK]) == {WORK: None}
+    controller._memo[WORK] = memo
     assert controller.view(WORK)["status"] != "completed" and github.count("close") == 1
-    told = [m for i, _c, m in outbox(controller) if ":reopened:" in i]
-    assert len(told) == 1
+    messages = [m for i, _c, m in outbox(controller) if ":reopened:" in i]
+    assert len(messages) == 1 and "the owner can close the issue on GitHub" in messages[0]
+    # #6016: the earlier round's Ready sends no "no pull request" beside it; the page shows it.
+    assert not [m for _i, _c, m in told(controller, WORK) if "no pull request" in m]
+    assert "no pull request" in [b["cause"] for b in controller.view(WORK)["blockers"]]
     follow = f"{REPO}#41"
     github.pulls[follow] = p.PullFact(follow, "OPEN", False, HEAD2, "main")
     github.checks_by_sha[HEAD2] = {"ci": "success"}
@@ -1658,6 +2503,11 @@ async def test_a_work_with_no_pull_completes_when_its_issue_closes(deck):
     # Owner, 2026-12-19: no live check and no close of its own; reopening continues it.
     controller, github, *_ = deck
     await started(deck)
+    snap = await controller.snapshot(WORK)
+    for state in ("open", None):
+        decision = p.decide(replace(snap, issue_state=state))
+        assert any(b.next_step == p.NO_PULL_STEP for b in decision.blockers)
+        assert not any(isinstance(a, (p.Complete, p.Deliver)) for a in decision.actions)
     github.issues[ISSUE] = replace(github.issues[ISSUE], state="closed")
     await controller.scan()
     await controller.scan()
@@ -1789,14 +2639,105 @@ async def test_an_outside_merge_warning_survives_completion(deck):
     assert len([i for i, _c, _m in outbox(controller) if ":merged-outside:" in i]) == 1
 
 
-def test_b9_a_codex_work_starts_and_a_codex_reviewer_is_refused(tmp_path):
-    # #5823 B9: a Work agent may run on Codex; the deck's reviewer runs on Claude only.
+EPIC = f"{REPO}#5"
+EPIC_WORK = p.work_id_of(EPIC)
+EPIC_CHAT = "claude_code:alt:main-5"
+
+
+def epic_texts(controller) -> list[tuple[str, str]]:
+    return [(c, m) for i, c, m in outbox(controller) if ":epic-done:" in i]
+
+
+async def epic_running(deck):
+    """The epic #5 has its own running Work, and #7 is its sub-issue."""
+    controller, github, *_ = deck
+    github.issues[EPIC] = IssueFact("open", frozenset({"agent"}))
+    github.epics[ISSUE] = EPIC
+    await controller.scan()
+    assert [e.event for e in controller.store.lifecycle(EPIC_WORK)] == ["started"]
+
+
+async def test_e1_a_finished_part_tells_its_epics_chat_once(deck):
+    # #5910 E1: the part's merge completes it; the epic's chat hears once, never again.
+    controller, github, *_ = deck
+    await epic_running(deck)
+    await with_pull(deck)
+    github.pulls[PULL] = replace(github.pulls[PULL], state="MERGED", merge_sha="m" * 40)
+    await controller.note_issue(ISSUE)
+    assert controller.store.lifecycle(WORK)[-1].event == "completed"
+    assert github.count("parent") == 1
+    [(chat, text)] = epic_texts(controller)
+    assert chat == EPIC_CHAT
+    assert ISSUE in text and EPIC in text and f"merged {PULL}" in text
+    again = Controller(controller.store, github, deck[2], controller.repos, clock=lambda: 2000.0)
+    await again.note_issue(ISSUE)  # a restart, then a replayed webhook
+    await controller.note_issue(ISSUE)
+    assert len(epic_texts(controller)) == 1 and github.count("parent") == 1
+
+
+async def test_e2_e5_e6_a_loose_or_unread_part_tells_no_one_and_an_issue_close_does(deck):
+    # #5910 E2/E6: no parent (or an unread one, which reads as none) sends nothing; E5: a
+    # part with no pull request that completes on its issue's close tells its epic so.
+    controller, github, *_ = deck
+    await epic_running(deck)
+    github.epics.pop(ISSUE)
+    github.issues[ISSUE] = replace(github.issues[ISSUE], state="closed")
+    await controller.note_issue(ISSUE)
+    assert controller.store.lifecycle(WORK)[-1].event == "completed"
+    assert epic_texts(controller) == []
+    github.issues[ISSUE] = replace(github.issues[ISSUE], state="open")
+    await controller.note_issue(ISSUE)
+    github.epics[ISSUE] = EPIC
+    github.issues[ISSUE] = replace(github.issues[ISSUE], state="closed")
+    await controller.note_issue(ISSUE)
+    [(chat, text)] = epic_texts(controller)
+    assert chat == EPIC_CHAT and "closed with no pull request" in text
+
+
+async def test_e3_e4_a_part_waits_for_its_epics_chat_and_skips_a_finished_epic(deck):
+    # #5910 E3: the epic's chat cannot be named yet, so it is told once it can be. E4: a
+    # completed epic, or one reopened after the part finished, is never told.
+    controller, github, web, _ = deck
+    await epic_running(deck)
+    status = web.status
+
+    async def unnamed(tokens):
+        return {}
+
+    web.status = unnamed
+    github.issues[ISSUE] = replace(github.issues[ISSUE], state="closed")
+    await controller.note_issue(ISSUE)
+    assert controller.store.lifecycle(WORK)[-1].event == "completed"
+    assert epic_texts(controller) == []
+    web.status = status
+    await controller.note_issue(ISSUE)
+    assert len(epic_texts(controller)) == 1
+    # Reopened and completed again while the epic is finished: nothing more.
+    github.issues[ISSUE] = replace(github.issues[ISSUE], state="open")
+    github.issues[EPIC] = replace(github.issues[EPIC], state="closed")
+    await controller.scan()
+    assert controller.store.lifecycle(EPIC_WORK)[-1].event == "completed"
+    github.issues[ISSUE] = replace(github.issues[ISSUE], state="closed")
+    await controller.note_issue(ISSUE)
+    assert controller.store.lifecycle(WORK)[-1].event == "completed"
+    # The epic reopened after that completion: still nothing for the older one.
+    github.issues[EPIC] = replace(github.issues[EPIC], state="open")
+    await controller.note_issue(EPIC)
+    assert controller.store.lifecycle(EPIC_WORK)[-1].event == "reopened"
+    await controller.note_issue(ISSUE)
+    assert len(epic_texts(controller)) == 1
+
+
+def test_b9_a_codex_work_starts_and_codex_reviews_only_without_claude(tmp_path):
+    # #5823 B9: a Work agent may run on Codex; reviews run on Claude where the deck has it.
     from types import SimpleNamespace
 
     from agentdeck.work_controller.runner import KEY_HEADER
 
     client, key, calls, config = _web_app(tmp_path)
-    client.app.state.accounts = [SimpleNamespace(key="codex:main", provider_id="codex")]
+    codex = SimpleNamespace(key="codex:main", provider_id="codex")
+    claude = SimpleNamespace(key="claude_code:main", provider_id="claude_code")
+    client.app.state.accounts = [codex, claude]
     client.app.state.db = SimpleNamespace(
         load_account_new_chat_defaults=lambda account: {"model": "gpt-5.6-sol", "effort": "high"}
     )
@@ -1816,13 +2757,36 @@ def test_b9_a_codex_work_starts_and_a_codex_reviewer_is_refused(tmp_path):
     assert answer.json()["refused"] is True and len(calls) == 1
     assert "claude_code" in answer.json()["why"]
     assert store.attempt(review)[1].phase == "new"
+    # A design reviewer on Astra (#5943) starts on Codex with the model and effort it names;
+    # one naming no model is a Claude reviewer and is refused there.
+    design, token = p.design_intent(WORK, "d1"), f"{p.design_intent(WORK, 'd1')}.{'1' * 32}"
+    store.reserve(design, WORK, "wc_design", {"token": token})
+    body = {**body, "attempt": design, "role": "design", "token": token}
+    answer = client.post("/internal/controller/start_chat", json=body, headers={KEY_HEADER: key})
+    assert answer.json()["refused"] is True and len(calls) == 1
+    astra = {**body, "model": "gpt-6.3-astra", "effort": "low"}
+    answer = client.post("/internal/controller/start_chat", json=astra, headers={KEY_HEADER: key})
+    assert answer.json()["started"] is True
+    assert (calls[-1][0], calls[-1][2]["model"], calls[-1][2]["effort"]) == (
+        "codex:main",
+        "gpt-6.3-astra",
+        "low",
+    )
+    assert calls[-1][2]["session_token"] == token and calls[-1][2]["role"] is None
+    # A deck with no Claude account (#6064): the refused code review starts on Codex.
+    client.app.state.accounts = [codex]
+    token = f"{review}.{'0' * 32}"
+    body = {**body, "attempt": review, "role": "reviewer", "token": token}
+    answer = client.post("/internal/controller/start_chat", json=body, headers={KEY_HEADER: key})
+    assert answer.json()["started"] is True
+    assert calls[-1][0] == "codex:main" and calls[-1][2]["session_token"] == token
     store.close()
 
 
 def test_b9_the_reviewer_never_runs_on_a_codex_projects_account():
     from types import SimpleNamespace
 
-    from agentdeck.work_controller.runner import review_account
+    from agentdeck.work_controller.runner import review_account, review_kind
 
     repos = {
         "a/codex": WorkControllerRepository(repository="a/codex", account="codex:main"),
@@ -1836,7 +2800,10 @@ def test_b9_the_reviewer_never_runs_on_a_codex_projects_account():
         SimpleNamespace(provider="codex", label="main"),
         SimpleNamespace(provider="claude_code", label="alt"),
     ]
-    assert review_account(config, repos) == "claude_code:alt"
+    assert (review_account(config, repos), review_kind(config)) == ("claude_code:alt", "claude")
+    # A deck with no Claude account (#6064): Codex reviews, and its brief is Codex's.
+    del config.accounts[1]
+    assert (review_account(config, repos), review_kind(config)) == ("codex:main", "codex")
 
 
 async def test_a_message_goes_to_the_main_chat_the_web_knows_now(deck):
@@ -1976,9 +2943,9 @@ async def test_reading_branch_pulls_takes_every_open_page(monkeypatch):
 
     async def run(args, **kwargs):
         seen.append(args)
-        return 0, json.dumps(pages).encode()
+        return 0, json.dumps(pages).encode(), b""
 
-    monkeypatch.setattr(gh_cli, "run", run)
+    monkeypatch.setattr(gh_cli, "run_once", run)
     found = await GhGitHub().open_pulls_from_branch(REPO, "b", "main")
     assert found == [f"{REPO}#1", f"{REPO}#2"]
     assert "--paginate" in seen[0] and "state=open" in seen[0][-1]
@@ -2046,24 +3013,20 @@ async def test_a_verdict_is_read_leniently_and_strange_text_gets_the_form(deck):
     assert answer == {"received": "verdict"}
 
 
-async def test_a_blocker_with_a_new_reason_or_head_is_told_again(deck):
+async def test_needs_ready_is_shown_but_never_sent_to_the_chat(deck):
+    # The agent's own push or findings cause it, and its next Ready answers it (#5952).
     controller, github, *_ = deck
     await with_pull(deck)
     await ready(deck)
     await controller.scan()
     await verdict(deck, "changes-needed", body="fix x")
     await controller.scan()
-    github.pulls[PULL] = replace(github.pulls[PULL], head="b" * 40)
-    await controller.scan()
-    await controller.scan()
-    rows = [i for i, _c, m in outbox(controller) if ":blocker:" in i and "needs Ready" in m]
-    assert len(rows) >= 2
-    # The same reason for the whole Work, at a newer head, is told again (#5838 review).
-    github.pulls[PULL] = replace(github.pulls[PULL], head="c" * 40)
-    await controller.scan()
-    await controller.scan()
-    again = [i for i, _c, m in outbox(controller) if ":blocker:" in i and "needs Ready" in m]
-    assert len(again) == len(set(again)) == len(rows) + 1
+    for head in ("b" * 40, "c" * 40):
+        github.pulls[PULL] = replace(github.pulls[PULL], head=head)
+        await controller.scan()
+        await controller.scan()
+        assert "needs Ready" in [b["cause"] for b in controller.view(WORK)["blockers"]]
+    assert [m for i, _c, m in outbox(controller) if "needs Ready" in m] == []
 
 
 async def test_an_unread_pull_needs_its_head_and_an_ask_its_id(deck):
@@ -2136,7 +3099,8 @@ PULL2 = f"{GADGETS}#5"
 HEAD3 = "c" * 40
 
 
-async def test_b7_two_repositories_release_each_by_its_own_rules(deck, tmp_path):
+@pytest.mark.parametrize("paused", [True, False])
+async def test_b7_two_repositories_release_each_by_its_own_rules(deck, tmp_path, paused):
     controller, github, web, _ = deck
     controller.repos[GADGETS] = WorkControllerRepository(
         repository=GADGETS,
@@ -2152,7 +3116,7 @@ async def test_b7_two_repositories_release_each_by_its_own_rules(deck, tmp_path)
     github.create_answer = WriteOutcome("done", {"pull": PULL2})
     made = await controller.create_pull(MAIN, "", "Gadgets", repository=GADGETS)
     await settle_tasks()
-    assert made == {"pull": PULL2, "target": "develop"}
+    assert made == {"pull": PULL2, "target": "develop", "work_id": WORK}
     assert github.calls[-1] == ("create", GADGETS, "agent/issue-7", "develop")
     github.pulls[PULL2] = replace(github.pulls[PULL2], head=HEAD2, draft=False)
     github.checks_by_sha[HEAD2] = {"build": "success", "ci": "failure"}  # its own checks only
@@ -2172,10 +3136,18 @@ async def test_b7_two_repositories_release_each_by_its_own_rules(deck, tmp_path)
         return answer
 
     github.merge = merge_then_push
+    if paused:
+        issue = github.issues[ISSUE]
+        github.issues[ISSUE] = replace(issue, labels=issue.labels | {"paused"})
+    github.pulls[PULL2] = replace(github.pulls[PULL2], draft=True)
     for pull, head in ((PULL, HEAD), (PULL2, HEAD2)):
         token = token_of(controller, p.first_review_intent(WORK, pull))
         await controller.review_message(token, ISSUE, f"/reviewed pass {head}")
     await settle_tasks()
+    await controller.scan()
+    assert "draft" in blockers(controller) and github.count("merge") == 0
+    assert not any(":draft:" in row[0] for row in outbox(controller))
+    github.pulls[PULL2] = replace(github.pulls[PULL2], draft=False)
     await controller.scan()
     # Each merges by its own repository's checks and method; the pushed one waits.
     assert [c for c in github.calls if c[0] == "merge"] == [("merge", PULL, HEAD, "merge")]
@@ -2223,6 +3195,25 @@ def test_b11_the_brief_asks_for_no_wake_on_or_polling_and_names_every_pull():
     assert "need no wake-on and no polling" in brief
     assert "/wake-on" not in brief and "Name every open pull request" in brief
     assert "reopened" in brief
+    assert "Shop staff" not in brief
+    # Cutover keeps the brief after the opening paragraph.
+    copied = WorkControllerRepository(repository=REPO, agent_tests=True, copy_questions=True)
+    assert "Shop staff" in agent_brief(ISSUE, copied).partition("\n\n")[2]
+    assert "The deck runs the tests itself" in brief
+    own = WorkControllerRepository(repository=REPO, agent_tests=True)
+    brief = agent_brief(ISSUE, own)
+    assert "The deck runs no tests here" in brief
+    assert "When unsure what your change can reach, run the whole suite" in brief
+    assert "set to review only" in brief and "or to agent tests (your Ready" in brief
+    assert "The deck runs the tests itself" not in brief
+    # #5924: only a repository with a nightly run is told one catches misses.
+    assert "nightly" not in brief and "the only ones before merge" in brief
+    nightly = agent_brief(ISSUE, own.model_copy(update={"nightly_tests": True}))
+    assert "A nightly run of every test on the base" in nightly
+    assert "the only ones before merge" not in nightly
+    # #6066: with a nightly run behind it, doubt adds test files, never the whole suite.
+    assert "not the whole suite; when unsure, add files" in nightly
+    assert "When unsure what your change can reach, run the whole suite" not in nightly
 
 
 def test_b13_a_message_to_a_controller_work_reaches_its_chat_on_its_current_leg(tmp_path):
@@ -2638,7 +3629,7 @@ async def test_d1_the_carried_ready_retests_the_new_head_in_its_own_checkout(dec
     assert told(controller, WORK) == []
 
 
-async def test_d1c_an_unrelated_push_is_not_carried_and_asks_for_ready_once(deck):
+async def test_d1c_an_unrelated_push_is_not_carried_and_needs_a_new_ready(deck):
     controller, github, *_ = deck
     github.apply_updates = False
     github.compares[PULL] = ("behind", TARGET)
@@ -2652,10 +3643,9 @@ async def test_d1c_an_unrelated_push_is_not_carried_and_asks_for_ready_once(deck
     await controller.scan()
     await controller.scan()
     assert controller.store.ready(WORK).pulls[PULL][0] == HEAD  # nothing carried
-    assert [r[0] for r in told(controller, WORK)] == [
-        r[0] for r in told(controller, WORK) if "needs Ready" in r[0]
-    ]
-    assert len(told(controller, WORK)) == 1 and slots(controller) == {}
+    # The Work page shows "needs Ready"; the chat is not told: the agent pushed (#5952).
+    assert "needs Ready" in blockers(controller)
+    assert told(controller, WORK) == [] and slots(controller) == {}
     assert github.count("merge") == 0
 
 
@@ -2682,7 +3672,7 @@ async def test_d2a_a_conflict_on_the_unchanged_head_tells_the_agent_once(deck):
     assert "needs Ready" in blockers(controller) and github.count("merge") == 0
 
 
-async def test_d2c_a_membership_change_during_the_update_asks_for_ready(deck):
+async def test_d2c_a_membership_change_during_the_update_needs_a_new_ready(deck):
     controller, github, *_ = deck
     github.compares[PULL] = ("behind", TARGET)
     github.apply_updates = False
@@ -2690,15 +3680,14 @@ async def test_d2c_a_membership_change_during_the_update_asks_for_ready(deck):
     await controller.remove_pull(MAIN, PULL)
     await controller.attach_pull(MAIN, PULL)
     await settle_tasks()
-    # A confirmed mismatch is told at once, even while the update is still unproven (#8).
-    assert [r[2] for r in told(controller, WORK)] == [
-        r[2] for r in told(controller, WORK) if "pull requests changed" in r[2]
-    ] and len(told(controller, WORK)) == 1
+    # A confirmed mismatch shows at once, even while the update is still unproven (#8); the
+    # agent changed the membership itself, so its chat is not told (#5952).
+    view = controller.view(WORK)
+    assert any("pull requests changed" in b["next_step"] for b in view["blockers"])
     github.land_update(PULL)
     await controller.scan()
     await controller.scan()
-    # The same membership mismatch is not told again on the landed head.
-    assert len(told(controller, WORK)) == 1
+    assert told(controller, WORK) == []
     assert controller.store.ready(WORK).pulls[PULL][0] == HEAD  # not carried
     assert "needs Ready" in blockers(controller) and "carrying Ready" not in blockers(controller)
     assert github.count("merge") == 0
@@ -2731,6 +3720,7 @@ async def test_d3_the_press_carries_over_to_the_decks_own_update(deck):
     await controller.scan()
     new_head = github.pulls[PULL].head
     assert github.calls.count(("merge", PULL, new_head, "merge")) == 1
+    assert controller.store.ready(WORK).bases[PULL] == TARGET
 
 
 async def test_d5_an_accepted_or_lost_update_is_never_sent_again(deck):
@@ -3212,9 +4202,7 @@ def early(controller, tmp_path, press="p1", **extra):
     return detail
 
 
-async def test_new_works_early_agent_is_the_works_start_and_is_told_its_issue_once(
-    deck, tmp_path
-):
+async def test_new_works_early_agent_is_the_works_start_and_is_told_its_issue_once(deck, tmp_path):
     controller, github, web, reviewer = deck
     jobs = with_tests(deck, tmp_path, worktree=False)
     detail = early(controller, tmp_path)
@@ -3321,3 +4309,293 @@ async def test_an_early_start_that_did_not_start_is_the_controllers_again(deck, 
     store.finish_new_work("p3", {"early": "none"})
     nine = p.start_intent(p.work_id_of(f"{REPO}#9"))
     assert store.attempt(nine)[1].result["token"] == "wc-new:p3"
+
+
+# --- the design review (#5943) -----------------------------------------------------------
+
+DESIGN_URL = f"https://github.com/{REPO}/issues/7#issuecomment-901"
+ASTRA = {"repository": REPO, "account": "codex:codex", "model": "gpt-6.3-astra", "effort": "low"}
+
+
+async def ask_design(deck, command_id="d1", comment=DESIGN_URL):
+    answer = await deck[0].design_review(MAIN, command_id, comment)
+    await settle_tasks()
+    return answer
+
+
+async def revised(deck, command_id="d1", text="**Revised design:**\nparts and rows"):
+    controller = deck[0]
+    token = token_of(controller, p.design_intent(WORK, command_id))
+    command = f"/claude Revised design of {ISSUE}\n{DESIGN_URL}-revised\n{text}"
+    answer = await controller.review_message(token, ISSUE, command)
+    await settle_tasks()
+    return answer
+
+
+async def test_a_design_ask_starts_one_astra_reviewer_across_repeats_and_a_crash(deck):
+    from agentdeck.work_controller.store import new_token
+
+    controller, github, web, reviewer = deck
+    controller.astra = lambda repository: ASTRA
+    await started(deck)
+    # The ask's record is written, then the process dies before any pass: nobody started.
+    intent = p.design_intent(WORK, "d1")
+    detail = {"comment": DESIGN_URL, "token": new_token(intent)}
+    assert controller.store.reserve(intent, WORK, "wc_design", detail)
+    assert reviewer.designs == []
+    # The restarted process's passes start it once; a replayed ask stores nothing more.
+    await controller.scan()
+    assert (await ask_design(deck))["stored"] is False
+    await controller.scan()
+    assert reviewer.designs == [(ISSUE, DESIGN_URL, intent, ASTRA)]
+    assert reviewer.design_checkouts == [controller.repos[REPO].checkout]
+    assert [s for s in web.starts if s[0] == intent] == [(intent, "codex:codex", "design")]
+    row = controller.store.attempt(intent)[1]
+    assert row.phase == "sent" and row.result["astra"] == ASTRA
+
+
+async def test_a_design_start_sent_with_no_answer_is_never_sent_again(deck):
+    controller, github, web, reviewer = deck
+    # The config writes the checkout as `~/...`: the reviewer gets it as a path.
+    controller.repos[REPO] = controller.repos[REPO].model_copy(update={"checkout": "~/c"})
+    await started(deck)
+    await ask_design(deck)
+    web.bind = False
+    web.answer = {"sent": True, "started": None, "why": "no answer"}
+    await controller.scan()
+    web.answer = None
+    await controller.scan()
+    await controller.scan()
+    assert len(reviewer.designs) == 1
+    assert reviewer.design_checkouts == [str(Path("~/c").expanduser())]
+    blockers = controller.view(WORK)["blockers"]
+    assert any(b["cause"] == "design review pending" and b["party"] == "reviewer" for b in blockers)
+
+
+async def test_a_design_reviewer_that_never_answers_holds_the_code_review_45_minutes(deck):
+    controller, github, web, reviewer = deck
+    controller.repos[REPO] = controller.repos[REPO].model_copy(update={"merge_press": True})
+    await with_pull(deck)
+    await ask_design(deck)
+    await ready(deck)
+    await controller.scan()
+    assert not controller.view(WORK)["early_merge"]
+    controller.now[0] += p.DESIGN_WAIT_S - 1
+    await controller.scan()
+    assert reviewer.started == []
+    # The agent keeps no time: the deck stops waiting by itself and says so once.
+    controller.now[0] += 1
+    await controller.scan()
+    await controller.scan()
+    told = [row for row in outbox(controller) if ":design-late:" in row[0]]
+    assert len(told) == 1 and "Go on with your own design" in told[0][2]
+    assert reviewer.started == [(PULL, HEAD, FIRST)]
+    assert len(reviewer.designs) == 1
+    # A revised design that comes later still reaches the agent once.
+    await revised(deck)
+    await controller.scan()
+    assert len([row for row in outbox(controller) if ":revised-design:" in row[0]]) == 1
+
+
+async def test_the_revised_design_reaches_the_agent_once_and_lets_the_code_review_start(deck):
+    controller, github, web, reviewer = deck
+    await with_pull(deck)
+    await ask_design(deck)
+    await controller.scan()
+    await ready(deck)
+    await controller.scan()
+    assert reviewer.started == []  # the code review waits for the revised design
+    # The design reviewer's token speaks only for its revised design, not a code verdict.
+    token = token_of(controller, p.design_intent(WORK, "d1"))
+    hint = await controller.review_message(token, ISSUE, f"/reviewed pass {HEAD}")
+    assert hint["received"] == "note" and "Revised design of" in hint["hint"]
+    with pytest.raises(Refused, match="not this review's own"):
+        await controller.review_message(
+            p.design_intent(WORK, "d1"), ISSUE, f"/claude Revised design of {ISSUE}\nx"
+        )
+    assert (await revised(deck))["received"] == "revised design"
+    assert (await revised(deck))["again"] is True
+    with pytest.raises(Refused, match="already has its revised design"):
+        await revised(deck, text="another")
+    await controller.scan()
+    await controller.scan()
+    told = [row for row in outbox(controller) if ":revised-design:" in row[0]]
+    assert len(told) == 1 and told[0][1] == MAIN and "parts and rows" in told[0][2]
+    assert reviewer.started == [(PULL, HEAD, FIRST)]
+    with pytest.raises(Refused, match="had its design review"):
+        await ask_design(deck, "d2")
+
+
+async def test_a_posted_design_starts_its_review_once_without_an_ask(deck):
+    from types import SimpleNamespace
+
+    from agentdeck.work_controller.runner import _deliveries
+
+    controller, github, web, reviewer = deck
+    controller.astra = lambda repository: ASTRA
+    number = int(ISSUE.rpartition("#")[2])
+
+    class Tailer:
+        def __init__(self, *bodies, action="created"):
+            self.rows = [
+                SimpleNamespace(
+                    stream=REPO,
+                    payload={
+                        "action": action,
+                        "issue": {"number": number},
+                        "comment": {"id": 900 + i, "html_url": f"{DESIGN_URL}{i}", "body": b},
+                    },
+                )
+                for i, b in enumerate(bodies)
+            ]
+
+        def read(self):
+            return self.rows
+
+        async def commit_off_loop(self):
+            pass
+
+    # Before the Work started, an edit, and other comments ask for nothing.
+    await _deliveries(controller, Tailer("**Design:**\nrows"))
+    await started(deck)
+    await _deliveries(controller, Tailer("**Design:**\nrows", action="edited"))
+    await _deliveries(controller, Tailer("plain", "**Revised design:**\nx"))
+    await controller.scan()
+    assert reviewer.designs == []
+    # The first design starts one reviewer; a replay and a later design start none.
+    await _deliveries(controller, Tailer("  **Design:**\nrows"))
+    await settle_tasks()
+    await _deliveries(controller, Tailer("**Design:**\nrows", "**Design:**\nmore"))
+    await settle_tasks()
+    await controller.scan()
+    intent = p.design_intent(WORK, "c900")
+    assert reviewer.designs == [(ISSUE, f"{DESIGN_URL}0", intent, ASTRA)]
+
+
+async def test_no_design_ask_means_no_design_review_and_no_wait(deck):
+    controller, github, web, reviewer = deck
+    await with_pull(deck)
+    await ready(deck)
+    await controller.scan()
+    assert reviewer.designs == [] and reviewer.started == [(PULL, HEAD, FIRST)]
+    blockers = controller.view(WORK)["blockers"]
+    assert not any(b["cause"] == "design review pending" for b in blockers)
+
+
+async def test_a_design_review_that_cannot_start_is_told_once_and_holds_nothing(deck):
+    controller, github, web, reviewer = deck
+    await with_pull(deck)
+    with pytest.raises(Refused, match="by its URL"):
+        await ask_design(deck, comment="https://github.com/other/repo/issues/7#issuecomment-1")
+    reviewer.design_error = RuntimeError("no Codex account can start")
+    await ask_design(deck)
+    await ready(deck)
+    await controller.scan()
+    await controller.scan()
+    told = [row for row in outbox(controller) if ":design-refused:" in row[0]]
+    assert len(told) == 1 and "no Codex account can start" in told[0][2]
+    assert reviewer.started == [(PULL, HEAD, FIRST)]
+
+
+async def test_a_newer_design_ask_replaces_one_with_no_revised_design(deck):
+    controller, github, web, reviewer = deck
+    await started(deck)
+    await ask_design(deck, "d1")
+    await controller.scan()
+    await ask_design(deck, "d2")
+    await controller.scan()
+    assert [d[2] for d in reviewer.designs] == [
+        p.design_intent(WORK, "d1"),
+        p.design_intent(WORK, "d2"),
+    ]
+    assert (await revised(deck, "d2"))["received"] == "revised design"
+
+
+async def test_only_confirmed_merges_survive_a_failed_scan(monkeypatch, caplog):
+    from agentdeck import gh_cli
+    from agentdeck.work_controller.github import GhGitHub
+
+    data = {"state": "open", "base": {"ref": "main"}, "head": {"sha": HEAD}}
+    error = (1, b"", b"gh: rate limit exceeded (HTTP 403) private")
+    answers = iter(
+        [
+            (0, json.dumps(data).encode(), b""),
+            error,
+            (0, json.dumps(dict(data, state="closed")).encode(), b""),
+            (
+                0,
+                json.dumps(
+                    dict(
+                        data,
+                        state="closed",
+                        merged_at="2026-12-20T04:41:36Z",
+                        merge_commit_sha="c" * 40,
+                    )
+                ).encode(),
+                b"",
+            ),
+            error,
+        ]
+    )
+
+    async def run(args, **kwargs):
+        return next(answers)
+
+    monkeypatch.setattr(gh_cli, "run_once", run)
+    gh = GhGitHub()
+    assert (await gh.pull(PULL)).state == "OPEN"
+    assert await gh.pull(PULL) is None
+    assert "HTTP 403 (rate limit)" in caplog.text and "private" not in caplog.text
+    assert (await gh.pull(PULL)).state == "CLOSED"
+    merged = await gh.pull(PULL)
+    assert merged.state == "MERGED" and merged.merge_sha == "c" * 40
+    assert await gh.pull(PULL) == merged
+    assert await gh.pull(PULL2) is None
+
+
+async def test_question_sync_on_scan_and_issue_hint_only_for_our_started_work(deck):
+    controller, github, web, _ = deck
+    await started(deck)
+    seen = []
+
+    async def sync(snapshot):
+        seen.append(snapshot.main_session)
+
+    from agentdeck.work_controller import runner
+
+    web.sync_questions = sync
+    controller.questions_enabled = True
+    await runner.call(controller, "questions_changed", {"session_key": MAIN})
+    assert not controller._waking
+    # #5989: off unless the repository says so, but a copy already posted is still tidied.
+    await controller.scan()
+    await controller.note_issue(ISSUE)
+    assert seen == []
+    controller.store.reserve("mirror:old", WORK, "question-mirror", {"id": "old"})
+    await controller.scan()
+    assert seen == [MAIN]
+    controller.store._conn.execute("DELETE FROM work_actions WHERE action_id = 'mirror:old'")
+    seen.clear()
+    controller.repos[REPO] = controller.repos[REPO].model_copy(update={"copy_questions": True})
+    await runner.call(controller, "questions_changed", {"session_key": "unrelated"})
+    assert not controller._waking
+    await runner.call(
+        controller,
+        "questions_changed",
+        {"session_key": "claude_code:alt:next-leg", "chat_id": MAIN},
+    )
+    await settle_tasks()
+    assert seen == [MAIN]
+    seen.clear()
+    # With no hint, the scan still repairs the copy.
+    await controller.scan()
+    await controller.note_issue(ISSUE)
+    assert seen == [MAIN] * 2
+    controller.dispatch = False
+    await controller.scan()
+    controller.dispatch = True
+    github.issues[ISSUE] = replace(github.issues[ISSUE], assignee=None)
+    await controller.note_issue(ISSUE)
+    del github.issues[ISSUE]
+    await controller.scan()
+    assert len(seen) == 2

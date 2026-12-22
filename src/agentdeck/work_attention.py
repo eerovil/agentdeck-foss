@@ -222,9 +222,8 @@ def _attention(card: WorkCard, story: WorkStatus) -> OperatorAttention | None:
 
     if story.kind == NOT_STARTED:
         # Close issue for one a person handled themselves or does not want done (#3562).
-        # Not Start (#5826): the Work Controller's intake starts every labelled issue, and the
-        # retired Start press only refuses (#5829).
-        return made(UNSTARTED, row_reason, OPEN, CLOSE)
+        # Start only labels the issue. The Controller owns intake (#5980).
+        return made(UNSTARTED, row_reason, START, OPEN, CLOSE)
     if getattr(card, "controller", None) is not None and story.kind == CONTROLLER_OWNER:
         return _controller(card, row_reason, made)
     if (

@@ -36,6 +36,12 @@ arguments (`[effort] [PR#]`), what effort scales (the correctness fan-out only �
 the architecture pass always runs), the correctness and architecture lanes, the
 verdict, and the exact output format.
 
+Receive all of it before you review: the shell cuts a long output short, and most Claude
+reviewers missed part of the rules that way (#6031). Open it with the **Read tool**, with no
+`offset` or `limit`; not with `cat`, `head` or `sed`. If Read is unavailable or stops early,
+print it in parts of at most 150 lines, one call each. Check that its last section, *Notes
+for every sub-reviewer*, arrived; if not, read the missing part first.
+
 Invocation examples:
 - `/rate-my-pr` — correctness and architecture review of the working diff, in one chat (effort `solo`).
 - `/rate-my-pr high` — a wider correctness read on the working diff, still in one chat.

@@ -53,7 +53,7 @@ is independent perspectives.
 ## Verify every file you read here
 
 Cursor's `read` tool has returned empty or partial content while reporting
-`status: "success"`, on files as small as 4.5 KB (#767). `REVIEW.md` is ~16 KB.
+`status: "success"`, on files as small as 4.5 KB (#767). `REVIEW.md` is ~36 KB.
 After reading it, check what you got against `wc -c` / `wc -l` on the same path;
 if it is empty, short, or missing its final section, re-read it through the shell
 in chunks (`sed -n '1,120p' REVIEW.md`, then `'121,240p'`, …). Never review from a

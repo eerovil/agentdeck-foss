@@ -158,3 +158,16 @@ def test_the_first_review_reports_every_finding_sorted_by_kind():
     assert "diagram" not in brief.replace("Do not read or report on diagrams", "").replace(
         "docs/diagrams/", ""
     )
+
+
+def test_each_flavour_says_how_to_receive_the_whole_procedure():
+    """#6031: in one week 107 of 185 Claude reviewers got under 80% of REVIEW.md, cut short
+    by the shell. The section each adapter checks for has to be the file's real last one."""
+    last = [line for line in REVIEW.read_text().splitlines() if line.startswith("## ")][-1]
+
+    for flavour in ("claude", "codex"):
+        text = (REVIEW.parent / flavour / "SKILL.md").read_text()
+        assert f"last section, *{last.removeprefix('## ')}*" in " ".join(text.split())
+    assert "with the **Read tool**" in (REVIEW.parent / "claude" / "SKILL.md").read_text()
+    # Codex cuts the middle and keeps the end, so there the last section alone proves nothing.
+    assert "no `tokens truncated` marker" in (REVIEW.parent / "codex" / "SKILL.md").read_text()

@@ -49,7 +49,7 @@ from .jobs import (
     lane_settings,
     quiet_output_hint,
 )
-from .local_bin import ensure_local_bin_on_path
+from .local_bin import ensure_local_bin_on_path, raise_open_file_limit
 from .providers.codex.runtime_client import runtime_socket_path
 from .restart_nudge import RestartNudgeRegistry
 from .session_secrets import SecretRuntimeError, claim_runtime_secret
@@ -58,6 +58,7 @@ from .test_timings import read_timings, summarize, timings_path_for_log
 
 def main() -> None:
     ensure_local_bin_on_path()
+    raise_open_file_limit()
     if len(sys.argv) > 1 and sys.argv[1] == "resolve-context-delivery":
         raise SystemExit(_resolve_context_delivery(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == "secret-run":
@@ -1030,8 +1031,8 @@ def _job_announcement(job: dict, *, progress: bool) -> str:
     said += ", and one with its progress every five minutes while it runs." if progress else "."
     if job.get("purpose") == "verification" and job.get("work_id") and not job.get("run_id"):
         said += (
-            " Once all your pull requests are ready, a green run that proves "
-            "its commit sends no message, because the deck reads the result itself."
+            " Once you have reported Ready at that commit, a green run that proves "
+            "it sends no message, because the deck reads the result itself."
         )
     return said
 

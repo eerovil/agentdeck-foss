@@ -23,7 +23,12 @@
       aria-controls="work-rename" title="Rename this Work on the deck (the issue keeps its title)"
       aria-label="Rename this Work">✎</button></h1>
 </header>
-<section class="wd-status is-{{ status.tone }}" id="work-status" data-wd-tone="{{ status.tone }}"{% if status.kind %} data-wd-attention-kind="{{ status.kind }}"{% endif %}>
+{#- An epic's card says how far its parts are and who has them (#5958), not the Work's own
+    "no pull request": its work is done in the parts. #}
+{%- set epic = detail.epic %}
+{%- set tally = epic.tally if epic else {} %}
+{%- set tone = "attention" if tally.you else status.tone %}
+<section class="wd-status is-{{ tone }}" id="work-status" data-wd-tone="{{ tone }}"{% if status.kind %} data-wd-attention-kind="{{ status.kind }}"{% endif %}{% if epic %} data-wd-epic{% endif %}>
   {#- The operator's category, the same one the front page's row names (#2236), with the same
       actions it offers (#2237); the technical story stays under it. #}
   {%- set op = detail.attention %}
@@ -61,14 +66,39 @@
   {%- endif %}
   {#- The headline's buttons are inline, so they add no height. A div, not a p: a form
       inside a p closes it, and the button would land on a line of its own. #}
+  {%- if epic %}
+  {%- set total = epic.children | length %}
+  <div class="wd-status-head"><span class="wd-mark" aria-hidden="true">{{ "!" if tally.you else status.mark }}</span>{% if tally.you %}{{ tally.you }} {{ "part needs" if tally.you == 1 else "parts need" }} you · {% endif %}{{ tally.done }} of {{ total }} {{ "part" if total == 1 else "parts" }} done
+  {%- else %}
   <div class="wd-status-head"><span class="wd-mark" aria-hidden="true">{{ status.mark }}</span>{{ status.headline }}
+  {%- endif %}
     {#- Finish on a closed issue whose pull request still reads first (#3187). #}
     {%- set finish = detail.finish_control %}
     {%- if finish %}<span class="wd-finish" data-work-finish>{{ control(card, finish) }}</span>{% endif %}
     {#- Star (#3116): this Work goes ahead in the merge queue, the job queue, review starts,
         start retries and the front page. Inline too, so it adds no height. #}
     {%- set star = detail.star_control %}<span class="wd-star" data-work-star="{{ star.action }}">{{ control(card, star) }}</span></div>
-  {%- if status.summary_more %}
+  {%- if epic %}
+  {#- One segment per part, oldest first, coloured by who has it; then the counts and the
+      parts' size summed. #}
+  <div class="ep-progress" role="img" aria-label="{{ tally.done }} of {{ total }} parts done" data-wd-epic-progress>
+    {%- for part in epic.children %}<span class="is-{{ part.kind }}" title="{{ part.label }} {{ part.status }}"></span>{% endfor -%}
+  </div>
+  <p class="ep-counts" data-wd-epic-counts>
+    {%- if tally.you %}<span class="is-you"><b>{{ tally.you }}</b> needs you</span>{% endif %}
+    {%- if tally.working %}<span><b>{{ tally.working }}</b> agent working</span>{% endif %}
+    {%- if tally.waiting %}<span><b>{{ tally.waiting }}</b> waiting</span>{% endif %}
+    <span><b>{{ tally.done }}</b> done</span>
+    {%- set size = epic.size %}
+    {%- if size %}<span class="ep-size" data-wd-epic-size><span class="ep-add">+{{ size[0] }}</span>/<span class="ep-del">−{{ size[1] }}</span> in {{ size[3] }} {{ "PR" if size[3] == 1 else "PRs" }}</span>{% endif %}
+  </p>
+  {#- The epic's own note still shows, except the Controller's "no pull request", which is
+      true of every epic: its pull requests are its parts'. #}
+  {%- set lead = card.controller.lead if card.controller else None %}
+  {%- if status.summary and not (lead and lead.cause == "no pull request") %}
+  <p class="wd-status-summary">{{ status.summary }}</p>
+  {%- endif %}
+  {%- elif status.summary_more %}
   {#- A long note shows its first sentence; the rest opens under it, so it costs no height
       shut (#5899). #}
   <details class="wd-status-summary wd-summary-fold" data-wd-summary-more>
@@ -79,18 +109,18 @@
   <p class="wd-status-summary">{% if status.summary_href %}<a href="{{ status.summary_href|issue_href }}" data-wd-summary-link target="_blank" rel="noopener">{{ status.summary }}</a>{% else %}{{ status.summary }}{% endif %}</p>
   {%- endif %}
   {%- if status.detail %}<p class="wd-status-detail">{{ status.detail }}</p>{% endif %}
-  {#- The Work Controller's own reading (#5826): status, every blocker with who acts and the
-      next step, and the Work's pull requests, which are its links, read or not. #}
+  {#- The Work Controller's own reading (#5826): every blocker with who acts and the next step,
+      and the Work's pull requests, which are its links, read or not. Each thing once (#5948):
+      the blocker the summary states (`ControllerView.lead`) and a pull request the Result
+      lists stay out, and so does the raw status the headline already says; the timeline has
+      each Ready. #}
   {%- set ctl = card.controller %}
   {%- if ctl %}
-  {#- On the owner's turn the box above says what to do: the Controller's raw status and the
-      blocker the summary already shows stay out (#5899); any other blocker still shows. #}
-  {%- set owner_turn = status.kind == "controller_owner" and ctl.owner_blockers %}
-  {%- set listed = ctl.blockers | reject("equalto", ctl.owner_blockers[0]) | list if owner_turn else ctl.blockers %}
+  {%- set listed = ctl.blockers | reject("equalto", ctl.lead) | list %}
+  {%- set in_result = card.outputs | map(attribute="url") | map("lower") | list %}
+  {%- set pulls = [] %}
+  {%- for pull in ctl.pulls if pull.url.lower() not in in_result %}{% set _ = pulls.append(pull) %}{% endfor %}
   <div class="wd-controller" data-work-controller="{{ ctl.status if ctl.known else 'unknown' }}"{% if ctl.ready_seq %} data-work-controller-ready="{{ ctl.ready_seq }}"{% endif %}>
-    {%- if not owner_turn %}
-    <p class="wd-status-detail">Work Controller: {{ ctl.status if ctl.known else "status unknown" }}{% if ctl.ready_seq %} · Ready {{ ctl.ready_seq }}{% endif %}</p>
-    {%- endif %}
     {%- if listed %}
     <ul class="wd-rows" data-work-controller-blockers>
       {%- for b in listed %}
@@ -98,9 +128,9 @@
       {%- endfor %}
     </ul>
     {%- endif %}
-    {%- if ctl.pulls %}
+    {%- if pulls %}
     <ul class="wd-rows" data-work-controller-pulls>
-      {%- for pull in ctl.pulls %}
+      {%- for pull in pulls %}
       <li class="wd-row" data-controller-pull="{{ pull.ref }}"><a href="{{ pull.url }}" target="_blank" rel="noopener">{{ pull.ref }}</a> · {% if pull.state %}{{ pull.state }}{% if pull.draft %}, draft{% endif %}{% else %}not read yet{% endif %}</li>
       {%- endfor %}
     </ul>
@@ -123,12 +153,18 @@
   {#- The chat this Work opens into (#5282), shown once: as the button below, or, where a
       desktop hides the button, as the You line's own link (app.css). #}
   {%- set open_chat = detail.open_chat %}
+  {#- Last: the newest thing the timeline tells (#5948). Next is left out when the summary
+      already says it: a Controller Work's summary is the blocker the agent acts on next. #}
+  {%- set last_event = detail.last_event %}
+  {%- set next_said = ctl and ctl.lead and ctl.lead.party != "owner" %}
   <dl class="wd-status-lines">
-    {%- if status.next %}<div data-wk-next="{{ status.next }}"><dt>Next</dt><dd>waiting for {{ status.next }}</dd></div>{% endif %}
+    {%- if last_event %}<div data-wd-last="{{ last_event.kind }}"><dt>Last</dt><dd>{{ last_event.label }} · <time datetime="{{ last_event.at.isoformat() }}" data-activity-age>{{ last_event.at | reltime_ago }}</time></dd></div>{% endif %}
+    {%- if status.next and not next_said %}<div data-wk-next="{{ status.next }}"><dt>Next</dt><dd>waiting for {{ status.next }}</dd></div>{% endif %}
     {#- Shipped with its review findings left to fix in this Work (#4212 D12): only once the
         press finished (its pass recorded). #}
     {%- for pull in detail.shipped %}<div data-work-shipped="{{ pull }}"><dt>Shipped</dt><dd>{{ pull }} with its review findings, fixed next in this Work</dd></div>{% endfor %}
-    <div class="wd-you" data-wd-you><dt>You</dt><dd>{{ status.you }}
+    {#- An epic's own card can need nothing while its parts wait on the owner (#5958). #}
+    <div class="wd-you" data-wd-you><dt>You</dt><dd>{% if epic and tally.you and status.you == "Nothing needed" %}{{ tally.you }} part{{ "s" if tally.you != 1 }} below need{{ "s" if tally.you == 1 }} you{% elif detail.card.working_box and not status.asks_held and status.you == "Nothing needed" %}A question below, while it works on{% else %}{{ status.you }}{% endif %}
       {%- set repeat = open_chat and status.where_href == open_chat[1] %}
       {%- if status.where %}{% if repeat %}<span class="wd-where-repeat">{% endif %} · {% if status.where_href %}<a href="{{ status.where_href|issue_href }}" data-wd-where{% if repeat %} data-session-key="{{ open_chat[0] }}"{% endif %}{% if status.where_href.startswith("http") %} target="_blank" rel="noopener"{% endif %}>{{ status.where }}</a>{% else %}<span data-wd-where>{{ status.where }}</span>{% endif %}{% if repeat %}</span>{% endif %}{% endif %}
       {%- if detail.closes_at %} · <span data-wd-closes>{{ detail.closes_text }}</span>{% endif %}</dd></div>
@@ -141,10 +177,14 @@
 {#- The Work's open question boxes (#5400), the same ones its front-page row shows (#5341):
     fetched from ``/works/<id>/questions``, each answered at its chat's own interaction route. -#}
 {%- set boxed = detail.card.attention | selectattr("asks") | selectattr("interaction") | list %}
-{%- if not status.asks_held and boxed %}
+{%- set asking = [] %}
+{%- for a in boxed %}{% set _ = asking.append((a.session_key, a.question_ids)) %}{% endfor %}
+{#- A chat that asked and works on has no card yet (#6045). -#}
+{%- if not asking and detail.card.working_box %}{% set _ = asking.append(detail.card.working_box) %}{% endif %}
+{%- if not status.asks_held and asking %}
 {#- The boxes' own question ids: a changed box changes this markup, so the live swap sends it
     and the new placeholder fetches the boxes again (#5409 review). -#}
-<div class="wd-questions" data-wd-questions data-rev="{% for a in boxed %}{{ a.session_key }}={{ a.question_ids | join(',') }};{% endfor %}" hx-get="{{ detail.card.href }}/questions{% for a in boxed %}{{ "&" if not loop.first else "?" }}chat={{ a.session_key|urlencode }}{% endfor %}" hx-trigger="load" hx-swap="innerHTML"></div>
+<div class="wd-questions" data-wd-questions data-rev="{% for key, ids in asking %}{{ key }}={{ ids | join(',') }};{% endfor %}" hx-get="{{ detail.card.href }}/questions{% for key, _ids in asking %}{{ "&" if not loop.first else "?" }}chat={{ key|urlencode }}{% endfor %}" hx-trigger="load" hx-swap="innerHTML"></div>
 {%- endif %}
 {%- elif section == "tree" %}
 {#- The issue's place in a tree of GitHub sub-issues (#3622): the parent it is part of, and its
@@ -180,18 +220,17 @@
   {%- endif %}
   {%- with diagram = tree.diagram, key = detail.card.work_id %}{% include "partials/wayfinder_map.html" %}{% endwith %}
   {%- elif tree.children %}
-  {#- Finished sub-issues (their Work in the front page's Finished section, else a closed issue
-      with no row) fold shut under the open ones (#4990); one that needs the owner stays out. #}
-  {%- for children, folded in ((tree.unfinished, False), (tree.finished, True)) if children %}
-  {%- if folded %}
-  <details class="wd-tree-finished" data-work-tree-finished data-keep-open="work-tree-finished:{{ detail.card.work_id }}">
-  <summary>{{ children|length }} finished</summary>
-  {%- endif %}
+  {#- One list, the part whose chat moved last on top, finished ones dimmed in it (owner's
+      layout A, #5958, in place of #4990's fold). Each says its size: every pull request it
+      linked, merged or open. #}
   <ul class="wd-tree-list">
-    {%- for child in children %}
-    <li class="wd-tree-item{% if child.needs_you %} is-needs-you{% endif %}{% if child.closed %} is-closed{% endif %}" data-work-tree-child="{{ child.work_id }}">
-      <a href="{{ child.href }}"><span class="wd-tree-ref">{{ child.label }}</span> {{ child.title }}</a>
-      <span class="wd-tree-status">{% if child.needs_you %}Needs you · {% endif %}{{ child.status }}</span>
+    {%- for child in tree.parts %}
+    <li class="wd-tree-item is-{{ child.kind }}{% if child.needs_you %} is-needs-you{% endif %}{% if child.finished and not child.needs_you %} is-closed{% endif %}" data-work-tree-child="{{ child.work_id }}">
+      <a href="{{ child.href }}"><span class="ep-dot is-{{ child.kind }}" aria-hidden="true"></span><span class="wd-tree-ref">{{ child.label }}</span> {{ child.title }}</a>
+      <span class="wd-tree-meta"><span class="wd-tree-status">{% if child.needs_you %}Needs you · {% endif %}{{ child.status }}</span>
+        {%- if child.size %} <span class="ep-size" data-work-tree-size><span class="ep-add">+{{ child.size[0] }}</span>/<span class="ep-del">−{{ child.size[1] }}</span> · {{ child.size[2] }} {{ "file" if child.size[2] == 1 else "files" }}</span>
+        {%- elif not child.pulls and not child.finished %} <span class="ep-size" data-work-tree-size>no PR yet</span>{% endif %}
+        {%- if child.last %} <time datetime="{{ child.last.isoformat() }}" data-activity-age>{{ child.last | reltime_ago }}</time>{% endif %}</span>
       {%- if child.button %}
       {#- The child's own strongest control, acting on its own Work (#3622). #}
       <span class="wd-tree-action">{{ control(child.card, child.button) }}<span class="work-action-result" aria-live="polite"></span></span>
@@ -199,17 +238,19 @@
     </li>
     {%- endfor %}
   </ul>
-  {%- if folded %}
-  </details>
-  {%- endif %}
-  {%- endfor %}
   {%- endif %}
   {%- endif %}
 </section>
 {%- endif %}
 {%- elif section == "result" %}
 <section class="wd-section wd-result" id="work-result">
-  <h3 class="wd-title-sm">Result</h3>
+  <h3 class="wd-title-sm">Result
+    {%- if detail.presentation_heads %}
+    <button type="button" class="wd-changes" data-show-changes="{{ card.work_id }}"
+      data-heads='{{ detail.presentation_heads | tojson }}'
+      title="Ask this Work’s agent to prepare missing PRs. Uses agent quota.">Show changes ↗</button>
+    {%- endif %}
+  </h3>
   <ul class="wd-facts">
     {%- for output in card.outputs %}
     <li data-wd-output="{{ output.url }}"><a href="{{ output.url }}" target="_blank" rel="noopener">PR {{ output.label }}</a>{% if output.state %} · <span class="wo-state">{{ output.state }}</span>{% endif %}
@@ -227,7 +268,7 @@
     <li class="wk-verify is-{{ card.verification.status }}{% if card.verification.status == "failed" and card.verification.superseded %} is-superseded{% endif %}" data-wk-verification="{{ card.verification.status }}">{{ card.verification.label }}</li>
     {%- endif %}
   </ul>
-  {%- if not card.outputs and not card.verification %}
+  {%- if not card.outputs and not card.verification and not detail.epic %}
   <p class="rt-note" data-wk-verification="none">{% if card.earlier_outputs %}No pull request in this round yet.{% else %}No pull request or verification job names this Work yet.{% endif %}</p>
   {%- endif %}
   {%- if card.earlier_outputs %}
@@ -243,11 +284,57 @@
   </details>
   {%- endif %}
 </section>
+{%- elif section == "timeline" and detail.timeline %}
+{#- What happened to the Work, in order, and who had it (#5948): `work_timeline.build`, from
+    rows the deck keeps. Shut by default with the bar and its key still showing (#6049), so they
+    sit in the summary; opened stays open through a swap. The name differs from the one used
+    while it was open by default, whose stored entries mean the reader shut it.
+    The bar runs from the agent's start to completion, so time spent waiting for Finish is not
+    counted. Badges: A agent, D deck, R reviewer, P a person. #}
+{%- set timeline = detail.timeline %}
+<details class="wd-section wd-fold wd-timeline" id="work-timeline" data-work-timeline data-keep-open="work-timeline-events:{{ card.work_id }}">
+  <summary>Timeline{% if timeline.total %} <span class="rt-note">· {{ timeline.total }}</span>{% endif %}
+  {%- if timeline.bar %}
+  <span class="tl-ballbar" role="img" aria-label="Who had the Work: {% for party, label, took in timeline.legend %}{{ label }} {{ took }}{% if not loop.last %}, {% endif %}{% endfor %}" data-tl-bar>
+    {%- for stretch in timeline.bar %}<span class="tl-ball is-{{ stretch.party }}" style="width:{{ stretch.width }}%" title="{{ stretch.title }}"></span>{% endfor -%}
+  </span>
+  <span class="tl-ballaxis"><span>{{ timeline.starts }}</span><span>{{ timeline.ends }}</span></span>
+  <span class="tl-legend">
+    {%- for party, label, took in timeline.legend %}<span class="tl-key is-{{ party }}"><i></i>{{ label }} {{ took }}</span>{% endfor -%}
+  </span>
+  {%- endif %}
+  </summary>
+  <ol class="tl">
+    {%- for row in timeline.rows %}
+    {%- if row.day %}
+    <li class="tl-day">{{ row.day }}</li>
+    {%- elif row.gap %}
+    <li class="tl-gap">{{ row.gap }}</li>
+    {%- else %}
+    {%- set event = row.event %}
+    <li class="tl-ev is-{{ event.kind }} who-{{ event.who }}{% if event.tone %} tone-{{ event.tone }}{% endif %}" data-tl-event="{{ event.kind }}">
+      <time datetime="{{ event.at.isoformat() }}">{{ row.clock }}</time>
+      <span class="tl-dot" aria-hidden="true">{{ event.icon }}</span>
+      <div class="tl-body">
+        <div class="tl-head"><span class="tl-who" title="{{ event.who }}">{{ event.mark }}</span>
+          {%- if event.link %}<a href="{{ event.link }}" target="_blank" rel="noopener">{{ event.label }}</a>{% else %}<span>{{ event.label }}</span>{% endif %}
+          {%- if event.took %} <span class="tl-took">took {{ event.took }}</span>{% endif %}</div>
+        {%- if event.detail and event.detail|length > 140 %}
+        <details class="tl-more"><summary>{{ event.detail[:140] }}…</summary><div class="tl-text">{{ event.detail }}</div></details>
+        {%- elif event.detail %}
+        <div class="tl-sub">{{ event.detail }}</div>
+        {%- endif %}
+      </div>
+    </li>
+    {%- endif %}
+    {%- endfor %}
+  </ol>
+</details>
 {%- elif section == "screenshots" and detail.screenshots %}
 {#- The agent's screenshots of the change (#4992), from its newest issue comment showing any,
     through the deck's image route: the evidence repository is private. One row of small
     pictures that scrolls sideways, so the page grows by one row however many there are; a
-    tap opens the picture whole. #}
+    tap opens them large, one at a time (`work_shots.js`, #6017). #}
 <section class="wd-section wd-shots" id="work-screenshots" data-work-screenshots>
   <h3 class="wd-title-sm">Screenshots <a class="wd-shots-src" href="{{ detail.screenshots.url }}" target="_blank" rel="noopener">on GitHub ↗</a></h3>
   <div class="wd-shots-row">
@@ -257,6 +344,18 @@
   </div>
 </section>
 {%- elif section == "issue" %}
+{#- Draft only (#6035): only messages the Work's agent, who then edits the issue's text, where
+    the tick is read from. In this section so that nothing but such an edit redraws it.
+    `work_list.js` picks the message and puts the tick back when it was not sent. #}
+{%- if detail.draft_only is not none %}
+<form class="wd-draft-only" hx-post="{{ card.href }}/message" hx-target="#work-action-result" hx-swap="innerHTML"
+      hx-disabled-elt="find input[type=checkbox]" data-work-action data-agentdeck-action="work_action" data-draft-only
+      data-on="{{ detail.draft_only_messages[0] }}" data-off="{{ detail.draft_only_messages[1] }}">
+  <input type="hidden" name="message" value="">
+  <label class="new-work-check" title="Sends the Work's agent a message; the deck itself holds nothing">
+    <input type="checkbox"{% if detail.draft_only %} checked{% endif %}> Draft only — wait for my go-ahead</label>
+</form>
+{%- endif %}
 {#- The issue's own text (#4101), which the page's markdown pass formats. A long one shows its
     first lines shut, in the summary because a shut <details> hides all the rest; a short one
     has nothing to open. The preview is inert: the whole text below is the one to read aloud,

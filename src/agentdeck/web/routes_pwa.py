@@ -13,7 +13,7 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse, Response
 
 router = APIRouter()
@@ -43,8 +43,12 @@ def cache_stamp() -> str:
 
 
 @router.get("/sw.js", include_in_schema=False)
-async def service_worker() -> Response:
-    body = (_STATIC_DIR / "sw.js").read_text().replace("__CACHE_STAMP__", cache_stamp())
+async def service_worker(request: Request) -> Response:
+    # The running version, as in the page's own addresses, not a new hash of the disk: a
+    # deploy changes the disk first. The worker then changes when the process does, and a
+    # page loaded in between reloads onto the new files (#6046).
+    version = request.app.state.templates.env.globals["asset_ver"]
+    body = (_STATIC_DIR / "sw.js").read_text().replace("__CACHE_STAMP__", version)
     return Response(
         body,
         media_type="text/javascript",

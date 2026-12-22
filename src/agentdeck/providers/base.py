@@ -585,8 +585,9 @@ class SessionProvider(ABC):
         the provider's own configuration (#4381); a provider that cannot lock one
         refuses rather than start an open chat.
 
-        ``past_cap`` is a Continue (#5598): a provider that limits running chats starts it
-        past that limit whatever its role. One with no limit ignores it.
+        ``past_cap`` is a Continue (#5598) or a New work press (#6022): a
+        provider that limits running chats starts it past that limit whatever its role. One
+        with no limit ignores it.
         """
         return InjectResult(False, "this provider cannot start sessions")
 
@@ -622,6 +623,10 @@ class SessionProvider(ABC):
         if Capability.INTERACT not in session.capabilities:
             return None
         return self._actionable_interaction(account, session.session_id)
+
+    def pending_ids(self, account: Account, session: Session) -> set[str] | None:
+        """All pending boxes, including covered ones. None while the runtime is unknown."""
+        return None
 
     def live_interaction(
         self, account: Account, session: Session

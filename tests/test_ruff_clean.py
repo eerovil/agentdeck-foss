@@ -1,8 +1,7 @@
 """Keep master `ruff check` clean (#3584).
 
 There is no CI here, so nothing else runs the linter before a merge, and lint drift on
-master had already broken three chats' own checks. `scripts/select_suite.py` selects this
-file for every change that touches a `*.py` path.
+master had already broken three chats' own checks.
 """
 
 from __future__ import annotations

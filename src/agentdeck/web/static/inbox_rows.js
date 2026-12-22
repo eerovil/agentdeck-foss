@@ -131,7 +131,7 @@
   // Nothing moves on the Inbox but by the reader's tap (#5349): a card done with stays greyed,
   // saying what was done from here, and a new card waits (`work_list.js` keepPlace). One link
   // over the list shows them all: "Show N new", or "Tidy up" when none are new.
-  var DID = {'Merge': 'Merged', 'Start agent': 'Agent started', 'Close issue': 'Issue closed',
+  var DID = {'Merge': 'Merged', 'Start agent': 'Start requested', 'Close issue': 'Issue closed',
     'Finish': 'Finished', 'Release': 'Released', 'Approve spec': 'Spec approved',
     'Merge when ready': 'Set to merge when ready', 'Withdraw': 'Withdrawn', 'Ship now': 'Shipping',
     'Works, close': 'Closed as working',

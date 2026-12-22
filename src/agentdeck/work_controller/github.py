@@ -9,6 +9,7 @@ unknown. Writes run once through ``gh_cli.run_once`` and answer with a ``WriteOu
 from __future__ import annotations
 
 import json
+import logging
 import re
 import shutil
 from collections.abc import Callable
@@ -17,6 +18,8 @@ from dataclasses import dataclass
 from .. import gh_cli
 from ..work_claims import assignee_of
 from .policy import PullFact
+
+log = logging.getLogger(__name__)
 
 TIMEOUT_S = 30.0
 #: A write waits longer: merges took 7 to 30 s (#2963), and a write killed at its timeout
@@ -43,6 +46,7 @@ class IssueFact:
     #: Helps the agent and stops a danger: the start waits while someone else holds the
     #: issue. The first assignee's login, lowercased, ``""`` when unassigned, ``None`` unknown.
     assignee: str | None = ""
+    is_issue: bool = True
 
 
 def split(ref: str) -> tuple[str, int]:
@@ -55,18 +59,32 @@ class GhGitHub:
 
     def __init__(self) -> None:
         self._gh = shutil.which("gh") or "gh"
+        # A merge is final. Rereading it on every scan loses confirmed results during
+        # outages (#5976). Never reuse an open head or a close that can be reopened.
+        self._merged: dict[str, PullFact] = {}
 
     async def _read(self, repository: str, *args: str) -> object | None:
         try:
-            code, out = await gh_cli.run([self._gh, *args], timeout=TIMEOUT_S, repo=repository)
-        except (OSError, TimeoutError):
-            return None
-        if code != 0:
-            return None
-        try:
-            return json.loads(out or b"null")
-        except ValueError:
-            return None
+            code, out, err = await gh_cli.run_once(
+                [self._gh, *args], timeout=TIMEOUT_S, repo=repository
+            )
+        except (OSError, TimeoutError) as exc:
+            failure = type(exc).__name__
+        else:
+            if not code:
+                try:
+                    return json.loads(out)
+                except ValueError:
+                    failure = "invalid JSON"
+            else:
+                # Keep only a category. Raw errors can contain private response data.
+                status = re.search(rb"HTTP [0-9]{3}", err)
+                failure = status[0].decode() if status else f"gh exit {code}"
+                if b"rate limit" in err.lower():
+                    failure += " (rate limit)"
+        if "/pulls/" in args[-1]:
+            log.warning("Work pull read failed for %s (%s)", args[-1], failure)
+        return None
 
     async def _write(
         self, method: str, path: str, payload: dict, read: Callable[..., WriteOutcome]
@@ -99,7 +117,7 @@ class GhGitHub:
         # GitHub always sends ``assignee`` (null when unassigned); an answer without it
         # says nothing about who has the issue, so it is unknown, never "unassigned".
         assignee = assignee_of(data) if "assignee" in data else None
-        return IssueFact(str(data["state"]).lower(), labels, assignee)
+        return IssueFact(str(data["state"]).lower(), labels, assignee, "pull_request" not in data)
 
     async def blocked_by(self, issue: str) -> tuple[tuple[str, str], ...] | None:
         repository, number = split(issue)
@@ -125,6 +143,20 @@ class GhGitHub:
                 out.append((f"{owner_repo}#{number}", str(item.get("state") or "")))
         return tuple(out)
 
+    async def parent(self, issue: str) -> str:
+        """The issue's GitHub parent (its epic, #5910) as ``owner/repo#n``; ``""`` when it
+        has none or the answer could not be read: an unread parent only skips one message."""
+        repository, number = split(issue)
+        data = await self._read(repository, "api", f"repos/{repository}/issues/{number}/parent")
+        if not isinstance(data, dict):
+            return ""
+        url = str(data.get("repository_url") or "")
+        owner_repo = "/".join(url.rstrip("/").split("/")[-2:]).lower()
+        found = data.get("number")
+        if "/" not in owner_repo or not isinstance(found, int):
+            return ""
+        return f"{owner_repo}#{found}"
+
     async def labelled_open_issues(self, repository: str, label: str) -> list[str] | None:
         data = await self._read(
             repository,
@@ -143,20 +175,27 @@ class GhGitHub:
         ]
 
     async def pull(self, pull: str) -> PullFact | None:
+        if pull in self._merged:
+            return self._merged[pull]
         repository, number = split(pull)
         data = await self._read(repository, "api", f"repos/{repository}/pulls/{number}")
         if not isinstance(data, dict) or "state" not in data:
             return None
         merged = bool(data.get("merged_at"))
         state = "MERGED" if merged else str(data["state"]).upper()
-        return PullFact(
+        fact = PullFact(
             pull=pull,
             state=state,
             draft=bool(data.get("draft")),
             head=str((data.get("head") or {}).get("sha") or ""),
             base=str((data.get("base") or {}).get("ref") or ""),
+            base_sha=str((data.get("base") or {}).get("sha") or ""),
             merge_sha=str(data.get("merge_commit_sha") or "") if merged else "",
         )
+
+        if merged and fact.base and fact.head and fact.merge_sha:
+            self._merged[pull] = fact
+        return fact
 
     async def checks(self, repository: str, sha: str) -> dict[str, str] | None:
         """``name -> conclusion`` for the exact commit: check runs (newest per name) and
@@ -200,7 +239,7 @@ class GhGitHub:
         return [f"{repository.lower()}#{i['number']}" for i in items]
 
     async def create_pull(
-        self, repository: str, head: str, base: str, title: str, body: str
+        self, repository: str, head: str, base: str, title: str, body: str, draft: bool = False
     ) -> WriteOutcome:
         def read(code: int, out: bytes, err: bytes) -> WriteOutcome:
             data = _json(out)
@@ -209,7 +248,7 @@ class GhGitHub:
             state = "refused" if b"HTTP 422" in err else "unknown"
             return WriteOutcome(state, {"reason": _message(data, err)})
 
-        payload = {"title": title, "head": head, "base": base, "body": body, "draft": False}
+        payload = {"title": title, "head": head, "base": base, "body": body, "draft": draft}
         return await self._write("POST", f"repos/{repository}/pulls", payload, read)
 
     async def merge(self, pull: str, head: str, method: str) -> WriteOutcome:

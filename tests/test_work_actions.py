@@ -239,7 +239,7 @@ def _closable_app(tmp_path, monkeypatch, **kwargs):
 @pytest.mark.parametrize("action", sorted(RETIRED_ACTIONS))
 def test_a_retired_press_is_refused_before_its_reservation(tmp_path, monkeypatch, action):
     """#5829 P0-02: the Work controller that ran these presses is gone, so a stale control or
-    a replayed press records and sends nothing: Merge and Start, still Work actions, answer
+    a replayed press records and sends nothing: Merge and It works, still Work actions, answer
     unavailable; the rest are no Work action any more (#5826)."""
     app, gh, _ = _route_app(tmp_path, monkeypatch, _ready)
 
@@ -340,9 +340,9 @@ def test_a_review_press_is_no_work_action_any_more(tmp_path, monkeypatch, action
         ("post", "/api/sessions/claude_code:test:k/final-review"),
         ("get", "/api/sessions/claude_code:test:k/final-review"),
         ("post", "/api/sessions/claude_code:test:k/ship-now"),
-        ("post", "/api/sessions/claude_code:test:k/design-review"),
         ("get", "/api/sessions/claude_code:test:k/design-review"),
-        # review-request and pre-review-done now go to the Work Controller (#5822).
+        # review-request and pre-review-done now go to the Work Controller (#5822), and so
+        # does a design-review POST (#5943).
     ],
 )
 def test_a_removed_work_route_is_gone_and_writes_nothing(tmp_path, monkeypatch, method, path):
@@ -470,7 +470,11 @@ def test_a_merged_works_close_is_worked_out_again_at_the_press(tmp_path, monkeyp
 def test_close_is_confirmed_unless_the_works_merges_are_done():
     def confirm(work):
         shown = buttons(work, operator_attention(work, work_status(work)))
-        return next(item.confirm for item in shown if item.action == "close")
+        (close,) = [item for item in shown if item.action == "close"]
+        # Asked first exactly where it is not the suggested step, so quiet (#6067).
+        assert close.quiet is bool(close.confirm)
+        assert not any(item.quiet for item in shown if item.action != "close")
+        return close.confirm
 
     asks = "Close this Work's issue on GitHub?"
     assert confirm(_unstarted()) == confirm(_no_pulls_open()) == asks
@@ -489,12 +493,15 @@ def test_it_works_without_a_controller_answer_is_refused_and_writes_nothing(tmp_
     assert app.state.control_db.work_live_check(WORK.work_id) is None
 
 
-def test_an_action_the_work_no_longer_offers_is_refused_before_any_write(tmp_path, monkeypatch):
+@pytest.mark.parametrize("action", ["start", "close"])
+def test_an_action_the_work_no_longer_offers_is_refused_before_any_write(
+    tmp_path, monkeypatch, action
+):
     app, gh, holder = _closable_app(tmp_path, monkeypatch)
-    # The row offered Close; by the time the press lands the Work moved on.
+    # The row offered the action; by the time the press lands the Work moved on.
     holder["card"] = _idle()
 
-    response = _post(_client(app), "close")
+    response = _post(_client(app), action)
 
     assert response.status_code == 409 and "not offered" in response.text
     assert 'data-wd-receipt="refused"' in response.text
@@ -514,16 +521,30 @@ def test_a_cross_site_press_is_refused(tmp_path, monkeypatch, headers):
     assert response.status_code == 403 and gh.calls == []
 
 
-def test_a_replayed_press_answers_with_what_it_did_and_writes_once(tmp_path, monkeypatch):
-    app, gh, _ = _closable_app(tmp_path, monkeypatch)
+@pytest.mark.parametrize("action", ["start", "close"])
+def test_a_replayed_press_answers_with_what_it_did_and_writes_once(tmp_path, monkeypatch, action):
+    app, gh, holder = _closable_app(tmp_path, monkeypatch)
+    holder["card"] = replace(holder["card"], start_label="claude")
     monkeypatch.setattr(chat_review, "open_review", None)  # never reached
     client = _client(app)
 
-    first = _post(client, "close")
-    again = _post(client, "close")
+    first = _post(client, action)
+    again = _post(client, action)
 
     assert first.status_code == again.status_code == 200
     assert "Already sent" in again.text and len(gh.calls) == 1
+    if action == "start":
+        assert "Start requested" in first.text
+        assert gh.calls[0][0] == [
+            "/usr/bin/gh",
+            "issue",
+            "edit",
+            str(WORK.number),
+            "--repo",
+            WORK.repository,
+            "--add-label",
+            "claude",
+        ]
 
 
 @pytest.mark.parametrize(
@@ -560,13 +581,14 @@ def test_a_second_press_inside_the_window_is_refused(tmp_path, monkeypatch):
     [TimeoutError("timed out"), (1, b"", b"HTTP 502")],
     ids=["no-answer", "no-success"],
 )
-def test_an_uncertain_write_is_never_made_again(tmp_path, monkeypatch, answer):
+@pytest.mark.parametrize("action", ["start", "close"])
+def test_an_uncertain_write_is_never_made_again(tmp_path, monkeypatch, action, answer):
     app, gh, _ = _closable_app(tmp_path, monkeypatch, gh=_Gh(answer))
     client = _client(app)
 
-    first = _post(client, "close", "press-0001")
-    replay = _post(client, "close", "press-0001")
-    fresh = _post(client, "close", "press-0002")
+    first = _post(client, action, "press-0001")
+    replay = _post(client, action, "press-0001")
+    fresh = _post(client, action, "press-0002")
 
     assert first.status_code == 202 and 'data-wd-receipt="uncertain"' in first.text
     assert "will not be sent again" in first.text

@@ -35,6 +35,29 @@ def test_the_written_files_pass_the_deck_and_poller_readers(tmp_path, monkeypatc
     assert "[claude_workers]\nenabled = true" in text and 'permission_mode = "auto"' in text
     assert [(a.provider, a.label) for a in config.accounts] == [("claude_code", "main")]
 
+    # The Work Controller is on for the repository (#6064): a second one is added after it, a
+    # rerun changes nothing, and one the person switched off is said, not overridden.
+    monkeypatch.setenv("AGENTDECK_CONFIG", str(config_file))
+    answers = setup_init.Answers("alice", "Alice", "agent-tasks")
+    for answer, base in ((answers, "trunk"), (setup_init.Answers("a", "Alice", "two"), "main")):
+        setup_init.step_controller(answer, tmp_path / answer.repo, base, "claude_code:main")
+        written = config_file.read_text()
+        setup_init.step_controller(answer, tmp_path / answer.repo, "other", "claude_code:main")
+        assert config_file.read_text() == written
+    controller = load_config(config_file).work_controller
+    assert (controller.enabled, controller.dispatch) == (True, True)
+    assert [(r.repository, r.base) for r in controller.repositories] == [
+        ("Alice/agent-tasks", "trunk"),
+        ("Alice/two", "main"),
+    ]
+    first = controller.repositories[0]
+    assert (first.checkout, first.account) == (str(tmp_path / "agent-tasks"), "claude_code:main")
+    # A review and the person's press, and never a merge without them.
+    assert (first.review_only, first.merge_press, first.merge_method) == (True, True, "squash")
+    config_file.write_text(written.replace("dispatch = true", "dispatch = false"))
+    with pytest.raises(setup_init.SetupError, match="dispatch = true"):
+        setup_init.step_controller(answers, checkout=tmp_path, base="main", account="x")
+
     authority = github_authority.parse_accounts(
         setup_init.authority_text("Alice", 123, "agentdeck-alice", 456)
     )
@@ -110,9 +133,8 @@ def test_the_app_comes_back_from_the_code_github_sends(monkeypatch):
 def test_a_run_stops_at_a_persons_step_with_what_to_ask_and_what_to_run(monkeypatch, capsys):
     """An agent runs it: no prompt, and a step only a person can do ends the run with exit 3,
     one PERSON line to relay and the THEN command to run once the person has done it."""
-    monkeypatch.setattr(
-        setup_init, "step_config", lambda home: ("codex:codex", "codex", "~/.codex")
-    )
+    monkeypatch.setattr(setup_init, "step_machine", lambda: None)
+    monkeypatch.setattr(setup_init, "step_config", lambda home, then: "codex:codex")
     monkeypatch.setattr(setup_init, "step_repository", lambda answers: False)
 
     def app(answers, *, repository_ready):
@@ -280,7 +302,7 @@ def test_on_macos_the_deck_asks_claude_for_the_persons_own_login(tmp_path, monke
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", f"{fake.parent}:/usr/bin:/bin")
     with pytest.raises(setup_init.NeedsPerson) as stop:
-        setup_init.step_claude_login("claude_code", "~/.claude", "THEN")
+        setup_init.logged_in_accounts([("claude_code", "main", "~/.claude")], "THEN")
     assert seen.read_text().strip() == "unset"
     assert "`claude auth login`" in stop.value.ask
     # The deck's own login panel asks with the same environment its agents get.
@@ -299,3 +321,136 @@ def test_on_macos_the_deck_asks_claude_for_the_persons_own_login(tmp_path, monke
     monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
     assert credentials.read_access_token(tmp_path / "home" / ".claude", keychain=keychain) == "tok"
     assert asked == ["Claude Code-credentials"]
+
+
+def _tool(folder: Path, name: str, script: str) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_text(f"#!/bin/sh\n{script}\n")
+    (folder / name).chmod(0o755)
+
+
+def test_only_a_logged_in_account_runs_the_works(tmp_path, monkeypatch, capsys):
+    """#6064: a leftover ~/.claude beat a logged-in Codex, and a logged-out Codex passed. Each
+    CLI is asked, only those logged in are written, and with none the person is asked."""
+    tools = tmp_path / "bin"
+    monkeypatch.setenv("PATH", f"{tools}:/usr/bin:/bin")
+    monkeypatch.setenv("AGENTDECK_CONFIG", str(tmp_path / "config.toml"))
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".codex").mkdir()
+    _tool(tools, "claude", "echo '{\"loggedIn\": false}'")
+    _tool(tools, "codex", "echo 'Not logged in' >&2; exit 1")
+    with pytest.raises(setup_init.NeedsPerson) as stop:
+        setup_init.step_config(tmp_path, "THEN")
+    assert "claude auth login` or `" in stop.value.ask and "codex login`" in stop.value.ask
+    assert not (tmp_path / "config.toml").exists()
+
+    _tool(tools, "codex", "echo 'Logged in using ChatGPT'")
+    assert setup_init.step_config(tmp_path, "THEN") == "codex:codex"
+    config = load_config(tmp_path / "config.toml")
+    assert [(a.provider, a.label) for a in config.accounts] == [("codex", "codex")]
+    # A rerun reads the file back, and still asks.
+    assert setup_init.step_config(tmp_path, "THEN") == "codex:codex"
+    # An older setup wrote the logged-out Claude too, and reviews would go to it.
+    text = (tmp_path / "config.toml").read_text()
+    leftover = f'[[accounts]]\nprovider = "claude_code"\nlabel = "main"\nconfig_dir = "{tmp_path}'
+    (tmp_path / "config.toml").write_text(f'{text}\n{leftover}/.claude"\n')
+    with pytest.raises(setup_init.NeedsPerson) as stop:
+        setup_init.step_config(tmp_path, "THEN")
+    assert "claude_code:main" in stop.value.ask and "codex:codex" not in stop.value.ask
+    (tmp_path / "config.toml").write_text(text)
+    # A CLI that cannot answer is a failure to fix, not a login to ask for.
+    _tool(tools, "codex", "echo 'bad config' >&2; exit 1")
+    with pytest.raises(setup_init.SetupError, match="bad config"):
+        setup_init.step_config(tmp_path, "THEN")
+
+
+def test_the_machine_is_checked_first_and_lingering_is_a_persons_step(tmp_path, monkeypatch):
+    """#6064: a missing ``gh`` stopped the run only after the App was made, and a host that
+    refuses lingering failed a setup that already ran."""
+    monkeypatch.setattr("sys.platform", "linux")
+    tools = tmp_path / "bin"
+    _tool(tools, "git", "")
+    _tool(tools, "systemctl", "exit 0")
+    monkeypatch.setenv("PATH", str(tools))
+    with pytest.raises(setup_init.SetupError, match="install gh first"):
+        setup_init.step_machine()
+    _tool(tools, "gh", "")
+    setup_init.step_machine()
+    _tool(tools, "systemctl", "exit 1")
+    with pytest.raises(setup_init.SetupError, match="own login session"):
+        setup_init.step_machine()
+
+    monkeypatch.setenv("PATH", f"{tools}:/usr/bin:/bin")
+    _tool(tools, "loginctl", '[ "$1" = show-user ] && echo no || exit 1')
+    with pytest.raises(setup_init.NeedsPerson, match="sudo loginctl enable-linger"):
+        setup_init.step_linger("THEN")
+    _tool(tools, "loginctl", '[ "$1" = show-user ] && echo yes || exit 1')
+    setup_init.step_linger("THEN")
+
+
+def test_the_services_find_tools_kept_outside_the_system_folders(tmp_path, monkeypatch):
+    """#6064: a CLI installed with nvm or npm passed setup and was missing for the deck. The
+    deck's own gh shim is never put there but the real gh behind it is, the folders systemd
+    gave stay, and a rerun without such tools takes the file away."""
+    from agentdeck import launchd
+
+    npm, shim = tmp_path / "node 100%" / "bin", tmp_path / "gh-shim"
+    _tool(npm, "claude", "")
+    _tool(shim, "gh", "")
+    real_gh, system = tmp_path / "gh-real", tmp_path / "system"
+    _tool(real_gh, "gh", "")
+    _tool(system, "systemctl", "echo LANG=C; echo \"PATH=\\$'/usr/bin:/opt/my own/bin'\"")
+    monkeypatch.setenv("PATH", f"{system}:{shim}:{npm}:{real_gh}")
+    setup_init.write_path_dropins(tmp_path, tmp_path)
+    dropins = sorted(tmp_path.glob("*.service.d/agentdeck-init-path.conf"))
+    assert [d.parent.name for d in dropins] == [
+        "agentdeck-codex.service.d",
+        "agentdeck-poller@.service.d",
+        "agentdeck-services.service.d",
+        "agentdeck.service.d",
+    ]
+    text = dropins[0].read_text()
+    folders = f"{tmp_path}/node 100%%/bin:{real_gh}:/usr/local/bin:/usr/bin:/bin:/opt/my own/bin"
+    assert f'{folders}"' in text and "gh-shim" not in text
+    assert str(npm) in launchd.environment(tmp_path)["PATH"].split(":")
+    monkeypatch.setenv("PATH", f"{system}:/usr/bin")
+    setup_init.write_path_dropins(tmp_path, tmp_path)
+    assert not list(tmp_path.glob("*.service.d/agentdeck-init-path.conf"))
+
+
+def test_only_the_review_skill_is_installed(tmp_path, monkeypatch):
+    """#6064: reviews run the rate-my-pr skill, which setup never installed. Each configured
+    account gets it, with no other bundled skill and no lessons."""
+    claude, codex = tmp_path / "claude", tmp_path / "codex"
+    claude.mkdir()
+    codex.mkdir()
+    config = tmp_path / "config.toml"
+    accounts = [("claude_code", "main", str(claude)), ("codex", "codex", str(codex))]
+    config.write_text(setup_init.config_text((ROOT / "config.example.toml").read_text(), accounts))
+    monkeypatch.setenv("AGENTDECK_CONFIG", str(config))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    setup_init.step_review_skill()
+    for home in (claude, codex):
+        assert [p.name for p in home.iterdir()] == ["skills"]
+        assert [p.name for p in (home / "skills").iterdir()] == ["rate-my-pr"]
+        assert (home / "skills" / "rate-my-pr" / "SKILL.md").is_file()
+
+
+def test_a_mac_process_raises_its_open_file_limit(monkeypatch):
+    """agentdeck-foss#2: launchd's 256 is passed within hours. Never above the hard limit,
+    never lowered, and Linux is left alone."""
+    import resource
+
+    from agentdeck.local_bin import raise_open_file_limit
+
+    unlimited = resource.RLIM_INFINITY
+    limits, seen = [(256, unlimited), (256, 1024), (9000, unlimited)], []
+    monkeypatch.setattr(resource, "getrlimit", lambda which: limits.pop(0))
+    monkeypatch.setattr(resource, "setrlimit", lambda which, value: seen.append(value))
+    monkeypatch.setattr("sys.platform", "linux")
+    raise_open_file_limit()
+    assert seen == [] and len(limits) == 3
+    monkeypatch.setattr("sys.platform", "darwin")
+    for _ in range(3):
+        raise_open_file_limit()
+    assert seen == [(8192, unlimited), (1024, 1024)]

@@ -80,7 +80,9 @@ FAILED = ("test failed", LINK, "agent", "fix the failing test")
 
 # (id, view, front section, Needs you category, buttons as (action, confirmed)). The page
 # offers no Open: it would only open the page itself (#5899).
+UNREAD = ("pull request unreadable", LINK, "deck", "read again")
 CASES = [
+    ("unreadable", _view("blocked", UNREAD, pulls=((LINK, ""),)), IN_PROGRESS, None, ()),
     ("starting", _view("starting"), IN_PROGRESS, None, ()),
     (
         "working",
@@ -102,6 +104,15 @@ CASES = [
         IN_PROGRESS,
         None,
         (),
+    ),
+    (
+        "early-merge",
+        replace(
+            _view("in review", ("review pending", LINK, "deck", "wait"), ready=3), early_merge=True
+        ),
+        IN_PROGRESS,
+        None,
+        ((MERGE, "3"),),
     ),
     (
         "merge-press",
@@ -163,6 +174,8 @@ def test_every_screen_shows_the_controllers_status(view, section, category, show
     assert not {b.action for b in found if b.action not in (MERGE, "tried_ok")} & RETIRED_ACTIONS
     if not view.known:
         headline = "Unknown"
+    elif any(b.cause == UNREAD[0] for b in view.blockers):
+        headline = "Deck can’t read a pull request"
     elif status.kind == AGENT_IDLE:
         headline = "Waiting for the agent"
     elif view.try_offered:
@@ -197,15 +210,25 @@ def test_every_screen_shows_the_controllers_status(view, section, category, show
     html = templates.get_template("partials/work_detail.html").render(
         section="status", detail=detail, status=status
     )
+    if view.early_merge:
+        assert "Merge when ready" in drawn and "Merge when ready" in html
+        assert 'name="confirmed" value="3"' in html
     assert f'data-work-controller="{view.status if view.known else "unknown"}"' in html
-    # Every blocker with who acts, but the owner's own, which the status box says (#5899).
-    lead = owner[0] if owner and status.kind == "controller_owner" else None
+    # Every blocker with who acts, but the one the status box says (#5899, #5948).
+    lead = view.lead
+    if lead is not None:
+        assert lead.cause in status.summary or lead.next_step in status.summary
     for blocker in view.blockers:
         listed = f'data-blocker-cause="{blocker.cause}" data-blocker-party="{blocker.party}"'
         assert (listed in html) == (blocker != lead)
-    assert ("Work Controller: " in html) == (lead is None)
+    # The raw Controller status is the headline's; Next is not the summary again (#5948).
+    assert "Work Controller: " not in html
+    if lead is not None and lead.party != "owner":
+        assert "data-wk-next" not in html
+    # Its pull requests once: the Result lists them, so the status box does not (#5948).
+    assert {o.url for o in card.outputs} >= {pull.url for pull in view.pulls}
     for pull in view.pulls:
-        assert f'data-controller-pull="{pull.ref}"' in html
+        assert f'data-controller-pull="{pull.ref}"' not in html
     for action in ("approve_merge", "ship_now", "release", "start"):
         assert f'value="{action}"' not in html
     # Open chat leads to the chat the Controller started the Work in (#5886); none before.
@@ -251,6 +274,15 @@ def test_an_agents_move_is_working_only_while_a_chat_runs():
     status, sections = shown(agent, 1)
     assert (status.tone, status.headline) == (ACTIVE, "Working")
     assert len(sections.active) == 1 and sections.waiting == ()
+
+    from agentdeck.work_chats import WAIT, state_of
+
+    for working in (0, 1):
+        status, sections = shown(_view("blocked", UNREAD, pulls=((LINK, ""),)), working)
+        assert not sections.active and state_of(sections.waiting[0]) == WAIT
+        assert sections.waiting[0].line == "Will retry on the next scan"
+        assert status.headline == "Deck can’t read a pull request"
+        assert shown(_view("blocked", UNREAD, CLOSED), working)[1].needs_you
 
     deck = _view("in review", TESTS)
     status, sections = shown(deck, 0)
@@ -336,6 +368,57 @@ def _page(card):
     )
 
 
+@pytest.mark.parametrize("reply", ["I approve the spec.", "Please revise the proposal."])
+def test_spec_approval_question_takes_priority_over_opening_a_pull(tmp_path, monkeypatch, reply):
+    from test_work_story import _app, _insight, _interaction
+
+    from agentdeck.config import WorkControllerRepository
+    from agentdeck.models import TranscriptEvent
+    from agentdeck.web.work_view import _attention
+    from agentdeck.work_controller.controller import agent_brief
+
+    repo = WorkControllerRepository(repository=WORK.repository)
+    question = "Do you approve this spec for implementation?"
+    for issue in (WORK.work_id, ""):
+        brief = agent_brief(issue, repo, branch="agent/example")
+        assert "Only after publication" in brief and "Only explicit approval" in brief
+        assert question in brief
+        # #6042: the spec opens with a part the owner can decide from.
+        assert 'fold the rest under "Details for the agent"' in brief
+        assert "$AGENTDECK_URL/api/guide/plan-check" in brief
+        assert "Put the short part in the question." in brief
+    from agentdeck.work_controller.policy import NO_PULL_STEP
+
+    missing = ("no pull request", WORK.work_id, "agent", NO_PULL_STEP)
+    card = _card(_view("blocked", missing, pulls=()), rows={}, registered=())
+    assert front_row(card, current=True).section != NEEDS_YOU
+    assert NO_PULL_STEP in _page(card)
+    app = _app(tmp_path)
+    state = app.state.app_state
+    session = state.sessions["claude_code:test:worker"]
+
+    def current():
+        return replace(card, attention=_attention(app, _insight().insights, None, {}))
+
+    session.last_role, session.last_text, session.last_event_seq = "agent", question, 1
+    state.reconcile_open_question(session, (TranscriptEvent(1, "assistant", question),))
+    with monkeypatch.context() as patch:
+        _interaction(patch, "question", question)
+        form = current()
+        assert form.attention[0].interaction == "question"
+    for waiting in (form, current()):
+        row = front_row(waiting, current=True)
+        assert row.section == NEEDS_YOU and row.attention.category == NEEDS_ANSWER
+        status = _page(waiting) if waiting is form else work_status(waiting).summary
+        assert question in status and missing[-1] not in status
+        assert work_status(waiting).next == "your answer"
+
+    session.last_role, session.last_text, session.last_event_seq = "user", reply, 2
+    state.reconcile_open_question(session, (TranscriptEvent(2, "user", reply),))
+    assert question not in work_status(current()).summary
+    assert work_status(current()).kind == AGENT_IDLE
+
+
 def test_a_live_try_shows_the_agents_note_once_under_a_plain_headline():
     try_live = ("try it live", WORK.work_id, "owner", NOTE)
     card = _card(_view("blocked", try_live, ready=36))
@@ -384,11 +467,11 @@ def test_a_date_the_owner_set_holds_the_controllers_ask_until_then():
     assert front_row(card, current=True).section == IN_PROGRESS
 
 
-def test_an_unstarted_controller_work_offers_no_start():
+def test_an_unstarted_controller_work_offers_start():
     card = _card(_view("waiting to start"), start_label="agent")
     attention = operator_attention(card, work_status(card))
     assert attention.category == UNSTARTED
-    assert [b.action for b in buttons(card, attention)] == ["open", "close"]
+    assert [b.action for b in buttons(card, attention)] == ["start", "open", "close"]
 
 
 def test_its_pull_requests_are_the_controllers_links():
@@ -428,6 +511,38 @@ def test_its_pull_requests_are_the_controllers_links():
         (LINK, True),
         (f"{WORK.repository}#9", False),
     ]
+
+    # One the Controller alone links but the deck has cached shows its size and title on the
+    # Result (#5948): only the Controller's links were never read from the cache.
+    tenth = PR.replace("/7", "/10")
+    ten = (f"{WORK.repository}#10", "MERGED")
+    sized = _with_controller(
+        work_facts(WORK, rows=rows, registered=registered),
+        _view("completed", pulls=((LINK, "MERGED"), ten)),
+        {**rows, tenth.lower(): _row("merged", title="Ten")},
+        {},
+    )
+    last = sized.outputs[-1]
+    assert (last.number, last.state, last.title) == (10, "merged", "Ten")
+    assert (last.additions, last.deletions, last.files) == (40, 3, 2)
+    # The status card does not list again a pull request the Result lists; one it does not
+    # (#9, never read) stays.
+    from fastapi.templating import Jinja2Templates
+
+    from agentdeck.web import render
+
+    templates = Jinja2Templates(directory=str(Path(render.__file__).parent / "templates"))
+    render.register_filters(templates)
+    html = templates.get_template("partials/work_detail.html").render(
+        section="status", detail=WorkDetail(card, None, ()), status=work_status(card)
+    )
+    assert f'data-controller-pull="{LINK}"' not in html
+    assert f'data-controller-pull="{WORK.repository}#9"' not in html
+    page = replace(card, outputs=card.outputs[:1])
+    html = templates.get_template("partials/work_detail.html").render(
+        section="status", detail=WorkDetail(page, None, ()), status=work_status(page)
+    )
+    assert f'data-controller-pull="{WORK.repository}#9"' in html
 
 
 def test_it_works_records_the_live_check_and_wakes_with_no_close(tmp_path, monkeypatch):
@@ -552,6 +667,9 @@ async def test_the_works_chat_is_the_one_the_controller_started_on_its_current_l
         f"/chats/{chat.chat_id}",
     )
     assert await opened() == f"/chats/{chat.chat_id}"
+    with monkeypatch.context() as patch:
+        patch.setattr(type(state), "chat_identity_is_durable", False)
+        assert await opened() == f"/sessions/{old_key}"
     built = await card()
     assert (built.main_chat, built.chat_key) == ((old_key, f"/chats/{chat.chat_id}"), old_key)
     assert built.chat_href == f"/chats/{chat.chat_id}"

@@ -1792,6 +1792,14 @@ async def post_session_review_request(request: Request, session_key: str) -> dic
     return await review_request(request, session_key)
 
 
+@router.post("/sessions/{session_key}/design-review")
+async def post_session_design_review(request: Request, session_key: str) -> dict:
+    """Ask the Work Controller for the review of the Work's ``**Design:**`` comment (#5943)."""
+    from .routes_controller import design_review
+
+    return await design_review(request, session_key)
+
+
 @router.post("/sessions/{session_key}/pre-review-done")
 async def post_session_pre_review_done(request: Request, session_key: str) -> dict:
     """The Work agent's Ready: these heads are done and the findings so far handled

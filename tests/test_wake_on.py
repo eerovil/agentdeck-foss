@@ -56,8 +56,6 @@ from agentdeck.wake_on import (
     register_deck_wait,
     registry_path,
     seen_result,
-    settled_head,
-    status_is_ci,
     timeout_message,
 )
 from agentdeck.webhook_tailer import Delivery, WebhookTailer
@@ -1789,176 +1787,27 @@ async def test_a_review_chat_closed_on_github_with_no_verdict_is_asked_again(
     assert answered.id not in {item.id for item in service.registry.all()}, "its verdict won"
 
 
-@pytest.mark.parametrize(
-    ("deploy", "context", "expected"),
-    [
-        ("promote/production", "continuous-integration/drone/pr", True),
-        ("promote/production", "continuous-integration/drone/push", True),
-        ("promote/production", "continuous-integration/drone/promote/production", False),
-        ("promote/production", "continuous-integration/drone/promote/staging", False),
-        ("Promote/Production", "ci/PROMOTE-staging", False),
-        ("promote/production", "Continuous-Integration/Drone/PR", True),  # whatever the case
-        ("promote/production", "ci/promoted", False),  # not a build of a pull request or push
-        ("promote/production", "Vercel", False),  # another service's status may be a deploy
-        ("promote/production", "ci/pusher", False),  # a whole word, not a substring
-        # The manifest may write the deploy's whole name: a build is still a build.
-        ("drone/promote/production", "continuous-integration/drone/pr", True),
-        ("drone/push", "continuous-integration/drone/push", False),  # the deploy itself
-        ("", "continuous-integration/drone/pr", False),  # no deploy named: nothing is sure
-        ("///", "continuous-integration/drone/pr", False),
-        ("promote/production", "", False),
-        ("Vercel", "Vercel", False),
-    ],
-)
-def test_a_commit_status_is_ci_only_beside_a_named_deploy_of_another_kind(
-    deploy, context, expected
-):
-    """#4726: with the status names real Drone repositories report."""
-    assert status_is_ci(deploy, context) is expected
-
-
-def test_green_ci_on_a_ready_head_and_an_already_told_merge_end_without_a_message(
+def test_green_ci_wakes_its_chat_and_an_already_told_merge_ends_without_a_message(
     root, scheduled, clock
 ):
-    """#4253: the release merges a ready head that went green, and its merge notice already
-    told the chat of a merge; a draft's, a failing or a deploy's result still wakes the chat."""
-    ready: list[bool] = [True]
+    """#5953: green CI on a commit wait always wakes its chat; the release that settled it
+    at a ready head is gone (#5829). A merge the release's notice already told the chat of
+    still ends without a message (#4253)."""
     notices: list[str] = []
-    notes: dict[str, tuple[str, str]] = {}
     service = settling_service(
-        root,
-        scheduled,
-        clock,
-        ready_head=lambda request: ready[0],
-        release_notices=lambda chat_id, since: list(notices),
-        note=lambda chat, note_id, text: notes.setdefault(note_id, (chat, text)) is not None,
+        root, scheduled, clock, release_notices=lambda chat_id, since: list(notices)
     )
-
-    def status(delivery, state):
-        deliver(
-            root,
-            event="check_suite",
-            delivery=delivery,
-            action="completed",
-            check_suite={"head_sha": SHA, "conclusion": state, "app": {"name": "ci"}},
-        )
-        drain(service)
-
-    first = register(service, commit=f"eerovil/agentdeck@{SHA}")
-    status("g1", "success")
-    assert scheduled == [] and service.registry.all() == ()
-    # #4306: a pending note instead, once per chat and commit.
-    note_id = f"wake-on:ci-green:{first.chat_id}:eerovil/agentdeck@{SHA}"
-    assert list(notes) == [note_id] and f"CI passed at {SHA[:12]}" in notes[note_id][1]
-    register(service, commit=f"eerovil/agentdeck@{SHA}")
-    status("g1b", "success")
-    assert scheduled == [] and len(notes) == 1
-    # A note not kept is the silence of before.
-    service._note = lambda chat, note_id, text: False
-    register(service, commit=f"eerovil/agentdeck@{SHA}")
-    status("g1c", "success")
-    assert scheduled == [] and service.registry.all() == ()
-    register(service, commit=f"eerovil/agentdeck@{SHA}")
-    status("r1", "failure")
-    assert len(scheduled) == 1  # a failure wakes, ready or not
-    # A deploy at that head is not CI, in either form GitHub sends it: a deployment status,
-    # or a commit status as Vercel sends. Its result still wakes the chat waiting on it.
     register(service, commit=f"eerovil/agentdeck@{SHA}")
     deliver(
         root,
-        event="deployment_status",
-        delivery="p1",
-        action="created",
-        deployment_status={"state": "success", "environment": "preview"},
-        deployment={"sha": SHA},
-    )
-    drain(service)
-    assert len(scheduled) == 2 and "deployment to preview" in scheduled[1].text
-    register(service, commit=f"eerovil/agentdeck@{SHA}", name="Vercel")
-    deliver(root, event="status", delivery="p2", state="success", sha=SHA, context="Vercel")
-    drain(service)
-    assert len(scheduled) == 3 and "commit status Vercel" in scheduled[2].text
-    # #4726: Drone reports CI as a commit status. Where the manifest names the deploy status,
-    # a green status that is not of its kind is CI the deck settles; the deploy and its
-    # staging sibling, a red one, and any status in a repository naming no deploy still wake.
-    drone = "continuous-integration/drone/"
-    names = {"eerovil/agentdeck": "promote/production"}
-    service._deploy_name = lambda repository: names.get(repository, "")
-
-    def commit_status(delivery, context, state="success", name=""):
-        fields = {"name": name} if name else {}
-        register(service, commit=f"eerovil/agentdeck@{SHA}", **fields)
-        deliver(root, event="status", delivery=delivery, state=state, sha=SHA, context=context)
-        drain(service)
-
-    commit_status("d1", drone + "pr")
-    commit_status("d1b", drone + "pr", name="continuous-integration/drone/pr")
-    commit_status("d1c", drone + "push")  # a wait naming no check waited for CI as a whole
-    assert len(scheduled) == 3 and service.registry.all() == ()
-    # #5105: a wait naming the push build waits for the image a preview or a tester needs,
-    # which the merge does not do: its green result wakes the chat, ready head or not.
-    commit_status("d2", drone + "push", name="continuous-integration/drone/push")
-    assert len(scheduled) == 4 and service.registry.all() == ()
-    assert "commit status continuous-integration/drone/push" in scheduled[3].text
-    del scheduled[3:]
-    commit_status("d3", drone + "promote/production")
-    commit_status("d4", drone + "promote/staging")
-    commit_status("d5", drone + "pr", state="failure")
-    assert [item.text.split(" finished: ")[0].split()[-3] for item in scheduled[3:]] == [
-        drone + "promote/production",
-        drone + "promote/staging",
-        drone + "pr",
-    ]
-    names.clear()
-    commit_status("d6", drone + "pr")
-    assert len(scheduled) == 7, "no deploy name: any status may be the deploy"
-    names["eerovil/agentdeck"] = "promote/production"
-    ready[0] = False
-    commit_status("d7", drone + "pr")
-    assert len(scheduled) == 8, "a draft's green status still wakes"
-    del scheduled[3:]
-    ready[0] = True
-    # A named check suite or check run is no pull request's build either: it wakes.
-    register(service, commit=f"eerovil/agentdeck@{SHA}", name="ci")
-    status("g1d", "success")
-    register(service, commit=f"eerovil/agentdeck@{SHA}", name="build image")
-    deliver(
-        root,
-        event="check_run",
-        delivery="g1e",
+        event="check_suite",
+        delivery="g1",
         action="completed",
-        check_run={"head_sha": SHA, "name": "build image", "conclusion": "success"},
+        check_suite={"head_sha": SHA, "conclusion": "success", "app": {"name": "ci"}},
     )
     drain(service)
-    assert len(scheduled) == 5 and service.registry.all() == ()
-    assert "build image" in scheduled[4].text
-    del scheduled[3:]
-    # A read at the timeout finding a named wait's check run beside a pull request's build.
-    pr_build = (drone + "pr",)
-    assert wake_on.merge_test_wait("drone", pr_build)
-    assert not wake_on.merge_test_wait("drone", pr_build, runs=True)
-    assert wake_on.merge_test_wait("", (), runs=True)
-    ready[0] = True
-    service._deploy_name = lambda repository: ""
-    ready[0] = False  # a draft, or a head the cache does not know
-    register(service, commit=f"eerovil/agentdeck@{SHA}")
-    status("g2", "success")
-    assert len(scheduled) == 4 and scheduled[3].text.startswith(ROUTINE_LINE)
-    # #4253 review: the cached row the deck reads, in order: ready, merged, then green CI
-    # landing after the merge, which the release's deploy wait carries on from: no message.
-    # A pull request closed without a merge settles nothing.
-    row = {"state": "OPEN", "isDraft": False, "headRefOid": SHA.upper(), "mergedAt": None}
-    service._ready_head = lambda request: settled_head(row, request.sha)
-    register(service, commit=f"eerovil/agentdeck@{SHA}")
-    row.update(state="MERGED", mergedAt="2026-11-11T07:00:00Z")
-    status("g3", "success")
-    assert len(scheduled) == 4 and service.registry.all() == ()
-    row.update(state="CLOSED", mergedAt=None)
-    register(service, commit=f"eerovil/agentdeck@{SHA}")
-    status("g4", "success")
-    assert len(scheduled) == 5
-    assert not settled_head({**row, "state": "OPEN", "isDraft": True}, SHA)
-    assert not settled_head({"state": "OPEN", "headRefOid": "f" * 40}, SHA)
+    assert len(scheduled) == 1 and service.registry.all() == ()
+    del scheduled[:]
 
     def merged(delivery, number):
         deliver(
@@ -1976,7 +1825,7 @@ def test_green_ci_on_a_ready_head_and_an_already_told_merge_end_without_a_messag
     register(service, pull_request="eerovil/agentdeck#13")
     merged("m1", 12)
     merged("m2", 13)
-    assert len(scheduled) == 6 and "agentdeck#13 was merged" in scheduled[5].text
+    assert len(scheduled) == 1 and "agentdeck#13 was merged" in scheduled[0].text
     assert service.registry.all() == ()
     assert merge_notice_told(
         ["work-release:x:live-check:EeroVil/AgentDeck#12,o/r#1"], "eerovil/agentdeck#12"

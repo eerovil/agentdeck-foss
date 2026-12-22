@@ -44,6 +44,8 @@ const ASSETS = [
   '/static/side_chat.js',
   '/static/side_chat_panel.js',
   '/static/rollback.js',
+  '/static/work_shots.js',
+  '/static/work_presentations.js',
   '/static/session_navigation.js',
   '/static/chats_front.js',
   '/static/inbox_rows.js',
@@ -258,7 +260,10 @@ function fetchWithin(req, ms) {
 // did before #4591. The cache holds one deploy's files, so a copy whose `?v=`
 // differs is still this deploy's.
 const LATE = Symbol('late');
-function assetWithin(req, cache, ms) {
+async function assetWithin(req, cache, ms) {
+  // This very address, `?v=` included, that the server said never changes: no need to ask (#6046).
+  const kept = await cache.match(req);
+  if (kept && /\bimmutable\b/.test(kept.headers.get('Cache-Control') || '')) return kept;
   const controller = typeof AbortController === 'function' ? new AbortController() : null;
   const cached = () => cache.match(req, { ignoreSearch: true });
   const network = (controller ? fetch(req, { signal: controller.signal }) : fetch(req))
@@ -309,7 +314,8 @@ self.addEventListener('fetch', (event) => {
   const managed = url.pathname.startsWith('/static/') || url.pathname === '/manifest.webmanifest';
   if (!managed) return;
 
-  // Network-first: this is an always-online dashboard, so fetch the live asset
+  // A file this deploy's server marked as unchanging comes from the cache. Any
+  // other is network-first: fetch the live asset
   // (a changed app.css/sse.js shows up immediately, no stale copy), update the
   // cache, and fall back to the cache only when the network is unreachable or
   // has not started answering within ASSET_LIMIT_MS (#4591).

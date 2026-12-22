@@ -5,9 +5,9 @@ process once per overview pass (``views``) for every listed Work in a managed re
 keeps the answers here, and ``gather_facts`` puts each on its Work's facts, so the front
 page, Needs you, the Work page and the agent's Work read all show the same one.
 
-A Work the services process has no decision for yet (it just started) or cannot be asked
-about reads as unknown: never stopped, finished or waiting for the owner, and it offers no
-control that needs a decision.
+A Work the services process has no decision for yet (it just started, and the Work is not
+stored as completed, #6047) or cannot be asked about reads as unknown: never stopped,
+finished or waiting for the owner, and it offers no control that needs a decision.
 """
 
 from __future__ import annotations
@@ -65,11 +65,22 @@ class ControllerView:
     pulls: tuple[Pull, ...] = ()
     ready_seq: int | None = None
     why: str = ""
+    early_merge: bool = False
 
     @property
     def owner_blockers(self) -> tuple[Blocker, ...]:
         # A refused close is shown on the Work page and blocks nothing (spec 5, #5827).
         return tuple(b for b in self.blockers if b.party == OWNER and b.cause != "close refused")
+
+    @property
+    def lead(self) -> Blocker | None:
+        """The blocker the Work's status line states (``work_story.controller_story``): the
+        owner's first, else the first anyone else acts on. The page lists it nowhere else
+        (#5948). None while the Controller's decision is unknown."""
+        if not self.known:
+            return None
+        others = (b for b in self.blockers if b.party != OWNER)
+        return next(iter(self.owner_blockers), None) or next(others, None)
 
     def has(self, cause: str, party: str = OWNER) -> bool:
         return any(b.cause == cause and b.party == party for b in self.blockers)
@@ -83,7 +94,11 @@ class ControllerView:
     @property
     def press_offered(self) -> bool:
         """Merge is offered: the Controller waits for the owner's press of this Ready."""
-        return self.known and self.ready_seq is not None and self.has(NEEDS_PRESS)
+        return (
+            self.known
+            and self.ready_seq is not None
+            and (self.early_merge or self.has(NEEDS_PRESS))
+        )
 
     @property
     def try_offered(self) -> bool:
@@ -147,6 +162,7 @@ def parse(raw: Any) -> ControllerView:
             status=str(raw.get("status") or ""),
             blockers=blockers,
             pulls=tuple(pulls),
+            early_merge=raw.get("early_merge") is True,
             ready_seq=int(seq) if isinstance(seq, int) and not isinstance(seq, bool) else None,
         )
     except (AttributeError, TypeError, ValueError):

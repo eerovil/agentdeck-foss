@@ -16,9 +16,10 @@ from __future__ import annotations
 import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import datetime
 from typing import Any
 
-from . import wayfinder_map
+from . import wayfinder_map, work_timeline
 from .models import IssueRef
 from .work import WorkRef
 from .work_story import FINISHED, IN_PROGRESS, NEEDS_YOU, QUIET, FrontRow
@@ -302,7 +303,7 @@ def _folded(
             key=lambda row: (not working_now(row), _PLACE.get(_place(row), len(_PLACE))),
         )
     activity = [row.card.last_activity for row in (own, *children) if row.card.last_activity]
-    # Steps left for a person in a folded child show on the row too (#5039), like a star.
+    # Steps left for a person in a folded child show on the row too (#5039).
     # Several lists add up to one count; the label says "items", since it no longer knows
     # whether they are steps or questions.
     asking = [row.card for row in (own, *children) if row.card.for_person_count]
@@ -310,7 +311,6 @@ def _folded(
     for_person = asking[0].for_person if len(asking) == 1 else f"{count} items" if asking else ""
     card = replace(
         own.card,
-        starred=any(row.card.starred for row in (own, *children)),
         for_person=for_person,
         for_person_count=count,
         last_activity=max(activity) if activity else None,
@@ -437,6 +437,13 @@ class TreeLine:
     # A child that needs the owner: its own strongest control, acting on its own Work (D9).
     card: Any = None
     button: Any = None
+    # An epic's part (#5958): which colour its dot is ("done", "you", "working", "waiting"),
+    # when its chat last moved, and the size of every pull request it linked, merged or open:
+    # (additions, deletions, files), None while any of them is not in the cache.
+    kind: str = "waiting"
+    last: datetime | None = None
+    size: tuple[int, int, int] | None = None
+    pulls: int = 0
 
 
 @dataclass(frozen=True)
@@ -451,20 +458,51 @@ class WorkTree:
     # A wayfinder map's diagram of its sub-issues (#3627, ``wayfinder_map``), drawn in place of
     # the list; None for any other parent issue.
     diagram: Any = None
+    # The parts' starts, merges and completions, for the epic's timeline (#5958).
+    events: tuple[work_timeline.Event, ...] = ()
+
+    @property
+    def epic(self) -> bool:
+        """An epic's page (#5958): sub-issues listed, not drawn as a map."""
+        return bool(self.children) and self.diagram is None
 
     @property
     def done(self) -> str:
         return f"{self.counts[0]}/{self.counts[1]} done" if self.counts else ""
 
     @property
-    def finished(self) -> tuple[TreeLine, ...]:
-        """The finished sub-issues: folded shut under the open ones (#4990), so a long epic's
-        list leads with the work still going."""
-        return tuple(child for child in self.children if child.finished and not child.needs_you)
+    def parts(self) -> tuple[TreeLine, ...]:
+        """The sub-issues in one list, the one whose chat moved last on top (owner, #5958);
+        finished ones stay in it, dimmed, in place of #4990's fold. One with no time known
+        keeps GitHub's order, after those with one."""
+        known = sorted((c for c in self.children if c.last is not None), key=_newest_first)
+        return (*known, *(c for c in self.children if c.last is None))
 
     @property
-    def unfinished(self) -> tuple[TreeLine, ...]:
-        return tuple(child for child in self.children if not child.finished or child.needs_you)
+    def tally(self) -> dict[str, int]:
+        """How many parts are of each kind, for the epic's status card (#5958)."""
+        found = dict.fromkeys(("you", "working", "waiting", "done"), 0)
+        for child in self.children:
+            found[child.kind] = found.get(child.kind, 0) + 1
+        return found
+
+    @property
+    def size(self) -> tuple[int, int, int, int] | None:
+        """The parts' sizes summed, with how many pull requests: (additions, deletions,
+        files, pulls); None when no part has a known size."""
+        sized = [child for child in self.children if child.size is not None and child.pulls]
+        if not sized:
+            return None
+        return (
+            sum(c.size[0] for c in sized),
+            sum(c.size[1] for c in sized),
+            sum(c.size[2] for c in sized),
+            sum(c.pulls for c in sized),
+        )
+
+
+def _newest_first(child: TreeLine) -> float:
+    return -child.last.timestamp() if child.last is not None else 0.0
 
 
 def label_in(ref: WorkRef, home: WorkRef) -> str:
@@ -487,16 +525,30 @@ def tree_line(
     for it, else whether its issue is open or closed."""
     closed = state.lower() == "closed"
     button = None
+    last = None
     if row is not None:
         status = row.line or row.status.headline
         needs = row.section == NEEDS_YOU
         controls = row.buttons if needs else ()
         button = controls[0] if controls else None
         finished = row.section == FINISHED
+        working = working_now(row)
+        last = row.card.last_activity
+        outputs = tuple(row.card.outputs) + tuple(getattr(row.card, "earlier_outputs", ()))
+        sizes = [(o.additions, o.deletions, o.files) for o in outputs]
+        pulls = len(outputs)
+        size = (
+            tuple(sum(column) for column in zip(*sizes, strict=True))
+            if sizes and all(None not in item for item in sizes)
+            else None
+        )
     else:
         status = "Closed" if closed else "Open"
         needs = False
         finished = closed
+        working = False
+        pulls, size = 0, None
+    kind = "you" if needs else "done" if finished else "working" if working else "waiting"
     return TreeLine(
         work_id=ref.work_id,
         href=href,
@@ -508,4 +560,95 @@ def tree_line(
         finished=finished,
         card=row.card if button is not None else None,
         button=button,
+        kind=kind,
+        last=last,
+        size=size,
+        pulls=pulls,
     )
+
+
+def with_parts(
+    children: Sequence[TreeLine],
+    refs: Sequence[WorkRef],
+    rows: Mapping[str, Sequence[tuple]] | None,
+    sizes: Mapping[str, tuple[int, int, int] | None],
+) -> tuple[tuple[TreeLine, ...], tuple[work_timeline.Event, ...]]:
+    """An epic's parts with their newest activity, size and timeline events (#5958).
+
+    ``rows`` is ``Db.epic_part_rows`` (None when it could not be read: the parts stay as
+    they are); ``sizes`` maps a lowercased ``owner/repo#n`` to its cached source size. A part
+    keeps its front-page row's last activity; one without a row takes its newest record."""
+    if rows is None:
+        return tuple(children), ()
+    when = work_timeline._when
+    newest: dict[str, list[datetime]] = {}
+    pulls: dict[str, list[str]] = {}
+    events: list[work_timeline.Event] = []
+    by_id = {ref.work_id: ref for ref in refs}
+    titles = {child.work_id: child for child in children}
+
+    def label(work_id: str) -> str:
+        child = titles.get(work_id)
+        return child.label if child is not None else work_id
+
+    merged: set[tuple[str, str]] = set()
+    # The Controller's merges, then the older record's (its time is the merge's too).
+    merges = [*rows.get("merges", ())]
+    for work_id, pull, at, was_merged in rows.get("pulls", ()):
+        pulls.setdefault(work_id, []).append(str(pull))
+        if (moment := when(at)) is not None:
+            newest.setdefault(work_id, []).append(moment)
+        if was_merged:
+            merges.append((work_id, pull, at))
+    for work_id, pull, at in merges:
+        moment = when(at)
+        if moment is None or not pull or (work_id, str(pull).lower()) in merged:
+            continue
+        merged.add((work_id, str(pull).lower()))
+        newest.setdefault(work_id, []).append(moment)
+        size = sizes.get(str(pull).lower())
+        said = f" · +{size[0]}/−{size[1]}" if size else ""
+        events.append(work_timeline.Event(
+            moment, "merge", f"{label(work_id)} merged {work_timeline._short(str(pull))}{said}",
+            "deck", _title_of(titles.get(work_id)), work_timeline._pull_url(str(pull)), tone="ok",
+        ))  # fmt: skip
+    for work_id, event, at in rows.get("lifecycle", ()):
+        if (moment := when(at)) is None:
+            continue
+        newest.setdefault(work_id, []).append(moment)
+        if event == "completed":
+            events.append(work_timeline.Event(
+                moment, "done", f"{label(work_id)} done", "deck",
+                _title_of(titles.get(work_id)), tone="ok",
+            ))  # fmt: skip
+        elif event == "started":
+            events.append(work_timeline.Event(
+                moment, "start", f"{label(work_id)} started", "deck", _title_of(titles.get(work_id))
+            ))  # fmt: skip
+    for repository, number, at in rows.get("notes", ()):
+        moment = when(at)
+        if moment is None or not repository or number is None:
+            continue
+        for work_id, ref in by_id.items():
+            if ref.repository.casefold() == str(repository).casefold() and ref.number == number:
+                newest.setdefault(work_id, []).append(moment)
+    found = []
+    for child in children:
+        last = child.last or max(newest.get(child.work_id, ()), default=None)
+        named = pulls.get(child.work_id, [])
+        if not named:
+            # None on record: what its front-page row knows stands.
+            found.append(replace(child, last=last))
+            continue
+        known = [sizes.get(pull.lower()) for pull in named]
+        size = (
+            tuple(sum(column) for column in zip(*known, strict=True))
+            if all(item is not None for item in known)
+            else None
+        )
+        found.append(replace(child, last=last, size=size, pulls=len(named)))
+    return tuple(found), tuple(events)
+
+
+def _title_of(child: TreeLine | None) -> str:
+    return child.title if child is not None else ""

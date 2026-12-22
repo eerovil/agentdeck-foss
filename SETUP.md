@@ -14,12 +14,13 @@ on it and opens a pull request.
   as launchd agents while the person is logged in, so the deck runs while the Mac is awake;
   the agents' memory caps, the host CPU bars and keeping chats alive across a runtime
   restart are Linux-only. On Windows, tell the person and stop.
-- `git`, Python 3.12 or newer, and [uv](https://docs.astral.sh/uv/) (uv can fetch the
+- `git`, GitHub's command line tool [`gh`](https://cli.github.com), Python 3.12 or newer, and [uv](https://docs.astral.sh/uv/) (uv can fetch the
   Python). Install uv with the person's agreement if it is missing; on macOS `brew install uv`
-  or the installer on uv's page. On macOS, `git` comes with the Xcode command line tools.
+  or the installer on uv's page. `gh` must be installed but need not be logged in; when it is,
+  setup can create the repository itself. On macOS, `git` comes with the Xcode command line tools.
 - Claude Code or the Codex CLI logged in. The deck's agents use that account and its usage
-  limits. The setup command checks Claude's login the way the deck's agents will see it (on
-  macOS that differs from a folder merely existing) and asks the person to log in if needed.
+  limits. The setup command asks each one whether it is logged in, the way the deck's agents
+  will see it, uses only those that are, and asks the person to log in if none is.
 
 ## 2. Ask the person one thing
 
@@ -64,11 +65,12 @@ If the wait ends first, or GitHub leaves the browser on a page that does not loa
 exits 3 asking for the address that page shows; pass it with `--app-code '<address>'` as the
 `THEN:` line says.
 
-Other person steps it may stop at: logging Claude Code in for the deck's agents, creating the
+Other person steps it may stop at: logging Claude Code or Codex in for the deck's agents, creating the
 repository on GitHub (when `gh` is not logged in here; an empty repository gets its README from
 the setup itself) and installing the App on the account with that repository, choosing
 **Only select repositories**. It also stops if the App could change CI files or was given every
-repository, and says what the person should change.
+repository, and says what the person should change. On some Linux machines the last step asks
+for one `sudo` command that keeps the deck running after logout.
 
 ## 5. Hand over
 
@@ -79,48 +81,30 @@ Tell the person, in a few lines:
   `docs/self-hosting-tips.md` (Tailscale) rather than changing the address to `0.0.0.0`;
 - to press **New work**, pick the repository and write a small task, for example "Add a
   hello-world script that prints Hello, world";
-- that the agent opens a pull request, and they press **Merge** on the Work page when they
+- that the agent opens a pull request, another agent reviews it, and they press **Merge** on the Work page when they
   are happy with it.
 
-## Optional: automatic code reviews
+## Reviews
 
-Off until the person asks for them: each review spends the account's usage. Then every pull
-request of a Work is reviewed before it can merge, all of the Work's pull requests together, in
-one call to the model with no tools. It needs Linux with systemd; on a Mac leave it off.
+Another agent reviews every pull request before it can merge, and sends what it finds back to the
+agent that wrote it. Reviews run on a Claude account, or on Codex when the deck has no Claude account, and count
+towards its usage limits, like the Work itself. The person's **Merge** press is always asked for after the review.
 
-Add this to `~/.config/agentdeck/config.toml`, with the `label` of the Claude account in its
-`[[accounts]]` (a deck with only Codex uses `"codex"` and `"codex:<label>"`):
-
-```toml
-[review]
-reviewer = "claude"
-pool_account = "claude_code:<label>"
-```
-
-Restart the dashboard and the Work services (`systemctl --user restart agentdeck.service
-agentdeck-services.service`). The reviews turn on by themselves within minutes; while something
-holds them, the Work services' log says what
-(`journalctl --user-unit agentdeck-services.service`). When the account has no room, a review waits for it.
-
-Reviews that run as a chat (the review of a design, or code reviews with `chat_reviews = true`)
-also need the review skill `rate-my-pr`: run `scripts/install-skills.sh` in `~/agentdeck` once.
-
-## Updating an existing Mac deck
-
-A Mac deck set up before the Work services had a launchd job of their own (#4454) has no
-`com.agentdeck.services` job, so no new issue becomes a Work, **Merge** fails and the
-missed-start backstop never runs; the dashboard's top bar shows a red **services down** pill.
-After pulling the new code (`git -C ~/agentdeck pull && cd ~/agentdeck && uv sync`), run
+## Updating
 
 ```sh
-~/agentdeck/.venv/bin/agentdeck-launchd
+git -C ~/agentdeck pull && cd ~/agentdeck && uv sync
 ```
 
-It adds only the deck's launchd jobs launchd does not know and leaves the loaded ones alone, so
-it stops no chat. Its log is `~/Library/Logs/agentdeck/services.log`. If you started
-`agentdeck services` by hand in a terminal meanwhile, stop it: the new job waits, retrying,
-until that one is gone. Rerunning `agentdeck-init` also installs the job, but restarts the
-runtime and every chat it holds.
+Then run the setup command from step 4 again, with the same `--login` and `--repo`. It keeps
+everything that is there, adds what a newer version needs and restarts the dashboard and the Work
+services. Do this also on a deck where **New work** files an issue but no agent starts: decks set
+up before 22 December 2026 have no `[work_controller]` settings, and this adds them.
+
+- On Linux the runtime, which holds the chats, keeps running its old code. When no chat is
+  working, restart it with `systemctl --user restart agentdeck-codex`.
+- On a Mac the setup command restarts the runtime too, which stops the chats it holds, so run it
+  when none is working.
 
 ## Do not
 

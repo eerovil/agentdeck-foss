@@ -115,9 +115,9 @@ def stopped_card(
     """The card for a chat that has stopped working.
 
     Whether there is attention at all is decided elsewhere: the chat is at rest
-    and has moved since it was last opened (#2599). This function never decides
-    that, so it always returns a card. Every branch here only chooses the
-    words, picking the most specific true reason the chat stopped.
+    and has moved since it was last opened (#2599), or has an open box (#5998).
+    This function never decides that, so it always returns a card. Every branch here
+    only chooses the words, picking the most specific true reason the chat stopped.
 
     Nothing about GitHub appears below, deliberately. A merged pull request, a
     closed issue, a fresh review and a red build all leave the chat exactly as it
@@ -125,8 +125,8 @@ def stopped_card(
     card that exists for its own reason.
 
     There is no clock here either. Attention is not earned by resting and not
-    retired by resting; opening the chat clears it, and so does the chat working
-    again.
+    retired by resting; opening the chat clears it, unless a box is still open
+    (#5998), and so does the chat working again.
     """
     key = session.key
 

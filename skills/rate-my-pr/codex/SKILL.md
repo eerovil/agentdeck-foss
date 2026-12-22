@@ -59,6 +59,13 @@ arguments (`[effort] [PR#]`), what effort scales (the correctness fan-out only �
 the architecture pass always runs), the correctness and architecture lanes, the
 verdict, and the exact output format.
 
+Receive all of it before you review: a long output is cut short, and about a third of Codex
+reviewers missed part of the rules that way (#6031). Print it with `cat` in a tool call of
+its own, joined with no diff or other file, and allow about 12,000 tokens of output. Codex cuts
+a long output in the middle, so check both that there is no `tokens truncated` marker in it and
+that its last section, *Notes for every sub-reviewer*, arrived; if either check fails, read the
+missing part first.
+
 Invocation examples:
 - `rate-my-pr` — correctness and architecture review of the working diff, in one chat (effort `solo`).
 - `rate-my-pr high` — a wider correctness read on the working diff, still in one chat.

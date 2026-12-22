@@ -154,8 +154,11 @@ async def test_whole_deck_routes_return_current_in_memory_state(tmp_path):
             }
         ]
     }
-    assert "private" not in str(sessions)
-    assert "1234" not in str(sessions)
+    # The chat id is a random UUID hex and can contain "1234" by chance
+    # (about 1 run in 230), so leave it out of the pid leak check.
+    visible = str(sessions).replace(chat_id, "")
+    assert "private" not in visible
+    assert "1234" not in visible
     assert usage["stale_after_s"] == 900.0
     assert usage["usage"] == [
         {

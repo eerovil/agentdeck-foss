@@ -371,6 +371,8 @@ class WorkFacts:
     # What its agent left for a person (#5039), as "2 steps, 1 question"; "" for none.
     for_person: str = ""
     for_person_count: int = 0
+    # The box its own chat left open while it works (#6045): session key, question ids.
+    working_box: tuple[str, tuple[str, ...]] | None = None
     # Its front-page emoji (#4969, ``work_emoji``), "" before one is given.
     emoji: str = ""
     # No agent works on it (``work_overview.unstarted_issues``, #3558): the ownership label
@@ -537,6 +539,49 @@ def discovery_urls(
     return tuple(dict.fromkeys(url for url in urls if url))
 
 
+def output_from_row(
+    url: str, found_by: str, row: Mapping[str, Any], checks: Mapping[str, Mapping[str, Any]]
+) -> OutputFact:
+    """One pull request as the Work shows it, from its cached row (``{}`` when the deck never
+    resolved it) and its ``merge_checks`` rows by lowercased URL."""
+    where = pull_identity(url)
+    state = pull_state(row)
+    head = str(row.get("headRefOid") or "")
+    mergeable, merge_state = (
+        merge_answer(checks.get(url.lower()), head) if state not in _SETTLED else ("", "")
+    )
+    repository, number = where if where is not None else ("", 0)
+    additions, deletions, files = source_size(row) or (None, None, None)
+    new_lines, new_files = new_source_size(row) or (None, None)
+    return OutputFact(
+        url,
+        repository,
+        number,
+        found_by,
+        state,
+        head,
+        base=str(row.get("baseRefName") or ""),
+        head_branch=str(row.get("headRefName") or ""),
+        additions=additions,
+        deletions=deletions,
+        files=files,
+        new_lines=new_lines,
+        new_files=new_files,
+        draft=bool(row.get("isDraft")),
+        auto_merge=state not in _SETTLED and armed(row),
+        never_ran=(never_ran(row, checks.get(url.lower())) if state not in _SETTLED else ()),
+        mergeable=mergeable,
+        merge_state=merge_state,
+        file_list=_complete_file_list(row),
+        head_at=(
+            head_committed_at(checks.get(url.lower()), head) if state not in _SETTLED else None
+        ),
+        title=str(row.get("title") or ""),
+        body=page_text(row.get("body")),
+        merged_at=_stamp(row.get("mergedAt")) if state == MERGED else None,
+    )
+
+
 def work_facts(
     ref: WorkRef | None,
     *,
@@ -568,49 +613,7 @@ def work_facts(
         if url.lower() in seen:
             continue
         seen.add(url.lower())
-        row = rows.get(url.lower()) or {}
-        where = pull_identity(url)
-        state = pull_state(row)
-        head = str(row.get("headRefOid") or "")
-        mergeable, merge_state = (
-            merge_answer(checks.get(url.lower()), head) if state not in _SETTLED else ("", "")
-        )
-        repository, number = where if where is not None else ("", 0)
-        additions, deletions, files = source_size(row) or (None, None, None)
-        new_lines, new_files = new_source_size(row) or (None, None)
-        outputs.append(
-            OutputFact(
-                url,
-                repository,
-                number,
-                found_by,
-                state,
-                head,
-                base=str(row.get("baseRefName") or ""),
-                head_branch=str(row.get("headRefName") or ""),
-                additions=additions,
-                deletions=deletions,
-                files=files,
-                new_lines=new_lines,
-                new_files=new_files,
-                draft=bool(row.get("isDraft")),
-                auto_merge=state not in _SETTLED and armed(row),
-                never_ran=(
-                    never_ran(row, checks.get(url.lower())) if state not in _SETTLED else ()
-                ),
-                mergeable=mergeable,
-                merge_state=merge_state,
-                file_list=_complete_file_list(row),
-                head_at=(
-                    head_committed_at(checks.get(url.lower()), head)
-                    if state not in _SETTLED
-                    else None
-                ),
-                title=str(row.get("title") or ""),
-                body=page_text(row.get("body")),
-                merged_at=_stamp(row.get("mergedAt")) if state == MERGED else None,
-            )
-        )
+        outputs.append(output_from_row(url, found_by, rows.get(url.lower()) or {}, checks))
     earlier = frozenset(getattr(round_, "earlier", None) or ())
     return WorkFacts(
         ref=ref,

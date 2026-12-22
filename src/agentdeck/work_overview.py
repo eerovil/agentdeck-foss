@@ -30,7 +30,7 @@ from .chat_use import ChatUse
 from .issue_context import identity
 from .models import BACKGROUND_TASK_ACTIVITY, IssueRef
 from .poller_engine.schedules import LABEL as SCHEDULE_LABEL
-from .triage import KIND_FINISHED
+from .triage import CAUSE_PENDING_INTERACTION, KIND_FINISHED
 from .work import Work, WorkEvidence, WorkProjection, WorkRef
 from .work_date import WorkDate
 from .work_derived import PARKED_LABEL, first_sentence
@@ -87,7 +87,9 @@ def attribute_insights(
 
     A card belongs to a Work only when its chat is a member of exactly that one Work. A chat
     working on two Works cannot say which of them its problem is about, so its card stays a
-    chat-level card rather than being copied onto both (M2M, #2138).
+    chat-level card rather than being copied onto both (M2M, #2138). An open box is the
+    exception (#5998): it waits for the person whichever Work it is about, so every Work of the
+    chat shows it, as the Work API's ``questions`` do, and one answer clears it from them all.
     """
     owned: dict[str, list[Any]] = {}
     works_by_chat: dict[str, tuple[WorkRef, ...]] = {}
@@ -97,8 +99,9 @@ def attribute_insights(
         if chat_id not in works_by_chat:
             works_by_chat[chat_id] = projection.works_for_chat(chat_id)
         works = works_by_chat[chat_id]
-        if len(works) == 1:
-            owned.setdefault(works[0].work_id, []).append(insight)
+        if len(works) == 1 or getattr(insight, "cause", "") == CAUSE_PENDING_INTERACTION:
+            for work in works:
+                owned.setdefault(work.work_id, []).append(insight)
     return owned
 
 
@@ -587,6 +590,8 @@ class WorkCard:
     # What its agent left for a person (#5039), as "2 steps, 1 question": a ✋ on the row.
     for_person: str = ""
     for_person_count: int = 0
+    # The box its own chat left open while it works (#6045): session key, question ids.
+    working_box: tuple[str, tuple[str, ...]] | None = None
     # Its emoji (#4969, ``work_emoji``): leads the front-page row's title. "" without one.
     emoji: str = ""
     # No agent works on it (#3558): an open issue without its repository's ownership label.
@@ -747,6 +752,7 @@ def build_work_card(
         date=facts.date,
         for_person=facts.for_person,
         for_person_count=facts.for_person_count,
+        working_box=facts.working_box,
         emoji=facts.emoji,
         start_label=facts.start_label,
         staging=facts.staging,

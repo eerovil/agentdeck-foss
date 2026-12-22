@@ -15,10 +15,11 @@ Work does not offer at that moment, and a Work that needs nobody offers nothing.
 - ``merge`` and ``tried_ok`` on a Controller Work are its owner's press, which the Work
   Controller records (#5826). Every other press of the retired release, router and spec gate
   (``RETIRED_ACTIONS``) is refused as unavailable (#5829).
+- ``start`` adds the ownership label for normal Controller intake (#5980).
 - ``close`` closes the source issue, of a Work not started (#3562) or one whose merges are
   done (#4631).
 
-``close``, which carries no one's authority, goes to GitHub as the repository owner's
+``start`` and ``close`` go to GitHub as the repository owner's
 non-human authority. The Poller's board commands (``/merge``, ``/claude``) were retired
 with its cards (#2895, #3025).
 
@@ -80,7 +81,6 @@ RETIRED_ACTIONS = frozenset(
         MERGE,
         RELEASE,
         SHIP_NOW,
-        START,
         TRIED_OK,
     }
 )
@@ -166,7 +166,7 @@ class Refused(Exception):
 class Step:
     """The one external write an action makes.
 
-    ``kind`` is ``close``: the source issue, with ``body`` as the close reason.
+    ``body`` is the reason for close or the ownership label for start.
     """
 
     kind: str
@@ -192,6 +192,8 @@ def plan(action: str, card: Any, attention: OperatorAttention | None) -> Step:
     ref = WorkRef.from_work_id(card.work_id)
     if ref is None:
         raise Refused("This Work has no GitHub issue to act on.", 422)
+    if action == START and card.start_label:
+        return Step("start", ref.repository, ref.number, card.start_label)
     if action == CLOSE:
         return Step("close", ref.repository, ref.number, "completed")
     raise Refused(f"{label} is not a write the deck makes.", 422)
@@ -289,6 +291,9 @@ class ActionButton:
     #: phone opens from a front-page row's link to the Work (``chat_href``), as the row does.
     chat_key: str = ""
     chat_href: str = ""
+    #: Offered but not the suggested step: an Inbox card shows it small, once opened
+    #: (#6067).
+    quiet: bool = False
 
 
 # A person's sign-off on a Work whose issue closed (#2510): this deck's record only.
@@ -357,6 +362,8 @@ def _label(action: str, card: Any) -> str:
     nothing, so it does not say close (#5826)."""
     if action == TRIED_OK and getattr(card, "controller", None) is not None:
         return CONTROLLER_TRIED
+    if action == MERGE and card.controller.early_merge:
+        return LABELS[APPROVE_MERGE]
     return LABELS[action]
 
 
@@ -371,7 +378,7 @@ def controller_buttons(card: Any) -> tuple[ActionButton, ...]:
     """A Controller Work's owner control on its front-page row (#5826): Merge for the Ready
     it shows, or It works; none while the Controller asks the owner for nothing of these."""
     if ready := controller_ready(card):
-        return (ActionButton(MERGE, LABELS[MERGE], confirm=CONFIRMS[MERGE], confirmed=ready),)
+        return (ActionButton(MERGE, _label(MERGE, card), confirm=CONFIRMS[MERGE], confirmed=ready),)
     view = getattr(card, "controller", None)
     if view is not None and view.try_offered:
         return (ActionButton(TRIED_OK, CONTROLLER_TRIED),)
@@ -417,21 +424,29 @@ def buttons(
     The front page's row and the Work page show the same list; ``page`` drops Inspect, which
     only opens the page it is already on.
     """
+    early = page and controller_ready(card) and card.controller.early_merge
     if attention is None:
-        return ()
+        return controller_buttons(card) if early else ()
     found: list[ActionButton] = []
+    if early and MERGE not in attention.actions:
+        found.extend(controller_buttons(card))
     for action in attention.actions:
         if action in WRITES:
             confirm = CONFIRMS.get(action, "")
             merged = any(output.state == "merged" for output in card.outputs)
-            if action == CLOSE and attention.category != UNSTARTED and merged:
-                # Its merges are done (#4631): reopening the issue undoes it. With nothing
-                # merged the work may be half done, so it asks first.
-                confirm = ""
+            quiet = False
+            if action == CLOSE:
+                # Its merges are done (#4631): closing is the suggested step, and reopening
+                # the issue undoes it. With nothing merged the work may be half done, so it
+                # asks first and stays quiet (#6067).
+                quiet = attention.category == UNSTARTED or not merged
+                confirm = confirm if quiet else ""
             # The Ready the page shows: a press from an older page is refused (#5826).
             confirmed = controller_ready(card) if action == MERGE else ""
             label = _label(action, card)
-            found.append(ActionButton(action, label, confirm=confirm, confirmed=confirmed))
+            found.append(
+                ActionButton(action, label, confirm=confirm, confirmed=confirmed, quiet=quiet)
+            )
         elif action == ANSWER:
             found.extend(_chat_button(action, LABELS[action], card, page, chat))
         elif action == OPEN:

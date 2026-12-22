@@ -616,6 +616,23 @@
     result.appendChild(note);
   });
 
+  // Draft only (#6035): the tick sends its message, and goes back when the deck refused it.
+  document.addEventListener('change', function (e) {
+    var form = e.target.closest && e.target.closest('form[data-draft-only]');
+    if (!form) return;
+    form.elements.message.value = e.target.checked ? form.dataset.on : form.dataset.off;
+    form.requestSubmit();
+  });
+
+  document.addEventListener('htmx:afterRequest', function (e) {
+    var form = e.detail && e.detail.elt;
+    if (!form || !form.matches || !form.matches('form[data-draft-only]')) return;
+    var xhr = e.detail.xhr;
+    if (!xhr || xhr.status < 400 || xhr.status > 499) return;
+    var box = form.querySelector('input[type=checkbox]');
+    box.checked = !box.checked;
+  });
+
   // Finish on a front-page row (#3287) takes the row away on the press: the deck records it
   // at once, but the push that moves it to Recently finished waits for a whole rebuild. A
   // refusal or no answer puts it back, since the Work may not have finished. A push that lands

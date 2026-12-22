@@ -91,8 +91,7 @@ markers = [
     # is also a browser test, so `-m 'not browser'` still drops them all. It
     # exists so a change that cannot reach sw.js or the shell can drop ~59s of
     # serial browser time without dropping the rest of the browser tier (#1837).
-    # `scripts/select_suite.py` decides when that is allowed; do not hand-pick it.
-    "serviceworker: drives a real service-worker claim (implies browser; see scripts/select_suite.py)",
+    "serviceworker: drives a real service-worker claim (implies browser)",
     "issue_refresh: lets the issue-list refresher actually run (see conftest)",
     "chats_front: `/` is the chats page, as for a browser that chose nothing (see conftest)",
 ]

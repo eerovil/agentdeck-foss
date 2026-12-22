@@ -35,6 +35,8 @@
     .live-activity { color: var(--warn); font-size: 12px; max-width: 30%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .live-activity::before { content: "● "; animation: live-pulse 1.2s ease-in-out infinite; }
     @keyframes live-pulse { 50% { opacity: .3; } }
+    /* Still on a phone, as in app.css (#6046). */
+    @media (hover: none) and (pointer: coarse) { .live-activity::before { animation: none; } }
     .live-bar > :not(.live-title) { flex: none; }
     .live-bar > .live-activity { flex: 0 1 auto; min-width: 0; }
     /* Up to eight versions: the chooser scrolls sideways rather than push Reload and Changes off a phone. */

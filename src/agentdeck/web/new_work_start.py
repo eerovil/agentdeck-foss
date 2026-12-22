@@ -24,6 +24,7 @@ import uuid
 from typing import Any
 
 from .. import new_work
+from ..pending_events import refused_before_write
 from ..work_controller.controller import agent_brief, prepare_worktree
 
 log = logging.getLogger(__name__)
@@ -91,8 +92,9 @@ async def start_agent(request: Any, repo: Any, into: Any, press: str, body: str)
         return {"early": "none", "reason": f"checkout: {exc}"[:300]}
     options = start_options(request, account, repo.repository)
     text = agent_brief("", repo, into, branch=str(detail["branch"]), asked=body)
+    injector = get_injector(request)
     try:
-        result = await get_injector(request).start_new(
+        result = await injector.start_new(
             account,
             provider,
             cwd,
@@ -102,19 +104,34 @@ async def start_agent(request: Any, repo: Any, into: Any, press: str, body: str)
             client_action_id=detail["token"],
             session_token=str(detail["token"]),
             role="work",
+            # A person pressed it, so a full account does not refuse it (#559, #6022).
+            past_cap=True,
         )
+        if result.accepted:
+            # Only queued so far: the runtime can still refuse it (#6022).
+            result = await injector.new_start_answer(account.key)
     except Exception as exc:  # noqa: BLE001 - it may have started: the token tells
         log.exception("new work: the early start of %s gave no answer", press)
         return {"early": "uncertain", "reason": type(exc).__name__}
+    if result is None:
+        return {"early": "uncertain", "reason": "the runtime gave no answer"}
     if result.accepted:
         return {"early": "started"}
-    if getattr(result, "write_uncertain", False):
+    if not refused_before_write(result):
         return {"early": "uncertain", "reason": str(result.reason or "")}
     return {"early": "none", "reason": str(result.reason or "the runtime refused it")}
 
 
 def begin(
-    request: Any, store: Any, repo: Any, into: Any, press: str, fields: dict, body: str
+    request: Any,
+    store: Any,
+    repo: Any,
+    into: Any,
+    press: str,
+    fields: dict,
+    body: str,
+    *,
+    spec_only: bool,
 ) -> str:
     """Record the press and start its agent beside the create, holding the press's filing
     claim. Returns the claim's holder, for ``end_filing``."""
@@ -125,6 +142,9 @@ def begin(
     )
     holder = uuid.uuid4().hex
     store.claim(f"nw-file:{press}", holder, FILING_CLAIM_S, _now())
+    # The agent starts before it can read the label. Keep the saved filing body intact.
+    if spec_only:
+        body = f"Spec-only Work. Write a proposal first and wait for approval.\n\n{body}"
     task = asyncio.get_running_loop().create_task(
         _run_start(request, store, repo, into, press, body)
     )

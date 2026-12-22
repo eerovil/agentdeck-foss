@@ -9,6 +9,9 @@
 
 {% block content %}
 {% include "partials/session_sidebar_head.html" %}
+{#- New work first, on a row of its own that scrolls away (#6041): in the pinned line it
+    crowded the project tabs (#5324). #}
+{% include "partials/new_work.html" %}
 {# One line of counts, then every starred Work (#4121), then the rest by how much they need the
    owner (#3818, replacing #3578's order of a Work's life): Needs answer, Ready for merge, Needs review and Release blocked,
    Needs retry and Work error, Working now, the quick tidy-ups (Issue closed, Not started),
@@ -144,11 +147,13 @@
 {#- The counts, the empty headers and Other activity's fold, before the parser goes on. #}
 <script>if (window.AgentDeckFront) AgentDeckFront.apply();</script>
 {% include "partials/new_chat.html" %}
-{% include "partials/new_work.html" %}
 {# The board in one line, and the ways off this page. #}
 <footer class="front-board" id="front-board" sse-swap="works-board" hx-swap="innerHTML">
   {%- set part = "board" %}{% include "partials/work_front.html" %}
 </footer>
+{#- How Works are tested (#5922, #5908): outside the board, so its live update keeps it;
+   short enough for one line on a phone or in the chats column, the long form as its title. #}
+<p class="front-tests" title="Tests: each Work's agent runs its own; the whole suite runs every night at 03:00.">Tests: agents run their own; full suite nightly at 03:00.</p>
 {#- The other front page (#5763, `chats_front.html`); the choice is kept per browser. #}
 <p class="front-switch"><a href="/?front=chats">Chats view</a></p>
 {% endblock %}

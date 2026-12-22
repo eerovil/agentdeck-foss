@@ -9,9 +9,11 @@ from agentdeck.db import Db
 from agentdeck.inject import InjectionService
 from agentdeck.models import Account, Capability, InjectResult, Session, SessionStatus
 from agentdeck.pending_events import (
+    GUIDE_NOTE_WINDOW,
     NOTES_END,
     NOTES_HEADING,
     PendingEvents,
+    guide_note,
     split_notes,
     with_notes,
 )
@@ -328,3 +330,101 @@ def test_a_shown_message_splits_back_into_its_notes_and_itself():
     assert split_notes(with_notes(notes, "Hi\n\nthere")) == (notes, "Hi\n\nthere")
     for own in ("Hi", "", f"What is this?\n\n{with_notes(notes, 'x')}", f"{NOTES_HEADING} cut"):
         assert split_notes(own) == ([], own)
+
+
+# --- a changed separate guide (#6012) ---
+
+
+def guide_deck(tmp_path):
+    """A deck with one real chat that began before any guide changed."""
+    db = Db(tmp_path / "control.db")
+    chat = db.ensure_session_chats(["codex:test:sid"])[0].chat_id
+    notes, service = deck(tmp_path, {"codex:test:sid": chat, "codex:test:new": "unknown"})
+    notes.store.record_guide_texts({"epics": "e1", "waits": "w1"})
+    return notes, service, chat
+
+
+async def test_a_changed_guide_is_told_once_with_the_next_message(tmp_path):
+    notes, service, chat = guide_deck(tmp_path)
+    provider = Provider()
+    await send(service, provider, "first run", tmp_path=tmp_path)
+    notes.store.record_guide_texts({"epics": "e1", "waits": "w1"})
+    await send(service, provider, "nothing changed", tmp_path=tmp_path)
+    assert provider.sent == ["first run", "nothing changed"]
+
+    notes.store.record_guide_texts({"epics": "e2", "waits": "w1", "brand-new": "b1"})
+    assert provider.sent == ["first run", "nothing changed"], "a changed guide wakes nothing"
+    await send(service, provider, "hello", tmp_path=tmp_path)
+    assert provider.sent[-1] == with_notes([guide_note("epics")], "hello")
+    assert "GET $AGENTDECK_URL/api/guide/epics" in provider.sent[-1]
+
+    # A restart on the same text, and the record's prune, do not tell it again.
+    notes.store.record_guide_texts({"epics": "e2", "waits": "w1", "brand-new": "b1"})
+    notes.prune(datetime.now(UTC) + timedelta(days=20))
+    await send(service, provider, "again", tmp_path=tmp_path)
+    assert provider.sent[-1] == "again"
+
+    # Going back to the old text is a change too.
+    notes.store.record_guide_texts({"epics": "e1", "waits": "w1", "brand-new": "b1"})
+    await send(service, provider, "back", tmp_path=tmp_path)
+    assert provider.sent[-1] == with_notes([guide_note("epics")], "back")
+
+    notes.prune(datetime.now(UTC) + GUIDE_NOTE_WINDOW + timedelta(days=1))
+    assert not notes.store._conn.execute("SELECT id FROM pending_events").fetchall()
+
+
+async def test_only_the_newest_note_per_guide_waits(tmp_path):
+    notes, service, chat = guide_deck(tmp_path)
+    refusing = Provider(InjectResult(False, reason="busy"), InjectResult(False, reason="busy"))
+    notes.store.record_guide_texts({"epics": "e2", "waits": "w1"})
+    await send(service, refusing, "one", tmp_path=tmp_path)
+    assert [n["text"] for n in notes.waiting(chat)] == [guide_note("epics")]
+    notes.store.record_guide_texts({"epics": "e3", "waits": "w2"})
+    await send(service, refusing, "two", tmp_path=tmp_path)
+    assert [n["text"] for n in notes.waiting(chat)] == [guide_note("epics"), guide_note("waits")]
+
+
+async def test_a_chat_begun_after_the_change_gets_no_note(tmp_path):
+    notes, _service, _chat = guide_deck(tmp_path)
+    notes.store.record_guide_texts({"epics": "e2", "waits": "w1"})
+    later = notes.store.ensure_session_chats(["codex:test:new"])[0].chat_id
+    assert later != "unknown"
+    fresh = PendingEvents(notes.store, lambda key: [later, key])
+    assert fresh.claim("codex:test:new", "a1", lambda _notes: True) == []
+    # Nor does one no chat row names yet: it has only just begun.
+    unnamed = PendingEvents(notes.store, lambda key: [key])
+    assert unnamed.claim("codex:test:unnamed", "a2", lambda _notes: True) == []
+
+
+async def test_a_guide_note_that_cannot_be_made_never_stops_the_message(tmp_path):
+    notes, service, _chat = guide_deck(tmp_path)
+    notes.store._conn.execute("DROP TABLE guide_texts")
+    provider = Provider()
+    await send(service, provider, "hello", tmp_path=tmp_path)
+    assert provider.sent == ["hello"]
+
+
+def test_switching_the_mac_tool_on_is_not_a_changed_guide(monkeypatch):
+    from agentdeck import mac_runner
+    from agentdeck.providers.instructions import guide_topic_fingerprints, guide_topics
+
+    monkeypatch.setattr(mac_runner, "configured", lambda: False)
+    off = guide_topic_fingerprints()
+    monkeypatch.setattr(mac_runner, "configured", lambda: True)
+    on = guide_topic_fingerprints()
+    assert set(on) == set(guide_topics())
+    assert set(on) - set(off) == {"mac-runner"}
+    assert all(on[topic] == off[topic] for topic in off)
+
+
+def test_a_web_start_records_the_guides_it_serves(tmp_path, monkeypatch):
+    from agentdeck import app as app_module
+    from agentdeck.config import AppConfig
+
+    monkeypatch.setattr(app_module, "guide_topic_fingerprints", lambda: {"epics": "e1"})
+    path = tmp_path / "control.db"
+    app = app_module.create_app(AppConfig(accounts=[], db_path=path))
+    rows = app.state.control_db._conn.execute(
+        "SELECT topic, fingerprint, changed_at FROM guide_texts"
+    )
+    assert [tuple(row) for row in rows] == [("epics", "e1", None)]

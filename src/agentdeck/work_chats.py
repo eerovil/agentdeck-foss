@@ -11,12 +11,13 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, fields
 from datetime import UTC, datetime
 from functools import cached_property
 
-from .work_attention import ISSUE_CLOSED, NEEDS_ANSWER, UNSTARTED
+from .work_actions import ActionButton
+from .work_attention import ISSUE_CLOSED, NEEDS_ANSWER, START, UNSTARTED
 from .work_facts import MERGED
 from .work_overview import WorkCard
 from .work_story import FINISHED, IN_PROGRESS, NEEDS_YOU, FrontRow, FrontSections
@@ -32,6 +33,9 @@ LIVE = "live"  # merged, its live check still to come
 TRY = "try"  # live, and only a person can see whether it works
 DONE = "done"
 PARK = "park"
+# The states that fold once nothing has moved for ``work_story.IDLE_AFTER`` (#6047): the ones
+# that neither work nor wait for the person.
+FOLDS = frozenset({WAIT, LIVE, DONE, PARK})
 
 _FLOOR = datetime.min.replace(tzinfo=UTC)
 # ``<kind> until 14:20`` or ``until Dec 18 09:00`` (``clock``): the next look.
@@ -63,15 +67,20 @@ class ChatRow:
     unread: bool = False
     # The newest thing that makes it unread: "Mark all read" reads up to this, no further.
     newest: datetime | None = None
-    starred: bool = False
     # Needs you only: what the stop sound tells a new stop by (``work_stop_sound.js``).
     category: str = ""
     stopped_at: datetime | None = None
     unseen: bool = False
     # The old page's group it is in, when a link can ask for that group alone (``_groups``).
     group: str = ""
+    # Quiet for two days with nothing new to read and no step left for the person: under
+    # "Show quiet chats" (#6047).
+    quiet: bool = False
     # The Work a swipe to the left finishes: only when nothing but Finish is left to do.
     finish: str = ""
+    # When a child leads the row, Start acts on that child, not its parent.
+    start_href: str = ""
+    start: ActionButton | None = None
 
     @cached_property
     def revision(self) -> str:
@@ -219,7 +228,12 @@ def chat_row(
     new = row.unseen and (read is None or row.stopped_at is None or row.stopped_at > read)
     unread = new or replied(row, opened)
     stopped = [row.stopped_at] if new and row.stopped_at is not None else []
+    start = None
+    if row.section == NEEDS_YOU and row.attention and START in row.attention.actions:
+        start = next(button for button in row.buttons if button.action == START)
     return ChatRow(
+        start=start,
+        start_href=row.actor.href if start else "",
         work_id=card.work_id,
         href=card.href,
         chat_href=row.opens.chat_href,
@@ -234,11 +248,11 @@ def chat_row(
         at=_placed(row, state, since or {}),
         unread=unread,
         newest=max([*_said(row), *stopped], default=None) if unread else None,
-        starred=row.starred,
         category=getattr(row.attention, "category", "") if row.section == NEEDS_YOU else "",
         stopped_at=row.stopped_at,
         unseen=new,
         group=group,
+        quiet=bool(row.idle_days) and state in FOLDS and not unread and not card.for_person_count,
         finish=row.finish_all_id if row.section == NEEDS_YOU else "",
     )
 
@@ -268,10 +282,20 @@ def chat_rows(
 ) -> tuple[ChatRow, ...]:
     """Every Work the front page lists, once each, the newest first."""
     groups = _groups(front)
-    rows = [
+    return _newest_first(
         chat_row(row, since=since, opened=opened, group=groups.get(row.card.work_id, ""))
         for row in front.rows
-    ]
-    rows.sort(key=lambda row: row.work_id)
-    rows.sort(key=lambda row: row.at or _FLOOR, reverse=True)
-    return tuple(rows)
+    )
+
+
+def star_rows(
+    front: FrontSections, *, since: Mapping[str, datetime] | None = None
+) -> tuple[ChatRow, ...]:
+    """The faces above the list: every starred Work, a sub-issue as its own (#6055)."""
+    return _newest_first(chat_row(row, since=since) for row in front.starred)
+
+
+def _newest_first(rows: Iterable[ChatRow]) -> tuple[ChatRow, ...]:
+    found = sorted(rows, key=lambda row: row.work_id)
+    found.sort(key=lambda row: row.at or _FLOOR, reverse=True)
+    return tuple(found)

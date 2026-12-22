@@ -70,6 +70,7 @@ def test_primary_session_guide_covers_agentdeck_action_contracts():
     assert "Otherwise start with one focused investigation" in epics
     assert "Open another only if you can state the unanswered question" in epics
     assert "how different answers would change what you implement" in epics
+    assert "Before filing parts, group related work and explain why each extra chat and PR" in epics
     assert "file and start ready implementation parts within the authorized scope" in epics
     assert (
         "Wait for the fix to finish and measure the live result against the goal before"
@@ -201,6 +202,19 @@ def test_session_guide_requires_concise_updates_and_handoffs_for_every_role():
         assert "Every turn must conclude its user-facing work with a final response" in flat
         assert "The final response completes the turn" in flat
         assert "`GET $AGENTDECK_URL/api/guide/prototype`" in flat
+        for brief in (flat, codex):
+            assert "Only when asked to visualize or present a change" in brief
+            assert "`GET $AGENTDECK_URL/api/guide/show-change`" in brief
+    presentation = " ".join(guide_topics()["show-change"].split())
+    for phrase in (
+        "screenshots of the actual app",
+        "before and after",
+        "fictional data",
+        "no screen or no safe capture",
+        "phone width",
+        "/api/guide/prototype",
+    ):
+        assert phrase in presentation
     # #3136: workers kept posting screenshots and mockups when asked to prototype.
     # Served on request since #4459.
     prototype = " ".join(guide_topics()["prototype"].split())
@@ -239,6 +253,10 @@ def test_session_guide_requires_concise_updates_and_handoffs_for_every_role():
 #: chats; the counter-rule sits beside "recommend measuring first" so both are read at once.
 #: 27_800 since #5732: the owner's rule for faults under once a year, with when to leave one
 #: and when to ask; any chat may find such a fault, so it is needed before every fix.
+#: 28_700 since #5988: the owner approved asking "plan first?" and telling a doubled price
+#: before building; both act before any code, so no later pointer can carry them. How to hold
+#: and price the other parts is served with the epics topic.
+#: #5992 restores the earlier ceiling by trimming repeated guidance in place.
 SESSION_GUIDE_BUDGET_CHARS = 27_800
 
 
@@ -434,6 +452,19 @@ def test_subagent_rule_reaches_every_claude_role():
         assert "re-read at the cached rate, which costs almost nothing against that limit" in flat
 
 
+def test_only_claude_is_told_how_to_ask_and_keep_working():
+    """#6045: the mark the guide teaches is the one the runtime reads. Codex's own question
+    call returns at once, so the mark would mean nothing there."""
+    from agentdeck.providers.claude_code.worker import KEEP_WORKING_SOURCE
+
+    mark = f'"metadata": {{"source": "{KEEP_WORKING_SOURCE}"}}'
+    for role in GUIDED_ROLES:
+        flat = " ".join(agentdeck_session_instructions(provider="claude_code", role=role).split())
+        assert mark in flat
+        assert "Leave it out for an approval, money, a deploy, a deletion" in flat
+        assert mark not in agentdeck_session_instructions(provider="codex", role=role)
+
+
 def test_subagent_rule_reaches_no_codex_session():
     """#1572: the rule prices a cold cache write against Claude's five-hour
     window, spent by an in-process Agent tool only Claude has. Codex fans out
@@ -556,6 +587,9 @@ def test_guide_tells_a_session_how_to_register_related_work_and_title():
     assert "adds that project's ownership label by itself" in flat_guide
     # The Controller starts each open labelled issue (#5827).
     assert "add the one the shim names (`gh issue edit <n> --add-label" in flat_guide
+    assert "GET $AGENTDECK_URL/works/<owner>/<repo>/<number>/chat" in flat_guide
+    assert "Only a 303 to /chats/<id> or /sessions/<key> confirms a bound chat" in flat_guide
+    assert "report its blockers and next steps or say the start is unconfirmed" in flat_guide
     assert "<issue number>/start" not in flat_guide
     assert "check the issue's labels before you report" in flat_guide
     # Another Work's agent never reads its issue's later edits or comments (#3908).
@@ -709,6 +743,8 @@ def test_work_session_guide_says_what_the_deck_reads_and_names_no_poller():
         assert "map each ID and route to a test" in cases
         assert "same-head recheck" in cases
         assert "Session role: Work agent" in guide
+        assert "Link the GitHub issue" in flat and "the owner can close it" in flat
+        assert "Respect a decision to leave it open" in flat
         # A direct close bypasses the reminder for a turn with no next step (#5468).
         assert (
             "Before recommending a next step, closing or handing work back, check the result "
@@ -730,7 +766,9 @@ def test_work_session_guide_says_what_the_deck_reads_and_names_no_poller():
         assert "/pre-review-done` naming every open pull request and its full head SHA" in flat
         assert "/review-request` with a new `command_id`" in flat
         assert "gh pr create --draft" not in flat and "review-accepted" not in flat
-        assert "design-review" not in flat
+        # The design review is back in the Controller (#5943).
+        assert "design reviewer read your first" in flat and "**Revised design:**" in flat
+        assert "there is no design review step" not in flat
         # The agent checks its own work before Ready; the deck runs the tests after it (#5827).
         assert "Before you report Ready, check the work yourself" in flat
         assert "--verification --session-token" not in flat
@@ -806,12 +844,49 @@ def test_every_guide_prices_each_wish_and_only_a_work_prices_it_again():
             again = "Price the person's wishes again" in flat
             assert again == (role in ("work", "keeper")), role
             if again:
-                assert "Never ask under 200 lines. Over it, ask before going on" in flat
-                assert "about double what you told them (else your first estimate)" in flat
+                assert "Never ask under 200 lines. Over it, stop when the code" in flat
+                assert "passes what you told them by about half" in flat
+                assert "if you told none, double your first estimate" in flat
+                # #5988: the owner asked that no review runs on code that has swollen.
+                assert "Count those lines before every Ready, fix rounds too" in flat
+                assert "do not report Ready or request a review until they answer" in flat
                 assert "one of several wishes is most of it and they were never told" in flat
-                assert "keep or leave out the dearest wish" in flat
-                assert "what each costs and what they lose" in flat
+                assert "Propose changes to the plan, not just the new size" in flat
                 assert "Their answer is the new price told" in flat
+            # #5988: a big change is noticed before it is built, and guesses stay guesses.
+            first = "the price you tell (doubled, see below) is over about 1,000 lines"
+            assert (first in flat) == again, role
+            assert ("the change needs a second Work or" in flat) == again, role
+            # "Rewrite it in Rust" is big although the code does not grow, and the owner's title
+            # is not a choice of the price.
+            assert ("a rewrite is big even if the code does not grow" in flat) == again, role
+            assert ("An issue that asks for something big has not chosen that" in flat) == again
+            assert ("Skip it only if they chose after hearing the price" in flat) == again, role
+            assert ("tell the person double what you read from the code" in flat) == again, role
+            assert "Mark each as such in an issue you file" in flat, role
+
+
+def test_the_big_change_topic_stops_the_agent_and_changes_the_plan():
+    """#5988: the owner wants a swollen change to stop and come back with a changed plan."""
+    topic = " ".join(guide_topics()["big-change"].split())
+    assert "So stop: write no more code, report no Ready" in topic
+    assert "Reshape the existing system first, so the change then fits it easily" in topic
+    assert "price the rework and the change after it together" in topic
+    assert "Cut the requirements" in topic and "what the person loses" in topic
+    assert "do not invent it" in topic
+    assert "Go on as it is. Recommend it only with the reason the other two fail" in topic
+
+
+def test_the_epics_topic_holds_the_other_parts_until_the_whole_is_settled():
+    """#5988: a second chat built and shipped its half while the owner was being asked."""
+    epics = " ".join(guide_topics()["epics"].split())
+    assert "Hold every other part until the whole is settled" in epics
+    assert "unless the person already approved the plan" in epics
+    assert "wait at most 45 minutes" in epics
+    assert "your own Work (`<owner>/<repo>#<n>`, the one to message)" in epics
+    assert "that part's share" in epics
+    assert "not to report Ready until you write again" in epics
+    assert 'Call a part you could not read "unknown", never "not started"' in epics
 
 
 def test_the_replay_topic_says_when_to_suggest_one_and_stays_read_only():
@@ -839,10 +914,19 @@ def test_the_replay_topic_says_when_to_suggest_one_and_stays_read_only():
 
 def test_every_chat_checks_a_spec_or_design_for_plan_made_bugs():
     """#5384: about 1 in 6 real findings were written into the plan (#5365); every chat that
-    posts a spec or design is pointed at the four kinds, served on request."""
+    posts a spec or design is pointed at the four kinds, served on request. #5956: and first asks
+    whether the fix is in the right place. #6010: and keeps the agent's own additions apart from
+    what the person asked for."""
     for provider in ("claude_code", "codex"):
         for role in ("primary", "work"):
             flat = " ".join(agentdeck_session_instructions(provider=provider, role=role).split())
+            assert "Prefer one chat and one reviewable PR" in flat
+            assert "Before splitting, state expected chats, PRs and reviews" in flat
+            assert "Justify each extra chat (helpers too) and PR separately" in flat
+            assert "Count extra reviews" in flat
+            assert "Decide splits yourself" in flat
+            assert "Large context may warrant a chat without another PR" in flat
+            assert "Spare usage never justifies a split" in flat
             assert "A request for ideas alone authorizes no new epic parts" in flat
             assert (
                 "Before filing parts or starting experiments for an epic, read"
@@ -854,10 +938,24 @@ def test_every_chat_checks_a_spec_or_design_for_plan_made_bugs():
                 " `GET $AGENTDECK_URL/api/guide/plan-check`" in flat
             )
     check = " ".join(guide_topics()["plan-check"].split())
+    assert "is this an architecture fault?" in check and "removes the cause" in check
+    # #6010: an agent priced its own limit as the owner's, then cut the owner's wish to save lines.
+    assert "each limit, step or page you added that they did not ask for" in check
+    assert "call it yours in the question too" in check
+    assert "cut your additions first, never what they asked for" in check
+    assert "do in each what X does today, say so in the plan" in check
+    assert "deletes for good, or spends or refunds money, and no earlier answer covers it" in check
     assert "must not quietly count as the safe or finished answer" in check
     assert "two of them want different things" in check and "Say which one wins" in check
     assert "covers every mix of the inputs it splits on" in check
     assert "never goes out when only it changes" in check
+    # #6042: the owner could not follow specs written for the agent that builds them.
+    headings = ("The problem.", "What changes for you.", "What you decide.", "Size and risk.")
+    places = [check.index(f"- **{heading}**") for heading in headings]
+    assert places == sorted(places)
+    assert "at most 150 words" in check and "Details for the agent</summary>" in check
+    assert "go over the limit rather than hide one" in check
+    assert "Put the same first part in the approval question" in check
 
 
 def test_web_research_reaches_claude_and_the_page_reader_reaches_both():

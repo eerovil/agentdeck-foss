@@ -41,7 +41,7 @@
 {%- endmacro -%}
 {%- macro title(item) -%}
 {#- A starred Work (#3116) leads its title with a star, inside it so it adds no line. -#}
-{%- set star %}{% if item.starred %}<span class="fr-star" role="img" aria-label="starred" title="Starred: goes ahead in every queue">★</span>{% endif %}{% endset -%}
+{%- set star %}{% if item.card.starred %}<span class="fr-star" role="img" aria-label="starred" title="Starred: goes ahead in every queue">★</span>{% endif %}{% endset -%}
 {#- Steps its agent left for a person (#5039): a count before the name, so a cut title keeps it. -#}
 {%- set person %}{% if item.card.for_person %}<span class="fr-person" role="img" aria-label="{{ item.card.for_person }} for you" title="{{ item.card.for_person }} for you, in its chat">✋{{ item.card.for_person_count }}</span>{% endif %}{% endset -%}
 {#- An unseen Work (#2283) says so with weight and a dot as well as its row's colour. -#}
@@ -84,6 +84,8 @@
 {%- elif item.trying or item.testing %}{% set side = item.tried %}
 {#- A Controller Work's Merge or It works (#5826), as the rows above offer theirs. -#}
 {%- elif item.controlled %}{% set side = item.controlled %}
+{%- elif op and op.category == "unstarted" %}
+  {%- set side = item.buttons | selectattr("action", "equalto", "start") | list %}
 {%- elif op and op.category == "issue_closed" %}{% set side = [item.finish] %}
 {%- else %}{% set side = [] %}{% endif -%}
 {#- A Needs you row opens its Work page or chat, as before #5341: answering in place and Later
@@ -143,7 +145,7 @@
   {%- elif item.controlled %}
   <span class="fr-side fr-tried">{% for button in item.controlled %}{{ control(item.actor, button) }}{% endfor %}</span>
   {%- elif side %}
-  <span class="fr-side">{{ control(item.actor, item.finish) }}</span>
+  <span class="fr-side">{{ control(item.actor, side[0]) }}</span>
   {%- endif %}
 </article>
 {%- endmacro -%}
@@ -170,7 +172,7 @@
   <a class="fr-body ib-head" href="{{ card.href }}" title="{{ card.source_label }}"{% if opens %} aria-expanded="false"{% else %}{{ row_chat(item) }}{% endif %}>
     <span class="ib-title">
       {%- if card.emoji %}<span class="fr-emoji" aria-hidden="true">{{ card.emoji }}</span>{% endif %}{{ diff_icon(card) }}
-      {%- if item.starred %}<span class="fr-star" role="img" aria-label="starred">★</span>{% endif %}
+      {%- if card.starred %}<span class="fr-star" role="img" aria-label="starred">★</span>{% endif %}
       {%- if card.for_person %}<span class="fr-person" role="img" aria-label="{{ card.for_person }} for you" title="{{ card.for_person }} for you, in its chat">✋{{ card.for_person_count }}</span>{% endif %}
       {{- name }}{% if item.unseen %}<span class="fr-dot" role="img" aria-label="new" title="New since you last opened it"></span>{% endif %}</span>
     <span class="ib-age">{{ age(card) }}</span>
@@ -186,10 +188,16 @@
   {%- elif item.lead %}<a class="fr-tree ib-tree" href="{{ item.lead.card.href }}" data-work-tree="{{ item.lead.card.work_id }}">{{ item.progress }} &rarr;</a>
   {%- else %}<span class="fr-tree ib-tree" data-work-tree>{{ item.progress }}</span>{% endif %}
   {%- endif %}
-  {%- set shown = item.buttons %}
+  {#- A quiet one (Close issue on unfinished work, #6067) shows small, once
+      opened. A folded parent's card never opens: there it is on the sub-issue's Work page. #}
+  {%- set quiet = item.buttons | selectattr("quiet") | list %}
+  {%- set shown = item.buttons | rejectattr("quiet") | list %}
   {%- set main = (shown | rejectattr("href") | list) + (shown | selectattr("action", "equalto", "review") | list) %}
   {%- if main %}
   <div class="ib-actions">{% for button in main %}{{ control(item.actor, button) }}{% endfor %}</div>
+  {%- endif %}
+  {%- if quiet and opens %}
+  <div class="ib-quiet">{% for button in quiet %}{{ control(item.actor, button) }}{% endfor %}</div>
   {%- endif %}
 </article>
 {%- endmacro -%}

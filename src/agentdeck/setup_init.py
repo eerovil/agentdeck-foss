@@ -4,13 +4,15 @@ The manual setup is four files and a dozen commands (``docs/github-setup.md``,
 ``poller/reference/README.md``). This walks the same path and asks only what it cannot
 find out:
 
-1. the deck's ``config.toml``, with the Claude Code and Codex folders that exist here;
+1. the tools it needs, checked before anything is made on GitHub, and the deck's
+   ``config.toml``, with the Claude Code and Codex accounts that are logged in here;
 2. the first project's repository, ``<login>/agent-tasks`` unless another is named;
 3. the deck's own GitHub App, made with GitHub's App-manifest flow (one press of
    "Create", the key comes back here), and its installation;
 4. ``github-authority.toml`` mapping that owner to the App;
 5. a checkout, and a small poller project for the repository (no board, no extensions,
-   merged when a person presses Merge), turned on with ``activate --apply``;
+   merged when a person presses Merge), turned on with ``activate --apply``, and the same
+   repository in the config's ``[work_controller]``, which is what starts its agents (#6064);
 6. the deck's systemd units and the project's timer.
 
 Each step that finds its result already there leaves it alone and says so, so running it
@@ -35,6 +37,7 @@ import socket
 import subprocess
 import sys
 import threading
+import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -43,6 +46,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import poller_host
+from .local_bin import extra_tool_dirs
 from .poller_engine import github_authority
 
 REPO = Path(__file__).resolve().parent.parent.parent
@@ -59,9 +63,10 @@ DECK_UNITS = (
     "agentdeck.socket",
     "agentdeck.service",
     "agentdeck-codex.service",
-    # The Work router, the merge release and the missed-start backstop (#4016).
+    # The Work Controller, which starts, reviews and merges every Work (#5822).
     "agentdeck-services.service",
 )
+PATH_UNITS = (*DECK_UNITS[1:], "agentdeck-poller@.service")
 DEFAULT_REPO_NAME = "agent-tasks"
 _NAME = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$")
 _REPO = re.compile(r"^([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)$")
@@ -115,6 +120,26 @@ def config_text(example: str, accounts: list[tuple[str, str, str]]) -> str:
         for provider, label, folder in accounts
     ]
     return head.rstrip() + "\n\n" + "\n".join(blocks) if sep else text
+
+
+def controller_text(full: str, checkout: Path, base: str, account: str, *, first: bool) -> str:
+    """The Work Controller's settings for one repository: a review and the person's Merge press
+    are what a pull request needs (#6064). ``first`` also switches the Controller on."""
+    switch = (
+        "\n# Written by `agentdeck-init`: the Work Controller starts an agent on each new issue,\n"
+        "# has its pull request reviewed and merges it when you press Merge.\n"
+        "[work_controller]\nenabled = true\ndispatch = true\n"
+    )
+    return (switch if first else "") + (
+        "\n[[work_controller.repositories]]\n"
+        f"repository = {json.dumps(full)}\n"
+        f"checkout = {json.dumps(str(checkout))}\n"
+        f"base = {json.dumps(base)}\n"
+        f"account = {json.dumps(account)}  # preferred while it has room\n"
+        'merge_method = "squash"\n'
+        "review_only = true   # no required checks or tests: the review and your Merge press\n"
+        "live_check = false   # true asks the agent to check each merge where it is deployed\n"
+    )
 
 
 def authority_text(owner: str, app_id: int, slug: str, installation_id: int) -> str:
@@ -419,35 +444,140 @@ def _say(text: str) -> None:
     print(text, flush=True)
 
 
-def step_config(home: Path) -> tuple[str, str, str]:
-    """Write the deck's config if there is none; return the account that runs the Works, as
-    its key, provider and folder."""
+def _manager_environment() -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["systemctl", "--user", "show-environment"], capture_output=True, text=True
+    )
+
+
+def step_machine() -> None:
+    """The tools the later steps and the services need, asked for before anything is made on
+    GitHub: a missing ``gh`` used to stop the run only after the App existed (#6064)."""
+    missing = [tool for tool in ("git", "gh") if shutil.which(tool) is None]
+    if missing:
+        raise SetupError(
+            f"install {' and '.join(missing)} first (gh is GitHub's command line tool, "
+            "https://cli.github.com; it need not be logged in)"
+        )
+    if sys.platform == "darwin":
+        return
+    if shutil.which("systemctl") is None:
+        raise SetupError("no systemctl here: the deck needs macOS, or Linux with systemd")
+    asked = _manager_environment()
+    if asked.returncode != 0:
+        raise SetupError(
+            f"`systemctl --user` does not work here ({asked.stderr.strip()}): run this from the "
+            "person's own login session, not through sudo or su"
+        )
+
+
+def read_login(provider: str, config_dir: str) -> tuple[bool | None, str, str]:
+    """``(logged in, what the CLI said, the login command)`` for one agent CLI folder, asked
+    with the environment the deck's own agents get. ``None`` means it could not be asked."""
+    root = Path(config_dir).expanduser()
+    if provider == "claude_code":
+        # On macOS a person can be logged in to ``claude`` while every process with
+        # ``CLAUDE_CONFIG_DIR`` set reads as logged out (``claude_env``).
+        from . import claude_env
+        from .providers.claude_code import auth
+
+        status = auth.read_status(root)
+        default = claude_env.uses_default_login(root)
+        login = "claude auth login"
+        return (
+            status.logged_in,
+            status.detail or "",
+            login if default else f"CLAUDE_CONFIG_DIR={config_dir} {login}",
+        )
+    default = root == Path("~/.codex").expanduser()
+    login = "codex login" if default else f"CODEX_HOME={config_dir} codex login"
+    try:
+        asked = subprocess.run(
+            ["codex", "login", "status"],
+            env={**os.environ, "CODEX_HOME": str(root)},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except FileNotFoundError:
+        return None, "codex is not on PATH", login
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"could not run codex: {exc}", login
+    said = (asked.stderr or asked.stdout).strip()
+    if asked.returncode == 0:
+        return True, "", login
+    return (False if "not logged in" in said.lower() else None), said[:200], login
+
+
+def logged_in_accounts(
+    accounts: list[tuple[str, str, str]], then: str
+) -> list[tuple[str, str, str]]:
+    """The accounts an agent could start on now. A folder alone proves nothing: a leftover
+    ``~/.claude`` used to be chosen over a logged-in Codex (#6064)."""
+    usable, logins, unknown = [], [], []
+    for account in accounts:
+        provider, label, folder = account
+        state, said, login = read_login(provider, folder)
+        if state:
+            usable.append(account)
+            _say(f"✓ {provider}:{label} is logged in for the deck's agents.")
+        elif state is False:
+            logins.append(f"`{login}`")
+            _say(f"– {provider}:{label} is not logged in (`{login}`).")
+        else:
+            unknown.append(f"{provider}:{label}: {said}")
+            _say(f"– {provider}:{label} could not be asked: {said}")
+    if usable:
+        return usable
+    if logins:
+        raise NeedsPerson(
+            "Ask the person to log in an agent account for the deck: in a terminal on this "
+            f"machine, run {' or '.join(logins)} and follow it.",
+            then,
+        )
+    raise SetupError(f"no agent account could be checked: {'; '.join(unknown)}")
+
+
+def step_config(home: Path, then: str) -> str:
+    """Write the deck's config if there is none; return the key of the account that runs the
+    Works, the first one that is logged in."""
     from .config import config_path, load_config
 
     path = config_path()
     if path.exists():
-        _say(f"✓ {path} is already there; leaving it as it is.")
+        _say(f"✓ {path} is already there; keeping its settings.")
         loaded = load_config(path)
         if not loaded.claude_workers.enabled:
             raise SetupError(
                 f"{path} leaves the deck's Claude agents off, so no Work could start: set "
                 '[claude_workers] enabled = true and permission_mode = "auto"'
             )
-        configured = loaded.accounts
-        if not configured:
+        if not loaded.accounts:
             raise SetupError(f"{path} lists no [[accounts]]; add your Claude Code or Codex folder")
-        first = configured[0]
-        return f"{first.provider}:{first.label}", first.provider, first.config_dir
-    accounts = detected_accounts(home)
-    if not accounts:
+        listed = [(a.provider, a.label, str(a.config_dir)) for a in loaded.accounts]
+        usable = logged_in_accounts(listed, then)
+        # The deck starts agents and reviews on any account in the file, logged in or not.
+        if out := [
+            f"{p}:{label}" for p, label, folder in listed if (p, label, folder) not in usable
+        ]:
+            raise NeedsPerson(
+                f"Ask the person about {', '.join(out)}: the deck would start agents and reviews "
+                "there, but no agent can run on it now (the line above says why). Either log it "
+                f"in, or remove its [[accounts]] block from {path}.",
+                then,
+            )
+        return f"{usable[0][0]}:{usable[0][1]}"
+    found = detected_accounts(home)
+    if not found:
         raise SetupError(
             "no ~/.claude or ~/.codex here: install Claude Code or the Codex CLI and log in first"
         )
+    accounts = logged_in_accounts(found, then)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(config_text((REPO / "config.example.toml").read_text(), accounts))
     _say(f"✓ wrote {path} with {', '.join(f'{p}:{label}' for p, label, _ in accounts)}")
-    provider, label, folder = accounts[0]
-    return f"{provider}:{label}", provider, folder
+    return f"{accounts[0][0]}:{accounts[0][1]}"
 
 
 def new_repository_link(answers: Answers) -> str:
@@ -610,9 +740,9 @@ def _wait_for_code(answers: Answers, pending: Path) -> str:
     return code_from(received["url"], state)
 
 
-def step_access(answers: Answers, app: github_authority.AppConfig) -> None:
+def step_access(answers: Answers, app: github_authority.AppConfig) -> str:
     """The App reaches no further than it needs, and it can read the repository: it exists
-    and the installation was given it."""
+    and the installation was given it. Returns the repository's default branch."""
     installation = app.installations[answers.owner.lower()]
     pem = Path(app.private_key_file).expanduser().read_text()
     problems = least_privilege_problems(app.app_id, pem, installation)
@@ -623,7 +753,7 @@ def step_access(answers: Answers, app: github_authority.AppConfig) -> None:
             tuple(link for _, link in problems),
         )
     token, _ = github_authority.mint_installation_token(app, installation)
-    status, _ = _call("GET", f"/repos/{answers.full}", auth=f"Bearer {token}")
+    status, found = _call("GET", f"/repos/{answers.full}", auth=f"Bearer {token}")
     if status == 200:
         # GitHub answers 409 for the commits of an empty repository.
         commits, _ = _call(
@@ -631,7 +761,7 @@ def step_access(answers: Answers, app: github_authority.AppConfig) -> None:
         )
         if commits == 409:
             _first_commit(answers, token)
-        return
+        return str((found if isinstance(found, dict) else {}).get("default_branch") or "main")
     raise NeedsPerson(
         f"Ask the person to create the private repository {answers.full} (first link) if it "
         "does not exist, and to give the deck's App access to it (second link).",
@@ -659,37 +789,6 @@ def _first_commit(answers: Answers, token: str) -> None:
             f"{answers.full} is empty and its README could not be written ({status}: {said})"
         )
     _say(f"✓ {answers.full} was empty: added a README as its first commit.")
-
-
-def step_claude_login(provider: str, config_dir: str, then: str) -> None:
-    """The deck's Claude agents can log in: asked exactly as a worker would be asked.
-
-    On macOS a person can be logged in to ``claude`` while every process with
-    ``CLAUDE_CONFIG_DIR`` set reads as logged out (``claude_env``); this asks with the
-    environment the deck's own agents get, so setup never ends on a deck that cannot start one.
-    """
-    if provider != "claude_code":
-        return
-    from . import claude_env
-    from .providers.claude_code import auth
-
-    root = Path(config_dir).expanduser()
-    status = auth.read_status(root)
-    if status.logged_in:
-        _say("✓ Claude Code is logged in for the deck's agents.")
-        return
-    if status.logged_in is None:
-        raise SetupError(f"could not ask Claude Code whether it is logged in: {status.detail}")
-    login = (
-        "claude auth login"
-        if claude_env.uses_default_login(root)
-        else f"CLAUDE_CONFIG_DIR={config_dir} claude auth login"
-    )
-    raise NeedsPerson(
-        "Ask the person to log Claude Code in for the deck's agents: in a terminal on this "
-        f"machine, run `{login}` and follow it.",
-        then,
-    )
 
 
 def step_checkout(answers: Answers, home: Path) -> Path:
@@ -762,7 +861,104 @@ def step_project(answers: Answers, checkout: Path, account: str) -> str:
     return instance_id
 
 
-def step_services(instance_id: str) -> None:
+def step_controller(answers: Answers, checkout: Path, base: str, account: str) -> None:
+    """List the repository in the config's ``[work_controller]``, without which no agent starts
+    and Merge does nothing (#6064). Only ever adds to the end of the file."""
+    from .config import config_path, load_config
+
+    path = config_path()
+    text = path.read_text()
+    controller = load_config(path).work_controller
+    first = "work_controller" not in tomllib.loads(text)
+    if not first and not (controller.enabled and controller.dispatch):
+        raise SetupError(
+            f"{path} leaves the Work Controller off, so no agent would start: set enabled = true "
+            "and dispatch = true under [work_controller]"
+        )
+    if any(r.repository.lower() == answers.full.lower() for r in controller.repositories):
+        _say(f"✓ the Work Controller already runs {answers.full}.")
+        return
+    added = text.rstrip("\n") + "\n"
+    added += controller_text(answers.full, checkout, base, account, first=first)
+    try:
+        tomllib.loads(added)
+    except tomllib.TOMLDecodeError as exc:
+        raise SetupError(
+            f"could not add {answers.full} to [work_controller] in {path}: {exc}"
+        ) from exc
+    path.write_text(added)
+    _say(f"✓ the Work Controller runs {answers.full} ({path}).")
+
+
+def step_review_skill() -> None:
+    """Every pull request is reviewed by an agent that runs the ``rate-my-pr`` skill, so each
+    account's folder gets it (and no other bundled skill)."""
+    from .config import load_config
+
+    script = REPO / "scripts" / "install-skills.sh"
+    for account in load_config().accounts:
+        root = Path(account.config_dir).expanduser()
+        # The script skips a folder that is not there; an empty value would mean its defaults.
+        nowhere = "/nonexistent/agentdeck"
+        env = {**os.environ, "CLAUDE_SKILL_DIRS": nowhere, "CURSOR_SKILL_DIRS": nowhere}
+        env["CODEX_HOME"] = nowhere
+        if account.provider == "claude_code":
+            env["CLAUDE_SKILL_DIRS"] = str(root / "skills")
+        else:
+            env["CODEX_HOME"] = str(root)
+        ran = subprocess.run(
+            ["bash", str(script), "rate-my-pr"], env=env, capture_output=True, text=True
+        )
+        if ran.returncode != 0:
+            raise SetupError(f"could not install the review skill: {ran.stderr.strip()}")
+    _say("✓ the review skill rate-my-pr is installed for the deck's accounts.")
+
+
+def write_path_dropins(units: Path, home: Path) -> None:
+    """Let the services find tools a person installed with nvm, npm or Homebrew. systemd gives
+    them only the system folders, so setup would find ``claude`` and the deck would not. The
+    file replaces the PATH systemd gives them, so that one's folders are kept in it."""
+    base = [str(home / ".local" / "bin"), "/usr/local/bin", "/usr/bin", "/bin"]
+    for line in _manager_environment().stdout.splitlines():
+        if line.startswith("PATH="):
+            # systemd prints a value with a space or the like as $'...'.
+            given = line.removeprefix("PATH=").removeprefix("$'").removesuffix("'")
+            base += [e for e in dict.fromkeys(given.split(":")) if e[:1] == "/" and e not in base]
+    extra = extra_tool_dirs(base)
+    for unit in PATH_UNITS:
+        dropin = units / f"{unit}.d" / "agentdeck-init-path.conf"
+        if extra:
+            value = ":".join([base[0], *extra, *base[1:]]).replace("%", "%%")
+            dropin.parent.mkdir(parents=True, exist_ok=True)
+            dropin.write_text(
+                f"# Written by `agentdeck-init`: where this machine keeps the deck's tools.\n"
+                f'[Service]\nEnvironment="PATH={value}"\n'
+            )
+        else:
+            dropin.unlink(missing_ok=True)
+
+
+def step_linger(then: str) -> None:
+    """Keeps the deck running after logout. Some hosts let only an administrator switch it on;
+    by then everything already runs, so that is a person's step, not a failure (#6064)."""
+    user = getpass.getuser()
+    asked = subprocess.run(
+        ["loginctl", "show-user", user, "--property=Linger", "--value"],
+        capture_output=True,
+        text=True,
+    )
+    if asked.stdout.strip() == "yes":
+        return
+    ran = subprocess.run(["loginctl", "enable-linger", user], capture_output=True, text=True)
+    if ran.returncode != 0:
+        raise NeedsPerson(
+            "The deck is running. Ask the person to keep it running after they log out: in a "
+            f"terminal on this machine, run `sudo loginctl enable-linger {user}`.",
+            then,
+        )
+
+
+def step_services(instance_id: str, then: str) -> None:
     if sys.platform == "darwin":
         from . import launchd
 
@@ -782,9 +978,13 @@ def step_services(instance_id: str) -> None:
         target = units / name
         if not target.exists():
             target.symlink_to(REPO / "systemd" / name)
+    write_path_dropins(units, Path.home())
     systemctl = ["systemctl", "--user"]
     for command in (
         [*systemctl, "daemon-reload"],
+        # A rerun on a running deck: these two read their settings and code at start. The
+        # runtime is left alone, as restarting it would stop the chats it holds.
+        [*systemctl, "try-restart", "agentdeck-services", "agentdeck"],
         [
             *systemctl,
             "enable",
@@ -795,13 +995,12 @@ def step_services(instance_id: str) -> None:
             "agentdeck",
         ],
         [*systemctl, "enable", "--now", poller_host.timer_unit(instance_id)],
-        # Keeps the deck and the timer running after logout, as the README's manual setup does.
-        ["loginctl", "enable-linger", getpass.getuser()],
     ):
         ran = subprocess.run(command, capture_output=True, text=True)
         if ran.returncode != 0:
             raise SetupError(f"`{' '.join(command)}` failed: {ran.stderr.strip()}")
-    _say("✓ the deck and the project's timer are running, and keep running after logout.")
+    _say("✓ the deck and the project's timer are running.")
+    step_linger(then)
 
 
 def run(argv: list[str]) -> int:
@@ -838,14 +1037,16 @@ def run(argv: list[str]) -> int:
         if not match:
             raise SetupError(f"{chosen!r} is not owner/name")
         answers = Answers(args.login, match[1], match[2], args.app_code, args.wait_minutes)
-        account, provider, config_dir = step_config(home)
-        step_claude_login(provider, config_dir, answers.command())
+        step_machine()
+        account = step_config(home, answers.command())
         ready = step_repository(answers)
         app = step_app(answers, repository_ready=ready)
-        step_access(answers, app)
+        base = step_access(answers, app)
         checkout = step_checkout(answers, home)
         instance_id = step_project(answers, checkout, account)
-        step_services(instance_id)
+        step_controller(answers, checkout, base, account)
+        step_review_skill()
+        step_services(instance_id, answers.command())
     except NeedsPerson as stop:
         _say(
             "\n".join(
@@ -863,7 +1064,8 @@ def run(argv: list[str]) -> int:
     _say(
         f"DONE: tell the person to open the deck, press New work, pick {answers.full} and "
         "write for example 'Add a hello-world script that prints Hello, world'. An agent starts "
-        "on it at once and opens a pull request; they press Merge on its Work page. If their "
+        "on it at once and opens a pull request, another reviews it, and they press Merge on its "
+        "Work page. If their "
         "browser is on another machine, they first run the TUNNEL command there.\n"
         "OPEN: http://127.0.0.1:8756/\n"
         f"TUNNEL: {tunnel_command(8756)}"

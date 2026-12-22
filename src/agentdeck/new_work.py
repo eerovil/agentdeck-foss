@@ -56,6 +56,11 @@ _DEFINITE_REFUSAL = re.compile(
 )
 
 
+# How many repositories a picker shows before "Show all", and how far back use counts (#6015).
+SHORT_LIST_MAX = 8
+SHORT_LIST_DAYS = 30
+
+
 class Refused(ValueError):
     """The request cannot be filed as sent; nothing was written."""
 
@@ -118,6 +123,22 @@ def targets(board) -> tuple[Target, ...]:
                 ),
             )
     return tuple(found[key] for key in sorted(found))
+
+
+def short_list(options: Iterable[Target], counts: dict[str, int]) -> frozenset[str]:
+    """The repositories a picker shows before "Show all" (#6015): the most used ones.
+
+    ``counts`` is each lowercased repository's recent Works. A list already short, or one
+    with nothing recent to go by, is shown whole.
+    """
+    names = [item.repository for item in options]
+    used = sorted(
+        (name for name in names if counts.get(name.lower())),
+        key=lambda name: (-counts[name.lower()], name.lower()),
+    )
+    if len(names) <= SHORT_LIST_MAX or not used:
+        return frozenset(names)
+    return frozenset(used[:SHORT_LIST_MAX])
 
 
 def _project_home(scope) -> str:
@@ -266,10 +287,43 @@ def marker(press: str) -> str:
     return f"<!-- agentdeck-new-work {press} -->"
 
 
+#: The line in an issue's text that makes its Work draft-only (#6035). The agent follows it
+#: (``agent_brief``); the deck only shows it as the Work page's tick.
+DRAFT_ONLY = (
+    "Draft-only Work: open its pull requests as drafts, do not report Ready, and ask the owner"
+    " before letting it go ahead."
+)
+
+
+#: What the Work page's tick sends the Work's agent, ticked and unticked (#6035).
+DRAFT_ONLY_ON = (
+    "Draft only: keep this Work as a draft until I let it go ahead. Turn its open pull requests"
+    " back into drafts (`gh pr ready --undo`), open new ones as drafts, and do not report Ready."
+    " When the draft is finished, ask me whether it may go ahead. Add this as a line of its own"
+    f" at the end of the issue's text, changing nothing else in it: {DRAFT_ONLY}"
+)
+DRAFT_ONLY_OFF = (
+    "Draft only is off: this Work may go ahead without asking me again. Remove the line that"
+    ' starts "Draft-only Work:" from the issue\'s text, changing nothing else in it. Once the'
+    " work is finished, take its pull requests out of draft (`gh pr ready`) and report Ready."
+)
+
+
+def is_draft_only(text: str) -> bool:
+    return any(line.startswith("Draft-only Work:") for line in text.splitlines())
+
+
 def compose_body(
-    text: str, *, kept: Iterable[Kept] = (), chat_url: str = "", press: str = ""
+    text: str,
+    *,
+    kept: Iterable[Kept] = (),
+    chat_url: str = "",
+    press: str = "",
+    draft_only: bool = False,
 ) -> str:
     parts = [text.strip()]
+    if draft_only:
+        parts.append(DRAFT_ONLY)
     if chat_url:
         parts.append(f"Started from [this chat]({chat_url})")
     kept = tuple(kept)
@@ -350,6 +404,7 @@ async def file(
     chat_url: str = "",
     on_body: Callable[[str], object] | None = None,
     assignee: str = "",
+    draft_only: bool = False,
 ) -> Outcome:
     """Keep the attachments, then create the issue. Called once per reserved press; its body
     carries the press's ``marker`` (``folder`` is the press id).
@@ -365,7 +420,7 @@ async def file(
             kept = await asyncio.to_thread(_keep, target, folder, attachments)
         except _NotKept as exc:
             return Outcome("failed", str(exc))
-    body = compose_body(text, kept=kept, chat_url=chat_url, press=folder)
+    body = compose_body(text, kept=kept, chat_url=chat_url, press=folder, draft_only=draft_only)
     if on_body is not None:
         on_body(body)
     outcome = await _create(target, title, body, spec_only, assignee)

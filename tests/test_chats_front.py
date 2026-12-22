@@ -52,6 +52,7 @@ from agentdeck.work_story import (
     front_row,
     front_sections,
 )
+from agentdeck.work_tree import fold
 
 pytestmark = pytest.mark.chats_front
 
@@ -79,6 +80,12 @@ def test_the_chats_page_is_the_front_page_and_the_older_one_is_a_choice(tmp_path
     assert old.count('href="/?front=chats"') == 1
     # Neither front page shows the owner's name at its foot any more (#5895).
     assert "Eero Vilpponen" not in chats and "Eero Vilpponen" not in old
+    # Both say how Works are tested, outside the board the live update replaces (#5922).
+    full = "Tests: each Work's agent runs its own; the whole suite runs every night at 03:00."
+    short = "Tests: agents run their own; full suite nightly at 03:00."
+    for page in (chats, old):
+        after_board = page.split('id="front-board"', 1)[1].split("</footer>", 1)[1]
+        assert f'<p class="front-tests" title="{full}">{short}</p>' in after_board
 
     client.get("/?front=chats")
     assert 'id="works-chats"' in client.get("/").text
@@ -165,7 +172,26 @@ def test_every_work_is_listed_once():
     front = front_sections([_row(1), starred, done])
     rows = work_chats.chat_rows(front, since={_card(1).work_id: NOW})
     assert [row.title for row in rows] == ["Work 1", "Work 2", "Work 3"]
-    assert [row.title for row in rows if row.starred] == ["Work 2"]
+    assert [row.title for row in work_chats.star_rows(front)] == ["Work 2"]
+
+
+def test_an_epic_leaves_the_starred_strip_with_its_own_star():
+    """#6055: a starred sub-issue has its own face, so an epic never stands there for it."""
+    epic, part = _row(1), _row(2, FINISHED, card={"finished_at": NOW - timedelta(days=30)})
+    parents = {part.card.work_id: epic.card.work_id}
+
+    def strip(*starred):
+        rows = [
+            replace(row, card=replace(row.card, starred=row in starred)) for row in (epic, part)
+        ]
+        front = front_sections(fold(rows, parents=parents), now=NOW)
+        assert [row.title for row in work_chats.chat_rows(front)] == ["Work 1"]
+        return {row.title for row in work_chats.star_rows(front)}
+
+    assert strip(epic, part) == {"Work 1", "Work 2"}
+    assert strip(part) == {"Work 2"}
+    assert strip(epic) == {"Work 1"}
+    assert strip() == set()
 
 
 def test_a_working_row_stays_where_it_began_and_is_not_sent_again():
@@ -658,6 +684,33 @@ def test_a_link_to_a_group_lists_what_the_old_page_has_in_it():
     assert rows["Work 2"].state == work_chats.WAIT and rows["Work 4"].state == work_chats.DONE
 
 
+def test_a_row_nothing_moved_on_for_two_days_is_quiet_unless_it_is_the_persons_or_works():
+    """#6047: only what waits, is parked or is finished folds, and never with news in it."""
+
+    def quiet(hours, section=IN_PROGRESS, category="", kind="", reply=False, **left):
+        moved = NOW - timedelta(hours=hours)
+        card = {"last_activity": moved} | ({"said_at": moved} if reply else {}) | left
+        if section == FINISHED:
+            card["finished_at"] = moved
+        row = _row(1, section, category, card=card)
+        if kind:
+            row = replace(row, status=replace(row.status, kind=kind))
+        front = front_sections([row], now=NOW)
+        opened = {row.card.work_id: moved - timedelta(hours=1)}
+        (shown,) = work_chats.chat_rows(front, opened=opened)
+        return shown.quiet
+
+    for kind in (WAITING_JOB, PARKED_WAIT, LIVE_CHECKING):
+        assert quiet(49, kind=kind) and not quiet(47, kind=kind), kind
+        assert not quiet(49, kind=kind, reply=True), kind
+        # Its agent left the person a step, which the row's foot says.
+        assert not quiet(49, kind=kind, for_person="1 step", for_person_count=1), kind
+    assert quiet(49, FINISHED) and not quiet(47, FINISHED)
+    assert not quiet(49) and not quiet(49, kind=IN_TESTING)
+    for category in (NEEDS_ANSWER, NEEDS_REVIEW, ISSUE_CLOSED):
+        assert not quiet(49, NEEDS_YOU, category), category
+
+
 def test_an_older_row_says_its_issue_is_still_open(tmp_path):
     app = _app(tmp_path)
     _add(app, "claude_code:test:worker", WORK, last_activity=NOW - timedelta(days=30))
@@ -714,6 +767,9 @@ async def test_the_stream_sends_the_rows_and_a_held_one_as_a_stub(tmp_path):
     try:
         first = await pushed(stream)
         assert first.count('class="fr ch-row') == 3
+        # Every row shows its issue number under its face (#5913).
+        for work in (DECK, BAZAAR, STORE):
+            assert f'<span class="ch-num">#{work.number}</span>' in first
         # One Work changes: it alone is sent whole, the others by name.
         _closed(app, {DECK.number: NOW})
         _add(
@@ -1104,6 +1160,82 @@ async def test_a_swipe_to_the_left_finishes_a_work_that_waits_for_nothing_else(
 
 @pytest.mark.browser
 @pytest.mark.asyncio
+async def test_quiet_rows_fold_and_a_chip_and_the_search_still_find_them(tmp_path):
+    """#6047: two days without a move, and the row is one tap away rather than in the list."""
+    from conftest import async_playwright
+    from test_web import _live_server
+
+    app = _deck(tmp_path)
+    long_ago = NOW - timedelta(days=4)
+    _add(app, "claude_code:test:worker2", STORE, last_activity=long_ago)
+    _closed(app, {STORE.number: long_ago})
+    await app.state.work_overview.refresh()
+    store, bazaar, deck = (work.work_id.lower() for work in (STORE, BAZAAR, DECK))
+    async with _live_server(app) as base, async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        page = await browser.new_page(
+            viewport={"width": 390, "height": 844}, service_workers="block"
+        )
+        await page.add_init_script(
+            "document.addEventListener('htmx:sseOpen', () => { window.__sseOpen = true; }, true)"
+        )
+        await page.goto(base + "/")
+        await page.wait_for_function("() => window.__sseOpen === true")
+
+        async def shown() -> set[str]:
+            return set(
+                await page.locator("#works-chats .ch-row").evaluate_all(
+                    "rows => rows.filter(r => r.getClientRects().length).map(r => r.dataset.workId)"
+                )
+            )
+
+        fold = page.locator("#chats-quiet")
+        assert await shown() == {bazaar, deck}
+        assert await fold.inner_text() == "Show 1 quiet chat"
+        await _shot(page, "quiet-folded")
+
+        # The search looks among the folded rows too.
+        await page.locator("[data-find-open]").click()
+        await page.locator("#front-find-input").fill(f"#{STORE.number}")
+        await page.wait_for_function(
+            "() => document.querySelector('#front-bar').classList.contains('finding')"
+        )
+        assert await shown() == {store} and not await fold.is_visible()
+        await page.locator("[data-find-close]").click()
+        assert await shown() == {bazaar, deck}
+
+        # The count is the chosen project's.
+        await page.locator('[data-project-tab="bazaar"]').click()
+        assert await shown() == {bazaar} and not await fold.is_visible()
+        await page.locator('[data-ch-pick="all"]').click()
+
+        # Opened, it holds through a push.
+        await fold.click()
+        assert await shown() == {store, bazaar, deck}
+        assert await fold.inner_text() == "Hide 1 quiet chat"
+        assert await fold.get_attribute("aria-expanded") == "true"
+        await _shot(page, "quiet-open")
+        _closed(app, {work.number: long_ago for work in (STORE, BAZAAR)})
+        _add(app, "claude_code:test:worker1", BAZAAR, last_activity=long_ago)
+        await app.state.work_overview.refresh()
+        await page.wait_for_function(
+            "() => document.querySelector('#chats-quiet').textContent === 'Hide 2 quiet chats'"
+        )
+        assert await shown() == {store, bazaar, deck}
+        await fold.click()
+        assert await shown() == {deck}
+        assert await fold.inner_text() == "Show 2 quiet chats"
+        # So does a group's own link.
+        await page.evaluate("location.hash = 'front-group-finished'")
+        await page.wait_for_function(
+            "() => document.querySelector('#front-chats').dataset.chShow === 'done'"
+        )
+        assert await shown() == {store, bazaar} and not await fold.is_visible()
+        await browser.close()
+
+
+@pytest.mark.browser
+@pytest.mark.asyncio
 async def test_the_chips_narrow_the_list_and_hold_through_a_push(tmp_path):
     from conftest import async_playwright
     from test_web import _live_server
@@ -1186,7 +1318,9 @@ async def test_the_chips_narrow_the_list_and_hold_through_a_push(tmp_path):
 
         # The search looks in the same rows.
         await page.locator("[data-find-open]").click()
-        await page.locator("#front-find-input").fill("#88")
+        # Sent both times: the same words again after a close are a new search (#6038).
+        async with page.expect_request(lambda sent: "q=%2388" in sent.url):
+            await page.locator("#front-find-input").fill("#88")
         await page.wait_for_function(
             "() => [...document.querySelectorAll('#works-chats .ch-row')]"
             ".filter(r => r.getClientRects().length).length === 1"
@@ -1198,7 +1332,8 @@ async def test_the_chips_narrow_the_list_and_hold_through_a_push(tmp_path):
         await chip("run").click()
         assert await shown() == [ids["deck"]] and await says("run") == "Working 1"
         await page.locator("[data-find-open]").click()
-        await page.locator("#front-find-input").fill("#88")
+        async with page.expect_request(lambda sent: "q=%2388" in sent.url):
+            await page.locator("#front-find-input").fill("#88")
         await page.locator("#chats-none").wait_for(state="visible")
         assert await shown() == []
         assert await page.locator("#front-find-note").inner_text() == "0 current Works"
@@ -1254,6 +1389,18 @@ async def test_the_chips_narrow_the_list_and_hold_through_a_push(tmp_path):
             assert not await chip("done").is_visible()
             assert set(await shown()) == set(ids.values())
 
+        # Emptied by hand and closed before that was sent, Show older is back all the same.
+        await page.locator("[data-find-open]").click()
+        async with page.expect_response(lambda got: "q=%238&" in got.url):
+            await page.locator("#front-find-input").fill("#8")
+        await page.locator("#front-find-input").fill("")
+        await page.locator("[data-find-close]").click()
+        await page.locator("#front-older-more").wait_for(state="visible")
+        # A search closed before it was sent stays unsent: its answer would replace the older
+        # rows put in below (#6038).
+        await page.locator("[data-find-open]").click()
+        await page.locator("#front-find-input").fill("#8")
+        await page.locator("[data-find-close]").click()
         # An older row of a project left out does not make the list look full, and the search
         # tells only of rows the chip would list.
         await page.evaluate(
@@ -1268,6 +1415,12 @@ async def test_the_chips_narrow_the_list_and_hold_through_a_push(tmp_path):
             }""",
             [ids["deck"], ids["store"]],
         )
+        # Nor is it sent when the search is open again by then with nothing typed, and closing
+        # that one leaves the rows too.
+        await page.locator("[data-find-open]").click()
+        await page.wait_for_timeout(600)  # past the box's 400 ms delay
+        await page.locator("[data-find-close]").click()
+        assert await page.locator("#front-older-rows .ch-row").count() == 1
         await chip("try").click()
         assert not await page.locator("#chats-none").is_visible()
         await page.locator('[data-project-tab="bazaar"]').click()

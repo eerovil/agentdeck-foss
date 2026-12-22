@@ -69,6 +69,7 @@ from .poller_wake import KEEPALIVE_S as WEBHOOK_KEEPALIVE_S
 from .poller_wake import PollerWakeService
 from .providers import PROVIDERS, chat_target_for, delivery_target_for
 from .providers.codex.runtime_client import runtime_socket_path
+from .providers.instructions import guide_topic_fingerprints
 from .providers.usage import read_shared_cache, shared_cache_dir, warm_usage_state
 from .public_origin import record_public_origin
 from .push import PushService
@@ -97,6 +98,7 @@ from .web.container_sweep import ContainerSweep
 from .web.routes_actions import router as actions_router
 from .web.routes_api import router as api_router
 from .web.routes_auth import router as auth_router
+from .web.routes_browser import router as browser_router
 from .web.routes_chat_board import router as chat_board_router
 from .web.routes_chat_notes import router as chat_notes_router
 from .web.routes_controller import router as controller_router
@@ -119,7 +121,7 @@ from .web.routes_webhook import router as webhook_router
 from .web.routes_works import router as works_router
 from .web.shared_fragments import SharedFragments
 from .web.start_spares import StartSpares
-from .web.static_files import RevalidatingStaticFiles
+from .web.static_files import VersionedStaticFiles, file_marks
 from .web.uploads import sweep_abandoned_uploads, sweep_abandoned_uploads_periodically
 from .web.work_view import (
     WORK_INPUTS_TOPIC,
@@ -286,6 +288,8 @@ def create_app(config: AppConfig) -> FastAPI:
     # Content hash appended to static asset URLs so a changed file is fetched
     # fresh — a request for app.css?v=<new> misses any stale SW/HTTP cache keyed
     # to the old URL and falls through to the network.
+    # The marks are read first: a file written after them is never kept (VersionedStaticFiles).
+    asset_marks = file_marks(str(_STATIC_DIR))
     asset_version = cache_stamp()
     templates.env.globals["asset_ver"] = asset_version
     collector = Collector(config, state)
@@ -299,6 +303,8 @@ def create_app(config: AppConfig) -> FastAPI:
     pending_events = PendingEvents(db, chats_of)
     # Delivered notes are kept a week for the record; waiting ones stay until they go.
     pending_events.prune()
+    # A separate guide this deploy changed is told to each older chat with its next message.
+    db.record_guide_texts(guide_topic_fingerprints())
     injector = InjectionService(
         config.inject,
         on_change=lambda session_key: state.sessions_changed((session_key,)),
@@ -558,14 +564,6 @@ def create_app(config: AppConfig) -> FastAPI:
             return False
         raise RuntimeError(f"compare {base[:12]}...{head[:12]} said {status!r}")
 
-    def wake_deploy_name(repository: str) -> str:
-        # The commit status the repository's manifest names as its production deploy (#4726).
-        # Read only for a green status at a ready head, so the manifests are read rarely.
-        from .poller_ops import release_policies
-
-        policy = release_policies(config.poller.root).get(repository.lower())
-        return dict(getattr(policy, "deploy_names", ())).get(repository.lower(), "")
-
     wake_on = WakeOnService(
         config.github_webhook.path,
         schedule=scheduled_messages.schedule,
@@ -588,7 +586,6 @@ def create_app(config: AppConfig) -> FastAPI:
         # The routine wakes the deck settles itself (#4253).
         live_read=lambda request: read_live(request, wake_fetch),
         compare=wake_compare,
-        deploy_name=wake_deploy_name,
         # A time wait's check runs as its chat's own Claude account (#4256).
         check_env=lambda session_key: check_account_env(config, session_key),
         # The routine ends that wake nobody leave a pending note for the chat (#4306).
@@ -869,6 +866,9 @@ def create_app(config: AppConfig) -> FastAPI:
             await scheduled_messages.stop()
             await injector.stop()
             await collector.stop()
+            if state.observe_questions is not None:
+                changes, state.observe_questions = state.observe_questions, None
+                await changes.stop()
             # The coordinator owns the delivery-specific stop protocol: refuse anything new,
             # drain already-started writes, then close the runtime channel they were using.
             # Ordinary SSE/HTTP connections still get uvicorn's short grace independently.
@@ -888,6 +888,10 @@ def create_app(config: AppConfig) -> FastAPI:
     app.state.deck_bug_limiter = deck_bug.Limiter()
     app.state.app_state = state
     app.state.accounts = config.build_accounts()
+    if config.work_controller.enabled and config.github_webhook.enabled:
+        from .web.question_mirror import QuestionChanges
+
+        state.observe_questions = QuestionChanges(app)
     app.state.templates = templates
     app.state.collector = collector
     app.state.injector = injector
@@ -1044,7 +1048,7 @@ def create_app(config: AppConfig) -> FastAPI:
 
     app.mount(
         "/static",
-        RevalidatingStaticFiles(directory=str(_STATIC_DIR)),
+        VersionedStaticFiles(directory=str(_STATIC_DIR), version=asset_version, marks=asset_marks),
         name="static",
     )
     app.include_router(pages_router)
@@ -1068,6 +1072,7 @@ def create_app(config: AppConfig) -> FastAPI:
     app.include_router(side_chat_router)
     app.include_router(live_prototype_router)
     app.include_router(guide_router)
+    app.include_router(browser_router)
     # Deliberately last: the local-file route is a catch-all for absolute paths
     # such as /tmp/report.md:12 and must never shadow AgentDeck's own routes.
     app.include_router(files_router)

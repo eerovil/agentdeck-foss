@@ -28,6 +28,11 @@
     return next;
   }
 
+  // A page opened in place, on a phone numbered for Back (#6040, mobile_session_stack.js).
+  function pushEntry(layer, path) {
+    AgentDeckPhoneBack.push(state(layer, path), path);
+  }
+
   function selectedKey(path) {
     var match = path.match(/^\/sessions\/([^/?#]+)/);
     if (match) return decodeURIComponent(match[1]);
@@ -670,7 +675,7 @@
       document.body.classList.add('mobile-list-open');
       setTitle('agentdeck');
       syncSelectedRows(list.path);
-      if (updateHistory) history.pushState(state(LIST_STATE, list.path), '', list.path);
+      if (updateHistory) pushEntry(LIST_STATE, list.path);
       // The list it reveals is live again: a phone's front-page row opens a chat over the
       // front page (#2512), and on the chat's stream its Works would stand still. Going
       // forward to the chat reloads it and its stream.
@@ -727,13 +732,6 @@
       !event.altKey && (!link.target || link.target === '_self');
   }
 
-  // On a phone, Back from a chat or a Work is the front page (#2878, replacing #2854's
-  // chat → Work → front page). A chat opened over a Work takes the Work's entry, so Back
-  // goes to what lies beneath the Work, which is the front page (see the end of this file).
-  function chatReplacesWork() {
-    return mobile.matches && isWorkPath(new URL(listLayer().path, location.href).pathname);
-  }
-
   // Whether the entry this page was loaded over is the front page's own. A tab opened on
   // its own has nothing beneath it, whatever its referrer says.
   function cameFrom(path) {
@@ -742,8 +740,8 @@
     return from.origin === location.origin && from.pathname === path;
   }
 
-  // A sub-issue's Work names its parent's (#3691): Back from it is the parent's Work,
-  // whatever led here, and then the front page beneath that.
+  // A sub-issue's Work names its parent's (#3691): on a desktop, Back from it is the
+  // parent's Work, whatever led here, and then the front page beneath that.
   function parentPath(work) {
     var href = work && work.dataset.parentWork;
     return href ? new URL(href, location.href).pathname : null;
@@ -779,10 +777,7 @@
       settlePlace();
       if (!beside) setTitle(parsed.title || 'agentdeck');
       syncSelectedRows(path.split('?')[0], incoming.dataset.sessionKey);
-      if (updateHistory) {
-        if (chatReplacesWork()) history.replaceState(state(CHAT_STATE, path), '', path);
-        else history.pushState(state(CHAT_STATE, path), '', path);
-      }
+      if (updateHistory) pushEntry(CHAT_STATE, path);
       if (window.htmx) htmx.process(incoming);
       switchStream(parsed.body.getAttribute('sse-connect'));
       if (window.AgentDeckSessionBottomFollow) AgentDeckSessionBottomFollow.init();
@@ -811,7 +806,7 @@
 
   // A phone opens a front-page row's chat rather than its Work (#2512): almost every visit
   // is to the conversation. The chat opens over the front page the way an All chats card
-  // does, and Back closes it to the front page (#2878). A row with no chat yet still opens
+  // does, and Back closes it to the front page. A row with no chat yet still opens
   // its Work.
   function rowChat(event) {
     if (!mobile.matches) return null;
@@ -916,12 +911,12 @@
   // has made the chat a page of its own, or an old `/` entry — revealing it put one page
   // under another's address (#2281), so load the address for real. Reload keeps the entry
   // and the forward history; `replace` of the same URL would only scroll for a `#fragment`.
-  // A Work page on a phone holds no front page at all, so Back to the front page's entry
-  // beneath it (#2878) loads that too.
+  // A page on a phone that holds no front page at all (a Work, the Inbox) loads it too, for
+  // the front page's entry put beneath it (#6040).
   function closeOrLoad() {
     var stack = window.AgentDeckMobileSessionStack;
     var sidebar = document.querySelector('.session-layout > .session-sidebar');
-    if ((!sidebar && document.body.classList.contains('work-page')) ||
+    if ((!sidebar && !document.body.classList.contains('front-page')) ||
         (stack && !stack.listIsHere(sidebar))) location.reload();
     else closeSession(false);
   }
@@ -961,36 +956,10 @@
   document.body.addEventListener('htmx:sseMessage', resyncSelection);
   document.body.addEventListener('htmx:sseMessage', settleWorkChat);
 
-  // A direct mobile deep link still needs a same-document list entry beneath
-  // the chat so Back closes it to the front page without loading the dashboard (#2878).
-  // mobile_session_stack.js usually stamps these first.
-  if (mobile.matches && selectedKey(location.pathname) &&
-      !(history.state && history.state[STATE_KEY])) {
-    var chatPath = location.pathname + location.search + location.hash;
-    var listPath = listLayer().path;
-    history.replaceState(state(LIST_STATE, listPath), '', listPath);
-    history.pushState(state(CHAT_STATE, chatPath), '', chatPath);
-  } else if (mobile.matches && document.body.classList.contains('work-page') &&
-             isWorkPath(location.pathname) && !(history.state && history.state[STATE_KEY]) &&
-             !cameFrom(parentPath(document.querySelector('main.work-main')) || '/')) {
-    // A Work page a phone loads fresh puts the front page beneath itself, so Back is the
-    // front page whatever led here: a chat's header, another Work, a link (#2878). A
-    // sub-issue's Work puts its parent's between the two (#3691). Straight from the page
-    // Back would reach, that page's own entry is already beneath it.
-    var ownPath = location.pathname;
-    var ownWork = ownPath + location.search + location.hash;
-    var ownParent = parentPath(document.querySelector('main.work-main'));
-    if (ownParent && cameFrom('/')) {
-      // From the front page, its own entry is already beneath: the parent's takes this one.
-      history.replaceState(state(WORK_STATE, ownParent), '', ownParent);
-    } else {
-      history.replaceState(state(LIST_STATE, '/'), '', '/');
-      if (ownParent) history.pushState(state(WORK_STATE, ownParent), '', ownParent);
-    }
-    history.pushState(state(WORK_STATE, ownPath), '', ownWork);
-  } else if (!(history.state && history.state[STATE_KEY])) {
-    history.replaceState(state(selectedKey(location.pathname) ? CHAT_STATE : LIST_STATE,
-      location.pathname), '', location.href);
+  if (!(history.state && history.state[STATE_KEY])) {
+    var layer = selectedKey(location.pathname) ? CHAT_STATE : LIST_STATE;
+    if (mobile.matches && isWorkPath(location.pathname)) layer = WORK_STATE;
+    history.replaceState(state(layer, location.pathname), '', location.href);
   }
   syncSelectedRows(location.pathname);
 

@@ -453,7 +453,7 @@ def _issue_create(
         code, stdout, seen = file()
     if label is not None and code == 0:
         _note(
-            f"added label '{label}' so the deck starts a Work on this issue; "
+            f"added label '{label}' to request a Work; check its chat before reporting a start; "
             f"set {NO_OWNER_LABEL_ENV}=1 to file it without one"
         )
     if assignee and code == 0:

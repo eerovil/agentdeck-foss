@@ -82,6 +82,7 @@ from .work_view import (
     WORKS_VIEWS,
     SentRows,
     chats_front,
+    chats_starred,
     opened_rows,
     render_chat_rows,
     render_chats_more,
@@ -427,11 +428,11 @@ async def _stream(request: Request) -> AsyncIterator[str]:
                 chats = chats_front(request.app, overview)
                 parts = "".join(
                     format_sse(
-                        event, render_chat_rows(templates, chats, part, renders=rows, sent=sent)
+                        event, render_chat_rows(templates, listed, part, renders=rows, sent=sent)
                     )
-                    for event, part in (
-                        ("works-chats-starred", "starred"),
-                        ("works-chats", "list"),
+                    for event, part, listed in (
+                        ("works-chats-starred", "starred", chats_starred(overview)),
+                        ("works-chats", "list", chats),
                     )
                 )
                 parts += format_sse("works-chats-more", render_chats_more(templates, overview))

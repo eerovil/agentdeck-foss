@@ -202,6 +202,47 @@ def test_an_old_question_claim_survives_and_names_no_question(tmp_path):
         db.close()
 
 
+def test_joined_pull_requests_on_no_list_are_put_on_their_chats_once(tmp_path):
+    """#6016: only ones still joined and registered nowhere; existing rows stay as they are."""
+    path = tmp_path / "joined.db"
+    Db(path).close()
+    connection = sqlite3.connect(path)
+    connection.execute("DELETE FROM schema_migrations WHERE version = 31")
+    connection.executemany(
+        "INSERT INTO work_pull_links(work_id, pull, target, event, at, by_chat)"
+        " VALUES ('w', ?, 'main', ?, 't', ?)",
+        [
+            ("o/r#1", "add", "chat"),
+            ("o/r#2", "add", "chat"),
+            ("o/r#2", "remove", "chat"),
+            ("o/r#3", "add", "chat"),
+            ("o/r#4", "add", ""),
+            ("o/r#5", "add", "chat"),
+            ("o/r#5", "remove", "chat"),
+            ("o/r#5", "add", "chat"),
+        ],
+    )
+    connection.execute("INSERT INTO session_pull_requests VALUES ('other', 'O/R', 3, 't0', '')")
+    connection.commit()
+    connection.close()
+    for _ in range(2):
+        db = Db(path)
+        try:
+            rows = db._conn.execute(
+                "SELECT session_key, repository, number, work_id FROM session_pull_requests"
+                " ORDER BY number"
+            ).fetchall()
+            db._conn.execute("DELETE FROM schema_migrations WHERE version = 31")
+            db._conn.commit()
+        finally:
+            db.close()
+        assert [tuple(r) for r in rows] == [
+            ("chat", "o/r", 1, "w"),
+            ("other", "O/R", 3, ""),
+            ("chat", "o/r", 5, "w"),
+        ]
+
+
 def test_open_db_applies_every_migration(tmp_path):
     db = open_db(str(tmp_path / "control.db"), 30)
     try:

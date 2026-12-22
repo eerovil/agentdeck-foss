@@ -20,12 +20,13 @@ from urllib.parse import quote
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
 
-from .. import guess, guess_cli, meta_chat, voice_facts, voice_helper, voice_mode, voice_talk
+from .. import guess, guess_cli, meta_chat, voice_facts, voice_helper, voice_talk
 from ..state import HeardReply
 from ..voice_talk import Conversation, History, HistoryFailed, Reply, SpeechFailed
 from .deps import get_config, get_db, get_state, require_access, resolve_current_leg
 from .routes_speech import (
     DETECTOR_OPEN_TIMEOUT_S,
+    WAKE_SPOKEN,
     WAKE_WORDS,
     _background,
     _forward,
@@ -117,14 +118,17 @@ class DeckPorts:
     def __init__(self, websocket: WebSocket, key: str, chat: str) -> None:
         self.websocket, self.key, self.chat = websocket, key, chat
         self.app = websocket.app
+        self.family_current: Callable[[], bool] | None = None
         self.merges = voice_facts.Merges()
 
     async def open_ear(self) -> SpeechEar:
         return await SpeechEar.open(get_config(self.websocket).speech.socket)
 
     async def hear(self, wav: bytes) -> dict:
+        if not self.current():
+            raise SpeechFailed("Chat changed")
         ws, path = self.websocket, f"/transcribe?only={LANGUAGE}"
-        if _owner_only(ws, "voice"):
+        if not self.family_current and _owner_only(ws, "voice"):
             path += "&owner=1&mic=" + quote(_mic(ws), safe="")
         started = time.monotonic()
         try:
@@ -134,13 +138,15 @@ class DeckPorts:
             raise SpeechFailed(repr(exc)) from exc
         took = time.monotonic() - started
         _background(_posts, _keep_phrase(ws, wav, heard, LANGUAGE, took, "voice"))
+        if not self.current():
+            raise SpeechFailed("Chat changed")
         return heard
 
     async def called(self, wav: bytes) -> tuple[bool, bool]:
         """Whether "Hey Jarvis" is in a phrase, and whether speech goes on after it, as voice
         mode finds it on this host."""
         ws, speech = self.websocket, get_config(self.websocket).speech
-        word, started = WAKE_WORDS[0], time.monotonic()
+        word, started = ("alexa" if self.family_current else WAKE_WORDS[0]), time.monotonic()
         try:
             if speech.wake == "detector" and speech.wake_socket:
                 result, confirm = await _wake_check(ws, word, wav)
@@ -155,10 +161,12 @@ class DeckPorts:
             text = str(reply.json().get("text") or "")
         except (HTTPException, ValueError, AttributeError) as exc:
             raise SpeechFailed(repr(exc)) from exc
-        found = voice_mode.HEY_JARVIS.search(text)
+        found = WAKE_SPOKEN[word].search(text)
         return bool(found), bool(found and re.search(r"\w", text[found.end() :]))
 
     async def say(self, text: str) -> bytes:
+        if not self.current():
+            raise SpeechFailed("Chat changed")
         speech = get_config(self.websocket).speech
         wanted = {
             "text": text,
@@ -171,11 +179,18 @@ class DeckPorts:
         except HTTPException as exc:
             raise SpeechFailed(str(exc.detail)) from exc
 
+    def current(self) -> bool:
+        return self.family_current is None or self.family_current()
+
     async def history(self) -> History:
+        if not self.current():
+            raise HistoryFailed("Chat changed")
         try:
             account, session, provider = resolve_current_leg(self.websocket, self.key)
             before = self._stands()
             detail = await provider.load_transcript(account, session)
+            if not self.current():
+                raise HistoryFailed("Chat changed")
         except Exception as exc:  # noqa: BLE001 - any failure is "cannot be read now"
             raise HistoryFailed(repr(exc)) from exc
         said = [
@@ -183,7 +198,7 @@ class DeckPorts:
             for event in detail.events
             if event.role in ("user", "assistant") and not event.subagent and event.text
         ]
-        if not detail.total_events:
+        if not detail.total_events and not self.family_current:
             raise HistoryFailed("no transcript")
         last = None if session.thinking else "user"  # what follows the chat's last message
         followers = [*(event.role for event in said[1:]), last]
@@ -201,6 +216,7 @@ class DeckPorts:
             ),
             newest_is_reply=bool(said) and said[-1].role == "assistant" and not said[-1].failed,
             unchanged=lambda: before is not None and self._stands() == before,
+            working=bool(session.thinking),
         )
 
     def _stands(self) -> tuple | None:
@@ -213,6 +229,8 @@ class DeckPorts:
         return session.key, stat.st_size, stat.st_mtime_ns
 
     async def facts(self) -> voice_facts.Facts:
+        if self.family_current:
+            return voice_facts.Facts()
         try:
             async with asyncio.timeout(FACTS_TIMEOUT_S), self._deck() as deck:
 
@@ -241,13 +259,30 @@ class DeckPorts:
         heard: HeardReply | None,
         unchanged: Callable[[], bool],
         mine: Callable[[], bool],
-        theirs: bool,
     ) -> tuple[str, str]:
         """The owner's words to the deck chat's own message form, as its page posts them;
-        returns once the form has answered, however long that takes. Not ``theirs``: the
-        helper's own question, without the mark that makes a message a person's."""
+        returns once the form has answered, however long that takes."""
+        return await self._post(send_id, text, heard, unchanged, mine, theirs=True)
+
+    async def follow(self, send_id: str, text: str, mine: Callable[[], bool]) -> tuple[str, str]:
+        """Lines of the conversation for the deck chat to follow (#5905): through the same
+        form, but without the mark that makes a message a person's words."""
+        return await self._post(send_id, text, None, lambda: True, mine, theirs=False)
+
+    async def _post(
+        self,
+        send_id: str,
+        text: str,
+        heard: HeardReply | None,
+        unchanged: Callable[[], bool],
+        mine: Callable[[], bool],
+        *,
+        theirs: bool,
+    ) -> tuple[str, str]:
         state = get_state(self.websocket)
-        state.voice_send_begins(send_id, heard, unchanged, mine)
+        if not self.current():
+            return "refused", "Chat changed"
+        state.voice_send_begins(send_id, heard, unchanged, lambda: self.current() and mine())
         mark = {"HX-Request": "true"} if theirs else {}
         try:
             async with self._deck() as deck:
@@ -262,10 +297,9 @@ class DeckPorts:
         finally:
             state.voice_send_ended(send_id)
         if reply.is_success:
+            how = "conversation" if theirs else "follow"
             try:
-                await voice_helper.sent(
-                    self.key, send_id, text.partition("\n\n")[0], "conversation"
-                )
+                await voice_helper.sent(self.key, send_id, text.partition("\n\n")[0], how)
             except Exception:
                 log.exception("voice conversation: a sent message is not in the voice log")
             return "sent", ""
@@ -302,7 +336,7 @@ def _detail(reply: httpx.Response) -> str:
         return re.sub(r"<[^>]+>", " ", reply.text)[:300].strip()
 
 
-async def _start_talker(app) -> asyncio.subprocess.Process | None:
+async def _start_talker(app, *, family=False) -> asyncio.subprocess.Process | None:
     binary = shutil.which("claude")
     account = guess.guess_account(app.state.accounts, app.state.app_state.usage)
     if binary is None or account is None:
@@ -310,7 +344,7 @@ async def _start_talker(app) -> asyncio.subprocess.Process | None:
         return None
     try:
         return await asyncio.create_subprocess_exec(
-            *voice_talk.talker_command(binary),
+            *voice_talk.talker_command(binary, family=family),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
@@ -323,25 +357,49 @@ async def _start_talker(app) -> asyncio.subprocess.Process | None:
         return None
 
 
-async def _conversation(websocket: WebSocket, key: str, resume: str) -> Conversation | None:
+async def _conversation(
+    websocket: WebSocket, key: str, resume: str, family_current: Callable[[], bool] | None = None
+) -> Conversation | None:
     """The conversation this page goes on with or starts; None when ``resume`` names one
     that another page has taken over since."""
     chat = get_state(websocket).chat_identity_key(key)
+    if family_current:
+        chat = "family:" + chat
     running = _talks.get(chat)
-    if running is not None and resume and running.id == resume:
+    if (
+        running is not None
+        and resume
+        and running.id == resume
+        and (not family_current or running.ports.key == key)
+    ):
         running.ports.websocket = websocket
+        running.ports.family_current = family_current
         return running
     store = voice_talk.Store(STORE_DIR.expanduser() / f"{quote(chat, safe='')}.json")
     kept = await asyncio.to_thread(store.read)
     if resume and kept is not None and kept["id"] != resume:
         return None
+    if family_current and not family_current():
+        return None
     if running is not None:
         await running.close("taken")
     ports = DeckPorts(websocket, key, chat)
-    talker = voice_talk.Talker(lambda: _start_talker(websocket.app))
+    ports.family_current = family_current
+    talker = voice_talk.Talker(
+        lambda: (
+            _start_talker(websocket.app, family=True)
+            if family_current
+            else _start_talker(websocket.app)
+        )
+    )
     goes_on = bool(resume) and kept is not None
     conversation = Conversation(
-        ports, store, talker, kept=kept if goes_on else None, left=None if goes_on else kept
+        ports,
+        store,
+        talker,
+        kept=kept if goes_on else None,
+        left=None if goes_on else kept,
+        family_name=WAKE_SPOKEN["alexa"] if family_current else None,
     )
     older = _talks.get(chat)
     _talks[chat] = conversation
@@ -376,14 +434,22 @@ async def talk(websocket: WebSocket) -> None:
         return
     key = websocket.query_params.get("session", "")
     await websocket.accept()
-    speech = get_config(websocket).speech
     if not meta_chat.is_deck_chat(get_state(websocket), get_db(websocket), key):
         await _last_word(websocket, "fallback", "not the deck chat")
         return
+    await serve_talk(websocket, key)
+
+
+async def serve_talk(
+    websocket: WebSocket, key: str, family_current: Callable[[], bool] | None = None
+):
+    speech = get_config(websocket).speech
     if not speech.socket:
         await _last_word(websocket, "fallback", "no speech service")
         return
-    conversation = await _conversation(websocket, key, websocket.query_params.get("resume", ""))
+    conversation = await _conversation(
+        websocket, key, websocket.query_params.get("resume", ""), family_current
+    )
     if conversation is None:
         await _last_word(websocket, "ended", "taken")
         return

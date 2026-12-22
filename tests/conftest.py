@@ -109,6 +109,24 @@ _no_github_bin.mkdir()
     encoding="utf-8",
 )
 (_no_github_bin / "gh").chmod(0o755)
+# Nor this host's `claude` or `systemctl --user` (#5907). App tests asked the real CLI about
+# their accounts' logins, about a hundred starts a run, and a queue under test set the live
+# jobs slice's memory limits and read the live poller timer. These answer at once as they
+# did for an account with no login and a manager that knows no such unit. A test that
+# needs either puts its own folder in front, or patches the caller.
+(_no_github_bin / "claude").write_text(
+    "#!/bin/sh\n"
+    'if [ "$1 $2" = "auth status" ]; then echo \'{"loggedIn": false, "authMethod": "none"}\'; '
+    "exit 1; fi\n"
+    "echo 'claude: the test suite runs no Claude Code (#5907)' >&2\nexit 1\n",
+    encoding="utf-8",
+)
+(_no_github_bin / "systemctl").write_text(
+    "#!/bin/sh\necho 'systemctl: the test suite reaches no service manager (#5907)' >&2\nexit 1\n",
+    encoding="utf-8",
+)
+for _stand_in in ("claude", "systemctl"):
+    (_no_github_bin / _stand_in).chmod(0o755)
 os.environ["PATH"] = os.pathsep.join([str(_no_github_bin), os.environ.get("PATH", "")])
 # This host's temp folder setting is not the suite's: a queue under test would judge its own
 # temp folders by it, and wait for ever when they sit on that disk (#4143).
@@ -1093,10 +1111,12 @@ _SHARED_BROWSER_FIXTURE = "_shared_chromium_browser"
 
 
 #: Tests over the 0.5 s per-test cap, skipped until their fix issue lands (#3046). Browser
-#: tests are skipped too, by marker. `AGENTDECK_RUN_TOO_SLOW=1` runs both, and
-#: `--gate-skipped` runs only them: the nightly run on master (#3054).
+#: tests are skipped too, by marker. `AGENTDECK_RUN_TOO_SLOW=1` and `--whole-suite` run both
+#: with the rest: the nightly run on master, which since #5908 also backs up the tests each
+#: agent picks for itself. `--gate-skipped` runs only them (#3054).
 _TOO_SLOW_LIST = Path(__file__).with_name("too_slow.txt")
 _GATE_SKIPPED = "--gate-skipped"
+_WHOLE_SUITE = "--whole-suite"
 
 
 def pytest_addoption(parser) -> None:
@@ -1106,6 +1126,11 @@ def pytest_addoption(parser) -> None:
         _GATE_SKIPPED,
         action="store_true",
         help="run only the tests the per-change gate skips: browser tests and tests/too_slow.txt",
+    )
+    parser.addoption(
+        _WHOLE_SUITE,
+        action="store_true",
+        help="run every test, browser tests and tests/too_slow.txt included (the nightly run)",
     )
 
 
@@ -1117,7 +1142,7 @@ def _too_slow_ids() -> set[str]:
 def _skip_too_slow(config, items) -> None:
     too_slow = _too_slow_ids()
     # The tests the gate skips are exempt from the per-test time limits however they come to
-    # run — nightly, `--gate-skipped` or `AGENTDECK_RUN_TOO_SLOW=1` (#3053).
+    # run — nightly, `--whole-suite`, `--gate-skipped` or `AGENTDECK_RUN_TOO_SLOW=1` (#3053).
     for item in items:
         if item.nodeid in too_slow or _resolve_browser_marker(item):
             item.stash[_CAP_EXEMPT] = True
@@ -1128,6 +1153,8 @@ def _skip_too_slow(config, items) -> None:
         if dropped:
             config.hook.pytest_deselected(items=dropped)
             items[:] = kept
+        return
+    if config.getoption(_WHOLE_SUITE, default=False):
         return
     if os.environ.get("AGENTDECK_RUN_TOO_SLOW") == "1":
         return

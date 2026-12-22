@@ -374,7 +374,7 @@ def controller_story(card: WorkCard) -> WorkStatus:
         tone, you, kind = DONE, NOTHING_NEEDED, ""
     else:
         tone, you, kind = ACTIVE, NOTHING_NEEDED, ""
-    lead = owner[0] if owner else (others[0] if others else None)
+    lead = view.lead
     summary = f"{blocker_line(lead)}." if lead is not None else f"{status.capitalize()}."
     waiting = others[0] if others and view.status not in CONTROLLER_DONE else None
     headline = status.capitalize()
@@ -387,6 +387,10 @@ def controller_story(card: WorkCard) -> WorkStatus:
             note = f"{note}."
         headline, you = "Try it live", TRY_LIVE_YOU
         summary, more = first_sentence(note)
+    if not owner and waiting and view.has("pull request unreadable", "deck"):
+        # A failed read is a deck wait even when another pull has work in progress.
+        tone, kind, headline = IDLE, CONTROLLER_UNKNOWN, "Deck can’t read a pull request"
+        waiting = None
     if not owner and waiting is not None and waiting.party == "agent" and not _busy(card):
         # The agent's move, and no chat on the Work runs a turn: nothing moves it by itself
         # (#5877), so it is not Working.
@@ -396,7 +400,7 @@ def controller_story(card: WorkCard) -> WorkStatus:
         headline=headline,
         summary=summary,
         detail="",
-        next=f"{waiting.party}: {waiting.next_step}" if waiting is not None else "",
+        next=f"{waiting.party}: {waiting.next_step}" if waiting and waiting.next_step else "",
         you=you,
         milestones=(),
         kind=kind,
@@ -725,7 +729,8 @@ class FrontRow:
 
     @property
     def starred(self) -> bool:
-        """The row's Work is starred, or one folded into it: a star folded away still counts."""
+        """The row's Work is starred, or one folded into it: such a row is never cut and leads
+        its group. ``card.starred`` is the Work's own star, the one its page takes off."""
         return any(getattr(row.card, "starred", False) for row in (self, *self.children))
 
     @property
@@ -876,9 +881,10 @@ class FrontRow:
 
     @property
     def controlled(self) -> tuple:
-        """A Needs you row's Merge or It works on a Controller Work (#5826), as a Waiting for
-        a try or In testing row offers its own."""
-        if self.section != NEEDS_YOU or getattr(self.actor, "controller", None) is None:
+        """Merge during review too (#6008), or the control for a Needs you row."""
+        if getattr(self.actor, "controller", None) is None or (
+            self.section != NEEDS_YOU and not self.actor.controller.early_merge
+        ):
             return ()
         from .work_actions import controller_buttons
 
@@ -992,7 +998,9 @@ def front_row(card: WorkCard, *, current: bool) -> FrontRow:
 
         attention = operator_attention(card, waiting)
         return FrontRow(card, story, NEEDS_YOU, reason, action, rank, attention)
-    if story.kind in _WAITS:
+    if story.kind == CONTROLLER_UNKNOWN and controller and controller.known:
+        line = "Will retry on the next scan"
+    elif story.kind in _WAITS:
         # What it waits on says more than its next step (#2573): the blockers, the job, the merge.
         line = story.summary.rstrip(".")
     else:
@@ -1035,8 +1043,8 @@ def idle_days(row: FrontRow, now: datetime) -> int:
 def idle_deadline(rows: Sequence[FrontRow], now: datetime) -> datetime | None:
     """When the first of these rows goes idle, or has its age in days grow, by itself."""
     due = []
-    for row in rows:
-        moved = _last_moved(row)
+    for item in (item for row in rows for item in (row, *row.children)):
+        moved = _last_moved(item)
         if moved is None:
             continue
         # A second late, as a row goes idle only once strictly past ``IDLE_AFTER``.
@@ -1096,18 +1104,22 @@ class FrontSections:
     @property
     def starred(self) -> tuple[FrontRow, ...]:
         """The page's Starred group (#4121): every listed starred Work, most needing you first.
+        A starred Work folded under a parent is its own row here, never its parent's (#6055):
+        what is listed is what its own page can unstar.
 
         Only a display: each row stays in its own section and its own group lists it too
         (#4745), so the counts line, the top bar's list and everything else that asks what a
-        Work is doing read it the same."""
+        Work is doing read it the same. A folded row has no stop time here: its parent's row
+        already chimes for that stop (``work_stop_sound.js``)."""
         return tuple(
-            row
+            item if item is row else replace(item, stopped_at=None)
             for section in (
                 self.needs_you, self.active, self.waiting, self.live, self.trying, self.testing,
                 self.idle, self.finished, self.parked,
             )
             for row in section
-            if row.starred
+            for item in (row, *row.children)
+            if item.card.starred
         )
 
     def opened(self, visited: Sequence[str], limit: int = MAX_OPENED) -> tuple[FrontRow, ...]:
@@ -1300,7 +1312,17 @@ def front_sections(
         NEEDS_YOU: [], IN_PROGRESS: [], FINISHED: [], QUIET: []
     }
     if now is not None:
-        rows = [replace(row, idle_days=idle_days(row, now)) for row in rows]
+        # A folded Work too: Starred and Recently opened list it as its own row (#6055).
+        rows = [
+            replace(
+                row,
+                idle_days=idle_days(row, now),
+                children=tuple(
+                    replace(child, idle_days=idle_days(child, now)) for child in row.children
+                ),
+            )
+            for row in rows
+        ]
     unknown = 0  # finished, but when is not known yet: counted as finished, never as quiet
     kept: set[str] = set()  # finished rows only their star lists
     for row in rows:

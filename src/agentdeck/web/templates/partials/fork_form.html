@@ -18,11 +18,14 @@
     <textarea id="fork-message" name="message" rows="3" required
               {% if inject_max_chars %}maxlength="{{ inject_max_chars }}" {% endif %}placeholder="What should happen?"></textarea>
     <label for="fork-repository">Where to file it</label>
-    <select id="fork-repository" name="repository">
+    <div class="repository-pick">
+    <select id="fork-repository" name="repository" data-short-list>
       {% for target in new_work.targets %}
-      <option value="{{ target.repository }}" {% if target.repository == new_work.default %}selected{% endif %}>{{ target.repository }}</option>
+      <option value="{{ target.repository }}" {% if target.repository not in new_work.short_list %}data-less-used {% endif %}{% if target.repository == new_work.default %}selected{% endif %}>{{ target.repository }}</option>
       {% endfor %}
     </select>
+      <button type="button" class="show-all-repositories" data-show-all-repositories hidden>Show all</button>
+    </div>
     <p class="fork-error" data-fork-error role="alert" hidden></p>
     <div class="composer-actions">
       <button type="button" class="fork-cancel" data-fork-cancel>Cancel</button>

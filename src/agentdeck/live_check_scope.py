@@ -49,9 +49,7 @@ POLLER_CHECK = re.compile(
 #: view serves ``docs/diagrams`` from its own checkout (``live_prototype``), and the composer
 #: suggests the checkout's own skills and commands (``composer_suggestions``).
 _READ_LIVE = ("docs/diagrams/", ".claude/skills/", ".claude/commands/")
-#: The deploy itself and the units it restarts. The script is named as a prefix without its
-#: suffix: a whole file name here would make the suite picker take this module for a user of
-#: it, so every change would reach every test (``scripts/select_suite.py``).
+#: The deploy itself and the units it restarts, the script named as a prefix.
 _DEPLOY = ("scripts/deploy-live.", "systemd/")
 #: Folders that hold only docs or tests, in every repository.
 _ANY_DIRS = ("tests/", ".claude/")
@@ -149,9 +147,7 @@ async def _walk(checkout: Path, sha: str, scratch: Path, env: dict[str, str]) ->
     archive = scratch / f"{sha}.tar"
     await _run(["git", "archive", "--format=tar", "-o", str(archive), sha], cwd=checkout, env=env)
     await _run(["tar", "-xf", str(archive), "-C", str(tree)], cwd=scratch, env=None)
-    # The merge tree's own walker, never this checkout's: named without its file name in one
-    # string, so the suite picker does not take this module for a user of this checkout's
-    # copy, which would make every change reach every test (``scripts/select_suite.py``).
+    # The merge tree's own walker, never this checkout's.
     walker = str((tree / "scripts" / "runtime_paths").with_suffix(".py"))
     runtime, services = await asyncio.gather(
         _run([sys.executable, "-I", walker, str(tree)], cwd=tree, env=None),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 from functools import partial
 
 import pytest
@@ -328,6 +329,31 @@ async def test_the_work_page_shows_the_issues_text_and_folds_a_long_one(deck):
         detail = await load_work_detail(deck, WORK, workspace=False, wait_for_issue=False)
         sections = render_work_sections(deck.state.templates, detail, names=("issue",))
         assert "data-work-issue" not in dict(sections)["issue"], nothing
+
+
+@pytest.mark.asyncio
+async def test_the_draft_only_tick_follows_the_issues_text(deck):
+    """#6035: ticked from the issue's line; no tick on a finished Work or one the Controller
+    does not run."""
+    from agentdeck import new_work
+    from agentdeck.web.work_view import load_work_detail, render_work_sections
+    from agentdeck.work_controller.view import ControllerView
+
+    held = {"body": "Do it."}
+    deck.state.issues.held_issue_body = lambda *ref: (held["body"], True)
+    detail = await load_work_detail(deck, WORK, workspace=False, wait_for_issue=False)
+
+    def tick(**card):
+        view = {"controller": ControllerView(known=True), "work_state": "open"} | card
+        card = dataclasses.replace(detail.card, **view)
+        shown = dataclasses.replace(detail, card=card, issue_text=held["body"])
+        return dict(render_work_sections(deck.state.templates, shown, names=("issue",)))["issue"]
+
+    assert "data-draft-only" in tick() and " checked>" not in tick()
+    held["body"] = f"Do it.\n\n{new_work.DRAFT_ONLY}"
+    assert " checked>" in tick() and new_work.DRAFT_ONLY in tick()
+    assert "data-draft-only" not in tick(controller=None)
+    assert "data-draft-only" not in tick(work_state="done")
 
 
 def test_a_pull_requests_own_text_starts_open_only_while_it_waits():
@@ -854,6 +880,59 @@ async def test_a_chat_that_only_mentions_an_issue_cannot_write_its_resolution(tm
 
 
 # --- in the browser ------------------------------------------------------------------------------
+
+
+@pytest.mark.browser
+@pytest.mark.asyncio
+async def test_the_draft_only_tick_messages_the_agent_and_goes_back_when_refused(
+    tmp_path, monkeypatch
+):
+    """#6035: each tick sends its own message; a refused one leaves the tick as it was."""
+    from urllib.parse import parse_qs
+
+    from conftest import async_playwright
+    from test_web import _live_server
+    from test_work_actions import _no_overflow
+
+    from agentdeck import new_work
+    from agentdeck.web.work_view import WorkDetail
+
+    app = _deck(tmp_path, monkeypatch)
+    app.state.issues.held_issue_body = lambda *ref: ("Do it.", True)
+    await app.state.work_overview.refresh()
+    shown = property(lambda self: new_work.is_draft_only(self.issue_text))
+    monkeypatch.setattr(WorkDetail, "draft_only", shown)
+    sent, status = [], [202]
+
+    async def answer(route):
+        fields = parse_qs(route.request.post_data)
+        sent.append((fields["message"][0], fields["client_action_id"][0]))
+        await route.fulfill(
+            status=status[0], content_type="text/html", body=f"<p>answer {len(sent)}</p>"
+        )
+
+    async with _live_server(app) as base, async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await browser.new_page(
+            viewport={"width": 390, "height": 844}, service_workers="block"
+        )
+        await page.route("**/message", answer)
+        await page.goto(base + work_href(WORK_ID))
+        box = page.locator("[data-draft-only] input[type=checkbox]")
+        await box.wait_for()
+        await _no_overflow(page, 390)
+        if shots := os.environ.get("AGENTDECK_SCREENSHOT_DIR"):
+            await page.screenshot(path=os.path.join(shots, "draft-only-work.png"))
+        result = page.locator("#work-action-result")
+        for number, ticked, code in ((1, True, 202), (2, False, 202), (3, False, 409)):
+            status[0] = code
+            await box.click()
+            await result.get_by_text(f"answer {number}").wait_for()
+            assert await box.is_checked() is ticked, number
+        await browser.close()
+    on, off = new_work.DRAFT_ONLY_ON, new_work.DRAFT_ONLY_OFF
+    assert [message for message, _ in sent] == [on, off, on]
+    assert len({action for _, action in sent}) == 3
 
 
 @pytest.mark.browser

@@ -92,15 +92,6 @@ def test_the_deploys_own_patterns_are_the_ones_read(function, pattern):
 ALLOWED = {
     # A throwaway folder's files, which the check writes and has the CLI read.
     "scripts/check_locked_chat.py": {"CLAUDE.md"},
-    # Which tests a change runs: the suite picker, never the running deck.
-    "scripts/select_suite.py": {
-        ".claude/*",
-        "docs/*",
-        "tests/",
-        "tests/*",
-        "tests/conftest.py",
-        "tests/test_ruff_clean.py",
-    },
     # Policy files an agent's approval is cached against; read from a worker's checkout.
     "src/agentdeck/approval_cache.py": {"AGENTS.md", "CLAUDE.md"},
     # Which changed files a light review leaves out, by name.

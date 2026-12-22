@@ -639,9 +639,14 @@ class WorkControllerRepository(BaseModel):
     #: The start labels: an open issue with any of them is a Work (owner, 2026-12-19: the deck
     #: starts on both ``agent`` and ``claude``). A single ``label`` is read as a list of one.
     labels: list[str] = ["agent", "claude"]
-    #: The account the Work agents start on, ``<provider>:<name>``: Claude or Codex (#5823).
-    #: The deck's reviewer runs on Claude only (``policy.SUPPORTED_PROVIDER``).
+    #: The account the Work agents prefer, ``<provider>:<name>``: Claude or Codex (#5823).
+    #: Since #5928 each start picks from every ``[[accounts]]`` entry by usage, this one
+    #: first, so it is used while it has room. Reviews run on Claude, or on Codex where
+    #: the deck has no Claude account (``accounts.review_provider``).
     account: str = ""
+    #: Pins the Work agents to these accounts only (#5928), e.g. ``["claude_code:main"]``;
+    #: empty lets a start use every account.
+    accounts: list[str] = []
     #: The checks that must succeed on the exact head; with neither these nor ``tests``,
     #: nothing merges.
     required_checks: list[str] = []
@@ -657,6 +662,19 @@ class WorkControllerRepository(BaseModel):
     #: checks or tests (owner, 2026-12-19, #5827); the press is always asked for. A pull
     #: request is released by the rules of the repository it goes into.
     review_only: bool = False
+    #: The Work's agent picks and runs the tests itself and names them in its Ready; the deck
+    #: runs none and trusts that report (owner, 2026-12-19, #5908). Counts as the proof
+    #: ``required_checks`` or ``tests`` would be; leave ``tests`` empty with it, or the deck
+    #: still runs those.
+    agent_tests: bool = False
+    #: Helps the agent (#5924): a whole-suite run on the base every night exists for this
+    #: repository, so the brief may say it catches what a pick missed. Off, the brief says the
+    #: agent's own tests are the only ones before merge.
+    nightly_tests: bool = False
+    #: Copies a Work's open choice box to its issue as a comment, with the ``kysymys`` label
+    #: (#5989). Off by default: a question can quote private chat, and a repository added
+    #: later may be public.
+    copy_questions: bool = False
     #: Helps the agent (#5825): after its last merge the deck asks the agent to check it
     #: live, as today for every merged Work, and the Work completes only on a passing result
     #: for that version. Off for a project with nothing to check live (#5818's ruling).

@@ -479,3 +479,131 @@ def test_the_work_page_shows_the_newest_screenshots_comment_through_the_deck(sto
     assert SECTION_INPUTS["screenshots"](WorkDetail(card, None, (), ()), None) != SECTION_INPUTS[
         "screenshots"
     ](WorkDetail(card, None, (), (), screenshots=shots), None)
+
+
+@pytest.mark.browser
+async def test_a_tap_on_a_screenshot_opens_them_large_one_at_a_time(tmp_path):
+    """#6017: the strip's pictures open in a full-window view at the one tapped; a swipe, the
+    buttons and the arrow keys move on, and a live update of the page leaves the view alone."""
+    from types import SimpleNamespace
+
+    from conftest import async_playwright, wait_until
+    from test_inject import _live_server, _web_app
+
+    from agentdeck.web.work_view import WorkDetail, WorkScreenshots
+
+    templates = Jinja2Templates(directory=str(Path(render.__file__).parent / "templates"))
+    render.register_filters(templates)
+    card = SimpleNamespace(derived=False, work_id="github_issue:eerovil/agentdeck#3")
+
+    def strip(*names):
+        shots = WorkScreenshots("https://github.com/x", tuple((f"/shot/{n}", n) for n in names))
+        detail = WorkDetail(card, None, (), (), screenshots=shots)
+        template = templates.get_template("partials/work_detail.html")
+        return template.render(section="screenshots", detail=detail, status=None)
+
+    async def picture(route):
+        if "broken" in route.request.url:
+            return await route.fulfill(status=502)
+        width = 1200 if "wide" in route.request.url else 200
+        await route.fulfill(
+            content_type="image/svg+xml",
+            body=f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="300">'
+            '<rect width="100%" height="100%" fill="teal"/></svg>',
+        )
+
+    put = """html => { let el = document.getElementById('strip-here');
+      if (!el) {
+        el = document.createElement('div'); el.id = 'strip-here'; document.body.prepend(el); }
+      el.innerHTML = html; }"""
+    state = """() => { const d = document.querySelector('.shots-dialog');
+      return d && d.open ? [d.querySelector('.shots-count').textContent,
+        d.querySelector('.shots-caption').textContent,
+        d.querySelector('.shots-previous').disabled,
+        d.querySelector('.shots-next').disabled] : null; }"""
+
+    async with _live_server(_web_app(tmp_path)) as base_url, async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        page = await browser.new_page(viewport={"width": 390, "height": 780})
+        await page.route("**/shot/*", picture)
+        await page.goto(f"{base_url}/")
+        await wait_until(page, "work_shots.js ran", "() => !!window.agentdeckWorkShots")
+        await page.evaluate(put, strip("one", "wide", "broken", "four"))
+
+        async def shows(*expected):
+            await wait_until(
+                page,
+                f"the view shows {expected}",
+                f"() => JSON.stringify(({state})()) === "
+                + repr(json.dumps(expected, separators=(",", ":"))),
+            )
+
+        await page.click("[data-work-shot] >> nth=1")
+        await shows("2 / 4", "wide", False, False)
+        box = await page.locator(".shots-dialog").bounding_box()
+        assert (box["width"], box["height"]) == (390, 780)
+
+        # Drawn smaller than it is: a tap shows it whole size, another shrinks it.
+        wide = page.locator(".shots-slide img").nth(1)
+        await wait_until(
+            page,
+            "the picture loaded",
+            "() => document.querySelectorAll('.shots-slide img')[1].naturalWidth === 1200",
+        )
+        assert (await wide.bounding_box())["width"] <= 390
+        await wide.click()
+        assert (await wide.bounding_box())["width"] == 1200
+        await wide.click()
+        assert (await wide.bounding_box())["width"] <= 390
+
+        # Two fingers zoom it about the point between them; back together, it fits again.
+        session = await page.context.new_cdp_session(page)
+
+        async def fingers(kind, *xs):
+            points = [{"x": x, "y": 380, "id": i} for i, x in enumerate(xs)]
+            await session.send("Input.dispatchTouchEvent", {"type": kind, "touchPoints": points})
+
+        fitted = await wide.bounding_box()
+        # The first finger lands on the ‹ button.
+        await fingers("touchStart", 30)
+        await fingers("touchStart", 30, 130)
+        await fingers("touchMove", 5, 205)
+        zoomed = await wide.bounding_box()
+        assert abs(zoomed["width"] - 2 * fitted["width"]) < 2
+        assert (
+            abs((105 - zoomed["x"]) / zoomed["width"] - (80 - fitted["x"]) / fitted["width"]) < 0.01
+        )
+        await fingers("touchMove", 30, 130)
+        assert await wide.bounding_box() == fitted
+        await fingers("touchEnd")
+
+        # A live update replaces the strip under the open view.
+        await page.evaluate(put, strip("new"))
+        await shows("2 / 4", "wide", False, False)
+        # One that cannot be loaded still says what it is, and does not stop the row.
+        await page.click(".shots-next")
+        await shows("3 / 4", "broken", False, False)
+        await page.keyboard.press("ArrowRight")
+        await shows("4 / 4", "four", False, True)
+        await page.keyboard.press("ArrowRight")
+        await shows("4 / 4", "four", False, True)
+        await page.keyboard.press("ArrowLeft")
+        await shows("3 / 4", "broken", False, False)
+        # The phone's own sideways scroll, which a swipe is.
+        await page.evaluate("document.querySelector('.shots-track').scrollLeft = 0")
+        await shows("1 / 4", "one", True, False)
+        await page.keyboard.press("Escape")
+        await wait_until(page, "the view closed", f"() => ({state})() === null")
+
+        # One picture alone: nothing to step to. A tap beside it closes.
+        await page.click("[data-work-shot]")
+        await shows("", "new", True, True)
+        assert not await page.locator(".shots-next").is_visible()
+        await page.locator(".shots-slide").click(position={"x": 10, "y": 10})
+        await wait_until(page, "a tap beside closes", f"() => ({state})() === null")
+
+        # A click meant for a new tab still opens one.
+        async with page.context.expect_page():
+            await page.click("[data-work-shot]", modifiers=["ControlOrMeta"])
+        assert await page.evaluate(state) is None
+        await browser.close()

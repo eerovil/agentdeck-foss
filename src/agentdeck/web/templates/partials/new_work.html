@@ -24,14 +24,19 @@
               placeholder="First line becomes the title"></textarea>
     <label for="{{ nw_id }}-repository">Repository <span class="new-work-guessed"
            data-new-work-guessed hidden>· guessed from your text</span></label>
-    <select id="{{ nw_id }}-repository" name="repository" data-new-work-repository>
+    {# Only the most used repositories until Show all (#6015); `new_work.js` folds the list. #}
+    <div class="repository-pick">
+    <select id="{{ nw_id }}-repository" name="repository" data-new-work-repository data-short-list>
       {% for target in new_work.targets %}
       <option value="{{ target.repository }}" data-project="{{ target.project }}"
               data-spec-only="{{ '1' if target.spec_only_label else '' }}"
               {% if target.project_default %}data-project-default{% endif %}
+              {% if target.repository not in new_work.short_list %}data-less-used{% endif %}
               {% if target.repository == new_work.default %}selected{% endif %}>{{ target.repository }}</option>
       {% endfor %}
     </select>
+      <button type="button" class="show-all-repositories" data-show-all-repositories hidden>Show all</button>
+    </div>
     {# Which account, model and effort the Work's agent runs on (#4181). Collapsed, as New
        chat's is: almost every Work wants the deck's own choice, and the phone needs the room.
        `new_work.js` shows only the accounts the chosen repository's Work may run on, and
@@ -74,6 +79,9 @@
     {% endif %}
     <label class="new-work-check" data-new-work-spec-only>
       <input type="checkbox" name="spec_only" value="1" checked> Spec only — write a spec first
+    </label>
+    <label class="new-work-check">
+      <input type="checkbox" name="draft_only" value="1"> Draft only — build it, then wait for my go-ahead
     </label>
     <div class="new-work-attach">
       <label class="image-picker" for="{{ nw_id }}-images">＋ Attach file <span class="paste-hint">or paste screenshot</span></label>

@@ -126,6 +126,15 @@ QUESTION_SUPERSEDED = (
     " person's screen and their answer will come as a later message. Do not ask it again;"
     " read the new message and carry on, or end your turn if you need the answer first."
 )
+# An AskUserQuestion call whose ``metadata.source`` is this lets its turn go on (#6045): the
+# tool has no field for it, and the CLI hands this optional one over as the agent wrote it.
+KEEP_WORKING_SOURCE = "keep-working"
+# What that call returns at once, while the question stays open on the deck (#3451).
+QUESTION_KEEP_WORKING = (
+    "The question is on the person's screen, not refused; their answer will come as a later"
+    " message. Do not ask it again. Carry on now with work that no answer to it can change;"
+    " when none is left, end your turn and wait. Never guess the answer."
+)
 # What the agent reads when it opens a question box while the chat's page has voice mode on
 # (#4927): the person is listening, so the box is turned down and asked again in speech.
 VOICE_QUESTION_DENIED = (
@@ -1195,7 +1204,8 @@ class ClaudeWorkerHost:
         * a Continue (``past_cap``) is not refused either, whatever its role and whoever
           pressed it (#5598): it carries on a chat that was already here, and a refused
           one was lost unless somebody sent it again. It stops an idle chat with nothing
-          running to make room, but never a stalled turn: it needs no place to start.
+          running to make room, but never a stalled turn: it needs no place to start. A New
+          work press sends it too (#6022).
 
         Refusals are logged, so ``at_capacity`` never leaves the journal silent.
 
@@ -1237,7 +1247,7 @@ class ClaudeWorkerHost:
                 self.account.key,
                 key,
                 self.max_workers,
-                "a Continue" if past_cap else "a person asked for this chat",
+                "a Continue or a New work press" if past_cap else "a person asked for this chat",
             )
             self._starting.add(key)
             return True
@@ -2320,7 +2330,8 @@ class ClaudeWorkerHost:
         ``delegated`` has no default here (see ``KeyedWorkerHost``): it decides the
         session's trust level, so every caller must state it. ``automated`` says no
         person sent this message, so admission holds even a primary chat to the cap.
-        ``past_cap`` is a Continue, admitted past it whatever its role (#5598). Both decide
+        ``past_cap`` is a Continue (#5598) or a New work press (#6022), admitted
+        past it whatever its role. Both decide
         admission only, so neither is part of the fingerprint.
 
         ``delivery_id`` is optional for interactive callers, but durable dispatchers
@@ -3125,6 +3136,16 @@ class ClaudeWorkerHost:
         """
         if interaction_id.startswith(OPEN_QUESTIONS_PREFIX):
             async with self._question_locks.setdefault(key, asyncio.Lock()):
+                if decision == "answer-all":
+                    rec = self._records.get(key)
+                    box = _open_questions_view(rec.open_questions, rec.session_id) if rec else None
+                    if (
+                        not box
+                        or box["id"] != interaction_id
+                        or set(answers) != {q["id"] for q in rec.open_questions}
+                    ):
+                        return DeliverResult(False, "rejected", reason="interaction_not_pending")
+                    decision = None
                 return await self._answer_open_questions(key, answers, decision)
         live = self._live.get(key)
         if live is None or live.process.returncode is not None:
@@ -4508,7 +4529,40 @@ class ClaudeWorkerHost:
             },
         }
 
-    async def _close_pending_question(self, live: _LiveWorker) -> None:
+    async def _keep_working(self, key: str, live: _LiveWorker, event: dict[str, Any]) -> None:
+        """Let the turn go on past a question its agent marked so (#6045).
+
+        Only once ``_open_questions`` has it on disk, so its answer has a way back as a
+        message. A release that reached nothing leaves the call held, as an unmarked one is.
+        A log read again after a restart releases it again; the CLI drops an answer to a call
+        it no longer waits on.
+        """
+        pending = live.pending_interaction
+        if (
+            event.get("type") != "control_request"
+            or pending is None
+            or pending.get("request_id") != event.get("request_id")
+        ):
+            return
+        tool_input = pending.get("input")
+        metadata = tool_input.get("metadata") if isinstance(tool_input, dict) else None
+        if not isinstance(metadata, dict) or metadata.get("source") != KEEP_WORKING_SOURCE:
+            return
+        rec = self._records.get(key)
+        settled = rec is not None and (
+            pending["request_id"] in rec.closed_question_requests
+            or any(item["request_id"] == pending["request_id"] for item in rec.open_questions)
+        )
+        if not settled:
+            return  # nothing readable was kept open, so nobody could answer it later
+        try:
+            await self._close_pending_question(live, QUESTION_KEEP_WORKING)
+        except WorkerError as exc:
+            log.warning("could not let %s work on past its question: %s", key, exc)
+
+    async def _close_pending_question(
+        self, live: _LiveWorker, message: str = QUESTION_SUPERSEDED
+    ) -> None:
         """Close a question still open in the box before a message reaches the chat (#3121).
 
         A message written to the child while it waits on AskUserQuestion makes the CLI cancel
@@ -4517,11 +4571,14 @@ class ClaudeWorkerHost:
         two such cancels as the owner turning down the question box and asked its next
         question in plain text, which left the Work in Needs retry. So the deck answers the
         question itself first, saying what happened; the message then reaches the turn as an
-        ordinary steer.
+        ordinary steer. A question marked to keep working is closed here too (#6045).
         """
         pending = live.pending_interaction
         if pending is None or pending.get("tool_name") != "AskUserQuestion":
             return
+        # Taken before the write, so an answer given while it drains cannot write to the
+        # same call: it goes in as a message instead (#6045).
+        live.pending_interaction = None
         try:
             await self._write(
                 live,
@@ -4530,17 +4587,17 @@ class ClaudeWorkerHost:
                     "response": {
                         "subtype": "success",
                         "request_id": pending.get("request_id"),
-                        "response": {"behavior": "deny", "message": QUESTION_SUPERSEDED},
+                        "response": {"behavior": "deny", "message": message},
                     },
                 },
             )
         except WorkerError as exc:
+            if not exc.write_started:
+                live.pending_interaction = pending  # it reached nothing: still held
             # The message itself was never written, so its delivery reached nothing.
             raise WorkerError(str(exc)) from exc
-        if live.pending_interaction is pending:
-            live.pending_interaction = None
-            if live.holder_key:
-                self._save_holder(live.holder_key, live)
+        if live.holder_key:
+            self._save_holder(live.holder_key, live)
 
     async def _write_user_message(
         self,
@@ -4585,6 +4642,7 @@ class ClaudeWorkerHost:
                 if await self._auto_pick(key, live, event):
                     continue
                 self._handle_event(key, live, event)
+                await self._keep_working(key, live, event)
                 if live.draft.take(event):
                     self.on_draft_change(key)
                 if event.get("type") == "stream_event":

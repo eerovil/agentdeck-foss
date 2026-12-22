@@ -23,6 +23,8 @@ import subprocess
 from collections.abc import Callable
 from pathlib import Path
 
+from .local_bin import extra_tool_dirs
+
 LABEL_PREFIX = "com.agentdeck"
 WEB = f"{LABEL_PREFIX}.web"
 RUNTIME = f"{LABEL_PREFIX}.runtime"
@@ -41,17 +43,16 @@ def poller_label(instance_id: str) -> str:
 
 def environment(home: Path) -> dict[str, str]:
     """What every job needs that launchd does not give it."""
-    path = ":".join(
-        [
-            str(home / ".local" / "bin"),
-            "/opt/homebrew/bin",
-            "/usr/local/bin",
-            "/usr/bin",
-            "/bin",
-            "/usr/sbin",
-            "/sbin",
-        ]
-    )
+    known = [
+        str(home / ".local" / "bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ]
+    path = ":".join([known[0], *extra_tool_dirs(known), *known[1:]])
     return {
         "PATH": path,
         "HOME": str(home),
