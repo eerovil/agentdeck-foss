@@ -16,6 +16,7 @@ import html
 import json
 import logging
 import re
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import NamedTuple
@@ -24,7 +25,7 @@ from ...deck_notices import is_job_message, is_keep_warm, without_routine
 from ...images import SUPPORTED_IMAGE_MEDIA_TYPES
 from ...models import CacheCall, TokenTotals, TranscriptEvent
 from ...note_text import without_notes
-from ...questions import trailing_question as trailing_question
+from ..base import BackgroundCommand
 from ..transcript_reader import (
     AGENT_TEXT,
     HIDDEN_TURN,
@@ -300,6 +301,29 @@ def _askuserquestion_answer(text: object) -> str | None:
     return None
 
 
+def _recorded_answer(result: object) -> str | None:
+    """Your choice from the line's own ``toolUseResult`` record, or None.
+
+    The sentence the agent reads cannot be split safely: a quote mark in a question looks
+    like the end of it, and the chat then showed half the question as your answer (#6121).
+    One question's answer stands alone, as the question is right above it; several are
+    told apart by their headers."""
+    if not isinstance(result, dict):
+        return None
+    questions, answers = result.get("questions"), result.get("answers")
+    if not isinstance(questions, list) or not isinstance(answers, dict):
+        return None
+    headers = {
+        q["question"]: q.get("header")
+        for q in questions
+        if isinstance(q, dict) and isinstance(q.get("question"), str)
+    }
+    given = [(q, a) for q, a in answers.items() if isinstance(a, str) and a.strip()]
+    if len(given) == 1 and len(questions) == 1:
+        return given[0][1][:_MAX_TEXT]
+    return "\n".join(f"{headers.get(q) or q}: {a}" for q, a in given)[:_MAX_TEXT] or None
+
+
 def _ask_question(value: object) -> str | None:
     """The prompt(s) from an AskUserQuestion tool input — its question text lives
     in ``input.questions[].question`` (the multiple-choice tool), not in any text
@@ -315,7 +339,7 @@ def _ask_question(value: object) -> str | None:
         for q in questions
         if isinstance(q, dict) and isinstance(q.get("question"), str) and q["question"].strip()
     ]
-    return " ".join(asks)[:_MAX_TEXT] or None if asks else None
+    return "\n\n".join(asks)[:_MAX_TEXT] or None if asks else None
 
 
 def _summarize_tool_input(value: object) -> str | None:
@@ -583,6 +607,8 @@ def _event_from_line(seq: int, data: dict) -> TranscriptEvent | None:
     stop_reason = message.get("stop_reason") if isinstance(message, dict) else None
     usage = message.get("usage") if isinstance(message, dict) else None
     is_tool_result = tool_name is None and ltype == "user" and _looks_like_tool_result(content)
+    if is_tool_result and (recorded := _recorded_answer(data.get("toolUseResult"))):
+        text, answer = None, recorded
     # An AskUserQuestion answer arrives on a tool_result line but is your reply —
     # render it as a user turn, not a (hidden) tool result.
     role = "user" if answer is not None else ("tool" if is_tool_result else ltype)
@@ -1096,6 +1122,47 @@ def task_ledger(path: Path, *, limit: int = COLLECTED_TASK_SCAN_LIMIT) -> TaskLe
         elif ltype == "queue-operation" and obj.get("operation") == "remove":
             collected |= _task_ids(obj.get("content"))
     return TaskLedger(frozenset(collected), frozenset(launched - collected))
+
+
+def running_commands(
+    path: Path, *, limit: int = COLLECTED_TASK_SCAN_LIMIT
+) -> tuple[BackgroundCommand, ...]:
+    """The background shell commands launched and not yet reported on, newest first (#6137).
+
+    Narrower than ``task_ledger``'s ``outstanding``: a command whose notification is queued
+    has ended, though its chat has not read that yet. A launch whose Bash call lies past
+    the scan budget keeps its start time and has no words.
+    """
+    outstanding = task_ledger(path, limit=limit).outstanding
+    ended: set[str] = set()
+    launches: dict[str, BackgroundCommand] = {}
+
+    def may_matter(raw: bytes) -> bool:
+        return _may_carry_task_record(raw) or b'"tool_use"' in raw
+
+    for obj in objects_backwards(path, prefilter=may_matter, limit=limit):
+        if obj.get("type") == "queue-operation" and obj.get("operation") == "enqueue":
+            ended |= _task_ids(obj.get("content"))
+            continue
+        message = obj.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+        if obj.get("type") == "user":
+            task_id = _launched_background_task(obj)
+            if task_id in outstanding and task_id not in ended:
+                calls = [str(b["tool_use_id"]) for b in blocks if b.get("tool_use_id")]
+                started = _parse_ts(obj.get("timestamp"))
+                launches[calls[0] if calls else task_id] = BackgroundCommand(started_at=started)
+        elif obj.get("type") == "assistant":
+            for block in blocks:
+                given = block.get("input")
+                if block.get("id") in launches and isinstance(given, dict):
+                    launches[block["id"]] = replace(
+                        launches[block["id"]],
+                        description=str(given.get("description") or ""),
+                        command=str(given.get("command") or ""),
+                    )
+    return tuple(launches.values())
 
 
 def collected_task_ids(

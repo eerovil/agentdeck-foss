@@ -50,7 +50,7 @@ from .deployment import (
     deploy_state_dir,
     refresh_deployment_status,
 )
-from .host_stats import DiskUsage, HostStats, HostStatsSampler
+from .host_stats import DiskUsage, HostStats, HostStatsSampler, weak_memory_group
 from .job_view import read_job_queue
 from .models import Account, Session, SessionStatus
 from .poller_engine import github_authority
@@ -740,8 +740,18 @@ class Collector:
         # disk holds one pool thread; the bars keep its last figures meanwhile, marked stale.
         disks: tuple[DiskUsage, ...] = ()
         disk_read: asyncio.Future | None = None
+        weak_group: str | None = None
         loop = asyncio.get_running_loop()
         while True:
+            # Said once per change, as an error so it reaches Sentry: without the protection
+            # the deck stands still when the host runs out of memory (#6320).
+            was_weak, weak_group = weak_group, weak_memory_group()
+            if weak_group and weak_group != was_weak:
+                log.error(
+                    "the deck's memory protection has no full effect: %s has a lower MemoryLow;"
+                    " run scripts/host_memory_protection.sh",
+                    weak_group,
+                )
             if disk_read is None:
                 disk_read = loop.run_in_executor(disk_pool.POOL, self._host_sampler.disks)
             # A healthy read takes milliseconds, so it lands in this same sample.

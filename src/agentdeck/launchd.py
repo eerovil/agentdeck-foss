@@ -3,9 +3,9 @@
 On Linux the deck runs as systemd user units (``systemd/``). macOS has no systemd, so
 ``agentdeck-init`` writes the same jobs as property lists in ``~/Library/LaunchAgents``: the
 web supervisor, the persistent runtime and the Work services (the Work router, the merge
-release and the missed-start backstop, #4016), kept alive, and one poller instance woken every
-two minutes like ``agentdeck-poller@.timer``. ``agentdeck-launchd`` adds a deck job
-that is missing on a Mac set up before it existed, leaving the running ones alone (#4454).
+release and the missed-start backstop, #4016), kept alive.
+``agentdeck-launchd`` adds a deck job that is missing on a Mac set up before it existed,
+leaving the running ones alone (#4454).
 
 What systemd gave the units for free is spelled out
 here: the environment, because launchd's ``PATH`` holds only the system folders, so Homebrew's
@@ -32,13 +32,6 @@ SERVICES = f"{LABEL_PREFIX}.services"
 # ``launchctl print`` exits with this for a job launchd does not know ("Could not find service").
 LAUNCHCTL_NOT_FOUND = 113
 AGENTS_DIR = Path("~/Library/LaunchAgents")
-# The poller's own timer waits two minutes after a wake ends; launchd's interval is the
-# nearest thing, and a wake that runs long is simply not started twice.
-POLLER_INTERVAL_S = 120
-
-
-def poller_label(instance_id: str) -> str:
-    return f"{LABEL_PREFIX}.poller.{instance_id}"
 
 
 def environment(home: Path) -> dict[str, str]:
@@ -94,30 +87,8 @@ def services_job(repo: Path, home: Path) -> dict:
 
 
 def deck_jobs(repo: Path, home: Path) -> list[dict]:
-    """The deck's own jobs, every project's poller apart, in the order they start."""
+    """The deck's own jobs, in the order they start."""
     return [runtime_job(repo, home), services_job(repo, home), web_job(repo, home)]
-
-
-def poller_job(repo: Path, home: Path, root: Path, instance_id: str) -> dict:
-    instance = root / "instances" / instance_id
-    log = str(instance / "cycle.log")
-    return {
-        "Label": poller_label(instance_id),
-        "ProgramArguments": [
-            str(repo / ".venv" / "bin" / "python"),
-            str(repo / "scripts" / "poller_wake.py"),
-            "--root",
-            str(root),
-            "--instance",
-            instance_id,
-        ],
-        "WorkingDirectory": str(instance),
-        "EnvironmentVariables": environment(home),
-        "StartInterval": POLLER_INTERVAL_S,
-        "RunAtLoad": True,
-        "StandardOutPath": log,
-        "StandardErrorPath": log,
-    }
 
 
 def _service(label: str, program: list[str], repo: Path, home: Path, name: str) -> dict:
@@ -187,8 +158,7 @@ def install_missing(
 def main(argv: list[str] | None = None) -> int:
     """``agentdeck-launchd``: add the deck's launchd jobs a Mac is missing.
 
-    A console script of its own, never an ``agentdeck`` subcommand: this module names the
-    poller's wake script, which the deck's own entry point must not reach.
+    A console script of its own, as a Mac set up before #4454 already calls it.
     """
     import argparse
     import sys

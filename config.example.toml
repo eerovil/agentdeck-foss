@@ -39,6 +39,11 @@ handoff_recent_messages = 8
 max_previous_summary_chars = 6000
 retention_days = 30
 
+# Chats that keep investigating one subject each while token pressure is low (#6270). They spend
+# the accounts' budget. How to make one: GET /api/guide/helpers.
+[helpers]
+enabled = false
+
 [inject]
 enabled = false             # write-capability kill-switch; opt in only on a trusted bind
 timeout_s = 900
@@ -103,8 +108,8 @@ enabled = false
 #memory_max = "8G"
 # Context tokens at which each worker's CLI compacts its history into a summary
 # (CLAUDE_CODE_AUTO_COMPACT_WINDOW). The 1M model otherwise waits until ~1M and
-# every call re-reads that history (#4058). Default 200000; 0 = the CLI's default.
-#auto_compact_window = 200000
+# every call re-reads that history (#4058, #6389). Default 300000; 0 = the CLI's default.
+#auto_compact_window = 300000
 #state_dir = "~/.local/share/agentdeck/claude-workers"
 # Per-account fields inherit from the base section when omitted.
 #[claude_workers.accounts.alt]
@@ -156,7 +161,6 @@ enabled = false
 #clone_dir = "~/.cache/agentdeck/epic-preview"
 #settle_s = 60
 #sweep_s = 900
-
 
 # One [[accounts]] block per agent-CLI config dir. Labels must be unique,
 # lowercase slug-safe (they appear in URLs and cache filenames).

@@ -65,7 +65,10 @@ async def test_star_on_the_work_page_marks_the_work_everywhere(agent_deck):
     assert home.index(f'data-work-id="{WORK.work_id}"') < home.index('id="works-needs_answer"')
     # Its page was opened above, so Recently opened lists it as well (#4962).
     assert home.count(f'data-work-id="{WORK.work_id}"') == 3
-    assert 'data-work-star="unstar"' in client.get(work_href(WORK.work_id)).text
+    # In the headline too, not only in the ⋯ panel (#6070).
+    page = client.get(work_href(WORK.work_id)).text
+    status = page.split('id="work-status"', 1)[1].split("</section>", 1)[0]
+    assert 'data-work-star="unstar"' in status
 
     assert client.post(work_href(WORK.work_id) + "/star", data={"action": "x"}).status_code == 422
     client.post(work_href(WORK.work_id) + "/star", data={"action": "unstar"})
@@ -95,11 +98,11 @@ async def test_steps_left_for_a_person_show_as_a_count_on_the_front_page_row(age
     assert app.state.control_db.set_person_steps(WORK.work_id, "chat-1", [], [])
     await app.state.work_overview.refresh()
     assert 'class="fr-person"' not in client.get("/", params={"chats": "0"}).text
-    # A finished Work waits on nobody: a list its agent never cleared shows no more.
+    # A finished Work keeps what its agent left, until it is answered or removed (#6393).
     assert app.state.control_db.set_person_steps(WORK.work_id, "chat-1", ["login"], [])
     record.update(state="closed", closedAt="2026-12-03T05:00:00Z")
     await app.state.work_overview.refresh()
-    assert 'class="fr-person"' not in client.get("/", params={"chats": "0"}).text
+    assert 'class="fr-person"' in client.get("/", params={"chats": "0"}).text
 
 
 @pytest.mark.asyncio

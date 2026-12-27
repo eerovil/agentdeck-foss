@@ -3,7 +3,7 @@
 {% block title %}{% if session.cwd and session.cwd.name %}{{ session.cwd.name[:14] }}{% else %}agentdeck{% endif %}{% endblock %}
 {% block body_class %}{% if session_pane %}session-pane-page{% else %}session-page session-stack-page{% endif %}{% endblock %}
 
-{# The diff control sits in the topbar row rather than the chip line: the row's
+{# The diff control sits in the topbar row rather than the chat's header: the row's
    height is already set by the back arrow, so the chat keeps every pixel of
    vertical space it had. #}
 {% block topbar_nav %}<a class="back" href="/" aria-label="back to all sessions"
@@ -55,17 +55,23 @@
   </div>
 </section>
 {% endif %}
-<section class="session-detail" aria-label="Selected chat" data-session-key="{{ session.key }}"
+<section class="session-detail calm" aria-label="Selected chat" data-session-key="{{ session.key }}"
          data-session-path="{{ request.url.path }}"
          data-session-title="{{ session.display_title }}"
          {%- if is_deck_chat is defined and is_deck_chat %} data-deck-chat="{{ deck_chat_path }}"{% endif %}
          {%- if work_id %} data-chat-work-id="{{ work_id }}"{% endif %}
          data-diff-url="{% if session.cwd %}/partials/sessions/{{ session.key }}/diff{% endif %}">
+{# The chat's Work (#6187), inert until a script draws it: work_dock.js docks the chat on it
+   on a phone, session_navigation.js makes a desktop's middle column of it. `data-stream` is
+   the Work page's own stream, whose query the chat's stream takes over. #}
+{% if page_work %}
+<template data-chat-work data-path="{{ work_path }}"
+          data-stream="{{ page_work.stream_url }}" data-title="{{ page_work.title }}">
+{{ page_work.html | safe }}</template>
+{% endif %}
 {# The chat's own header, pinned to the top of this pane's scroll box so the
    transcript you are reading keeps saying which chat it is (#1571). Only a
-   direct child of the scrolling pane can stay pinned for the whole transcript,
-   so the title line and the chip line are siblings rather than one wrapper:
-   the phone pins the title line alone, and the desktop pins both. #}
+   direct child of the scrolling pane can stay pinned for the whole transcript. #}
 <div class="session-detail-head">
 <div id="session-status" sse-swap="status">{{ session_fragments["status"] | safe }}</div>
 {# Jump back up to your own last message, so a long answer can be read from its
@@ -76,6 +82,11 @@
 <button type="button" class="last-user-jump" data-last-user-jump hidden
         aria-label="Scroll up to your latest message" title="Scroll up to your latest message">
   <span aria-hidden="true">⤒</span>
+</button>
+{# Everything you can do to the chat itself, behind one button (#6054). #}
+<button type="button" class="chat-more-open" popovertarget="chat-more"
+        aria-label="Chat details and controls" title="Chat details and controls">
+  <span aria-hidden="true">⋯</span>
 </button>
 {# Up to the Work that owns this chat (#2512). A phone's front-page row opens the chat
    rather than the Work, so this is how the Work page is reached from it; the pinned header
@@ -98,28 +109,26 @@
 </div>
 </div>
 
-<div class="detail-meta">
-  <span id="session-model" sse-swap="chat-model">{{ session_fragments["chat-model"] | safe }}</span>
-  {% set t = detail.tokens %}
-  {% if t and t.total %}
-  <span class="chip" title="input / output / cache-read / cache-create">
-    {{ "{:,}".format(t.total) }} tok
-    ({{ "{:,}".format(t.input_tokens) }}i / {{ "{:,}".format(t.output_tokens) }}o /
-     {{ "{:,}".format(t.cache_read_tokens) }}cr)
-  </span>
-  {% endif %}
-  <span class="chip">{{ detail.total_events }} events</span>
-  {% if session.cwd %}<span class="chip cwd">{{ session.cwd }}</span>{% endif %}
+{# What the chat has running or scheduled (#6137), read each time the panel opens. Opened by
+   the header's ⏱, or from ⋯ when nothing is going and only the ended ones are of interest. #}
+<div id="chat-background" class="chat-more" popover aria-label="In the background"
+     hx-get="/partials/sessions/{{ session.key }}/background"
+     hx-trigger="toggle[newState=='open']" hx-target="find .bg-body" hx-swap="innerHTML">
+  <h2 class="bg-title">In the background</h2>
+  <div class="bg-body" aria-live="polite"><p class="bg-note" role="status">Reading…</p></div>
 </div>
 
-{# Every control that opens into something taller than itself lives here, below
-   the pinned header rather than inside it (#1993). The desktop pins the chip row
-   above as a second header line of fixed height, and a control that expands in
-   place — the Mac approval frame is 60vh of it — either gets clipped by that
-   fixed height or makes the pinned box taller than the viewport, which parks its
-   top at 0 forever. This row scrolls with the transcript, so each control can be
-   as tall as it needs and the header's height stays the exact number the pin
-   shelf's offset is calculated from. #}
+{# The ⋯ panel (#6054): a chat opens on its transcript, and what used to fill the first
+   screen above it waits here. A popover draws above the page, so the pinned header keeps
+   its fixed height (#1993) and the panel opens from anywhere in a long transcript. #}
+<div id="chat-more" class="chat-more" popover aria-label="Chat details and controls">
+<div class="detail-meta">
+  <span id="session-model" sse-swap="chat-model">{{ session_fragments["chat-model"] | safe }}</span>
+  {% if session.cwd %}<span class="chip cwd">{{ session.cwd }}</span>{% endif %}
+</div>
+<div id="assistant-session-details" sse-swap="assistant-session">
+  {% include "partials/assistant_session_details.html" %}
+</div>
 <div class="detail-controls">
   {% include "partials/session_title_editor.html" %}
   {% if permission_prompts_available %}
@@ -129,19 +138,11 @@
   {% include "partials/session_bypass_permissions.html" %}
   {% endif %}
   {% include "partials/session_mac_runner.html" %}
+  <button type="button" class="chip bg-more" popovertarget="chat-background">⏱ Background</button>
   {% include "partials/new_work.html" %}
-  {% include "partials/side_chat_origin.html" %}
   {% if voice_log_saved %}
   <a class="chip voice-log-link" href="/sessions/{{ session.key }}/voice-log"
      title="What voice mode's fast helper heard and said">🎧 Voice log</a>
-  {% endif %}
-  {% if live_prototype_url %}
-  <a class="chip live-prototype-link" href="{{ live_prototype_url }}"
-     title="This chat's live prototype page">▶ Live prototype</a>
-  {% endif %}
-  {% if live_diagram_url %}
-  <a class="chip live-diagram-link" href="{{ live_diagram_url }}"
-     title="This chat's diagram"{% if live_diagram_external %} target="_blank" rel="noopener"{% endif %}>◇ Diagram</a>
   {% endif %}
 </div>
 
@@ -187,10 +188,22 @@
   <div id="continue-session-result" class="inject-result"></div>
 </div>
 {% endif %}
-
-<div id="assistant-session-details" sse-swap="assistant-session">
-  {% include "partials/assistant_session_details.html" %}
 </div>
+
+{# What only some chats have, and that chat is about: these stay in sight. #}
+{% if side_chat_source or live_prototype_url or live_diagram_url %}
+<div class="detail-links">
+  {% include "partials/side_chat_origin.html" %}
+  {% if live_prototype_url %}
+  <a class="chip live-prototype-link" href="{{ live_prototype_url }}"
+     title="This chat's live prototype page">▶ Live prototype</a>
+  {% endif %}
+  {% if live_diagram_url %}
+  <a class="chip live-diagram-link" href="{{ live_diagram_url }}"
+     title="This chat's diagram"{% if live_diagram_external %} target="_blank" rel="noopener"{% endif %}>◇ Diagram</a>
+  {% endif %}
+</div>
+{% endif %}
 
 {% if detail.todos %}
 <div class="todos">
@@ -265,15 +278,13 @@
 <div id="session-action-bar" class="session-action-bar">
   <div id="session-related-links" class="session-related-links" sse-swap="related-links"
        hx-swap="innerHTML">{{ session_fragments["related-links"] | safe }}</div>
-  {#- The Work's own buttons, the ones its page offers (#2972), drawn once when the page
-      loads and outside the live fragment above, so no push eats a press or its answer.
-      A desktop with the Work column beside the chat hides them, since the column offers
-      the same. #}
-  {%- if work_buttons %}
-  {%- from "partials/work_actions.html" import control %}
-  {%- set card = work_card %}
+  {#- The Work's own buttons, the ones its page offers (#2972). The row alone is live, pushed
+      only when a button changes (#6126); a press's answer sits outside it, so no push eats it.
+      Empty, it takes no room. A desktop with the Work column beside the chat hides them, since
+      the column offers the same. #}
+  {%- if work_id %}
   <div class="session-work-actions" data-session-work-actions>
-    <div class="session-work-actions-row">{% for button in work_buttons %}{{ control(card, button) }}{% endfor %}</div>
+    <div class="session-work-actions-row" sse-swap="work-actions" hx-swap="innerHTML">{{ work_buttons | safe }}</div>
     <div class="work-action-result" aria-live="polite"></div>
   </div>
   {%- endif %}
@@ -362,16 +373,17 @@
     {#- Voice mode (#3401) needs the host's speech service (#3409, #3470); CSS keeps it
         hidden until voice_mode.js finds the browser can record. #}
     {%- if host_speech %}
-    <span class="speech-control voice-control" data-voice-line="{{ voice_line }}"
+    <span class="speech-control voice-control" data-voice-line="{{ deck_voice_line if is_deck_chat is defined and is_deck_chat else voice_line }}"
           data-voice-unheard="{{ voice_unheard_line }}" data-voice-short="{{ voice_short_answer_line }}"
-          {%- if host_speech and speech_language != "en" %} data-voice-line-fi="{{ voice_line_fi }}"{% endif %}
+          {%- if host_speech and speech_language != "en" %} data-voice-line-fi="{{ deck_voice_line_fi if is_deck_chat is defined and is_deck_chat else voice_line_fi }}"{% endif %}
           {%- if host_speech and speech_language == "fi" %} data-voice-language="fi"{% endif %}
           {%- if host_speech %} data-host-speech{% endif %}
           {%- if voice_idle_seconds %} data-voice-idle-seconds="{{ voice_idle_seconds }}"{% endif %}
           {%- if voice_skip_clear %} data-voice-skip-clear{% endif %}
           {%- if host_speech %} data-voice-wake="{{ voice_wake }}"{% endif %}>
       <button type="button" class="speech-button voice-button" data-voice-button aria-pressed="false"
-              aria-label="Read replies aloud" title="Read replies aloud">🎧</button>
+              {%- if is_deck_chat is defined and is_deck_chat %} aria-label="Talk with the deck chat" title="Talk with the deck chat"
+              {%- else %} aria-label="Read replies aloud" title="Read replies aloud"{% endif %}>🎧</button>
       {#- Pocket mode (#4792): a black screen that ignores touches while voice mode
           goes on. Shown only while voice mode is on, so the box keeps its size. #}
       <button type="button" class="speech-button pocket-button" data-pocket-button

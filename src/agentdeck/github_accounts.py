@@ -345,11 +345,11 @@ def prove(
     Also checks each repository this deck's poller projects declare against the App's
     webhook (#3755): ``root`` is the poller root and ``streams`` the webhook log folder.
     """
+    from .config import _default_webhook_state_dir
     from .poller_ops import work_repositories
-    from .poller_quiet import DEFAULT_STREAMS_ROOT
 
     declared = work_repositories(root or poller_root())
-    streams = Path(streams or DEFAULT_STREAMS_ROOT).expanduser()
+    streams = Path(streams or _default_webhook_state_dir()).expanduser()
     lines: list[str] = []
     try:
         config = github_authority.load_accounts()

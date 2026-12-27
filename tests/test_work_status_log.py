@@ -578,13 +578,10 @@ async def test_a_read_that_failed_during_the_pass_is_named_on_the_row(tmp_path, 
 
     app = _deck(tmp_path, monkeypatch)
 
-    def broken(*_args):
-        raise OSError("store gone")
-
-    monkeypatch.setattr(app.state.control_db, "try_wait_checks", broken)
+    monkeypatch.setattr(app.state.control_db, "work_backfill", lambda *_args: "not JSON")
     await app.state.work_overview.current()
     (row,) = app.state.control_db.work_status_log(work_id=WORK.work_id)
-    assert "try_waits" in row.degraded
+    assert "signoff_cutoff" in row.degraded
 
 
 @pytest.mark.asyncio

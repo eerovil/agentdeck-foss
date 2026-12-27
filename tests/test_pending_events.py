@@ -404,16 +404,19 @@ async def test_a_guide_note_that_cannot_be_made_never_stops_the_message(tmp_path
     assert provider.sent == ["hello"]
 
 
-def test_switching_the_mac_tool_on_is_not_a_changed_guide(monkeypatch):
+def test_setting_up_the_mac_tool_or_the_messages_is_not_a_changed_guide(monkeypatch):
     from agentdeck import mac_runner
+    from agentdeck.providers import instructions
     from agentdeck.providers.instructions import guide_topic_fingerprints, guide_topics
 
     monkeypatch.setattr(mac_runner, "configured", lambda: False)
+    monkeypatch.setattr(instructions, "messages_offered", lambda: False)
     off = guide_topic_fingerprints()
     monkeypatch.setattr(mac_runner, "configured", lambda: True)
+    monkeypatch.setattr(instructions, "messages_offered", lambda: True)
     on = guide_topic_fingerprints()
     assert set(on) == set(guide_topics())
-    assert set(on) - set(off) == {"mac-runner"}
+    assert set(on) - set(off) == {"mac-runner", "messages"}
     assert all(on[topic] == off[topic] for topic in off)
 
 

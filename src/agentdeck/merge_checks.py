@@ -1,11 +1,5 @@
-"""Which required checks a pull request's auto-merge is waiting on that never reported (#2275),
-and whether GitHub would merge the pull request's head at all (#2332).
-
-GitHub auto-merge waits for every required status check of the base branch. A check that
-never starts — a CI that missed the pull request's event — holds the merge for good, and
-nothing about the pull request says so: it is open, reviewed and green on every check that
-did run. This module reads the one GraphQL query that tells the two apart and decides, from
-local rows only, whether a Work's output is blocked that way.
+"""What GitHub says about merging a pull request's head (#2332): its merge answer, whether
+auto-merge is on, and which required checks have not reported (#2275).
 
 Pure apart from the query text: the fetch lives in ``git_context`` beside the pull request
 read it shares a cache and credentials with.
@@ -14,13 +8,8 @@ read it shares a cache and credentials with.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any
-
-# How long auto-merge must have been on before a required check that has not reported
-# counts as never started: a CI that picked the event up posts ``pending`` within seconds,
-# so ten minutes of silence is not a slow build.
-GRACE = timedelta(minutes=10)
 
 # v2 carries GitHub's merge answer too (#2332): a v1 row, which has none, must never read as
 # "no conflict", so it is simply not found.
@@ -172,34 +161,6 @@ def _when(value: object) -> datetime | None:
 def armed(row: Mapping[str, Any]) -> bool:
     """The cached pull request row says auto-merge is on (``autoMergeRequest``)."""
     return isinstance(row.get("autoMergeRequest"), dict)
-
-
-def never_ran(row: Mapping[str, Any], checks: Mapping[str, Any] | None) -> tuple[str, ...]:
-    """The required checks an armed pull request has waited on past ``GRACE`` without any
-    report; () whenever that is not known for this exact head.
-
-    ``row`` is the cached pull request row and ``checks`` its ``parse`` row. Both must say
-    auto-merge is on — the pull request row is what a webhook rewrites within seconds of it
-    being turned off — and both must be about the same head, because a push restarts CI.
-    They must also be about the same arming: auto-merge turned off and on again on that head
-    is a new wait with its own grace, so a read made before it is not evidence for it.
-    """
-    if not checks or not armed(row):
-        return ()
-    head = row.get("headRefOid")
-    if not head or checks.get("head") != head or str(checks.get("state")) != "OPEN":
-        return ()
-    current = _when(row["autoMergeRequest"].get("enabledAt"))
-    enabled = _when(checks.get("autoMergeEnabledAt"))
-    if current is not None and enabled != current:
-        return ()
-    checked = _when(checks.get("checkedAt"))
-    if enabled is None or checked is None or checked - enabled < GRACE:
-        return ()
-    missing = checks.get("missing")
-    if not isinstance(missing, list):
-        return ()
-    return tuple(name for name in missing if isinstance(name, str) and name)
 
 
 #: ``release_evidence``'s answers (#5536).

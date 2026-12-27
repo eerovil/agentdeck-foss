@@ -43,7 +43,7 @@ from .work_facts import (
     merge_word,
     target_branches,
 )
-from .work_wording import plain_words, question
+from .work_wording import plain_words
 from .work_workspace import RunVerification, WorkWorkspace, parse_work_id
 from .work_workspace_claims import WorkspaceClaim
 
@@ -391,8 +391,8 @@ _PENDING_JOBS = ("running", "queued")
 def work_jobs(queue: Sequence[Mapping[str, Any]], chats: Sequence[WorkChat]) -> tuple[WorkJob, ...]:
     """The Work's chats' unfinished jobs, running first, then oldest (#2573).
 
-    A job belongs to the chat whose leg submitted it. A verification job is left out: it
-    already reads as Verifying (``summarize_verification``).
+    A job belongs to the chat whose leg submitted it. A verification job is left out: it is
+    the card's ``verification`` (``summarize_verification``).
     """
     keys = {key for chat in chats for key in (chat.session_key, *chat.legs) if key}
     found: list[tuple[int, float, WorkJob]] = []
@@ -408,6 +408,16 @@ def work_jobs(queue: Sequence[Mapping[str, Any]], chats: Sequence[WorkChat]) -> 
         queued = _job_time(job.get("submitted_at"))
         found.append((*rank, WorkJob(state, label or "a job", since, queued)))
     return tuple(job for _, _, job in sorted(found, key=lambda item: item[:2]))
+
+
+def chat_job_pending(queue: Sequence[Mapping[str, Any]], chats: Sequence[WorkChat]) -> bool:
+    """Whether a job one of the Work's chats queued has not finished, its tests included: the
+    queue wakes the chat when it ends (#6106)."""
+    keys = {key for chat in chats for key in (chat.session_key, *chat.legs) if key}
+    return any(
+        str(job.get("state") or "") in _PENDING_JOBS and str(job.get("session_key") or "") in keys
+        for job in queue
+    )
 
 
 # How long a job's label may run on a Work's lines (#2573), and its "Waiting on …" (#5035).
@@ -432,14 +442,6 @@ def _job_time(stamp: Any) -> datetime | None:
         return None
 
 
-def _last_word(chats: Sequence[WorkChat]) -> str:
-    """The most recently active chat's last response, "" when none said anything (#2254)."""
-    floor = datetime.min.replace(tzinfo=UTC)
-    said = [chat for chat in chats if chat.last_text]
-    latest = max(said, key=lambda chat: chat.last_activity or floor, default=None)
-    return latest.last_text if latest is not None else ""
-
-
 SAID_READ = 1500  # characters of a reply read for its first sentence
 
 
@@ -448,12 +450,14 @@ def own_chats(chats: Sequence[WorkChat]) -> tuple[WorkChat, ...]:
     return tuple(chat for chat in chats if not (chat.reviewer or chat.delegated))
 
 
-def _last_said(chats: Sequence[WorkChat]) -> tuple[str, datetime | None]:
-    """(the last thing the Work's agent said, when), for a row that reads as a chat (#5763).
+def _last_said(chats: Sequence[WorkChat]) -> tuple[str, datetime | None, str]:
+    """(the last thing the Work's agent said, when, what followed), for a row that reads as a
+    chat (#5763).
 
-    One sentence in plain words. A reviewer's and a helper's chats are left out: the person
-    talks to the Work's own. The time is None once a person has answered in every chat; one
-    they answered in does not hide another's reply, however lately it moved."""
+    One sentence in plain words, then the rest of them. A reviewer's and a helper's chats
+    are left out: the person talks to the Work's own. The time is None once a
+    person has answered in every chat; one they answered in does not hide another's reply,
+    however lately it moved."""
     floor = datetime.min.replace(tzinfo=UTC)
     latest = max(
         (chat for chat in own_chats(chats) if chat.last_text),
@@ -461,10 +465,12 @@ def _last_said(chats: Sequence[WorkChat]) -> tuple[str, datetime | None]:
         default=None,
     )
     if latest is None:
-        return "", None
-    # A reply can be pages long, and only its first sentence is kept.
+        return "", None, ""
+    # A reply can be pages long, and only its start is kept.
     words = plain_words(latest.last_text[:SAID_READ], SAID_READ)
-    return first_sentence(words), latest.said_at
+    said = first_sentence(words)
+    more = words[len(said) :].strip() if words.startswith(said) else words
+    return said, latest.said_at, more
 
 
 def chat_legs(state: Any, chats: Any = None) -> dict[str, tuple[str, ...]]:
@@ -556,9 +562,6 @@ class WorkCard:
     unreadable: tuple[str, ...] = ()
     # When the Work finished (#2219): its issue's closing, never chat activity.
     finished_at: datetime | None = None
-    # What the Work's most recently active chat last asked, in one line (``work_wording``),
-    # from the deck's own copy of its transcript: a parked Work's question (#2254).
-    question: str = ""
     # Which project the Work belongs to (#2311, ``work_project``): the front page's filter.
     project: str = ""
     # The issue closed and no person has finished the Work yet (``work_facts.awaiting_finish``,
@@ -567,9 +570,6 @@ class WorkCard:
     # A part that waits for its epic's release, and why Finish is held (``WorkFacts``, #5269).
     release_wait: str = ""
     finish_held: str = ""
-    # A finished ChatGPT review chat on the chat board covered the head of every pull request
-    # that is, or was merged as, the Work's result (``chat_reviewed``, #2411).
-    chatgpt_reviewed: bool = False
     # The chats mid-turn on this Work, as (title, link), in ``chats`` order: what holds a
     # merge back while they work (#2481).
     working_chats: tuple[tuple[str, str], ...] = ()
@@ -590,8 +590,18 @@ class WorkCard:
     # What its agent left for a person (#5039), as "2 steps, 1 question": a ✋ on the row.
     for_person: str = ""
     for_person_count: int = 0
+    person_items: tuple[str, ...] = ()  # the steps and questions themselves (#6346)
     # The box its own chat left open while it works (#6045): session key, question ids.
     working_box: tuple[str, tuple[str, ...]] | None = None
+    # The wake-on its chat waits for (``WorkFacts.wait``, #6076), the soonest one.
+    wait: Any = None
+    # The deck starts its agent again by itself until then: a message was just handed to its
+    # chat, or it waits for the runtime's restart (``work_view._resumes_until``, #6257). Also
+    # the end of the minute a stop must last to be the person's turn (``work_view._settled``).
+    resumes_until: datetime | None = None
+    #: The last message in its chat, when its agent stopped with nothing recorded and is due
+    #: the deck's one ask (#6346, ``work_view.ask_stopped_agents``).
+    ask_stopped: datetime | None = None
     # Its emoji (#4969, ``work_emoji``): leads the front-page row's title. "" without one.
     emoji: str = ""
     # No agent works on it (#3558): an open issue without its repository's ownership label.
@@ -630,6 +640,12 @@ class WorkCard:
     # chats front page shows them, whose rows have their own revision, so this one leaves them out.
     said: str = field(default="", repr=False)
     said_at: datetime | None = field(default=None, repr=False)
+    # What followed that sentence, in plain words (#6106): the rest of what it said as it stopped.
+    said_more: str = field(default="", repr=False)
+    # Its issue has sub-issues still open: the deck wakes an epic's chat as each completes (#5910).
+    open_parts: bool = False
+    # A job its chat queued has not finished, tests included (``chat_job_pending``, #6106).
+    job_pending: bool = False
     # The Work Controller's last decision (``work_controller.view.ControllerView``, #5826)
     # for a Work of a repository it runs: its status, blockers, pull requests and Ready
     # number are the ones every screen shows. None for every other Work.
@@ -663,10 +679,12 @@ class WorkCard:
         return hashlib.sha1(repr(self).encode(), usedforsecurity=False).hexdigest()[:12]
 
 
-def _same_commit(one: str, other: str) -> bool:
-    """Two heads, either possibly shortened, surely name the same commit."""
-    one, other = one.strip().casefold(), other.strip().casefold()
-    return len(one) >= 7 and len(other) >= 7 and (one.startswith(other) or other.startswith(one))
+def _with_agent(controller: Any, chats: Sequence[WorkChat]) -> Any:
+    """The Controller's view with whether the Work's own agent runs a turn (#6126). A reviewer
+    or helper changes no code of the Ready, and a turn only a background notification opened
+    answers nobody (#2760), so neither counts."""
+    working = any(chat.working and not chat.background for chat in own_chats(chats))
+    return replace(controller, agent_working=True) if controller and working else controller
 
 
 def build_work_card(
@@ -683,15 +701,14 @@ def build_work_card(
     chats: Sequence[WorkChat] = (),
     issue_updated_at: str = "",
     project: str = "",
-    chat_reviews: Mapping[tuple[str, int], Sequence[str]] | None = None,
     jobs: Sequence[WorkJob] = (),
+    job_pending: bool = False,
 ) -> WorkCard:
     """One Work's card. Pure: every input was gathered before this runs.
 
     ``facts`` are the Work's own (``work_facts``): its outputs and finish time, the one
     reading of them every Work surface shares (#2229). ``issue_updated_at`` is the issue's
-    last GitHub change: the age of last resort (#2226). ``chat_reviews`` are the commits
-    finished ChatGPT review chats covered, by the pull request each reviewed (#2411).
+    last GitHub change: the age of last resort (#2226).
     ``jobs`` are its chats' unfinished jobs (``work_jobs``, #2573).
     """
     from .work_tree import sub_issue_counts  # imports the story, which imports this module
@@ -714,7 +731,8 @@ def build_work_card(
         # No chat has moved: the issue's own last change, so no row reads as having waited
         # forever (#2226).
         latest = _stamp(issue_updated_at)
-    said, said_at = _last_said(chats)
+    said, said_at, said_more = _last_said(chats)
+    parts = sub_issue_counts(facts.record)
     return WorkCard(
         work_id=work_id,
         href=work_href(work_id),
@@ -741,9 +759,7 @@ def build_work_card(
         awaiting_finish=facts.awaiting_finish,
         release_wait=facts.release_wait,
         finish_held=facts.finish_held,
-        question=question(_last_word(chats)),
         project=project,
-        chatgpt_reviewed=chat_reviewed(facts.outputs, chat_reviews or {}),
         working_chats=tuple((chat.title, chat.href) for chat in chats if chat.working),
         use=newest_chat_use(chats),
         woke_itself=any(chat.working for chat in chats)
@@ -752,21 +768,26 @@ def build_work_card(
         date=facts.date,
         for_person=facts.for_person,
         for_person_count=facts.for_person_count,
+        person_items=facts.person_items,
         working_box=facts.working_box,
         emoji=facts.emoji,
         start_label=facts.start_label,
         staging=facts.staging,
         jobs=tuple(jobs),
+        job_pending=job_pending,
         scheduled=carries_label(facts.record, SCHEDULE_LABEL),
         parked_label=carries_label(facts.record, PARKED_LABEL),
         unsettled_registered=facts.unsettled_registered,
-        has_sub_issues=sub_issue_counts(facts.record) is not None,
+        has_sub_issues=parts is not None,
+        open_parts=parts is not None and parts[0] < parts[1],
         labels=_labels(facts.record),
         issue_title=_issue_title(facts.record),
         reopened=_reopened(facts.record),
         said=said,
         said_at=said_at,
-        controller=facts.controller,
+        said_more=said_more,
+        controller=_with_agent(facts.controller, chats),
+        wait=facts.wait,
     )
 
 
@@ -802,28 +823,6 @@ def carries_label(record: Any, label: str) -> bool:
     if not wanted or not isinstance(labels, list):
         return False
     return wanted in {str(name).strip().casefold() for name in labels}
-
-
-def chat_reviewed(
-    outputs: Sequence[OutputFact], reviews: Mapping[tuple[str, int], Sequence[str]]
-) -> bool:
-    """A finished ChatGPT review covered the result's every pull request at its head (#2411).
-
-    The result is the open pull requests, or once none is open the merged ones: a closed
-    one is nobody's result. ``reviews`` maps ``(repository casefolded, number)`` to the
-    commits finished review chats were opened about; only the exact head counts, so a
-    review of a commit the pull request has since moved past is not this one's.
-    """
-    result = [output for output in outputs if not output.settled] or [
-        output for output in outputs if output.state == "merged"
-    ]
-    return bool(result) and all(
-        any(
-            _same_commit(head, output.head)
-            for head in reviews.get((output.repository.casefold(), output.number), ())
-        )
-        for output in result
-    )
 
 
 # --- which Works, and which chats, the deck shows -------------------------------------------

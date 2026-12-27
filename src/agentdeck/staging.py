@@ -71,16 +71,15 @@ STUB_REFUSAL = "staging: GitHub disabled"
 SCRUBBED_TABLES = ("scheduled_messages", "push_subscriptions", "push_vapid", "session_tokens")
 # Copied from each poller instance, and nothing else from it: never `jobs/`, tokens,
 # `card-control/`, `generations/`, `cycle.log` or turn files.
-INSTANCE_FILES = ("poller.toml", "overlay.toml", "state.json", "controls.json", "activation.json")
+INSTANCE_FILES = ("poller.toml", "overlay.toml", "state.json", "controls.json")
 INSTANCE_DIRS = ("dispatch-deferrals",)
 # Overlay keys naming a program the staging web could start against a real account (the
 # retired ChatGPT nudge press). The copy points them at a program that refuses rather than
 # dropping them, so an overlay that still names one starts nothing from staging.
 PROGRAM_KEYS = ("nudge_program", "review_program")
 REFUSING_PROGRAM = STUB_DIR / "refuse"
-# Config paths staging is meant to share with production: the agent accounts it monitors,
-# and the nudge program, which is a program and not state.
-SHARED_FIELDS = {"accounts", "chat_board.nudge_program"}
+# Config paths staging is meant to share with production: the agent accounts it monitors.
+SHARED_FIELDS = {"accounts"}
 # The folder of the files kept beside the webhook streams: ``github_webhook.state_dir``'s
 # parent. Refresh copies production's release store and router files into staging's.
 BESIDE_STREAMS = "github_webhook.store_path"
@@ -207,7 +206,7 @@ def check_isolation(
     Refused: any staging path equal to, inside, or containing a production path; a staging
     GitHub cache or runtime socket shared with production; a staging web whose ``gh`` is not
     the refusing stub; and the settings that reach production on their own (the webhook
-    wake, which starts production's poller units, the chat board and the issue refresh).
+    status cache, the chat board and the issue refresh).
     """
     prod = {**config_paths(prod_config), **_env_paths(PROD_UNITS, unit_dir)}
     staging = {**config_paths(staging_config), **_env_paths(STAGING_UNITS, unit_dir)}
@@ -250,12 +249,13 @@ def check_isolation(
             )
     settings = {
         "github_webhook.enabled": (staging_config.github_webhook.enabled, False),
-        "chat_board.enabled": (staging_config.chat_board.enabled, False),
         # It would force-push production's epic preview branches and comment on their issues.
         "epic_preview.enabled": (staging_config.epic_preview.enabled, False),
         # Production's podman containers are on this host too; staging holds none of its chats.
         "containers.enabled": (staging_config.containers.enabled, False),
         "poller.issue_refresh_interval_s": (staging_config.poller.issue_refresh_interval_s, 0),
+        # Its copied project state may name the services loop, which opens real issues.
+        "poller.file_issues": (staging_config.poller.file_issues, False),
         # It starts agents, sends them messages and submits jobs on the real accounts.
         "work_controller.enabled": (staging_config.work_controller.enabled, False),
     }

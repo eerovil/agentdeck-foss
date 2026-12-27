@@ -36,6 +36,10 @@ CREATE TABLE IF NOT EXISTS work_ready (
     at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_work_ready_work ON work_ready(work_id, seq);
+CREATE TABLE IF NOT EXISTS work_shown (
+    work_id TEXT PRIMARY KEY,
+    decision TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS work_claims (
     name TEXT PRIMARY KEY,
     holder TEXT NOT NULL,

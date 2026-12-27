@@ -339,7 +339,7 @@ async def test_a_work_that_stops_again_is_new_until_its_page_is_opened(tmp_path,
     # The Work's stopped chat is where the push opens (#2512).
     assert told.card.chat_href
     assert phone == [(
-        told.card.title, f"Needs retry · {told.source}", told.card.chat_href,
+        told.card.title, f"Release blocked · {told.source}", told.card.chat_href,
         f"work:{WORK.work_id}",
     )]
     await service.refresh()
@@ -363,7 +363,7 @@ async def test_a_work_that_stops_again_is_new_until_its_page_is_opened(tmp_path,
     # it seen.
     top_bar = page.split('id="needs-you-slot"', 1)[1].split("</details>", 1)[0]
     assert 'data-new="1"' in top_bar and 'aria-label="1 new Work needs you"' in top_bar
-    assert f'href="{row.card.chat_href}"' in top_bar and "Needs retry" in top_bar
+    assert f'href="{row.card.chat_href}"' in top_bar and "Release blocked" in top_bar
     # A Work with a chat links straight to it (#3263); opening the chat marks it seen too.
     chatty = replace(row, card=replace(row.card, chat_href="/chats/abc?work=w"))
     globals_ = app.state.templates.env.globals
@@ -380,7 +380,7 @@ async def test_a_work_that_stops_again_is_new_until_its_page_is_opened(tmp_path,
     stopped_row = page.split('data-front-section="stopped"', 1)[1].split("</article>", 1)[0]
     # The unseen mark carries the stop, which orders the front page's project tabs (#3226).
     assert f'data-work-unseen="{row.stopped_at.isoformat()}"' in stopped_row
-    assert "data-front-landed>Needs retry<" in stopped_row
+    assert "data-front-landed>Release blocked<" in stopped_row
     assert 'class="fr-dot"' in stopped_row and "<button" not in stopped_row
     # Its age is the Work's last activity, as on the Work page, not the stop (#2397).
     assert row.card.last_activity and row.stopped_at != row.card.last_activity
@@ -455,7 +455,7 @@ async def test_the_deck_chat_reads_the_envelope_and_marks_it_read_on_request(
         read = (await client.get("/api/works/envelope")).json()
         assert read["count"] == 1 and "ready" in read
         assert read["works"] == [{
-            "ref": ref, "title": row.card.title, "waits_for": "Needs retry",
+            "ref": ref, "title": row.card.title, "waits_for": "Release blocked",
             "arrived_at": row.stopped_at.astimezone(UTC).isoformat(),
         }]
         # Reading it marked nothing read.
@@ -732,6 +732,7 @@ def test_the_phone_is_pushed_each_new_stop_in_the_list_once():
         return SimpleNamespace(
             card=card, unseen=True, stopped_at=NOW - timedelta(minutes=n + minutes),
             attention=attention, source=f"agentdeck#{n}", own=None, children=(),
+            status=SimpleNamespace(kind=""),
         )
 
     def overview(*rows, degraded=()):
@@ -800,7 +801,7 @@ def test_a_stop_is_held_ten_seconds_and_one_that_clears_by_then_is_never_pushed(
         attention = SimpleNamespace(label="Needs retry", category="needs_retry")
         return SimpleNamespace(
             card=card, unseen=True, stopped_at=stopped, attention=attention, source=work,
-            own=None, children=(),
+            own=None, children=(), status=SimpleNamespace(kind=""),
         )
 
     def overview(*rows, degraded=()):
@@ -842,6 +843,44 @@ def test_a_stop_is_held_ten_seconds_and_one_that_clears_by_then_is_never_pushed(
     assert tick(overview(row("gap", NOW)), at + NEEDS_YOU_PUSH_HOLD) == (["gap"], None)
 
 
+def test_a_work_whose_agent_stopped_long_ago_is_listed_without_telling_anyone():
+    """#6106: at the deploy about 40 idle Works become the person's turn at once, and again
+    after each Controller restart: neither the phone nor a waiting chat hears of those."""
+    from types import SimpleNamespace
+
+    from agentdeck.web.work_view import YOUR_TURN_OLD, needs_you_pushes, quiet_turns
+    from agentdeck.work_story import PERSON_STEPS, YOUR_TURN
+
+    def pushed(quiet_for, kind=YOUR_TURN, stopped=NOW):
+        card = SimpleNamespace(
+            work_id="w", title="w", href="/works/w", chat_href="", chat_key="",
+            last_activity=NOW - quiet_for,
+        )
+        row = SimpleNamespace(
+            card=card, unseen=True, stopped_at=stopped, source="w", own=None, children=(),
+            attention=SimpleNamespace(
+                label="Needs answer", category="needs_answer", reason="Log in"
+            ),
+            status=SimpleNamespace(kind=kind),
+        )
+        view = SimpleNamespace(front=FrontSections(needs_you=(row,)), degraded=())
+        sends, kept = needs_you_pushes(view, set(), now=NOW)
+        for sent in sends:
+            assert ("Log in" in sent.body) == (kind == PERSON_STEPS)
+        assert kept == {("w", stopped.isoformat())}  # told or not, it is never news again
+        return len(sends), quiet_turns(view, NOW) == {"w"}
+
+    old = YOUR_TURN_OLD + timedelta(seconds=1)
+    assert pushed(timedelta(seconds=20)) == (1, False)
+    assert pushed(timedelta(seconds=2)) == (1, True)  # maybe between two turns: a later pass
+    assert pushed(old) == (0, True)
+    assert pushed(timedelta(seconds=20), kind=PERSON_STEPS) == (1, False)
+    # Steps count from when the Work began to need the person, not the chat's last word (#6346).
+    assert pushed(old, kind=PERSON_STEPS) == (1, False)
+    assert pushed(old, kind=PERSON_STEPS, stopped=NOW - old) == (0, True)
+    assert pushed(old, kind="other") == (1, False)
+
+
 
 # --- in the browser ------------------------------------------------------------------------------
 
@@ -865,8 +904,8 @@ async def test_a_folded_group_stays_folded_through_a_push_and_a_reload(tmp_path,
         )
         await page.goto(base + "/")
         await page.wait_for_function("() => window.__sseOpen === true")
-        head = page.locator('#works-needs_retry [data-front-group="needs_retry"]')
-        needs_row = page.locator(f'#works-needs_retry [data-work-id="{WORK.work_id}"]')
+        head = page.locator('#works-release_blocked [data-front-group="release_blocked"]')
+        needs_row = page.locator(f'#works-release_blocked [data-work-id="{WORK.work_id}"]')
         stopped_row = page.locator(f'#works-stopped [data-work-id="{WORK.work_id}"]')
         await needs_row.wait_for()
         toggle = head.locator("[data-front-toggle]")
@@ -877,7 +916,7 @@ async def test_a_folded_group_stays_folded_through_a_push_and_a_reload(tmp_path,
         await page.wait_for_function(
             """() => {
                 const head = document.querySelector(
-                    '#works-needs_retry [data-front-group="needs_retry"]');
+                    '#works-release_blocked [data-front-group="release_blocked"]');
                 return !!head && head.isConnected && head.getBoundingClientRect().height >= 36;
             }"""
         )
@@ -886,7 +925,7 @@ async def test_a_folded_group_stays_folded_through_a_push_and_a_reload(tmp_path,
         assert (
             await page.evaluate(
                 """() => getComputedStyle(document.querySelector(
-                    '#works-needs_retry [data-front-group="needs_retry"]')).position"""
+                    '#works-release_blocked [data-front-group="release_blocked"]')).position"""
             )
             == "static"
         )
@@ -900,28 +939,24 @@ async def test_a_folded_group_stays_folded_through_a_push_and_a_reload(tmp_path,
         await expect(toggle).to_have_attribute("aria-expanded", "false")
         assert await page.evaluate(
             "() => JSON.parse(localStorage.getItem('agentdeck-front-collapsed'))"
-        ) == {"needs_retry": True}
+        ) == {"release_blocked": True}
 
         # A push that brings the row in again at a new revision keeps it folded.
         _pretend_it_left(app, WORK.work_id)
         await app.state.work_overview.refresh()
         await page.wait_for_selector(
-            f'#works-needs_retry [data-work-id="{WORK.work_id}"][data-work-unseen]',
+            f'#works-release_blocked [data-work-id="{WORK.work_id}"][data-work-unseen]',
             state="attached",
         )
         await expect(needs_row).to_be_hidden()
-        await expect(page.locator('#works-needs_retry [data-front-new="1"]')).to_be_visible()
+        await expect(page.locator('#works-release_blocked [data-front-new="1"]')).to_be_visible()
 
         await page.reload()
         # The fold is applied by the deferred list script after the heading is parsed, so wait
         # for the toggle to say folded before asking whether the row is hidden.
-        await expect(
-            page.locator('#works-needs_retry [data-front-group="needs_retry"] [data-front-toggle]')
-        ).to_have_attribute("aria-expanded", "false")
+        await expect(toggle).to_have_attribute("aria-expanded", "false")
         await expect(needs_row).to_be_hidden()
-        await page.locator(
-            '#works-needs_retry [data-front-group="needs_retry"] [data-front-toggle]'
-        ).click()
+        await toggle.click()
         await needs_row.wait_for(state="visible")
         assert await page.evaluate(
             "() => JSON.parse(localStorage.getItem('agentdeck-front-collapsed'))"

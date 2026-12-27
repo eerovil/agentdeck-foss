@@ -198,6 +198,7 @@ def test_an_old_question_claim_survives_and_names_no_question(tmp_path):
         assert db.claim_answers("c", {"old": NewClaim("other", "no")})[0].answer == "yes"
         assert db.claim_answers("c", {"new": NewClaim("d", "no", "Which?", "box-1")})[0] is None
         assert db.claimed_answers("c", ["", "box-1"]) == [("box-1", "Which?", "no")]
+        assert db._query("SELECT DISTINCT source FROM question_answer_claims") == [("unknown",)]
     finally:
         db.close()
 

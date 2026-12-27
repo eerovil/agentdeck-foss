@@ -1,6 +1,7 @@
 from pathlib import Path
+from unittest.mock import MagicMock
 
-from agentdeck.composer_suggestions import composer_suggestions
+from agentdeck.composer_suggestions import _metadata, composer_suggestions
 from agentdeck.models import Account
 
 
@@ -35,6 +36,7 @@ def test_claude_suggestions_include_sdk_commands_project_commands_and_skills(tmp
     suggestions = composer_suggestions(account, project / "src")
     by_value = {item.value: item for item in suggestions}
 
+    assert list(by_value) == sorted(by_value, key=str.casefold)
     assert {"/compact", "/context", "/usage"} <= by_value.keys()
     assert by_value["/review:fast"].description == "Review the current diff"
     assert by_value["/handoff"].description == "Prepare a handoff"
@@ -79,3 +81,17 @@ def test_nearest_project_skill_wins_duplicate_name(tmp_path):
     )
 
     assert suggestion.description == "Nearest"
+
+
+def test_metadata_reads_only_the_prefix(tmp_path):
+    path = tmp_path / "SKILL.md"
+    assert _metadata(path) == {}
+    path.write_bytes(
+        b"---\n" + b"x" * 16372 + b"\nname: " + "é".encode() + b"\ndescription: late\n"
+    )
+    file = MagicMock(spec=Path)
+    with path.open("rb") as source:
+        reader = file.open.return_value.__enter__.return_value
+        reader.read.side_effect = source.read
+        assert _metadata(file) == {"name": "\ufffd"}
+        reader.read.assert_called_once_with(16384)

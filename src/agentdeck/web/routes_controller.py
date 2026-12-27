@@ -20,6 +20,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
+from ..checkout_refresh import refresh_for_start
 from ..inject import AT_CAPACITY
 from ..models import PullRequestRef
 from ..pending_events import refused_before_write
@@ -175,6 +176,9 @@ async def start_chat(request: Request) -> dict:
         return {"sent": True, "started": None, "why": "the runtime gave no answer"}
     if result.accepted:
         started = True
+        if work:
+            # Helps the agent (#6396): its project's shared checkouts, in the background.
+            refresh_for_start(get_config(request), issue_of(work).partition("#")[0])
     elif not refused_before_write(result):
         started = None  # the runtime may have begun it: the token's binding tells
     else:
@@ -253,7 +257,8 @@ def chat_of(request: Request, session_key: str) -> tuple[str, str]:
 )
 async def work_pull_request(request: Request, session_key: str) -> dict:
     """Create a pull request of the Work and join it to the Work (``head``, ``title``,
-    ``body``, ``draft`` to open it as one, and ``repository`` when it is not the issue's), or
+    ``body``, ``draft`` to open it as one, ``repository`` when it is not the issue's, and
+    ``base`` when it goes into the branch of the issue's epic, #6372), or
     join one that exists (``attach``). A Work may hold several, in any repository the deck
     manages (§5).
 
@@ -270,7 +275,7 @@ async def work_pull_request(request: Request, session_key: str) -> dict:
     if "repo" in body:
         raise HTTPException(
             status_code=400,
-            detail='Use "repository": "owner/repo" instead of "repo". The deck chooses the base.',
+            detail='Use "repository": "owner/repo" instead of "repo".',
         )
     draft = body.get("draft", False)
     if not isinstance(draft, bool):
@@ -286,6 +291,7 @@ async def work_pull_request(request: Request, session_key: str) -> dict:
         title=str(body.get("title") or ""),
         body=str(body.get("body") or ""),
         draft=draft,
+        base=str(body.get("base") or "").strip(),
     )
     return _registered(request, key, joined)
 

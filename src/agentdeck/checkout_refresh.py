@@ -4,14 +4,14 @@ A Work's own worktree starts from GitHub's branch, but its agent also reads the 
 other code in the shared main checkouts a Poller overlay names. Those drift: one was left
 detached 35 commits behind, others on a feature branch holding nothing master lacks, and an
 agent read the old code as current. The owner wants every Poller project's checkouts on
-master, refreshed whenever a new Work starts, so each start moves every one it safely can
-to its default branch at ``origin``'s tip.
+master, refreshed whenever a new Work starts, so each start (``refresh_for_start``, #6396)
+moves every one of its project's it safely can to its default branch at ``origin``'s tip.
 
 Safely means nothing is lost or disturbed: a checkout with uncommitted tracked changes, with
 commits its default branch on ``origin`` lacks, or mid-merge or rebase stays where it is,
 and so does an AgentDeck checkout, whose own deploy timer moves it (moving it here would
-make that timer think it had already deployed). Runs Git, so callers keep it off the event
-loop; every step is bounded by a timeout, and nothing here raises.
+make that timer think it had already deployed). Runs Git, so a start runs it in a thread of
+its own; every step is bounded by a timeout, and nothing here raises.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import subprocess
 import threading
 from collections.abc import Iterable
 from pathlib import Path
+from typing import Any
 
 log = logging.getLogger(__name__)
 
@@ -90,7 +91,7 @@ def _refresh(path: str) -> str:
     if code or not ref.startswith("origin/"):
         return "no default branch"
     base = ref.removeprefix("origin/")
-    code, why = _git(path, "fetch", "--quiet", "origin", base)
+    code, why = _git(path, "fetch", "--quiet", "origin", f"+refs/heads/{base}:refs/remotes/{ref}")
     if code:
         return f"fetch failed: {why}"
     code, changed = _git(path, "status", "--porcelain", "--untracked-files=no")
@@ -103,16 +104,24 @@ def _refresh(path: str) -> str:
     if code:
         return "unreadable"
     if branch != base:
-        code, local = _git(path, "rev-list", "--count", f"{ref}..refs/heads/{base}")
-        if code == 0 and local != "0":
-            return f"local {base} has own commits"
+        # Stops losing commits: only a local branch read as absent, or as holding nothing
+        # origin lacks, is put at origin's tip below.
+        code, found = _git(path, "for-each-ref", "--format=%(refname)", f"refs/heads/{base}")
+        if code == 0 and found:
+            code, local = _git(path, "rev-list", "--count", f"{ref}..refs/heads/{base}")
+            if code == 0 and local != "0":
+                return f"local {base} has own commits"
+        if code:
+            return f"local {base} is unreadable"
         # ``-C`` puts the local branch at origin's tip: it held nothing origin lacks.
-        code, why = _git(path, "switch", "--quiet", "-C", base, "--track", ref)
+        code, why = _git(
+            path, "switch", "--quiet", "--no-overwrite-ignore", "-C", base, "--track", ref
+        )
         return "updated" if code == 0 else f"switch failed: {why}"
     code, behind = _git(path, "rev-list", "--count", f"HEAD..{ref}")
     if code == 0 and behind == "0":
         return "current"
-    code, why = _git(path, "merge", "--quiet", "--ff-only", ref)
+    code, why = _git(path, "merge", "--quiet", "--ff-only", "--no-overwrite-ignore", ref)
     return "updated" if code == 0 else f"fast-forward failed: {why}"
 
 
@@ -123,3 +132,35 @@ def refresh_checkouts(paths: Iterable[str]) -> dict[str, str]:
         results[raw] = outcome = refresh_checkout(raw)
         log.info("checkout refresh: %s %s", raw, outcome)
     return results
+
+
+def refresh_for_start(config: Any, repository: str) -> None:
+    """Refresh a started Work's project in the background (#6396): the Work's own main
+    checkout, then the ones its Poller overlay names. Nothing here reaches the start: a
+    daemon thread runs it, so a stopping process does not wait for it either."""
+    try:
+        name = f"checkout-refresh {repository}"
+        threading.Thread(
+            target=_refresh_project, args=(config, repository), name=name, daemon=True
+        ).start()
+    except Exception:  # noqa: BLE001 - the agent has started; the next start tries again
+        log.warning("checkout refresh: could not begin for %s", repository, exc_info=True)
+
+
+def _refresh_project(config: Any, repository: str) -> None:
+    from .poller_ops import work_code_checkouts
+
+    key = repository.lower()
+    try:
+        repos = config.work_controller.repositories
+        own = [r.checkout for r in repos if r.repository.lower() == key]
+        try:
+            listed = work_code_checkouts(config.poller.root).get(key, ())
+        except Exception:  # noqa: BLE001 - the Work's own checkout is still refreshed
+            log.warning("checkout refresh: the overlays are unreadable", exc_info=True)
+            listed = ()
+        if not listed:
+            log.info("checkout refresh: found no project listing checkouts for %s", repository)
+        refresh_checkouts([*own, *listed])
+    except Exception:  # noqa: BLE001 - logged; the next start tries again
+        log.warning("checkout refresh: failed for %s", repository, exc_info=True)

@@ -17,7 +17,6 @@ from fastapi.templating import Jinja2Templates
 from .. import chat_notes, deck_notices, issue_latest_comment
 from ..agent_review import is_reviewer_prompt
 from ..attachments import display_message
-from ..chat_board import ChatBoardService
 from ..chat_transcript import chat_event_id
 from ..chat_use import size_level
 from ..deployment import is_deploy_checkout
@@ -65,7 +64,15 @@ from ..usage_week_chart import (
     summed_week_chart,
     week_starts,
 )
-from ..voice_mode import SHORT_ANSWER_LINE, UNHEARD_LINE, VOICE_LINE, VOICE_LINE_FI, hide_voice_line
+from ..voice_mode import (
+    DECK_VOICE_LINE,
+    DECK_VOICE_LINE_FI,
+    SHORT_ANSWER_LINE,
+    UNHEARD_LINE,
+    VOICE_LINE,
+    VOICE_LINE_FI,
+    hide_voice_line,
+)
 from ..work_attention import PLACE_GROUPS, SUMMARY_GROUPS
 from ..worker_limits import EXIT_MEMORY_CAP
 
@@ -260,6 +267,8 @@ def register_filters(templates: Jinja2Templates) -> None:
         category for groups in PLACE_GROUPS.values() for category in groups
     )
     templates.env.globals["voice_line_fi"] = VOICE_LINE_FI
+    templates.env.globals["deck_voice_line"] = DECK_VOICE_LINE
+    templates.env.globals["deck_voice_line_fi"] = DECK_VOICE_LINE_FI
     templates.env.globals["voice_unheard_line"] = UNHEARD_LINE
     templates.env.globals["voice_short_answer_line"] = SHORT_ANSWER_LINE
     templates.env.filters["refusal"] = humanize_refusal
@@ -469,7 +478,8 @@ def _usage_rows(
 def usage_gap(accounts: list[Account], state: AppState) -> GapChart | None:
     """How far all accounts together are over even use of their weeks, with the last five
     hours (#5710), for the collapsed top bar; ``None`` when no account's meter and reset are
-    known. Worked out once per usage change and at most a minute old, so the host samples
+    known. The owner calls its hours token pressure or token pace (#6171).
+    Worked out once per usage change and at most a minute old, so the host samples
     and every open tab share it while the time still moves on."""
     now = _now()
     memo = state.usage_gap_memo
@@ -559,16 +569,6 @@ def _fmt_age(delta: float) -> str:
         return f"{hours}h {mins}m ago"
     days, hours = divmod(hours, 24)
     return f"{days}d {hours}h ago"
-
-
-def render_chat_board_rows(templates: Jinja2Templates, context: dict[str, object]) -> str:
-    """One chat-board rows renderer for the page render and the SSE push alike (#1807)."""
-    return templates.get_template("partials/chat_board_rows.html").render(**context)
-
-
-def render_chat_board_freshness(templates: Jinja2Templates, context: dict[str, object]) -> str:
-    """The same for the freshness line, which the hourly read moves on its own (#1872)."""
-    return templates.get_template("partials/chat_board_freshness.html").render(**context)
 
 
 def render_limit_bars(
@@ -1189,20 +1189,6 @@ def session_issue_chips(session: Session) -> tuple[IssueChip, ...]:
     return tuple(chips)
 
 
-def chat_board_service(app_state: object) -> ChatBoardService | None:
-    """This deck's chat board, or None when it does not have a live one.
-
-    A deck with `[chat_board]` off still builds the service — it is the switch's own home —
-    but it never tails anything, so whatever is in its store is a leftover rather than a
-    reading. Off therefore answers the same as absent, and the attribute is read defensively
-    because a fragment can be rendered by a request that arrives before startup finished.
-    """
-    service = getattr(app_state, "chat_board", None)
-    if not isinstance(service, ChatBoardService) or not service.enabled:
-        return None
-    return service
-
-
 @dataclass(frozen=True)
 class SessionView:
     """One session-detail tick, shared by initial paint and the live stream."""
@@ -1225,6 +1211,8 @@ class SessionView:
     step_questions: tuple = ()
     # A memory wake of the chat's current death waits to be sent (#5204).
     memory_waking: bool = False
+    # Something of the chat waits or runs in the background (``has_background``, #6137).
+    has_background: bool = False
 
     @property
     def model(self) -> str | None:
@@ -1294,9 +1282,11 @@ SESSION_FRAGMENTS = (
             # header would keep the old name until some unrelated flip (#1569).
             view.effective.display_title,
             view.effective.chat_use.level if view.effective.chat_use else None,
+            view.has_background,
         ),
         context=lambda view: {
             "s": replace(view.effective, thinking=view.busy),
+            "has_background": view.has_background,
             "background_only": view.background_only,
         },
     ),

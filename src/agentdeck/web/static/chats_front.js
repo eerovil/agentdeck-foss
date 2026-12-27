@@ -13,7 +13,7 @@
   var MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   var DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
   // The old page's groups (`/#front-group-<key>`, #5349) as chips.
-  var GROUPS = {working: 'run', try: 'try', needs_answer: 'ask', ready_for_merge: 'ask',
+  var GROUPS = {working: 'run', needs_answer: 'ask', ready_for_merge: 'ask',
     needs_review: 'ask', release_blocked: 'ask', needs_retry: 'ask', work_error: 'ask',
     waiting: 'wait', testing: 'test', live: 'live', parked: 'park', finished: 'done'};
   // Chips of their own only while a link to the group holds the list. They list the group
@@ -31,6 +31,9 @@
     } catch (_) { return {}; }
   }
 
+  // The list changes by the person's own hand, so rows held in place let go (`chats_order.js`).
+  function release() { if (window.AgentDeckOrder) window.AgentDeckOrder.release(); }
+
   function matches(row, key) {
     var state = row.getAttribute('data-ch-state');
     if (key === 'all') return true;
@@ -42,6 +45,9 @@
 
   // What the stylesheet leaves in the list; the open Work stays under Unread while it is read.
   function listed(row) {
+    if (row.hasAttribute('data-order-held')) return false;
+    var pin = row.getAttribute('data-order-pin');  // kept as it stood (`chats_order.js`)
+    if (pin) return pin === 'show';
     return matches(row, show) || (show === 'unread' && row.hasAttribute('data-ch-unread'));
   }
 
@@ -52,26 +58,55 @@
     });
   }
   function unreadRows() {
-    return left('#works-chats > .ch-row').filter(function (row) { return matches(row, 'unread'); });
+    // Not one that waits out of sight (`chats_order.js`): nobody has seen what it says.
+    return left('#works-chats > .ch-row:not([data-order-held], [data-order-gone], [data-order-pin="hide"])')
+      .filter(function (row) { return matches(row, 'unread'); });
+  }
+
+  // What each project has (#6336), whatever the chips and the search leave out: how many Works ask
+  // for the person or have something unread, and whether any is working.
+  function projects() {
+    var rows = Array.prototype.slice.call(document.querySelectorAll('#works-chats > .ch-row:not([data-order-gone])'));
+    each('#front-tabs [data-project-tab]', function (tab) {
+      var name = tab.getAttribute('data-project-tab');
+      var mine = rows.filter(function (row) { return !name || row.getAttribute('data-work-project') === name; });
+      var look = mine.filter(function (row) { return matches(row, 'ask') || matches(row, 'unread'); }).length;
+      var run = mine.filter(function (row) { return matches(row, 'run'); }).length;
+      if (look) tab.setAttribute('data-ch-look', look); else tab.removeAttribute('data-ch-look');
+      tab.toggleAttribute('data-ch-run', run > 0);
+      if (!tab.hasAttribute('data-ch-short')) {
+        // Two letters and a colour of its own, the same on every page and load.
+        var parts = name.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+        tab.setAttribute('data-ch-short', !name ? 'All' : parts.length > 1 ? parts[0][0] + parts[1][0] : name.slice(0, 2));
+        var hue = 0;
+        for (var i = 0; i < name.length; i += 1) hue = (hue * 31 + name.charCodeAt(i)) % 360;
+        tab.style.setProperty('--ch-hue', hue);
+      }
+      tab.setAttribute('aria-label', (name || 'All projects') + (look ? ', ' + look + ' to look at' : '') + (run ? ', ' + run + ' working' : ''));
+    });
   }
 
   function apply() {
     var list = document.getElementById('front-chats');
     if (!list) return;
-    var hidden = hiddenProjects();
-    var rows = left('#works-chats > .ch-row');
+    projects();
+    var rows = left('#works-chats > .ch-row:not([data-order-gone])');
     list.setAttribute('data-ch-show', show);
-    var narrowed = Object.keys(hidden).some(function (name) { return hidden[name]; });
     each('[data-ch-pick]', function (chip) {
       var key = chip.getAttribute('data-ch-pick');
-      var on = key === show && !(key === 'all' && narrowed);
-      chip.setAttribute('aria-pressed', on ? 'true' : 'false');
+      chip.setAttribute('aria-pressed', key === show ? 'true' : 'false');
       if (LINKED.indexOf(key) !== -1) chip.hidden = key !== show;
       var count = chip.querySelector('[data-ch-count]');
-      if (count) count.textContent = rows.filter(function (row) { return matches(row, key); }).length || '';
+      if (!count) return;
+      count.textContent = rows.filter(function (row) { return matches(row, key); }).length || '';
+      chip.setAttribute('data-ch-some', count.textContent);
     });
     var read = document.getElementById('chats-read');
-    if (read) read.hidden = show !== 'unread' || !unreadRows().length;
+    if (read) {
+      // With nothing left to mark, its line stays over the rows still shown, so they do not move up.
+      read.hidden = show !== 'unread' || !left('#works-chats > .ch-row').some(listed);
+      read.style.visibility = unreadRows().length ? '' : 'hidden';
+    }
     // The search says itself when it finds nothing, unless a chip leaves out what it found.
     var bar = document.getElementById('front-bar');
     // Quiet rows fold only in the whole list: a chip and the search look among them too.
@@ -95,13 +130,10 @@
 
   function pick(key) {
     show = key;
-    if (key === 'all') {
-      var every = document.querySelector('#front-tabs [data-project-tab=""]');
-      if (every && !every.classList.contains('on')) every.click();
-    }
     refresh();
   }
   function refresh() {
+    release();
     apply();
     if (window.AgentDeckFront) AgentDeckFront.apply();  // the search's own count follows the chip
   }
@@ -182,6 +214,10 @@
     if (!rows.length) return;
     button.disabled = true;
     button.textContent = 'Marking…';
+    // The whole list goes, with the rows read before that still stand in it.
+    if (window.AgentDeckOrder) {
+      window.AgentDeckOrder.mine(left('#works-chats > .ch-row').filter(listed).map(function (row) { return markOf(row).id; }));
+    }
     save(rows.map(markOf)).then(function () {
       button.textContent = 'Mark all read';  // the server draws what is read now
     }).catch(function () {
@@ -220,7 +256,8 @@
 
   // A row swiped to the left (`front_filters.js`) is read the same way, or finished when that is
   // all it waits for. Each save rebuilds the server's list, so rows swiped while one is on its
-  // way go together in the next.
+  // way go together in the next. The row stays where it is, read, until the order is updated: the
+  // next one is swiped a second later, and must still be under the thumb (#6114).
   var swiped = [];
   var saving = false;
   var gone = false;
@@ -340,12 +377,13 @@
   document.addEventListener('click', function (e) {
     var chip = e.target.closest && e.target.closest('[data-ch-pick]');
     if (chip) { pick(chip.getAttribute('data-ch-pick')); return; }
-    if (e.target.closest && e.target.closest('[data-ch-fold]')) { quietOpen = !quietOpen; apply(); return; }
+    if (e.target.closest && e.target.closest('[data-ch-fold]')) { quietOpen = !quietOpen; release(); apply(); return; }
     var read = e.target.closest && e.target.closest('[data-ch-read]');
     if (read) { readAll(read); return; }
-    var link = e.target.closest && e.target.closest('.fr:is(.ch-row, .ch-star) a.fr-body');
+    var link = e.target.closest && e.target.closest('.fr:is(.ch-row, .ch-star) :is(a.fr-body, a.ch-part)');
     if (!link || e.ctrlKey || e.metaKey || e.shiftKey) return;
-    var id = link.closest('.fr').getAttribute('data-work-id');
+    // A part in an epic's folder is a Work of its own (#6122).
+    var id = link.getAttribute('data-ch-part') || link.closest('.fr').getAttribute('data-work-id');
     leave(id);
     if (opened().id !== id) remember({id: id});
   }, true);
@@ -361,9 +399,17 @@
 
   window.AgentDeckChats = {
     apply: apply,
+    projects: projects,
+    // Back to the All chip (#6080); the project tabs are `front_filters.js`'s own.
+    clear: function () {
+      if (show === 'all') return false;
+      show = 'all';
+      refresh();
+      return true;
+    },
     // Whether a swipe to the left does anything on this row, and that.
     swipes: function (row) {
-      return row.classList.contains('ch-row') && (matches(row, 'unread') || row.hasAttribute('data-ch-finish'));
+      return row.classList.contains('ch-row') && !row.hasAttribute('data-order-gone') && (matches(row, 'unread') || row.hasAttribute('data-ch-finish'));
     },
     swipe: swipeRow,
     listed: function (row) { return row.classList.contains('ch-star') || listed(row); }

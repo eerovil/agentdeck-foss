@@ -26,7 +26,7 @@ READING_MAX_AGE_S = 30.0
 #
 # `READING_MAX_AGE_S` is the freshness a *report* needs. The reserve gate needs much less, and
 # insisting on 30s there cost a real call: `current_rate_limits` probes `gh api user` whenever no
-# core reading is that fresh, and on a webhook-quiet wake that probe is the only GitHub call the
+# core reading is that fresh, and on a quiet wake that probe is the only GitHub call the
 # whole cycle makes — so the reading was always stale, and the gate meant to protect the budget
 # was the thing spending it, on seven instances, across roughly 670 wakes an hour.
 #
@@ -38,8 +38,8 @@ READING_MAX_AGE_S = 30.0
 # That argument holds only while every spender records what it spent. An extension is a separate
 # program that may read GitHub over its own HTTP client and throw the `x-ratelimit-*` response
 # headers away — `chatgpt-nudge` did, until it was retired (#3741) — with no way to reach this
-# store. So a stale reading is offered **only to a wake that has already decided to be
-# webhook-quiet**, the wake an extension is told to ask GitHub nothing on. A full wake goes back to
+# store. So a stale reading is offered **only to a wake that has already decided to
+# be quiet**, the wake an extension is told to ask GitHub nothing on. A full wake goes back to
 # `READING_MAX_AGE_S` and probes. That keeps nearly all of the saving — quiet wakes are
 # roughly 670 an hour against 84 full ones — and makes the contract above true rather than nearly
 # true.

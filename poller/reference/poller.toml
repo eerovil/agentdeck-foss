@@ -2,9 +2,9 @@
 #
 # This is the canonical copy-me example (#183): portable, committed, and readable. It names its
 # world semantically and holds no secrets, no machine paths, and no GitHub node ids — those live
-# in the Host Overlay or are resolved once at activation and frozen (#108).
+# in the Host Overlay (#108).
 #
-# ONE VALUE MUST BE FILLED BEFORE THIS CAN ACTIVATE: board.project_number. It is the number in
+# ONE VALUE MUST BE FILLED BEFORE THIS CAN RUN: board.project_number. It is the number in
 # the Project board's URL. Left at 0 the offline check refuses it, which is the intended
 # fail-closed behavior rather than a poller pointed at a board nobody chose.
 
@@ -12,14 +12,14 @@ contract = 1
 
 [board]
 org = "eerovil"
-project_number = 0  # <- the board's number; activation fails closed until this is real
+project_number = 0  # <- the board's number; the check refuses it until this is real
 
 # The label that means "this engine owns the card". Optional — omit it and the engine uses
 # `claude`. It lives here rather than in the engine because it is a fact about this project's
 # world, and one shared engine must not choose it on behalf of every project at once (#108).
 #
 # A list accepts aliases without abandoning old cards. The first entry remains canonical for
-# issue creation, while provisioning creates every entry. Each entry is queried independently
+# issue creation, while `set-up` creates every entry. Each entry is queried independently
 # because GitHub ANDs a connection's label filter.
 ownership_label = ["agent", "claude"]
 
@@ -28,7 +28,7 @@ ownership_label = ["agent", "claude"]
 spec_only_label = "spec-only"
 
 # Statuses are named by ROLE. The value is the column's own spelling on your board, matched
-# case-insensitively at activation, so renaming a column is a config edit rather than a code
+# case-insensitively, so renaming a column is a config edit rather than a code
 # change.
 #
 # Three roles are optional. Backlog simply has nothing parked in it when the board has no such
@@ -40,7 +40,7 @@ spec_only_label = "spec-only"
 # `finish human_review_pending` because the card explicitly asked it to, and the engine then
 # leaves the card alone until somebody comments `/claude` on it. None of the three needs a line
 # here: make a column named exactly "Backlog", "Ready to merge" or "Human review pending" on the
-# board and activation finds it. Write the line only to give the role a different spelling.
+# board. Write the line only to give the role a different spelling.
 [board.statuses]
 todo = "Todo"
 in_progress = "In progress"
@@ -155,7 +155,7 @@ auto_deploys = true
 #   closing_keywords = "prohibited"
 #
 # What proves a pull request (#2364) is `verification`, per repository too, and every repository
-# with `holds_code = true` must name it: activation refuses one that does not (#2832). There is no
+# with `holds_code = true` must name it: the check refuses one that does not (#2832). There is no
 # default, because the old one sent a repository with no tests to wait for a run nothing made.
 # Ask, while onboarding: does this repository have tests, and where do they run?
 #
@@ -195,12 +195,11 @@ auto_deploys = true
 # should show the shape rather than rely on a default nobody can see.
 [authorization]
 # `bot` names the account the engine itself speaks as, and that account may never authorize
-# anything — not a command comment, and not its own activation. It is deliberately UNSET here.
+# anything, a command comment included. It is deliberately UNSET here.
 #
 # This project has one operator, and the engine speaks with that operator's own credential, so
-# naming them as the bot would deny them Release authority and leave nobody able to approve an
-# activation at all. Setting it to a fictitious account would be worse: the rule would look
-# enforced while the engine still posts as a human.
+# naming them as the bot would deny them Release authority and leave nobody able to release.
+# Setting it to a fictitious account would be worse: the rule would look enforced while the engine still posts as a human.
 #
 # Set it as soon as the engine has a GitHub account of its own — that is the only arrangement in
 # which the rule protects anything, because only then is "the engine said it" distinguishable

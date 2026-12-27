@@ -1,6 +1,6 @@
 """The Work page tells the Work's story at the top and takes a message for it (#2218).
 
-The status, the milestones and the message target are readings of facts the Work card already
+The status and the message target are readings of facts the Work card already
 has; nothing here is stored. Automated review and an automatic fix round are calm progress;
 only a person's dependency is attention, and it comes with a direct way to answer.
 """
@@ -15,9 +15,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 from fastapi.responses import HTMLResponse
-from public_copy import private_feature
 
-from agentdeck import chat_board as _chat_board
 from agentdeck.models import Capability, IssueRef, Session, SessionStatus
 from agentdeck.poller_ops import BoardScope, BoardView
 from agentdeck.triage import CAUSE_PENDING_INTERACTION, AssistantInsight, AssistantView
@@ -31,12 +29,11 @@ from agentdeck.work_overview import (
     work_href,
 )
 from agentdeck.work_story import (
-    ACTIVE,
     ATTENTION,
     CHAT_ACTION,
     CHAT_QUESTION,
-    CHAT_STOPPED,
     DONE,
+    IDLE,
     message_target,
     work_status,
 )
@@ -58,16 +55,6 @@ def _work(*, pull: bool = False, **fields):
     return build_work_card(WORK, issue=None, title="Work story", **fields)
 
 
-def _verified(run_id: str = "gen-1") -> VerificationSummary:
-    return VerificationSummary(
-        "verified",
-        "Verified agentdeck@abc1234",
-        "job-1",
-        run_id,
-        (("eerovil/agentdeck", "abc1234"),),
-    )
-
-
 def test_a_draft_shows_its_status_without_an_instruction():
     from dataclasses import replace
 
@@ -75,76 +62,11 @@ def test_a_draft_shows_its_status_without_an_instruction():
 
     draft = Blocker("draft", "org/widgets#9", "agent", "")
     ctl = ControllerView(known=True, status="blocked", blockers=(draft,))
-    status = work_status(replace(_work(pull=True), controller=ctl))
+    status = work_status(replace(_work(pull=True), controller=ctl, parked_label=True))
     assert status.summary == "draft (org/widgets#9)." and not status.next
 
 
-def test_a_pass_on_a_commit_the_pull_request_moved_past_names_that_commit():
-    """#2327: still a pass, but on the commit it tested, not on what would merge."""
-    from dataclasses import replace
-
-    work = _work(pull=True)
-    moved = replace(_verified(), superseded=(("eerovil/agentdeck", "def5678"),))
-
-    assert _steps(work_status(replace(work, verification=moved)))["verify"] == (
-        "done", "Passed at abc1234"
-    )
-    assert _steps(work_status(replace(work, verification=_verified())))["verify"] == (
-        "done", "Passed"
-    )
-
-
-def _steps(status) -> dict[str, tuple[str, str]]:
-    return {step.key: (step.state, step.note) for step in status.milestones}
-
-
 # --- the required states --------------------------------------------------------------------
-
-
-def _with(work, *, verification: str = ""):
-    """The same Work card, with its newest verification set by hand."""
-    from dataclasses import replace
-
-    fields = {}
-    if verification:
-        fields["verification"] = VerificationSummary(
-            verification, f"Verification {verification}", "job-1", "gen-1",
-            (("eerovil/agentdeck", "abc1234"),),
-        )
-    return replace(work, **fields)
-
-
-def test_the_milestones_read_implement_review_verify_merge():
-    status = work_status(_work(pull=True))
-
-    assert [step.key for step in status.milestones] == [
-        "implement", "review", "verify", "merge",
-    ]
-    assert [step.label for step in status.milestones] == [
-        "Implement", "Review", "Verify", "Merge",
-    ]
-    assert (status.headline, status.summary) == ("Idle", "Nothing is running.")
-    assert _steps(status)["implement"] == ("idle", "Not started")
-    assert _steps(status)["review"] == ("idle", "Not yet")
-
-
-@pytest.mark.parametrize("running", ["running", "queued"])
-def test_a_running_verification_reads_verifying(running):
-    status = work_status(_with(_work(pull=True), verification=running))
-
-    assert (status.tone, status.headline) == (ACTIVE, "Verifying")
-    assert status.summary == f"Verification {running}."
-    assert _steps(status)["verify"] == ("active", running.capitalize())
-
-
-def test_a_stale_run_is_waiting_until_the_work_is_done():
-    """The suite is due on the head a review passes, so an older run is simply not due yet."""
-    from dataclasses import replace
-
-    work = _with(_work(pull=True), verification="stale")
-    assert _steps(work_status(work))["verify"] == ("waiting", "After review")
-    done = work_status(replace(work, work_state="done"))
-    assert _steps(done)["verify"] == ("problem", "Stale")
 
 
 def _ask(key: str = "claude_code:test:worker", title: str = "Worker chat", **fields):
@@ -203,7 +125,7 @@ def test_mixed_attention_keeps_every_kind_in_its_own_words():
         "Worker chat",
     )
     assert status.summary == "Worker chat is waiting for your answer."
-    assert status.detail == "Also waiting on its own page: Approver. Also stopped: Other."
+    assert status.detail == "Also waiting on its own page: Approver."
     assert status.you == "Answer the question"
 
 
@@ -212,7 +134,7 @@ def test_only_other_questions_count_as_more_questions():
     status = work_status(_work(pull=True, attention=two))
 
     assert status.summary == "Worker chat (and 1 more question) is waiting for your answer."
-    assert status.detail == "Also stopped: Other."
+    assert status.detail == ""
 
 
 def test_an_approval_leads_when_nothing_asks_and_names_the_rest():
@@ -225,7 +147,7 @@ def test_an_approval_leads_when_nothing_asks_and_names_the_rest():
 
     assert (status.headline, status.kind) == ("Chat is waiting on you", CHAT_ACTION)
     assert status.summary == "Approver is waiting on: Allow rm?"
-    assert status.detail == "Also waiting on its own page: Browser. Also stopped: Other."
+    assert status.detail == "Also waiting on its own page: Browser."
     assert status.you == "Approve or decline on the chat's page"
     assert "answer" not in (status.headline + status.summary + status.you).lower()
 
@@ -311,26 +233,59 @@ def test_the_front_page_answers_only_a_real_question():
 
     question = front_row(_work(pull=True, attention=(_ask(),)), current=True)
     assert (question.section, question.action) == (NEEDS_YOU, "Answer")
-    for attention, reason in (
-        ((_approval(),), "Waiting on a chat's own page"),
-        ((_stopped(),), "A chat stopped"),
-    ):
-        row = front_row(_work(pull=True, attention=attention), current=True)
-        assert (row.section, row.action, row.reason) == (NEEDS_YOU, "Open", reason)
-        assert "Worker chat" not in row.reason and "Approver" not in row.reason
-
-
-def test_a_chat_that_only_stopped_is_a_look_not_a_question():
-    status = work_status(_work(pull=True, attention=(_stopped(),)))
-
-    assert (status.tone, status.headline, status.kind) == (
-        ATTENTION,
-        "Chat needs a look",
-        CHAT_STOPPED,
+    row = front_row(_work(pull=True, attention=(_approval(),)), current=True)
+    assert (row.section, row.action, row.reason) == (
+        NEEDS_YOU, "Open", "Waiting on a chat's own page"
     )
-    assert status.summary == "Worker chat stopped; it has not asked you anything."
-    assert status.detail == "Deckhand says: waiting."
-    assert status.you == "Look at the chat" and status.where_href == "/chats/w"
+
+
+def test_a_work_the_controller_does_not_run_has_no_status():
+    """#6164: one status route. With no Controller decision nothing is worked out from the
+    Work's chats, jobs or checks, but a turn on it and a chat's question still show."""
+    from dataclasses import replace
+
+    from agentdeck.work_attention import NEEDS_ANSWER
+    from agentdeck.work_overview import work_jobs
+    from agentdeck.work_story import NEEDS_YOU, QUIET, front_row
+
+    chat = _chat("c:a:worker", "Worker")
+    work = _work(pull=True, chats=(chat,))
+    check = VerificationSummary("running", "Verification running", "job-1", "gen-1", ())
+    for quiet in (
+        work,
+        replace(work, attention=(_stopped(),)),
+        replace(work, jobs=work_jobs([_queue_row(chat.session_key)], (chat,))),
+        replace(work, verification=check),
+    ):
+        status = work_status(quiet)
+        assert (status.tone, status.headline, status.kind) == (IDLE, "No status", "")
+        assert status.summary == "The Work Controller is off for this Work."
+        row = front_row(quiet, current=False)
+        assert (row.section, row.attention) == (QUIET, None)
+
+    busy = _work(pull=True, chats=(_chat("c:a:worker", "Worker", working=True),))
+    assert work_status(busy).headline == "Working"
+    # The same order as on a Controller Work: a question is never hidden behind a turn.
+    for asked in (replace(work, attention=(_ask(),)), replace(busy, attention=(_ask(),))):
+        assert work_status(asked).kind == CHAT_QUESTION
+        row = front_row(asked, current=True)
+        assert (row.section, row.attention.category) == (NEEDS_YOU, NEEDS_ANSWER)
+
+
+def test_a_closed_work_the_controller_never_ran_waits_for_its_finish():
+    from dataclasses import replace
+
+    from agentdeck.work_attention import FINISH, ISSUE_CLOSED
+    from agentdeck.work_story import FINISHED, NEEDS_YOU, front_row
+
+    over = replace(_work(pull=True), work_state="done")
+    assert work_status(over).headline == "Done"
+    assert front_row(over, current=False).section == FINISHED
+    closed = replace(over, awaiting_finish=True)
+    assert work_status(closed).headline == "Issue closed"
+    row = front_row(closed, current=True)
+    assert (row.section, row.attention.category) == (NEEDS_YOU, ISSUE_CLOSED)
+    assert FINISH in row.attention.actions
 
 
 def test_a_done_work_is_settled_and_names_what_merged():
@@ -342,12 +297,10 @@ def test_a_done_work_is_settled_and_names_what_merged():
 
     assert (status.tone, status.headline, status.next) == (DONE, "Done", "")
     assert status.detail == "Merged eerovil/agentdeck#2300."
-    assert _steps(status)["merge"] == ("done", "Merged")
 
 
 def test_every_state_carries_a_text_mark_not_just_a_colour():
-    status = work_status(_work(pull=True))
-    assert status.mark and all(step.mark for step in status.milestones)
+    assert work_status(_work(pull=True)).mark
 
 
 # --- where a message goes -------------------------------------------------------------------
@@ -517,36 +470,40 @@ def test_only_a_real_question_makes_a_card_ask(tmp_path):
     url = work_href(WORK.work_id)
 
     # A waiting card with nothing asked is not a question, and neither is a blank one.
+    quiet = "data-wd-attention-kind="
     app.state.assistant.view = _insight()
-    assert 'data-wd-attention-kind="chat_stopped"' in client.get(url).text
+    assert quiet not in client.get(url).text
     app.state.app_state.sessions["claude_code:test:worker"].question = "  \n "
-    assert 'data-wd-attention-kind="chat_stopped"' in client.get(url).text
+    assert quiet not in client.get(url).text
     app.state.app_state.sessions["claude_code:test:worker"].question = None
 
     # A card raised by an interaction that is no longer pending asks nothing now.
     app.state.assistant.view = _insight(cause=CAUSE_PENDING_INTERACTION)
-    assert 'data-wd-attention-kind="chat_stopped"' in client.get(url).text
+    assert quiet not in client.get(url).text
 
     # An open question counts until it is answered.
     app.state.assistant.view = _insight()
-    asked = OpenQuestion("claude_code:test:worker", "Which branch?", NOW, "trailing", 3, 3)
+    asked = OpenQuestion("claude_code:test:worker", "Which branch?", NOW, "interaction", 3, 3)
     app.state.app_state.open_questions["claude_code:test:worker"] = asked
     assert "Worker chat asked: Which branch?" in client.get(url).text
     app.state.app_state.open_questions["claude_code:test:worker"] = OpenQuestion(
-        "claude_code:test:worker", "Which branch?", NOW, "trailing", 3, 4, answered_seq=4
+        "claude_code:test:worker", "Which branch?", NOW, "interaction", 3, 4, answered_seq=4
     )
-    assert 'data-wd-attention-kind="chat_stopped"' in client.get(url).text
+    assert quiet not in client.get(url).text
 
 
 def test_an_answered_question_stops_asking_before_the_chat_replies(tmp_path):
     """The reply is recorded at once, while ``Session.question`` keeps the text (#2224 review)."""
-    from agentdeck.models import TranscriptEvent
+    from agentdeck.models import AttentionReport, TranscriptEvent
 
     app = _app(tmp_path)
     state = app.state.app_state
     session = state.sessions["claude_code:test:worker"]
     session.last_role, session.last_text, session.last_event_seq = "agent", "Which branch?", 1
-    state.reconcile_open_question(session, (TranscriptEvent(1, "assistant", "Which branch?"),))
+    # The agent marked itself as waiting: its last message is the question (no box, #6106).
+    session.last_activity = NOW
+    state.attention_reports[session.key] = AttentionReport("waiting", NOW)
+    state.reconcile_open_question(session, ())
     app.state.assistant.config.enabled = True
     app.state.assistant.view = _insight()
     # #5535 review 9: told to an epic only under its record's name. Without the record, and
@@ -558,12 +515,13 @@ def test_an_answered_question_stops_asking_before_the_chat_replies(tmp_path):
         return asked_questions(_work(attention=items), items)
 
     asker = "claude_code:test:worker"
-    named = [("chat", "Which branch?", f"chat:{asker}:trailing:1", asker)]
+    named = [("chat", "Which branch?", f"chat:{asker}:waiting_report:1", asker)]
     assert told() == named
     record = state.open_questions.pop(session.key)
     for minute in (0, 1):
         session.last_message_at = NOW + timedelta(minutes=minute)
         assert session.question == "Which branch?" and told() == []
+    session.question = None  # the next scan reads no box
     state.reconcile_open_question(session, ())  # what each sweep of the chat does
     assert told() == named
     state.open_questions[session.key] = record
@@ -582,7 +540,7 @@ def test_an_answered_question_stops_asking_before_the_chat_replies(tmp_path):
 
     assert told() == []
     answered = client.get(url).text
-    assert 'data-wd-attention-kind="chat_stopped"' in answered
+    assert "data-wd-attention-kind=" not in answered and "No status" in answered
     assert "Needs your answer" not in answered and ">Answer</a>" not in answered
     assert "data-wd-open-chat" in answered
 
@@ -641,6 +599,25 @@ def test_the_you_line_keeps_a_link_the_open_chat_button_does_not_lead_to(tmp_pat
 
     assert 'class="wd-open-chat"' in status
     assert f'<a href="{pull}" data-wd-where' in status and "wd-where-repeat" not in status
+
+
+def test_a_link_with_nothing_needed_is_only_the_link(tmp_path):
+    """#6070: with a second chat working, its link stays but "Nothing needed" is not said."""
+    from dataclasses import replace
+
+    app = _app(tmp_path)
+    state = app.state.app_state
+    worker = state.sessions["claude_code:test:worker"]
+    helper = replace(worker, key="claude_code:test:helper", session_id="helper", title="Helper",
+                     thinking=True)
+    state.update_session(helper)
+    state.set_issues(helper.key, (IssueRef(WORK.repository, WORK.number),))
+    state.update_session(replace(worker, thinking=True, last_activity=NOW + timedelta(minutes=1)))
+
+    status = _status_box(app)
+
+    assert "Nothing needed" not in status and "<dt>You</dt>" not in status
+    assert "<dt>Chat</dt>" in status and "data-wd-where" in status
 
 
 @pytest.mark.parametrize(
@@ -709,7 +686,7 @@ def _asking_app(tmp_path, monkeypatch, sent):
     app.state.assistant.config.enabled = True
     app.state.assistant.view = _insight()
     app.state.app_state.open_questions["claude_code:test:worker"] = OpenQuestion(
-        "claude_code:test:worker", "Which branch?", NOW, "trailing", 3, 3
+        "claude_code:test:worker", "Which branch?", NOW, "interaction", 3, 3
     )
     return app
 
@@ -731,7 +708,7 @@ def test_a_rows_panel_answers_the_chats_question_it_shows(tmp_path, monkeypatch)
     html = panel.text
     assert "Which branch?" in html and 'class="fr-reply"' in html
     assert 'name="expect_chat" value="claude_code:test:worker"' in html
-    key = "chat:claude_code:test:worker:trailing:3"
+    key = "chat:claude_code:test:worker:interaction:3"
     assert f'name="expect_question" value="{key}"' in html
     assert "data-fr-quick" in html and "pending-interaction" not in html
 
@@ -982,7 +959,7 @@ async def test_a_rows_question_box_is_locked_while_its_answer_goes(tmp_path, mon
 
         await page.unroute("**/interaction")
         await page.route("**/interaction", on_work)
-        await page.goto(base + work_href(WORK.work_id))
+        await page.goto(base + work_href(WORK.work_id) + "#work")
         work_box = page.locator("[data-wd-questions] [data-fr-box] form")
         await work_box.wait_for()
         await work_box.locator('input[name="other__q1"]').fill("main")
@@ -1161,98 +1138,16 @@ async def test_a_ticked_work_send_posts_to_the_works_own_issue(tmp_path, monkeyp
 # --- in the browser -------------------------------------------------------------------------
 
 
-# --- a ChatGPT review opened by hand (#2411) -------------------------------------------------
-
 HEAD = "537208c4d207fc616c052a3100f78e33a9a68acf"
 
 
-def _finished(chat_reviews=None):
+def _finished():
     """bazaar#327: the issue closed, and the merged pull request is the result."""
     merged = OutputFact(PR, "eerovil/agentdeck", 2300, "chat_registration", "merged", HEAD)
     facts = WorkFacts(WORK, outputs=(merged,), finished_at=NOW)
     return build_work_card(
         WORK, issue=None, title="Work story", issue_state="closed", facts=facts,
-        chat_reviews=chat_reviews,
     )
-
-
-def test_a_finished_work_says_chatgpt_reviewed_what_merged():
-    # With no review at all, a finished Work asks for none.
-    status = work_status(_finished())
-    assert status.headline == "Done"
-    assert _steps(status)["review"] == ("idle", "None")
-    reviewed = {("eerovil/agentdeck", 2300): ("0000000", HEAD[:7].upper())}
-    assert _steps(work_status(_finished(reviewed)))["review"] == ("done", "ChatGPT reviewed")
-    # A review of a commit the pull request moved past, or of another pull request, is not it.
-    for other in (
-        {("eerovil/agentdeck", 2300): ("def5678",)},
-        {("eerovil/agentdeck", 2301): (HEAD,)},
-        {("other/agentdeck", 2300): (HEAD,)},
-    ):
-        assert _steps(work_status(_finished(other)))["review"] == ("idle", "None")
-
-
-def test_an_open_work_with_no_review_in_play_says_chatgpt_reviewed():
-    output = OutputFact(PR, "eerovil/agentdeck", 2300, "chat_registration", "open", HEAD)
-    facts = WorkFacts(WORK, outputs=(output,))
-
-    def review(reviews):
-        work = build_work_card(
-            WORK, issue=None, title="Work story", facts=facts, chat_reviews=reviews
-        )
-        return _steps(work_status(work))["review"]
-
-    assert review({("eerovil/agentdeck", 2300): (HEAD,)}) == ("done", "ChatGPT reviewed")
-    assert review({}) == ("idle", "Not yet")
-    # A head the deck never learned is not the reviewed one.
-    blank = OutputFact(PR, "eerovil/agentdeck", 2300, "chat_registration", "open", "")
-    facts = facts.__class__(**{**facts.__dict__, "outputs": (blank,)})
-    assert review({("eerovil/agentdeck", 2300): ("",)}) == ("idle", "Not yet")
-
-
-@private_feature(_chat_board)
-def test_the_work_reads_finished_review_chats_off_the_chat_board(tmp_path):
-    from agentdeck.chat_board import ChatBoardService, ChatRow
-    from agentdeck.review_history import ReviewEvent
-    from agentdeck.web.work_view import _chat_reviews
-
-    service = ChatBoardService(
-        tmp_path / "streams", repository="eerovil/review-chats", store_path=tmp_path / "b.json"
-    )
-    for number, title, state in (
-        (1, "Review Acmecorp/Bazaar#328", "closed"),
-        (2, "Review acmecorp/bazaar#328", "closed"),
-        (3, "Review acmecorp/bazaar#329", "open"),  # still running: not a finished review
-        (4, "Review acmecorp/bazaar#330", "closed"),  # no recorded commit
-        (5, "Fix acmecorp/bazaar#328 something", "closed"),  # a fix chat is not a review
-        (6, "Review acmecorp/bazaar#300", "closed"),  # a Work's chat, titled by its issue
-    ):
-        service.board.rows[number] = ChatRow(number, title, state)
-    pr = ("acmecorp/bazaar", 328)
-    heads = {
-        1: {pr: "aaaaaaa"},
-        2: {pr: "bbbbbbb"},
-        3: {("acmecorp/bazaar", 329): "ccccccc"},
-        5: {pr: "ddddddd"},
-        # #2637: credited to each pull request it covered, never to the issue in its title.
-        6: {pr: "eeeeeee", ("acmecorp/lib", 4): "fffffff"},
-    }
-    # Each opening is a ``chat`` row in its pull request's review history (#3956).
-    history: dict[str, list[ReviewEvent]] = {}
-    for chat, pulls in heads.items():
-        for (repository, number), head in pulls.items():
-            ref = f"{repository}#{number}"
-            data = {"chat": f"eerovil/review-chats#{chat}"}
-            history.setdefault(ref, []).append(ReviewEvent(ref, head, 1.0, "chat", ref, data))
-    app = SimpleNamespace(state=SimpleNamespace(chat_board=service))
-
-    assert _chat_reviews(app, history) == {
-        pr: ("aaaaaaa", "bbbbbbb", "eeeeeee"),
-        ("acmecorp/lib", 4): ("fffffff",),
-    }
-
-    service._enabled = False
-    assert _chat_reviews(app, history) == {}
 
 
 # --- what an automatic wait reads as, and where it is listed (#2573) ------------------------
@@ -1365,7 +1260,7 @@ def test_a_star_takes_no_place_from_a_bounded_group_and_is_never_cut():
     """#4121: the bounds count the unstarred rows, and a starred row is past none of them."""
     from dataclasses import replace
 
-    from agentdeck.work_story import MAX_FINISHED, front_row, front_sections
+    from agentdeck.work_story import front_row, front_sections
 
     now = datetime.now(UTC)
     base = _work(pull=True, chats=(_chat("c:a:worker", "Worker", working=True),))
@@ -1388,12 +1283,24 @@ def test_a_star_takes_no_place_from_a_bounded_group_and_is_never_cut():
         )
         return replace(front_row(card, current=False), section="finished")
 
-    finished = [done(n, starred=n == MAX_FINISHED + 2) for n in range(1, MAX_FINISHED + 3)]
+    finished = [done(n, starred=n == 7) for n in range(1, 8)]
     front = front_sections(finished, now=now)
     assert _ids(front.starred) == [finished[-1].card.work_id]
-    # Finished this week, it is in Recently finished too (#4745), over the bound's own rows.
+    # Just finished, it is in Recently finished too (#4745), which is never cut (#6268).
     assert _ids(front.recent)[0] == finished[-1].card.work_id
-    assert len(front.recent) == MAX_FINISHED + 1 and front.finished_more == 1
+    assert len(front.recent) == len(finished) and front.finished_more == 0
+    # #6268: a day after it finished it is under Show older, unless its chat carried on.
+    ages = {1: (23, 23), 2: (25, 25), 3: (40, 1)}
+    aged = [
+        replace(row, card=replace(
+            row.card, starred=False, finished_at=now - timedelta(hours=ended),
+            last_activity=now - timedelta(hours=moved),
+        ))
+        for row, (ended, moved) in zip(finished, ages.values(), strict=False)
+    ]
+    assert _ids(front_sections(aged, now=now).finished) == [
+        aged[2].card.work_id, aged[0].card.work_id
+    ]
 
     # Finished long ago, it stays until its star goes; unstarred, it is only counted.
     long_ago = now - timedelta(days=30)
@@ -1509,8 +1416,10 @@ def test_a_star_folded_under_a_parent_is_its_own_row_in_starred():
     assert f'data-work-id="{done.card.work_id}"' in recent and "fr-headline" not in recent
 
 
-def test_a_work_idle_over_48_hours_is_one_line_on_the_front_page():
+def test_a_work_idle_over_48_hours_is_one_line_on_the_front_page(monkeypatch):
     """#4633: title and age only, until something moves in it."""
+    # The rows drawn here are finished ones, which leave the page after a day (#6268).
+    monkeypatch.setattr("agentdeck.work_story.FINISHED_SHOWN", timedelta(days=7))
     from dataclasses import replace
 
     from fastapi.templating import Jinja2Templates
@@ -1581,76 +1490,6 @@ def _woken(key: str, title: str) -> WorkChat:
     return replace(_chat(key, title, working=True), background=True)
 
 
-def test_a_chat_its_own_notification_woke_keeps_the_work_in_needs_you():
-    """#2760: a render watcher woke the chat; nobody answered, so the Work still waits."""
-    from agentdeck.work_story import NEEDS_YOU, front_row
-
-    work = _work(
-        pull=True, attention=(_stopped(),), chats=(_woken("c:a:worker", "Worker"),)
-    )
-    row = front_row(work, current=True)
-
-    assert work.woke_itself
-    assert row.section == NEEDS_YOU and row.attention is not None
-    assert row.status.headline == "Working"  # the headline rule of #2590 is untouched
-
-
-def test_a_woken_works_own_page_offers_and_plans_what_its_row_does():
-    """#2760 review: the Work page judged attention on the Working story, so every action the
-    held row offered was refused as "not offered for this Work now"."""
-    from agentdeck import work_actions
-    from agentdeck.web.work_view import WorkDetail
-    from agentdeck.work_story import front_row
-
-    work = _work(
-        pull=True, attention=(_stopped(),), chats=(_woken("c:a:worker", "Worker"),)
-    )
-    row = front_row(work, current=True)
-    detail = WorkDetail(work, None, (), ())
-
-    assert detail.attention == row.attention and detail.attention is not None
-    writes = [action for action in row.attention.actions if action in work_actions.WRITES]
-    for action in writes:
-        assert work_actions.plan(action, detail.card, detail.attention) is not None
-
-
-def test_a_closed_issue_with_an_open_pull_request_follows_the_pull_request():
-    """#3187: an issue another chat closed while its pull request is still open."""
-    from dataclasses import replace
-
-    from agentdeck.work_story import NEEDS_YOU, front_row
-
-    opened = OutputFact("https://github.com/o/r/pull/9", "o/r", 9, "registered", state="open")
-    closed = replace(_work(pull=True), work_state="done", awaiting_finish=True)
-    for attention, headline in (((), "Idle"), ((_ask(),), "Needs your answer")):
-        work = replace(closed, outputs=(opened,), attention=attention)
-        status = work_status(work)
-        assert status.headline == headline and status.summary.endswith(" · issue closed.")
-        row = front_row(work, current=True).attention
-        assert row is None or row.category != "issue_closed"
-    # No pull request open: unchanged.
-    assert work_status(closed).headline == "Issue closed"
-    assert front_row(closed, current=True).section == NEEDS_YOU
-
-
-def test_a_turn_someone_started_still_takes_the_work_out_of_needs_you():
-    from agentdeck.work_story import IN_PROGRESS, front_row
-
-    stopped = (_stopped(),)
-    answered = _work(
-        pull=True, attention=stopped, chats=(_chat("c:a:worker", "Worker", working=True),)
-    )
-    mixed = _work(
-        pull=True,
-        attention=stopped,
-        chats=(_woken("c:a:worker", "Worker"), _chat("c:a:other", "Other", working=True)),
-    )
-
-    assert not answered.woke_itself and not mixed.woke_itself
-    assert front_row(answered, current=True).section == IN_PROGRESS
-    assert front_row(mixed, current=True).section == IN_PROGRESS
-
-
 def test_a_woken_chat_on_a_work_nobody_waits_on_stays_active():
     from agentdeck.work_story import IN_PROGRESS, front_row
 
@@ -1658,22 +1497,6 @@ def test_a_woken_chat_on_a_work_nobody_waits_on_stays_active():
 
     assert work.woke_itself
     assert front_row(work, current=True).section == IN_PROGRESS
-
-
-def test_a_job_a_chat_queued_is_what_the_work_waits_for():
-    from agentdeck.work_overview import work_jobs
-    from agentdeck.work_story import WAITING_JOB
-
-    chat = _chat("c:a:worker", "Worker")
-    jobs = work_jobs([_queue_row(chat.session_key)], (chat,))
-    work = _work(pull=True, chats=(chat,), jobs=jobs)
-    status = work_status(work)
-
-    assert (status.tone, status.headline, status.kind) == (ACTIVE, "Job queued", WAITING_JOB)
-    assert re.fullmatch(r"uv run pytest -q · queued 1\d min\.", status.summary)
-    waiting = _sections(work).waiting
-    assert [item.card.work_id for item in waiting] == [work.work_id]
-    assert waiting[0].line == status.summary.rstrip(".")
 
 
 def test_a_running_job_comes_first_and_the_rest_are_counted():
@@ -1685,13 +1508,10 @@ def test_a_running_job_comes_first_and_the_rest_are_counted():
         _queue_row(chat.session_key, "running", label="x" * 60),
     ]
     jobs = work_jobs(queue, (chat,))
-    status = work_status(_work(pull=True, chats=(chat,), jobs=jobs))
 
     assert [job.state for job in jobs] == ["running", "queued"]
     # #4562: a running job still knows when it was queued, which ``since`` no longer says.
     assert jobs[0].queued < jobs[0].since and jobs[1].queued == jobs[1].since
-    assert status.headline == "Job running"
-    assert re.fullmatch("x" * 39 + r"… · running \d+ min \(\+1 more\)\.", status.summary)
 
 
 def test_a_job_without_a_label_reads_as_its_command_cut_short():
@@ -1706,17 +1526,6 @@ def test_a_job_without_a_label_reads_as_its_command_cut_short():
 
     assert job.label.startswith("pytest -q tests/test_0.py")
     assert len(job.label) == JOB_LABEL and job.label.endswith("…")
-
-
-def test_a_chat_mid_turn_reads_working_whatever_job_it_queued():
-    from agentdeck.work_overview import work_jobs
-
-    chat = _chat("c:a:worker", "Worker", working=True)
-    jobs = work_jobs([_queue_row(chat.session_key)], (chat,))
-    work = _work(pull=True, chats=(chat,), jobs=jobs)
-
-    assert work_status(work).headline == "Working"
-    assert _sections(work).waiting == ()
 
 
 def test_only_the_works_own_unfinished_ordinary_jobs_count():
@@ -1741,33 +1550,15 @@ def test_only_the_works_own_unfinished_ordinary_jobs_count():
     assert jobs[0].since is None
 
 
-def test_a_job_line_says_how_long_it_has_queued_or_run():
-    from agentdeck.work_overview import WorkJob
-    from agentdeck.work_story import _job_line
-
-    at = datetime(2026, 10, 3, 9, 0, tzinfo=UTC)
-    queued = WorkJob("queued", "pytest -q", at)
-    running = WorkJob("running", "pytest -q", at)
-
-    assert _job_line(queued, at + timedelta(seconds=59)) == "pytest -q · queued under a minute"
-    assert _job_line(running, at + timedelta(minutes=6, seconds=30)) == "pytest -q · running 6 min"
-    assert _job_line(running, at + timedelta(minutes=125)) == "pytest -q · running 2 h 5 min"
-    assert _job_line(queued, at + timedelta(hours=2)) == "pytest -q · queued 2 h"
-    # A clock behind the job's own stamp is not a negative wait; an unknown start says none.
-    assert _job_line(queued, at - timedelta(minutes=3)) == "pytest -q · queued under a minute"
-    assert _job_line(WorkJob("running", "pytest -q", None), at) == "pytest -q"
-
-
 def test_a_finished_work_is_never_working():
-    """#2590: only a finished Work outweighs a chat mid-turn, and Idle says only what the
-    turn already does."""
+    """#2590: only a finished Work outweighs a chat mid-turn."""
     from dataclasses import replace
 
     chats = (_chat("c:a:worker", "Worker", working=True),)
     work = _work(pull=True, chats=chats)
     status = work_status(work)
     assert (status.headline, status.summary) == ("Working", "Worker is working.")
-    assert not status.detail.startswith("When it finishes")
+    assert status.detail == ""
 
     assert work_status(replace(work, work_state="done")).headline == "Done"
 
@@ -1822,7 +1613,7 @@ def test_a_parent_row_folds_its_children_and_leads_with_the_one_that_needs_you()
     assert row.section == NEEDS_YOU and row.attention.category == rows[11].attention.category
     assert row.lead.card.work_id == rows[11].card.work_id and row.actor is rows[11].card
     assert row.line.startswith("#11: ")
-    assert row.progress == "1/4 done · 1 waits for you · 1 working"
+    assert row.progress == "1/4 issues closed · 1 waits for you · 1 working"
     # The newest child's activity orders it; no child is a row of its own anywhere.
     assert row.card.last_activity == rows[12].card.last_activity
     sections = front_sections(folded)
@@ -1882,7 +1673,7 @@ def test_a_parent_no_agent_works_on_is_not_needs_you_by_itself():
     # redraws when GitHub's count moves (review of 43c24b2).
     [alone] = fold([rows[10]], parents=parents, counts={rows[10].card.work_id: (1, 3)})
     [moved] = fold([rows[10]], parents=parents, counts={rows[10].card.work_id: (2, 3)})
-    assert alone.progress == "1/3 done" and moved.progress == "2/3 done"
+    assert alone.progress == "1/3 issues closed" and moved.progress == "2/3 issues closed"
     assert alone.revision != moved.revision != rows[10].revision
     assert fold([rows[10]], parents=parents) == [rows[10]]
     # A parent listed only for its children, with no child left to show, is not listed.
@@ -1893,9 +1684,9 @@ def test_a_parent_no_agent_works_on_is_not_needs_you_by_itself():
     # (review of 309ef80); once every one is done it is an ordinary unstarted Work again.
     parent_id = unstarted.card.work_id
     [counted] = fold([unstarted], parents=parents, counts={parent_id: (1, 3)})
-    assert counted.section == QUIET and counted.progress == "1/3 done"
+    assert counted.section == QUIET and counted.progress == "1/3 issues closed"
     [done] = fold([unstarted], parents=parents, counts={parent_id: (3, 3)})
-    assert done.section == NEEDS_YOU and done.progress == "3/3 done"
+    assert done.section == NEEDS_YOU and done.progress == "3/3 issues closed"
     # One rule whether or not a child is listed (owner's choice on the fourth escalation):
     # all closed on GitHub with a finished child still listed is not quiet either.
     from agentdeck.work_story import FINISHED
@@ -1931,13 +1722,13 @@ def test_a_parent_no_agent_works_on_is_not_needs_you_by_itself():
                        counts={parent_id: (1, 3)})
     assert epic.section != NEEDS_YOU and epic.status.headline == "Working"
     assert epic.lead.card.work_id == rows[12].card.work_id
-    assert epic.progress == "1/3 done · 1 working"
+    assert epic.progress == "1/3 issues closed · 1 working"
     assert alone is finish_part
     assert [row.finish_all_id for row in front_sections([epic, alone]).finishable] == [part_id]
     # With no other part asking or working, the part still reaches Needs you on its own.
     quiet_epic, alone = fold([closed_own, finish_part], parents=parents,
                              counts={parent_id: (2, 3)})
-    assert quiet_epic.section == QUIET and quiet_epic.progress == "2/3 done"
+    assert quiet_epic.section == QUIET and quiet_epic.progress == "2/3 issues closed"
     sections = front_sections([quiet_epic, alone])
     assert sections.needs_you == (alone,)
     assert [row.finish_all_id for row in sections.finishable] == [part_id]
@@ -1949,13 +1740,13 @@ def test_a_parent_no_agent_works_on_is_not_needs_you_by_itself():
     [outer] = fold([closed_own, finish_part, grandchild], parents=nested,
                    counts={parent_id: (1, 3)})
     assert outer.section != NEEDS_YOU and outer.lead is grandchild
-    assert outer.status.headline == "Working" and outer.progress == "1/3 done · 1 working"
+    assert outer.status.headline == "Working" and outer.progress == "1/3 issues closed · 1 working"
     assert front_sections([outer]).finishable == ()
     # Its count says it is done while the listed one still shows: GitHub's count decides.
     outer, alone = fold([closed_own, finish_part, grandchild], parents=nested,
                         counts={parent_id: (1, 3), part_id: (1, 1)})
     assert alone.card.work_id == part_id and alone.section == NEEDS_YOU
-    assert alone.progress == "1/1 done" and outer.lead is grandchild
+    assert alone.progress == "1/1 issue closed" and outer.lead is grandchild
 
 
 def test_the_parent_row_and_the_work_page_draw_the_tree():
@@ -1974,7 +1765,7 @@ def test_the_parent_row_and_the_work_page_draw_the_tree():
         render_work_front,
         render_work_sections,
     )
-    from agentdeck.work_story import IN_PROGRESS, front_sections
+    from agentdeck.work_story import front_sections
 
     templates = Jinja2Templates(directory=str(app_mod._TEMPLATES_DIR))
     render_mod.register_filters(templates)
@@ -1986,11 +1777,10 @@ def test_the_parent_row_and_the_work_page_draw_the_tree():
     html = render_work_front(templates, overview, "needs")
     assert f'data-work-id="{parent_id}"' in html and "Issue 10" in html
     assert f'data-work-tree="{rows[11].card.work_id}"' in html
-    assert f'href="{rows[11].card.href}"' in html and "1/4 done · 1 waits for you" in html
+    assert f'href="{rows[11].card.href}"' in html and "1/4 issues closed · 1 waits for you" in html
     assert f'data-work-id="{rows[11].card.work_id}"' not in html  # never a row of its own
-    # A phone opens the chat of the child that needs the person (#5793), else the parent's own
-    # (#4949): while the child only works, has no chat, or the parent itself asks. With no
-    # chat of its own either, its Work page.
+    # A phone opens the parent's own chat, also while a child needs the person (#6230). With
+    # no chat of its own, its Work page, never the child's chat.
     lead = folded[0].lead
     shown = replace(lead, card=replace(lead.card, chat_href="/chats/child"))
     with_chat = replace(folded[0], card=replace(folded[0].card, chat_href="/chats/x"))
@@ -1999,15 +1789,13 @@ def test_the_parent_row_and_the_work_page_draw_the_tree():
         page = render_work_front(templates, WorkOverview(front=front_sections([row])), "needs")
         return page.split('class="fr-body"', 1)[1].split(">", 1)[0]
 
-    assert 'data-chat-href="/chats/child"' in tap(replace(with_chat, lead=shown))
-    assert 'data-chat-href="/chats/child"' in tap(replace(folded[0], lead=shown))
+    assert 'data-chat-href="/chats/x"' in tap(replace(with_chat, lead=shown))
+    assert "data-chat-href" not in tap(replace(folded[0], lead=shown))
     assert f'href="{with_chat.card.href}"' in tap(replace(with_chat, lead=shown))
     assert 'data-chat-href="/chats/x"' in tap(replace(with_chat, lead=None))
     assert 'data-chat-href="/chats/x"' in tap(with_chat)
     assert "data-chat-href" not in tap(folded[0])
-    working = replace(with_chat, lead=shown, section=IN_PROGRESS, attention=None)
-    assert working.opens is working.card
-    # Its Inbox card (#5349) does the same: no opening in place, that child's chat on a
+    # Its Inbox card (#5349) does the same: no opening in place, the parent's chat on a
     # phone, and the progress line one tap from the child that asks.
     marked = replace(
         with_chat,
@@ -2018,16 +1806,19 @@ def test_the_parent_row_and_the_work_page_draw_the_tree():
     # The row's marks too: steps left for a person, and ready to test.
     assert 'class="fr-person"' in card and "✋1<" in card and "data-work-staging" in card
     head = card.split('class="fr-body ib-head"', 1)[1].split(">", 1)[0]
-    assert 'data-chat-href="/chats/child"' in head and "aria-expanded" not in head
-    assert " data-inbox" not in card and "1/4 done · 1 waits for you · 1 working &rarr;</a>" in card
+    assert 'data-chat-href="/chats/x"' in head and "aria-expanded" not in head
+    assert (
+        " data-inbox" not in card
+        and "1/4 issues closed · 1 waits for you · 1 working &rarr;</a>" in card
+    )
     assert f'class="fr-tree ib-tree" href="{rows[11].card.href}"' in card
     # Its Recently stopped shortcut opens the same chat (review of 0a2d65c).
     stopped = replace(with_chat, lead=shown, stopped_at=datetime.now(UTC))
     front = front_sections([stopped], now=datetime.now(UTC))
     assert _ids(front.stopped) == [stopped.card.work_id]
     page = render_work_front(templates, WorkOverview(front=front), "stopped")
-    assert 'class="fr fr-stopped' in page and 'data-chat-href="/chats/child"' in page
-    assert 'data-chat-href="/chats/x"' not in page
+    assert 'class="fr fr-stopped' in page and 'data-chat-href="/chats/x"' in page
+    assert 'data-chat-href="/chats/child"' not in page
 
     home = WorkRef("eerovil/agentdeck", 10)
     tree = work_tree.WorkTree(
@@ -2046,11 +1837,36 @@ def test_the_parent_row_and_the_work_page_draw_the_tree():
     detail = WorkDetail(card=rows[10].card, workspace=None, chats=(), tree=tree)
     section = dict(render_work_sections(templates, detail))["tree"]
     assert "Part of" in section and "#9 The map" in section
-    assert "Sub-issues" in section and "1/2 done" in section
+    assert "Sub-issues" in section and "1/2 issues closed" in section
     assert 'data-work-tree-child="github_issue:eerovil/agentdeck#11"' in section
     assert "Needs you · " in section and "store#5" in section and "Closed" in section
     # One list, newest chat first, the closed child dimmed in it, not folded (owner, #5958).
     assert "data-work-tree-finished" not in section and "<details" not in section
+
+    # The line on top (#6187): the epic's own page lists its parts under its own name; a part's
+    # page lists the same ones, itself marked and the epic a tap away; a part whose epic's list
+    # is not held yet names the epic alone; and an issue in no epic draws nothing.
+    def line(tree):
+        drawn = replace(detail, tree=tree)
+        return dict(render_work_sections(templates, drawn))["epic"]
+
+    own = line(tree)
+    assert (
+        f"<b>{rows[10].card.title}</b>" in own
+        and "1/2 issues closed" in own
+        and "1 needs you" in own
+    )
+    assert own.count("data-epic-part=") == 2 and own.count('aria-current="page"') == 1
+    me = work_tree.tree_line(home, home, title="Me", state="open", row=rows[10], href="/works/me")
+    part = replace(tree, children=(), counts=None, siblings=(me, *tree.children),
+                   parent_counts=(3, 7))
+    held = line(part)
+    assert "<b>The map</b>" in held and "3/7 issues closed" in held and "The epic itself" in held
+    assert held.count("data-epic-part=") == 3 and held.count('aria-current="page"') == 1
+    assert 'href="/works/me"' not in held and 'href="/works/x"' in held
+    alone = line(replace(part, siblings=()))
+    assert 'class="wd-epic-only"' in alone and "The map" in alone and "<details" not in alone
+    assert line(None).strip() == "" == line(replace(part, parent=None)).strip()
     assert section.index("#11") < section.index("store#5")
     assert 'is-done is-closed" data-work-tree-child="github_issue:eerovil/store#5"' in section
     # E1: a part with a newer chat moves above, one with no time known stays last.
@@ -2078,9 +1894,15 @@ def test_the_parent_row_and_the_work_page_draw_the_tree():
     epic = replace(detail, tree=sized, card=replace(detail.card, controller=ctl))
     status = dict(render_work_sections(templates, epic))["status"]
     assert "1 part needs you · 1 of 3 parts done" in status and "data-wd-epic" in status
-    assert "Nothing needed" not in status and "1 part below needs you" in status
+    assert "Nothing needed" not in status and "part below" not in status  # the headline says it
     assert status.count('<span class="is-') >= 3 and "+128" in status and "in 1 PR" in status
     assert "open one with the create command" not in status
+    # What its own chat waits for is said there (#6076), a long note in full.
+    note = "the copy to finish. Then I check it"
+    wait = SimpleNamespace(kind="time", deadline=now.timestamp() + 3600, target=note)
+    waits = replace(epic, card=replace(epic.card, wait=wait))
+    status = dict(render_work_sections(templates, waits))["status"]
+    assert "the copy to finish." in status and "Then I check it." in status
     result = dict(render_work_sections(templates, epic))["result"]
     assert "No pull request or verification" not in result
     # A Work with its own pull request keeps its own card.
@@ -2172,7 +1994,11 @@ async def test_a_maps_work_page_draws_its_tickets_from_cached_reads():
     tree = work_tree.WorkTree(counts=(1, 3), diagram=diagram)
     detail = WorkDetail(card=rows[10].card, workspace=None, chats=(), tree=tree)
     section = dict(render_work_sections(templates, detail))["tree"]
-    assert "Map" in section and "1/3 done" in section and "data-work-tree-child" not in section
+    assert (
+        "Map" in section
+        and "1/3 issues closed" in section
+        and "data-work-tree-child" not in section
+    )
     assert 'href="/works/github_issue:eerovil%2Fagentdeck%2312"' in section
     assert section.count("data-wm-box") == 5 and "wm-box wm-fog" in section
     assert "data-wayfinder-map-partial" in section and "Destination" in section
@@ -2336,8 +2162,8 @@ async def test_a_maps_pages_and_pushes_point_at_its_waiting_questions():
     assert "Make wayfinder great" in html and "Issue 10" not in html
     assert "Lists: Which lists does the deck keep?" in html and "never read" not in html
     assert 'class="fr-tree" href="/chats/t11#pending-interaction"' in html
-    # A phone tap on the map's row opens the leading ticket's chat, and every list shows that
-    # ticket's words (#5793); the map's own chat when that ticket has none (#4949).
+    # A phone tap on the map's row opens the map's own chat (#6230), while every list shows
+    # the leading ticket's words (#5793).
     assert "data-chat-href" not in html
     tickets = tuple(
         replace(child, card=replace(child.card, chat_href=f"/chats/t{number}"))
@@ -2348,23 +2174,22 @@ async def test_a_maps_pages_and_pushes_point_at_its_waiting_questions():
     other = replace(other, section="needs_you", attention=replace(
         asking.attention, reason="Says it in prose"))
     moved = datetime.now(UTC)
+    mapped = replace(row, card=replace(row.card, chat_href="/chats/map"))
     led = {
-        child.card.work_id: replace(row, children=tickets, lead=child, stopped_at=moved)
+        child.card.work_id: replace(mapped, children=tickets, lead=child, stopped_at=moved)
         for child in (asking, other)
     }
     quiet = replace(led[ticket], section=IN_PROGRESS, attention=None)
-    assert led[ticket].asked == asked and quiet.asked is None and quiet.opens is quiet.card
+    assert led[ticket].asked == asked and quiet.asked is None
     for work_id, led_row in led.items():
-        assert led_row.opens.work_id == work_id
         front = WorkOverview(front=front_sections([led_row], now=moved))
         pages = [render_work_front(templates, front, part)
                  for part in ("needs", "inbox", "stopped")]
         for page in (*pages, repr(work_chats.chat_row(led_row))):
-            assert led_row.opens.chat_href in page
+            assert "/chats/map" in page
             assert ("Which lists does the deck keep?" in page) is (work_id == ticket)
     # Another leader alone draws the row again, though no ticket changed.
     assert len({led_row.revision for led_row in led.values()}) == 2
-    mapped = replace(row, card=replace(row.card, chat_href="/chats/map"))
     mapped_html = render_work_front(
         templates, WorkOverview(front=front_sections([mapped])), "needs"
     )
@@ -2374,7 +2199,7 @@ async def test_a_maps_pages_and_pushes_point_at_its_waiting_questions():
         [replace(rows[10], card=replace(rows[10].card, labels=())), *list(rows.values())[1:]],
         parents=parents, counts={map_id: (1, 5)},
     )[0]
-    assert plain.map is None and plain.progress == "1/5 done · 1 waits for you · 1 working"
+    assert plain.map is None and plain.progress == "1/5 issues closed · 1 waits for you · 1 working"
 
     # The ticket's push names the map and the question, and opens its form.
     stopped = replace(overview, front=replace(overview.front, needs_you=(
@@ -2433,12 +2258,12 @@ def test_a_parent_row_stands_where_its_most_urgent_member_would():
     counts as waiting, not working. A finished child never makes its parent Finished (#5247)."""
     from dataclasses import replace
 
-    from agentdeck.work_story import FINISHED, IN_PROGRESS, QUIET, front_sections
+    from agentdeck.work_story import AGENT_IDLE, FINISHED, IN_PROGRESS, QUIET, front_sections
     from agentdeck.work_tree import fold
 
     rows, parents = _tree_rows()
     waiting = replace(rows[10], section=IN_PROGRESS, status=replace(
-        rows[10].status, kind="waiting_job", headline="Waiting"))
+        rows[10].status, kind=AGENT_IDLE, headline="Waiting"))
     assert waiting.waits
     in_review = replace(rows[12], status=replace(rows[12].status, headline="In review"))
     [row] = fold([waiting, in_review], parents=parents)
@@ -2449,7 +2274,7 @@ def test_a_parent_row_stands_where_its_most_urgent_member_would():
 
     # Only a waiting child under a waiting parent: the row waits, and says the child waits.
     child_waits = replace(rows[12], status=replace(
-        rows[12].status, kind="waiting_job", headline="Waiting"))
+        rows[12].status, kind=AGENT_IDLE, headline="Waiting"))
     [row] = fold([waiting, child_waits], parents=parents)
     assert row.status.headline == "Waiting" and row.progress == "1 waiting"
     assert front_sections([row]).waiting == (row,)

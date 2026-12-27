@@ -1,0 +1,55 @@
+{#- What a Work's page shows: the page itself, and the Work's part of its chat's page (#6187).
+    Takes `detail`, `sections`, `rename_url`, `title_max`, `diff_url` and `background_url`. #}
+{#- A desktop opens the Work's chat beside it (#2345); session_navigation.js reads these. #}
+{%- set open_chat = detail.open_chat %}
+{%- set parent = detail.tree.parent if detail.tree else None %}
+<main class="work-main" data-work-id="{{ detail.card.work_id }}"
+  {%- if parent %} data-parent-work="{{ parent.href }}"{% endif %}
+  {%- if open_chat %} data-open-chat-key="{{ open_chat[0] }}" data-open-chat="{{ open_chat[1] }}"{% endif %}>
+  {#- The fresh build's choice of chat, sent once to a page drawn from the last pass (#5785). #}
+  <div id="work-chat-choice" sse-swap="work-chat" hx-swap="innerHTML" hidden></div>
+  {%- for name, html in sections if name != "more" %}
+  <div class="work-sec" id="work-sec-{{ name }}" sse-swap="work-{{ name }}" hx-swap="innerHTML" data-hold-in-use>{{ html | safe }}</div>
+  {%- if name == "status" %}
+  {#- What a Work action press did (#2237): outside the swapped section, so it stays put. #}
+  <div class="work-action-result" id="work-answer" aria-live="polite"></div>
+  {#- The ⋯ panel (#6070), over the page and outside the status section, so a live update
+      neither shuts it nor touches a name being typed. An empty name, or the automatic-title
+      button, clears the custom name (#2328). The GitHub issue is never renamed. #}
+  <div class="wd-panel" id="work-more" popover aria-label="More about this Work">
+    <div class="work-sec" id="work-sec-more" sse-swap="work-more" hx-swap="innerHTML" data-hold-in-use>{{ (sections | list | selectattr(0, "equalto", "more") | first)[1] | safe }}</div>
+    <div class="work-action-result" aria-live="polite"></div>
+    <h3 class="wd-title-sm">Name on this deck</h3>
+    <form class="wd-rename" id="work-rename" hx-post="{{ rename_url }}"
+          hx-target="#work-rename-result" hx-swap="innerHTML" data-work-rename>
+      <input name="title" type="text" autocomplete="off" maxlength="{{ title_max }}"
+             value="{{ detail.custom_title }}" placeholder="Automatic title" aria-label="Work title">
+      <button type="submit" name="action" value="save">Save</button>
+      <button type="submit" class="secondary" name="action" value="clear">Use the automatic title</button>
+    </form>
+    <div class="wd-rename-result" id="work-rename-result" aria-live="polite"></div>
+  </div>
+  {%- elif name == "resolution" %}
+  {#- What the Work's chats run or wait for (#6137): shut, read each time it is opened, and
+      outside every swapped section, like the Diff below. #}
+  <details class="wd-section wd-fold" id="work-background"
+           hx-get="{{ background_url }}" hx-trigger="toggle[this.open]"
+           hx-target="find .bg-body" hx-swap="innerHTML">
+    <summary>Background</summary>
+    <div class="bg-body" aria-live="polite"><p class="bg-note" role="status">Reading…</p></div>
+  </details>
+  {#- The Work's diff (#2379), without going through a chat. Shut by default, and read each
+      time it is opened, never on the stream, because reading it runs git in the checkouts.
+      Outside every swapped section, so a live update never throws away a diff being read. #}
+  <details class="wd-section wd-fold wd-diff" id="work-diff" data-work-diff
+           hx-get="{{ diff_url }}" hx-trigger="toggle[this.open]"
+           hx-target="find .session-diff-body" hx-swap="innerHTML">
+    <summary>Diff</summary>
+    <div class="session-diff-body">
+      <p class="diff-loading" role="status">
+        <span class="diff-spinner" aria-hidden="true"></span>Reading this Work's checkouts…</p>
+    </div>
+  </details>
+  {%- endif %}
+  {%- endfor %}
+</main>

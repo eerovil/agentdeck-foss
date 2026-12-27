@@ -65,14 +65,17 @@ __all__ = [
     "FollowUp",
     "could_not_start",
     "describe",
+    "environment",
     "follow_up",
     "forgiveness",
     "no_test_result",
     "not_pytest",
     "not_run",
     "runs_pytest",
+    "selection_options",
     "superseded_by",
     "tmp_filled",
+    "unfollowable_result",
     "unfollowable_tree",
 ]
 
@@ -103,6 +106,12 @@ _INCOMPLETE_EXITS = frozenset({69, 75, 137, 143, -9, -15})
 # Options that let pytest stop before it reached every test, so its failure list does not
 # say the rest passed.
 _STOPS_EARLY = frozenset({"-x", "--exitfirst", "--maxfail", "--sw", "--stepwise"})
+# The deck's own options that turn on tests an ordinary run skips (``tests/conftest.py``). A
+# rerun without them skips the very test it should check (#6360).
+_SELECTS_SKIPPED = frozenset({"--gate-skipped", "--whole-suite"})
+# The one setting a rerun may repeat: another (``PYTHONPATH``, ``PYTEST_ADDOPTS``) can point
+# the rerun at other code or hide tests that did not run.
+_REPEATABLE_SETTING = "AGENTDECK_RUN_TOO_SLOW="
 
 
 @dataclass(frozen=True)
@@ -146,10 +155,27 @@ def _followable(verification: dict) -> bool:
     return _result(verification) and _followable_but_for_tree(verification)
 
 
+def environment(command: Sequence[object]) -> list[str]:
+    """The ``env AGENTDECK_RUN_TOO_SLOW=value`` in front of ``command``, which a rerun keeps
+    (#6360). Empty for any other use of ``env``: it can change what the tests run on."""
+    parts = [str(part) for part in command]
+    end = 1
+    while end < len(parts) and parts[end].startswith(_REPEATABLE_SETTING):
+        end += 1
+    return parts[:end] if parts[:1] == ["env"] and 1 < end < len(parts) else []
+
+
+def selection_options(command: Sequence[object]) -> list[str]:
+    """The options of ``command`` without which its failing tests would be skipped (#6360)."""
+    return [str(part) for part in command if str(part) in _SELECTS_SKIPPED]
+
+
 def runs_pytest(command: object) -> bool:
     """Whether ``command`` is a plain ``pytest`` call: ``pytest``, ``uv run pytest``, a path
-    ending in ``/pytest``, or ``<python> -m pytest``. A script that runs pytest is not."""
+    ending in ``/pytest``, or ``<python> -m pytest``, with or without that ``environment`` in
+    front. A script that runs pytest is not."""
     parts = [str(part) for part in command] if isinstance(command, (list, tuple)) else []
+    parts = parts[len(environment(parts)) :]
     if parts[:2] == ["uv", "run"]:
         parts = parts[2:]
     head = parts[0] if parts else ""
@@ -179,14 +205,53 @@ def _followable_but_for_tree(verification: dict) -> bool:
     )
 
 
-def not_pytest(verification: object) -> bool:
-    """Whether this failed verification's failures go without a rerun because its command is
-    not a plain ``pytest`` call that a rerun could repeat (#4197)."""
+def _red(verification: object) -> bool:
     return (
         isinstance(verification, dict)
-        and _failed_on_tests(verification)
-        and not runs_pytest(verification.get("command"))
+        and verification.get("follow_kind") not in {RERUN, BASE}
+        and verification.get("purpose") == "verification"
+        and verification.get("state") == "failed"
+        and verification.get("result_class") == "failure"
     )
+
+
+def not_pytest(verification: object, *, log_reports_failures: bool = False) -> bool:
+    """Whether this failed verification's failures go without a rerun because its command is
+    not a plain ``pytest`` call that a rerun could repeat (#4197). ``log_reports_failures``
+    tells of failed tests its output does not name (#6360)."""
+    if not _red(verification) or runs_pytest(verification.get("command")):
+        return False
+    return bool(verification.get("failures")) or log_reports_failures
+
+
+def unfollowable_result(verification: object) -> str | None:
+    """Why the failures of a red ``pytest`` verification cannot be rerun, in one line (#6360).
+
+    ``None`` when they can be, or when ``not_pytest`` or ``unfollowable_tree`` says why.
+    """
+    if not _red(verification) or not runs_pytest(verification.get("command")):
+        return None
+    failures = verification.get("failures") or ()
+    if not verification.get("failures_complete"):
+        if verification.get("exit_code") not in {0, 1}:
+            return None  # no test result: the message says so already
+        return (
+            "its output does not name them all. If `-rs` hid them, run pytest with `-rfE` "
+            "(`-rfEs` to list skips too)."
+        )
+    if not failures:
+        return None  # nothing failed that a rerun could name: a crash or a usage error
+    if len(failures) > MAX_FOLLOWED_FAILURES:
+        return f"{len(failures)} failed, and it reruns at most {MAX_FOLLOWED_FAILURES}."
+    if not _followable_but_for_tree(verification):
+        return "the command stops at a failure, so tests after it may not have run."
+    if unfollowable_tree(verification) or not _result(verification):
+        return None
+    if verification.get("base_present") is None:
+        return "it could not read which of them the merge base has."
+    if not _all_on_base(verification):
+        return "the merge base does not have them all, so a rerun could not clear this branch."
+    return None
 
 
 def unfollowable_tree(verification: object) -> str | None:

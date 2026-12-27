@@ -209,22 +209,70 @@
     return elt && elt.closest ? elt.closest('form') : null;
   }
 
-  function reportPresence() {
-    var now = performance.now();
-    if (now - lastPresenceReportAt < presenceReportIntervalMs) return;
-    lastPresenceReportAt = now;
+  // Per document, including duplicated tabs. Navigation can replace a pane in place.
+  var pageId = Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
+  var sequence = 0, shownWork = '', shownLeg = '', workUse = 0, chatUse = 0, heartbeat;
+
+  function showPage(event) {
+    var visible = document.visibilityState === 'visible' && event.type !== 'pagehide';
+    var listOpen = document.body.classList.contains('mobile-list-open');
+    var work = visible && document.querySelector('.work-main[data-work-id]:not([data-other-deck])');
+    // On a phone the Work stays mounted behind its chat until Back reveals it.
+    // The Work a chat is docked on (#6187) goes behind the list with it.
+    if (work && work.closest(listOpen ? '.phone-work' : '.session-sidebar')) work = null;
+    var chat = visible && !listOpen && document.querySelector('.session-detail[data-session-key]');
+    var id = work && work.getClientRects().length ? work.dataset.workId : '';
+    var leg = chat && chat.getClientRects().length ? chat.dataset.sessionKey : '';
+    if (id === shownWork && leg === shownLeg) return;
+    if (id !== shownWork) workUse = Date.now();
+    if (leg !== shownLeg) chatUse = Date.now();
+    shownWork = id;
+    shownLeg = leg;
+    postPresence(false);
+  }
+
+  function postPresence(input) {
+    clearTimeout(heartbeat);
+    var workIdle = Math.max(0, Date.now() - workUse) / 1000;
+    var chatIdle = Math.max(0, Date.now() - chatUse) / 1000;
+    if ((shownWork && workIdle < 300) || (shownLeg && chatIdle < 300)) {
+      // Renew visibility, never the owner's last input. A lost exit expires in 50s.
+      heartbeat = setTimeout(function () { postPresence(false); }, 20000);
+    }
     fetch('/api/presence', {
       method: 'POST',
       credentials: 'same-origin',
-      keepalive: true
-    }).catch(function () {
-      // A later input retries after the normal interval; never make activity
-      // reporting noisy while the deck is offline.
-    });
+      keepalive: true,
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({page: pageId, seq: ++sequence, input: input,
+        work: shownWork, leg: shownLeg, work_idle: workIdle, chat_idle: chatIdle})
+    }).catch(function () {});
   }
 
+  function reportPresence(event) {
+    var now = performance.now(), at = Date.now();
+    var work = shownWork && event.target.closest?.('.work-main');
+    var chat = shownLeg && event.target.closest?.('.session-detail');
+    var returning = (work && at - workUse >= 280000) || (chat && at - chatUse >= 280000);
+    if (work) workUse = at;
+    if (chat) chatUse = at;
+    var input = event.type === 'pointerdown' || event.type === 'keydown';
+    var globalInput = input && now - lastPresenceReportAt >= presenceReportIntervalMs;
+    if (globalInput) lastPresenceReportAt = now;
+    if (returning || globalInput) postPresence(globalInput);
+  }
+
+  document.addEventListener('wheel', reportPresence, {capture: true, passive: true});
+  document.addEventListener('input', reportPresence, true);
+  document.addEventListener('agentdeck:session-navigation', showPage);
+  document.addEventListener('visibilitychange', showPage);
+  window.addEventListener('pagehide', showPage);
+  window.addEventListener('pageshow', showPage);
+  window.addEventListener('resize', showPage);
+  showPage({type: 'initial'});
+
   document.addEventListener('pointerdown', function (event) {
-    reportPresence();
+    reportPresence(event);
     var button = event.target.closest('button[type="submit"], input[type="submit"]');
     if (button && button.form) prepare(button.form);
     var link = navigationLink(event.target);
@@ -232,7 +280,7 @@
   }, true);
 
   document.addEventListener('keydown', function (event) {
-    reportPresence();
+    reportPresence(event);
     if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
     var form = event.target.form;
     if (form) prepare(form);

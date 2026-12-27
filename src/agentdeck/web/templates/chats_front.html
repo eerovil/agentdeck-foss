@@ -2,7 +2,7 @@
 
 {% block body_class %}session-list-page front-page{% endblock %}
 {# The front page as chats (#5763): every Work once in one list, newest first, like a
-   messenger. The older page of status groups is `dashboard.html`, one tap away ("Old page");
+   messenger. The older page of status groups is `dashboard.html`, linked at the bottom ("Old page");
    `front_choice.py` keeps the pick. The two share the pinned line (search, project tabs), the
    opening of a row, Show older and what no Work owns, so a change to those is a change to
    both. Styles are the `.ch-` rules: a desktop Work page mounts this list beside itself, so
@@ -14,21 +14,27 @@
 {% block content %}
 {% include "partials/session_sidebar_head.html" %}
 {#- New work first, on a row of its own that scrolls away (#6041): in the pinned line it
-    crowded the project tabs (#5324). #}
-{% include "partials/new_work.html" %}
+    crowded the project tabs (#5324). Again at the end of the list (#6069); both open the
+    form `base.html` holds. #}
+{% if new_work %}<button type="button" class="new-work-open" data-new-work-open aria-haspopup="dialog">＋ New work</button>{% endif %}
+{# The stand-in (#6150, #6336), then the helpers (#6270): one row of round buttons. #}
+<nav class="hp-row" aria-label="Helpers">
+  <div id="standin-card" sse-swap="standin-card" hx-swap="innerHTML" data-skip-unchanged>{{ standin_card | safe }}</div>
+  <div id="helpers-row" sse-swap="helpers-row" hx-swap="innerHTML" data-skip-unchanged>{{ helpers_row | safe }}</div>
+</nav>
 <section class="front-sec ch-stars" id="chats-starred" aria-label="Starred">
-  <div class="ch-strip" id="works-chats-starred" sse-swap="works-chats-starred" hx-swap="keyed-works">
+  <div class="ch-strip" id="works-chats-starred" sse-swap="works-chats-starred" hx-swap="keyed-works" data-hold-order="strip">
     {{- chat_stars }}
   </div>
 </section>
-{# The pinned line: the search (#4624), what to show, then the project tabs `front_filters.js`
-   builds (#3226). It all scrolls sideways as one line; All clears the project too. #}
+{# The pinned lines: the search (#4624) and what to show, then the project tabs `front_filters.js`
+   builds (#3226) on a line of their own (#6336). Each line scrolls sideways and has its own All. #}
 <div class="front-bar ch-bar" id="front-bar" data-front-older hx-vals='{"look": "chats"}'>
   <button type="button" class="front-find-open" data-find-open aria-label="Search Works" title="Search Works"
           aria-expanded="false" aria-controls="front-find">&#x2315;</button>
   <form class="front-find" id="front-find" role="search" hidden>
     <input type="hidden" name="search" value="1">
-    <input type="search" name="q" id="front-find-input" placeholder="Title or #number" aria-label="Search Works"
+    <input type="search" name="q" id="front-find-input" placeholder="Title, #number or what it was about" aria-label="Search Works"
            autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="search"
            hx-get="/works/finished" hx-include="closest form" hx-target="#front-older-rows" hx-swap="innerHTML"
            hx-trigger="input changed delay:400ms, search" hx-sync="#front-bar:replace">
@@ -36,19 +42,22 @@
   </form>
   <div class="front-tabs ch-chips">
     {#- The last five are shown only while a link to that group holds the list (#5349). #}
-    {%- for key, label in (("all", "All"), ("ask", "Asks you"), ("unread", "Unread"), ("run", "Working"), ("try", "To try"),
+    {%- for key, label in (("all", "All"), ("ask", "Asks you"), ("unread", "Unread"), ("run", "Working"),
       ("wait", "Waiting"), ("test", "In testing"), ("live", "Live checking"), ("park", "Parked"), ("done", "Finished")) %}
     <button type="button" class="ch-chip" data-ch-pick="{{ key }}" aria-pressed="{{ 'true' if key == 'all' else 'false' }}"{% if key in ("wait", "test", "live", "park", "done") %} hidden{% endif %}>{{ label }}{% if key != "all" %} <span data-ch-count></span>{% endif %}</button>
     {%- endfor %}
-    <nav class="ch-projects" id="front-tabs" aria-label="Show only a project" hidden></nav>
-    <a class="ch-chip ch-old" href="/?front=classic">Old page</a>
   </div>
+  {#- Shown while newer rows wait for a list being looked at (#6063, `chats_order.js`). Beside the
+      chips, which give way at their far end, so it covers and moves no row. #}
+  <button type="button" class="ch-chip ch-newer" data-order-show title="Update the order" hidden></button>
+  <nav class="ch-projects" id="front-tabs" aria-label="Show only a project" hidden></nav>
 </div>
 <p class="front-find-note" id="front-find-note" aria-live="polite" hidden></p>
+{% include "partials/smart_find.html" %}
 <section class="front-sec ch-list" id="front-chats" data-ch-quiet-fold aria-label="Works">
   {#- Under the Unread chip only, for the rows it lists (`chats_front.js`). #}
   <p class="ch-read" id="chats-read" hidden><button type="button" class="ch-chip" data-ch-read>Mark all read</button></p>
-  <div class="front-rows" id="works-chats" sse-swap="works-chats" hx-swap="keyed-works">
+  <div class="front-rows" id="works-chats" sse-swap="works-chats" hx-swap="keyed-works" data-hold-order>
     {{- chat_list }}
   </div>
   {#- The rows nothing has moved on for two days (#6047); `chats_front.js` counts them. #}
@@ -83,6 +92,7 @@
 {%- with report = containers, now = containers_now, notice = "" %}{% include "partials/containers_front.html" %}{% endwith %}
 <script src="/static/chats_front.js?v={{ asset_ver }}"></script>
 <script>if (window.AgentDeckFront) AgentDeckFront.apply();</script>
+{% if new_work %}<button type="button" class="new-work-open" data-new-work-open aria-haspopup="dialog">＋ New work</button>{% endif %}
 {% include "partials/new_chat.html" %}
 <footer class="front-board" id="front-board" sse-swap="works-board" hx-swap="innerHTML">
   {%- set part = "board" %}{% include "partials/work_front.html" %}
@@ -90,4 +100,5 @@
 {#- How Works are tested (#5922, #5908): outside the board, so its live update keeps it;
    short enough for one line on a phone or in the chats column, the long form as its title. #}
 <p class="front-tests" title="Tests: each Work's agent runs its own; the whole suite runs every night at 03:00.">Tests: agents run their own; full suite nightly at 03:00.</p>
+<p class="front-tests"><a href="/?front=classic">Old page</a></p>
 {% endblock %}

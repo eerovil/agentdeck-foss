@@ -7,6 +7,7 @@ import importlib
 import inspect
 import logging
 import os
+import selectors
 import sys
 import threading
 import time
@@ -324,3 +325,88 @@ def test_every_served_deck_process_runs_on_plain_asyncio_not_uvloop():
         assert type(loop).__module__.startswith("asyncio")
     finally:
         loop.close()
+
+
+async def test_a_slow_page_names_what_the_loop_ran_while_it_waited(monkeypatch):
+    """#6340: holds too short for the watchdog made pages slow, and nothing named them."""
+    from agentdeck.web.work_view import StepTimes
+
+    monkeypatch.setattr(loop_watchdog, "STEP_S", 0.002)
+    monkeypatch.setattr(loop_watchdog, "_OWN_CODE", os.path.dirname(__file__) + os.sep)
+    loop_watchdog._steps.clear()
+
+    def hold_until_noted():
+        deadline = time.monotonic() + 10
+        while not any("hold_until_noted" in step for _, step in loop_watchdog._steps.copy()):
+            assert time.monotonic() < deadline
+            time.sleep(0.001)
+
+    async def other_work():
+        hold_until_noted()
+
+    before = set(threading.enumerate())
+    watcher = asyncio.create_task(loop_watchdog.watch(pages=True))
+    try:
+        await asyncio.sleep(0)
+        times = StepTimes()
+        await asyncio.create_task(other_work())
+        line = times.summary()
+        assert "loop=[" in line
+        assert "test_loop_watchdog.other_work>test_loop_watchdog.hold_until_noted x" in line
+        # What ran before a page was opened is not blamed for it.
+        assert "hold_until_noted" not in StepTimes().summary()
+    finally:
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
+        for thread in set(threading.enumerate()) - before:
+            if thread.name in ("loop-watchdog", "loop-steps"):
+                thread.join(timeout=10)
+                assert not thread.is_alive()
+        loop_watchdog._steps.clear()
+
+
+@pytest.mark.parametrize(
+    ("timeout", "label"), [(0.2, loop_watchdog.IDLE), (0, loop_watchdog.BETWEEN)]
+)
+def test_a_loop_waiting_for_work_is_idle_and_one_with_work_queued_is_not(timeout, label):
+    release = threading.Event()
+    with selectors.DefaultSelector() as selector:
+
+        def wait():
+            while not release.is_set():
+                selector.select(timeout)
+
+        thread = threading.Thread(target=wait, daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 10
+            seen = set()
+            while label not in seen:
+                assert time.monotonic() < deadline
+                seen.add(loop_watchdog._step(sys._current_frames()[thread.ident]))
+                time.sleep(0.001)
+            assert not seen & ({loop_watchdog.IDLE, loop_watchdog.BETWEEN} - {label})
+        finally:
+            release.set()
+            thread.join(timeout=10)
+
+
+def test_a_note_outside_a_callback_does_not_name_what_started_the_loop(monkeypatch):
+    monkeypatch.setattr(loop_watchdog, "_OWN_CODE", os.path.dirname(__file__) + os.sep)
+    release = threading.Event()
+
+    def serve_deck():
+        release.wait()
+
+    thread = threading.Thread(target=serve_deck, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 10
+        while (step := loop_watchdog._step(sys._current_frames()[thread.ident])) != (
+            "threading.wait"
+        ):
+            assert time.monotonic() < deadline, step
+            time.sleep(0.001)
+    finally:
+        release.set()
+        thread.join(timeout=10)

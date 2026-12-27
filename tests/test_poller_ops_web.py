@@ -280,12 +280,12 @@ def test_pausing_from_the_ui_pauses_and_re_renders(app_client):
     assert response.status_code == 200
     assert "id=\"poller-instances\"" in response.text
     assert "Resume" in response.text          # the row now offers the opposite action
-    view = poller_ops.read_instance(root, "reference", runner=lambda command: (1, ""))
+    view = poller_ops.read_instance(root, "reference")
     assert view.paused is True
     assert "eero" in view.pause_note
     resumed = client.post("/pollers/reference/resume")
     assert resumed.status_code == 200
-    view = poller_ops.read_instance(root, "reference", runner=lambda command: (1, ""))
+    view = poller_ops.read_instance(root, "reference")
     assert view.paused is False
 
 
@@ -549,7 +549,7 @@ def test_the_page_offers_the_builder_collapsed(app_client):
     assert "Build a Poller Project" in body
     # A new control must not add height until the operator opens it (AGENTS.md).
     assert '<details class="poller-build">' in body
-    assert "approving a draft is not activation" in body.lower()
+    assert "The Builder drafts and validates, then stops." in body
 
 
 def test_the_launch_needs_a_project_paths_and_an_account(app_client):

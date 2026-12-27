@@ -7,6 +7,7 @@ Mutations publish coarse-grained topics to the EventBus:
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import json
@@ -49,7 +50,7 @@ from .models import (
     SessionStatus,
     UsageSnapshot,
 )
-from .questions import OpenQuestion, event_question, trailing_question
+from .questions import OpenQuestion
 from .transcript_rollbacks import HIDDEN
 from .work import (
     AMBIGUOUS,
@@ -329,9 +330,6 @@ class AppState:
         self._session_presentation_revision: int | None = None
         self._session_presentation_chats: ChatSnapshot | None = None
         self._session_presentation_chat_revision: int | None = None
-        # The work-link rows ``work_projection`` read, keyed on the database's change
-        # counter (``Db.change_counter``, #2865).
-        self._work_link_rows: tuple | None = None
         # The last Work projection and exactly what it was built from (#2654).
         self._work_projection_cache: tuple[tuple, WorkProjection] | None = None
         self.session_scan_times: dict[str, datetime] = {}
@@ -360,6 +358,7 @@ class AppState:
         self._job_queue: job_view.JobQueueView = job_view.EMPTY
         # Input activity is intentionally web-process-local. A restart defaults
         # to away until the single operator next touches the dashboard.
+        self.open_pages: dict[str, tuple[int, str, str]] = {}
         self.last_operator_input_at: datetime | None = None
         self.transcript_offsets: dict[str, tuple[int, int]] = {}  # v0.2: (byte_offset, seq)
         # child_key -> delegating parent_key, discovered from delegation markers
@@ -643,6 +642,10 @@ class AppState:
         """The queue as the topbar renders it, chats resolved at render time."""
         return self._job_queue.resolved(self._job_chat)
 
+    def job_queue_rows(self) -> tuple[job_view.JobRow, ...]:
+        """The queue's unfinished jobs, with no chat titles looked up."""
+        return self._job_queue.active_rows
+
     def _job_chat(self, session_key: str) -> tuple[str | None, str | None]:
         """Title and deck path for the chat that submitted a job, if it is known.
 
@@ -681,6 +684,44 @@ class AppState:
         return activity
 
     # --- operator presence ---------------------------------------------
+
+    def report_page(self, page: str, seq: int, work: str, leg: str, idle: float) -> None:
+        """One lease per pane. Keep the sequence briefly even after a late pagehide."""
+        previous, old_work, old_chat = self.open_pages.get(page, (0, "", ""))
+        if seq <= previous:
+            return
+        chat = self.chat_identity_key(leg) if leg else ""
+        work = work.lower()
+        remaining = min(50, OPERATOR_PRESENCE_IDLE_AFTER_S - idle)
+        if remaining <= 0:
+            work = chat = ""
+        entry = self.open_pages[page] = (seq, work, chat)
+        if (work, chat) != (old_work, old_chat):
+            self.bus.publish("standin")
+            if old_work or old_chat:
+                self.bus.publish("page-left")
+
+        def expire():
+            if self.open_pages.get(page) != entry:
+                return
+            if work or chat:
+                self.open_pages[page] = (seq, "", "")
+                self.bus.publish("standin")
+                self.bus.publish("page-left")
+
+        def forget():
+            if self.open_pages.get(page, (0,))[0] == seq:
+                del self.open_pages[page]
+
+        loop = asyncio.get_running_loop()
+        if work or chat:
+            loop.call_later(remaining, expire)
+        loop.call_later(OPERATOR_PRESENCE_IDLE_AFTER_S, forget)
+
+    def viewing(self, work_id: str, chat: str) -> bool:
+        return any(
+            work == work_id.lower() or key == chat for _, work, key in self.open_pages.values()
+        )
 
     def report_operator_input(self, at: datetime | None = None) -> OperatorPresence:
         """Record one client-reported input event using the server's clock."""
@@ -784,10 +825,10 @@ class AppState:
         """Whether a published chat id will still resolve after a web restart."""
         return self.budget_db is not None
 
-    def chat_path_for_session(self, session_key: str) -> str:
+    def chat_path_for_session(self, session_key: str, chats: ChatSnapshot | None = None) -> str:
         if not self.chat_identity_is_durable:
             return f"/sessions/{session_key}"
-        chat = self.chat_for_session(session_key)
+        chat = self.chat_for_session(session_key, chats)
         return f"/chats/{chat.chat_id}" if chat else f"/sessions/{session_key}"
 
     def _leg_standings(
@@ -1108,21 +1149,12 @@ class AppState:
                 refs.setdefault(ref.identity, ref)
         return tuple(refs.values())
 
-    def work_link_rows(self) -> tuple:
-        """The two Work link tables, read again only after something committed (#2865).
+    def work_link_rows(self) -> tuple[list, list]:
+        """The chats saved as a Work's Run, and the delegated chats' saved Works.
 
         A database read, so a caller on the event loop reads it in a thread and hands it
         to ``work_projection`` (#4845)."""
-        counter = getattr(self.db, "change_counter", None)
-        stamp = counter() if counter is not None else None
-        saved = self._work_link_rows
-        if stamp is None or saved is None or saved[0] != stamp:
-            saved = self._work_link_rows = (
-                stamp,
-                self._saved_rows("session_run_work_ids"),
-                self._saved_rows("session_work_bindings"),
-            )
-        return saved
+        return self._saved_rows("session_run_work_ids"), self._saved_rows("session_work_bindings")
 
     def work_projection(
         self, *, chats=READ, links: tuple | None = None, extra_legs: Iterable[str] = ()
@@ -1141,7 +1173,7 @@ class AppState:
         extra = tuple(sorted({leg for leg in extra_legs if leg not in sessions}))
         if chats is READ:
             chats = self.chat_snapshot()
-        _, run_rows, binding_rows = links if links is not None else self.work_link_rows()
+        run_rows, binding_rows = links if links is not None else self.work_link_rows()
         # Rebuilt only when an input moved: every Work page open and stream pass asks
         # for it, and the build was the costliest step of opening a Work (#2654). The
         # key holds the inputs themselves rather than revision counters, so a writer
@@ -1560,63 +1592,6 @@ class AppState:
         self._review_verdicts[(verdict.repo.lower(), verdict.sha)] = verdict
         self.bus.publish(REVIEWS_TOPIC)
 
-    def record_chat_review_head(
-        self,
-        chat_repository: str,
-        chat_number: int,
-        target_repo: str,
-        target_number: int,
-        head_sha: str,
-        round_id: str = "",
-        asked_for: str = "",
-    ) -> None:
-        """Remember the commit the review chat just opened covers for one pull request: a
-        ``chat`` row in that head's review history. Every opening path comes through here.
-        ``round_id`` is the round id written into the chat's body, which its reviewer stamps
-        its comments with (#4386); "" for a chat from before it. ``asked_for`` is the pull
-        request whose ask opened the chat, or ``review_history.ASKED_ALL``, as its body says
-        (#4665): written in the same row, so no ``chat`` row is ever readable without it."""
-        if self.db is None or not chat_repository or not head_sha:
-            return
-        chat = f"{chat_repository}#{chat_number}".lower()
-        pull = f"{target_repo}#{target_number}".lower()
-        key = f"chat:{chat}:{pull}@{head_sha.lower()}"
-        data = {"chat": chat, **({"round": round_id.lower()} if round_id else {})}
-        if asked_for:
-            data["asked"] = asked_for.lower()
-        self.record_review_event(pull, head_sha, review_history.CHAT, key, data=data)
-
-    def record_review_event(
-        self,
-        pull: str,
-        head: str,
-        kind: str,
-        key: str,
-        at: float | None = None,
-        data: dict | None = None,
-        *,
-        light_record: dict | None = None,
-    ) -> bool:
-        """Append one event to ``pull``'s review history at ``head`` (#3957); a stored key
-        adds nothing. A new one wakes the Work cards, which read it (#3956). Whether the event
-        is stored, now or before under its key: the release fails closed on ``False``."""
-        if self.db is None or not pull or len(head or "") != 40 or not key:
-            return False
-        when = at if at is not None else datetime.now(UTC).timestamp()
-        if self.db.append_review_event(
-            pull, head, kind, key, when, data, light_record=light_record
-        ):
-            self.bus.publish(REVIEWS_TOPIC)
-            return True
-        # A previous checklist key cannot prove this light round was saved.
-        return light_record is None and self.db.has_review_event(key)
-
-    def forget_review_events(self, pull: str) -> None:
-        """Drop ``pull``'s review history: it merged or closed."""
-        if self.db is not None and pull:
-            self.db.drop_review_events(pull)
-            self.bus.publish(REVIEWS_TOPIC)
-
     def claim_shipped(self, pull: str, head: str, work: str = "", fix: str = "") -> bool:
         """Record ``pull`` shipping at ``head`` with its findings left to the Work of issue
         ``work`` (#4212), fixed in pull request ``fix`` when known; ``False`` when that head
@@ -1656,36 +1631,6 @@ class AppState:
     def shipped_by_work(self, work: str) -> list[review_history.ShippedHead]:
         """The heads the Work of issue ``work`` shipped with findings left (#4212)."""
         return self.db.shipped_by_work(work) if self.db is not None else []
-
-    def review_events(self, pull: str) -> list[review_history.ReviewEvent]:
-        """``pull``'s review history, every head, in arrival order (#3956)."""
-        return self.db.review_events(pull) if self.db is not None and pull else []
-
-    def review_events_or_raise(self, pull: str) -> list[review_history.ReviewEvent]:
-        """``review_events``, raising when the read fails or there is no database (#5526)."""
-        if self.db is None:
-            raise LookupError("no database")
-        return self.db.review_events_or_raise(pull) if pull else []
-
-    def kept_review_events(self, pull: str) -> list[review_history.ReviewEvent]:
-        """What ``pull``'s history kept when it merged or closed (#5049)."""
-        return self.db.kept_review_events(pull) if self.db is not None and pull else []
-
-    def all_review_events(self) -> dict[str, list[review_history.ReviewEvent]]:
-        """Every open pull request's review history, by ``owner/repo#n`` (#3956)."""
-        return self.db.all_review_events() if self.db is not None else {}
-
-    def chat_review_heads(self, chat_repository: str) -> dict[int, dict[tuple[str, int], str]]:
-        """Which commit each ChatGPT review chat was opened about, per pull request (#2088,
-        #2637): the ``chat`` rows of the review history (#3956).
-
-        Read straight from the table on every ask, not cached: the rows are written by
-        this same process as it opens chats, and a cache would have to be invalidated on
-        a write that happens far away from the chip that reads it.
-        """
-        if self.db is None or not chat_repository:
-            return {}
-        return self.db.chat_review_heads(chat_repository)
 
     def pull_requests_for(
         self, session_key: str, chats: ChatSnapshot | None = None
@@ -2006,16 +1951,7 @@ class AppState:
         self, session: Session, chats: ChatSnapshot | None = None
     ) -> tuple[str | None, str | None]:
         if session.question:
-            source = (
-                "trailing"
-                if session.last_role == "agent"
-                and trailing_question(session.last_text) == session.question
-                else "interaction"
-            )
-            return session.question, source
-        if session.last_role == "agent":
-            if question := trailing_question(session.last_text):
-                return question, "trailing"
+            return session.question, "interaction"
         report = self.attention_report_for(session.key, chats)
         if (
             report is not None
@@ -2114,16 +2050,16 @@ class AppState:
                         self.db.delete_open_question(question_key)
                     current = None
                 changed = True
-            if event.role == "assistant" and (question_text := event_question(event)):
+            if event.role == "assistant" and event.question:
                 if current is not None and current.session_key != session.key:
                     self.open_questions.pop(current.session_key, None)
                     if self.db is not None:
                         self.db.delete_open_question(current.session_key)
                 current = OpenQuestion(
                     session.key,
-                    question_text,
+                    event.question,
                     event.ts or session.last_activity or datetime.now(UTC),
-                    "interaction" if event.question else "trailing",
+                    "interaction",
                     event.seq,
                     event.seq,
                     observed_session_key=session.key,
@@ -2134,28 +2070,10 @@ class AppState:
         # a later assistant event, an answer or dismissal necessarily unblocked it
         # even when a new CLI callback phrase was parsed as opaque tool output. This
         # also repairs durable snapshots created before that phrase was recognized.
-        # A prose question is not necessarily a handoff. Agents often introduce
-        # their next experiment with one ("Can this point rank outside the nearest
-        # ten?") and immediately carry on with a tool call. A later agent event is
-        # proof the question was rhetorical, so it must not leave the working chat
-        # parked in Deckhand's Waiting group (#1008).
-        report = self.attention_reports.get(session.key)
-        reported_waiting = (
-            current is not None
-            and report is not None
-            and report.state == "waiting"
-            and report.updated_at >= current.asked_at
-        )
-        repaired_interaction = current is not None and current.source == "interaction"
-        rhetorical_trailing = (
-            current is not None
-            and current.source == "trailing"
-            and not reported_waiting
-        )
         if (
             current is not None
             and current.answered_seq is None
-            and (repaired_interaction or rhetorical_trailing)
+            and current.source == "interaction"
             and session.last_role == "agent"
             and session.last_event_seq
             > (current.asked_seq if current.session_key == session.key else 0)
@@ -2198,7 +2116,7 @@ class AppState:
                 session.key,
                 derived,
                 session.last_activity or datetime.now(UTC),
-                source or "trailing",
+                source or "interaction",
                 asked_seq,
                 asked_seq,
                 observed_session_key=session.key,

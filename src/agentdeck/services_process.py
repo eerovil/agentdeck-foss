@@ -97,10 +97,18 @@ def create_services_app(
             log.info("services: the Work Controller runs (#5822)")
         else:
             log.info("services: the Work Controller is off")
+        filer = None
+        if config.poller.file_issues:
+            from .issue_filer import IssueFiler
+
+            filer = IssueFiler(Path(config.poller.root).expanduser(), config.poller.interval_s)
+            filer.start()
         try:
             yield
         finally:
             stop.set()
+            if filer is not None:
+                await asyncio.to_thread(filer.stop)
             jobs_sub.close()
             remove_jobs()
             for task in tasks:

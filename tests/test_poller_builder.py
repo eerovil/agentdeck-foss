@@ -288,7 +288,7 @@ def test_the_brief_names_the_paths_and_carries_the_playbook():
     assert "claude_code:alt" in text
     # The playbook is what makes an ordinary session a Builder session.
     assert "read-only" in text.lower()
-    assert "not activation" in text.lower()
+    assert "does **not** turn the project on" in text
 
 
 def test_the_brief_still_works_when_the_playbook_file_is_missing(tmp_path):
@@ -325,7 +325,7 @@ def test_the_continuation_brief_leads_with_the_draft_and_links_the_previous_leg(
     assert "codex:one" in text
     # Re-asking what the operator already answered is the one thing a handover must not do.
     assert "ask only for what is not" in text
-    assert "not activation" in text.lower()
+    assert "does **not** turn the project on" in text
 
 
 def test_the_continuation_brief_works_without_a_transcript_to_point_at():
@@ -340,12 +340,11 @@ def test_the_continuation_brief_works_without_a_transcript_to_point_at():
     assert "/repo/poller.toml" in text
 
 
-def test_the_playbook_stops_at_the_draft_and_says_who_activates():
+def test_the_playbook_stops_at_the_draft_and_says_who_turns_the_project_on():
     from agentdeck.poller_builder import PLAYBOOK
 
     text = PLAYBOOK.read_text()
     assert "Discovery is read-only" in text
-    assert "not activation" in text
-    assert "Release Controller" in text
-    # It must not invite the Builder to activate what it drafted.
-    assert "do not run `activate --apply`" in text.lower()
+    assert "does **not** turn the project on" in text
+    # It must not invite the Builder to turn on what it drafted.
+    assert "do not run `set-up` or link the file yourself" in text

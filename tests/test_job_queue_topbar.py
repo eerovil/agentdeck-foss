@@ -1178,3 +1178,12 @@ async def test_the_pill_does_not_reserve_topbar_width_while_the_queue_is_idle(tm
     # `display: contents` — the empty slot is not a flex item taking up a gap.
     assert idle["slotWidth"] == 0
     assert busy_header == idle["header"]
+
+
+def test_a_waiting_job_names_the_lock_it_needs():
+    """Else a free slot beside a waiting job reads as a stalled queue (#6287)."""
+    waiting = {**_wire("a", "queued", label="live trials"), "lock": "/tmp/live.lock"}
+    running = {**_wire("b", "running", label="live trials"), "lock": "/tmp/live.lock"}
+    view = build_view([waiting, running])
+    assert view.queued[0].display == "[needs lock live.lock] live trials"
+    assert view.running[0].display == "live trials"

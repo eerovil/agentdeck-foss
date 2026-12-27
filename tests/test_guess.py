@@ -6,13 +6,18 @@ The next-message guess these tests also covered was removed in #3383.
 from __future__ import annotations
 
 import asyncio
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from agentdeck import guess, guess_cli
 from agentdeck.models import Account, UsageSnapshot
 
+#: The real call, before `conftest._no_live_guesses` stands in for it.
+RUN_CLAUDE = guess_cli.run_claude
 MAIN = Account("claude_code:main", "claude_code", "main", Path("/accounts/main"))
 ALT = Account("claude_code:alt", "claude_code", "alt", Path("/accounts/alt"))
 CODEX = Account("codex:main", "codex", "main", Path("/accounts/codex"))
@@ -104,3 +109,25 @@ async def test_no_more_than_two_guesses_run_at_once(monkeypatch):
 
     assert answers == ["eerovil/agentdeck"] * 5
     assert peak == guess.MAX_CONCURRENT == 2
+
+
+async def test_a_call_nobody_waits_for_stops_its_process(tmp_path, monkeypatch):
+    """#6179: a search typed past must not go on spending."""
+    pid = tmp_path / "pid"
+    binary = tmp_path / "claude"
+    binary.write_text(f"#!/bin/sh\necho $$ > {pid}.new && mv {pid}.new {pid}\nexec sleep 30\n")
+    binary.chmod(0o755)
+    monkeypatch.setattr(guess_cli.shutil, "which", lambda name: str(binary))
+    call = asyncio.create_task(RUN_CLAUDE(MAIN, "which?", "sonnet", False))
+    while not pid.exists():
+        await asyncio.sleep(0.005)
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    for _ in range(100):  # killed, then reaped by the loop
+        try:
+            os.kill(int(pid.read_text()), 0)
+        except ProcessLookupError:
+            return
+        await asyncio.sleep(0.005)
+    raise AssertionError("the model process went on")

@@ -187,6 +187,22 @@ def late_revival_message(
     )
 
 
+def lost_background_message(note: Mapping[str, object]) -> str:
+    """What a chat is told when making room for another stopped its background work (#6359)."""
+    at = time.strftime("%H:%M", time.localtime(_stamp(note.get("at"))))
+    work = note.get("work")
+    lines = "".join(f"\n- {item}" for item in work) if isinstance(work, list) else ""
+    return (
+        f"AgentDeck stopped this chat's process at about {at} to make room for another "
+        "chat. It was not the boss, and nothing you did caused it. This was still running "
+        f"in the background and was stopped with it:\n{lines}\n\n"
+        "Its result is never coming, so do not wait for it. If you still need it and have "
+        "not already started it again, check what it got done and start it again. A command "
+        "run with `~/agentdeck/.venv/bin/agentdeck job submit` keeps running when this "
+        "happens."
+    )
+
+
 def unread_messages_section(
     unread: Sequence[Mapping[str, object]], *, dropped: int = 0
 ) -> str:

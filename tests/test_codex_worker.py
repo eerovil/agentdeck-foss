@@ -12,7 +12,7 @@ from agentdeck.models import (
     InjectResult,
 )
 from agentdeck.providers.codex.worker import _ACTIVITY_SAVE_S, CodexWorkerHost
-from agentdeck.providers.instructions import SESSION_GUIDE_OPEN, strip_session_guide
+from agentdeck.providers.session_guide_markers import SESSION_GUIDE_OPEN, strip_session_guide
 
 
 async def test_keyed_codex_worker_persists_lineage_and_queues_followups(tmp_path):

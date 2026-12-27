@@ -84,13 +84,12 @@ from agentdeck.command_artifacts import BASH_OUTPUT_CHARS  # noqa: E402
 from agentdeck.deck_notices import without_routine  # noqa: E402
 from agentdeck.models import IssueRef  # noqa: E402
 from agentdeck.note_text import split_notes, without_notes  # noqa: E402
-from agentdeck.pre_review_helpers import usage_log_path  # noqa: E402
 
 ACCOUNTS = {"main": ("~/.claude", 1), "alt": ("~/.claude2", 2)}
 DB = "~/.local/share/agentdeck/agentdeck.db"
 COLD_GAP = 3600  # the cache lives an hour, so a longer pause writes the context again
 AFTER_COMPACT = 62_000  # median context measured right after a compaction
-BIG_CONTEXT = 200_000  # past this a chat should have compacted; #4059 made it so on Nov 3
+BIG_CONTEXT = 300_000  # past this a chat should have compacted: the default window since #6389
 # A model's list price against Opus's, the same for every kind of token: Haiku $1/$5 and
 # Sonnet $3/$15 per million against Opus's $5/$25. Assumed to be how the weekly limit counts
 # them (#4467). Fable is no list price: one 50-minute sample on Nov 18 moved the meter about 4
@@ -936,6 +935,15 @@ def work_ends(db_path: str) -> dict[str, float]:
         key = work.removeprefix("github_issue:").lower()
         ends[key] = max(ends.get(key, 0.0), _stamp(at) or 0.0)
     return {work: at for work, at in ends.items() if at}
+
+
+def usage_log_path() -> Path:
+    """The removed pre-review helpers' log (#6096): old windows still count their runs."""
+    given = os.environ.get("AGENTDECK_HELPER_USAGE_LOG")
+    if given:
+        return Path(given).expanduser()
+    home = Path(os.environ.get("XDG_DATA_HOME") or "~/.local/share").expanduser()
+    return home / "agentdeck/pre-review-helpers/usage.jsonl"
 
 
 def helper_calls(path: Path, since: float, until: float) -> tuple[list[Call], float | None]:

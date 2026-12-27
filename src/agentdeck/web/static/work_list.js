@@ -358,6 +358,10 @@
             if (steadyList && node._agentdeckOwed) node.setAttribute('data-fr-stale', '');
           }
         });
+        // The chats front page keeps its order while it is looked at (#6063, `chats_order.js`).
+        var kept = target.hasAttribute('data-hold-order') && window.AgentDeckOrder
+          ? window.AgentDeckOrder.keep(target, desired) : null;
+        if (kept) desired = kept.rows;
         // A list marked `data-keep-place` (the Inbox, #5349) never moves what the reader sees:
         // a row the push drops stays where it is, marked gone, while it is in sight or the
         // reader acted on it, and a new row is held (`keepPlace`).
@@ -418,6 +422,7 @@
           bubbles: true,
           detail: {retained: retained, added: added.length}
         }));
+        if (kept) window.AgentDeckOrder.settle(target, kept);
         if (lost.length) reconnect(target, lost);
         return added;
       }
@@ -616,9 +621,9 @@
     result.appendChild(note);
   });
 
-  // Draft only (#6035): the tick sends its message, and goes back when the deck refused it.
+  // Draft only (#6035), Show changes before merge (#6124): a tick sends its message, and goes back when the deck refused it.
   document.addEventListener('change', function (e) {
-    var form = e.target.closest && e.target.closest('form[data-draft-only]');
+    var form = e.target.closest && e.target.closest('form[data-issue-tick]');
     if (!form) return;
     form.elements.message.value = e.target.checked ? form.dataset.on : form.dataset.off;
     form.requestSubmit();
@@ -626,7 +631,7 @@
 
   document.addEventListener('htmx:afterRequest', function (e) {
     var form = e.detail && e.detail.elt;
-    if (!form || !form.matches || !form.matches('form[data-draft-only]')) return;
+    if (!form || !form.matches || !form.matches('form[data-issue-tick]')) return;
     var xhr = e.detail.xhr;
     if (!xhr || xhr.status < 400 || xhr.status > 499) return;
     var box = form.querySelector('input[type=checkbox]');
@@ -799,26 +804,7 @@
     if (finishing[id]) release(id);
   });
 
-  // Rename a Work (#2328): the title's ✎ shows the form that sits outside the swapped
-  // sections, and a saved or cleared name shuts it again; the new title arrives by the stream.
-  function renameForm(el) {
-    var scope = el.closest('.work-main') || document;
-    return scope.querySelector('form[data-work-rename]');
-  }
-
-  document.addEventListener('click', function (e) {
-    var open = e.target.closest && e.target.closest('[data-work-rename-open]');
-    var cancel = e.target.closest && e.target.closest('[data-work-rename-cancel]');
-    var form = open ? renameForm(open) : (cancel ? cancel.closest('form[data-work-rename]') : null);
-    if (!form) return;
-    e.preventDefault();
-    form.hidden = cancel ? true : !form.hidden;
-    if (!form.hidden) {
-      var input = form.querySelector('input[name="title"]');
-      if (input) { input.focus(); input.select(); }
-    }
-  });
-
+  // Rename a Work (#2328), in the ⋯ panel: a cleared name empties its field.
   document.addEventListener('htmx:afterRequest', function (e) {
     var form = e.detail && e.detail.elt;
     if (!form || !form.matches || !form.matches('form[data-work-rename]') || !e.detail.successful) return;
@@ -828,7 +814,6 @@
       var input = form.querySelector('input[name="title"]');
       if (input) input.value = '';
     }
-    form.hidden = true;
   });
 
   // While a message goes its text cannot change, so a success clears only what was sent

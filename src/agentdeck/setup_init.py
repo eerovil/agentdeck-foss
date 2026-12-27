@@ -11,9 +11,9 @@ find out:
    "Create", the key comes back here), and its installation;
 4. ``github-authority.toml`` mapping that owner to the App;
 5. a checkout, and a small poller project for the repository (no board, no extensions,
-   merged when a person presses Merge), turned on with ``activate --apply``, and the same
+   merged when a person presses Merge), checked with the engine's ``set-up``, and the same
    repository in the config's ``[work_controller]``, which is what starts its agents (#6064);
-6. the deck's systemd units and the project's timer.
+6. the deck's systemd units; its services process files the project's issues (#6096).
 
 Each step that finds its result already there leaves it alone and says so, so running it
 again after a failure carries on where it stopped. Nothing here keeps or prints the user's
@@ -66,7 +66,7 @@ DECK_UNITS = (
     # The Work Controller, which starts, reviews and merges every Work (#5822).
     "agentdeck-services.service",
 )
-PATH_UNITS = (*DECK_UNITS[1:], "agentdeck-poller@.service")
+PATH_UNITS = DECK_UNITS[1:]
 DEFAULT_REPO_NAME = "agent-tasks"
 _NAME = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$")
 _REPO = re.compile(r"^([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)$")
@@ -813,14 +813,11 @@ def step_checkout(answers: Answers, home: Path) -> Path:
     return checkout
 
 
-def step_project(answers: Answers, checkout: Path, account: str) -> str:
+def step_project(answers: Answers, checkout: Path, account: str) -> None:
     instance_id = answers.repo.lower()
     root = Path(poller_host.DEFAULT_ROOT).expanduser()
-    if sys.platform == "darwin":
-        poller_host.instance_dir(root, instance_id).mkdir(parents=True, exist_ok=True)
-    else:
-        poller_host.install(root, poller_host.DEFAULT_UNIT_DIR, instances=[instance_id])
     instance = poller_host.instance_dir(root, instance_id)
+    instance.mkdir(parents=True, exist_ok=True)
     overlay = instance / "overlay.toml"
     if not overlay.exists():
         overlay.write_text(overlay_text(instance, answers.repo, str(checkout), account))
@@ -838,17 +835,11 @@ def step_project(answers: Answers, checkout: Path, account: str) -> str:
     applied = subprocess.run(
         [
             *engine,
-            "activate",
-            "--instance",
-            instance_id,
+            "set-up",
             "--manifest",
             str(manifest),
             "--overlay",
             str(overlay),
-            "--binding",
-            str(instance / "binding.json"),
-            "--apply",
-            answers.login,
         ],
         text=True,
         capture_output=True,
@@ -857,8 +848,9 @@ def step_project(answers: Answers, checkout: Path, account: str) -> str:
         raise SetupError(
             f"turning the project on failed:\n{applied.stderr.strip() or applied.stdout.strip()}"
         )
+    poller_host.link_manifest(instance, manifest)
+    poller_host.stop_old_timer(instance_id)
     _say(f"✓ the poller project {instance_id} is on ({manifest}).")
-    return instance_id
 
 
 def step_controller(answers: Answers, checkout: Path, base: str, account: str) -> None:
@@ -958,19 +950,15 @@ def step_linger(then: str) -> None:
         )
 
 
-def step_services(instance_id: str, then: str) -> None:
+def step_services(then: str) -> None:
     if sys.platform == "darwin":
         from . import launchd
 
         home = Path.home()
-        root = Path(poller_host.DEFAULT_ROOT).expanduser()
-        failures = launchd.install(
-            [*launchd.deck_jobs(REPO, home), launchd.poller_job(REPO, home, root, instance_id)],
-            home,
-        )
+        failures = launchd.install(launchd.deck_jobs(REPO, home), home)
         if failures:
             raise SetupError("; ".join(failures))
-        _say("✓ the deck and the project's poller are running as launchd agents.")
+        _say("✓ the deck is running as launchd agents.")
         return
     units = Path(poller_host.DEFAULT_UNIT_DIR).expanduser()
     units.mkdir(parents=True, exist_ok=True)
@@ -994,12 +982,11 @@ def step_services(instance_id: str, then: str) -> None:
             "agentdeck-services",
             "agentdeck",
         ],
-        [*systemctl, "enable", "--now", poller_host.timer_unit(instance_id)],
     ):
         ran = subprocess.run(command, capture_output=True, text=True)
         if ran.returncode != 0:
             raise SetupError(f"`{' '.join(command)}` failed: {ran.stderr.strip()}")
-    _say("✓ the deck and the project's timer are running.")
+    _say("✓ the deck is running.")
     step_linger(then)
 
 
@@ -1043,10 +1030,10 @@ def run(argv: list[str]) -> int:
         app = step_app(answers, repository_ready=ready)
         base = step_access(answers, app)
         checkout = step_checkout(answers, home)
-        instance_id = step_project(answers, checkout, account)
+        step_project(answers, checkout, account)
         step_controller(answers, checkout, base, account)
         step_review_skill()
-        step_services(instance_id, answers.command())
+        step_services(answers.command())
     except NeedsPerson as stop:
         _say(
             "\n".join(

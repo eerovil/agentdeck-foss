@@ -27,6 +27,9 @@ _DEFAULT_COMMAND_TIMEOUT_S = 5.0
 # loaded host). Give it longer than an ordinary command, then hand over anyway.
 _DEFAULT_QUIESCE_TIMEOUT_S = 30.0
 _DEFAULT_STOP_TIMEOUT_S = 5.0
+# How long a ready replacement waits for a voice conversation to rest, which it does after
+# eight seconds of quiet (#6103). The deploy's WEB_TIMEOUT has room for it.
+_DEFAULT_TALK_TIMEOUT_S = 120.0
 # How often the supervisor looks for a reload, a stop or an exited worker.
 _LOOP_POLL_S = 0.25
 
@@ -102,6 +105,7 @@ class WebSupervisor:
         command_timeout_s: float = _DEFAULT_COMMAND_TIMEOUT_S,
         quiesce_timeout_s: float = _DEFAULT_QUIESCE_TIMEOUT_S,
         stop_timeout_s: float = _DEFAULT_STOP_TIMEOUT_S,
+        talk_timeout_s: float = _DEFAULT_TALK_TIMEOUT_S,
     ) -> None:
         self.listener = listener
         self.pid_file = pid_file
@@ -109,6 +113,7 @@ class WebSupervisor:
         self.command_timeout_s = command_timeout_s
         self.quiesce_timeout_s = quiesce_timeout_s
         self.stop_timeout_s = stop_timeout_s
+        self.talk_timeout_s = talk_timeout_s
         self.worker: subprocess.Popen[bytes] | None = None
         self._worker_controls: dict[int, _WorkerControl] = {}
         # Guards the control pipes: a drain thread writes to the current worker's while
@@ -236,7 +241,8 @@ class WebSupervisor:
 
     def _send_worker_command(
         self, worker: subprocess.Popen[bytes], command: bytes
-    ) -> None:
+    ) -> bytes:
+        """Returns the worker's answer: ``command``, or its small letter for a no."""
         control = self._worker_controls[worker.pid]
         os.write(control.command_write, command)
         with selectors.DefaultSelector() as selector:
@@ -247,8 +253,8 @@ class WebSupervisor:
                 if not selector.select(timeout=min(0.1, deadline - time.monotonic())):
                     continue
                 acknowledgement = os.read(control.acknowledgement_read, 1)
-                if acknowledgement == command:
-                    return
+                if acknowledgement and acknowledgement.upper() == command:
+                    return acknowledgement
                 if not acknowledgement:
                     break
                 _LOG.warning(
@@ -268,6 +274,21 @@ class WebSupervisor:
         _LOG.info("web worker %d drained", worker.pid)
         self._tell_drained()
 
+    def _wait_for_a_pause(self, old: subprocess.Popen[bytes]) -> None:
+        """Let a voice conversation on ``old`` come to its rest: stopping ``old`` cuts it off
+        (#6103). ``old`` serves everything meanwhile. One that cannot answer is not waited
+        for, and no conversation holds an update up for ever."""
+        deadline = time.monotonic() + self.talk_timeout_s
+        try:
+            while self._send_worker_command(old, b"T") == b"t":
+                if time.monotonic() >= deadline:
+                    _LOG.warning("a voice conversation goes on; handing over anyway")
+                    return
+                if self._stop.wait(_LOOP_POLL_S):
+                    return
+        except Exception:
+            _LOG.warning("web worker %d did not say whether anybody talks", old.pid)
+
     def _replace_worker(self) -> None:
         try:
             self._hand_over()
@@ -281,6 +302,7 @@ class WebSupervisor:
         old_may_be_quiesced = False
         try:
             if old is not None:
+                self._wait_for_a_pause(old)
                 old_may_be_quiesced = True
                 try:
                     self._send_worker_command(old, b"Q")

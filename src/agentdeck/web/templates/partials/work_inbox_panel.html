@@ -43,27 +43,12 @@
   {%- endif %}
   <p class="fr-panel-links">
     {%- if chat %}<a href="{{ chat.href }}">Open the chat</a> · {% endif -%}
-    <a href="{{ card.href }}">Work page</a>
+    <a href="{{ card.href }}#work">Work page</a>
     {%- if later %}<button type="button" class="fr-later-open" data-fr-later-open aria-expanded="false" aria-controls="fr-later">Later</button>{% endif %}
   </p>
   {%- if later %}
-  {#- Later (#5341): a date (#5766) at a time the phone works out on its own clock (`inbox_rows.js`),
-      bound to the questions shown and the date seen, so an older view refuses. The times show
-      only after a tap on Later; a refusal or a lost reply says so here. The fieldset is what a
-      press disables: htmx's `find` takes one element, so `find button` held only the first
-      time and a tap on another queued a second press (#5592). #}
-  <form class="fr-later" id="fr-later" hidden hx-post="{{ card.href }}/visibility"
-        hx-target="find .fr-later-result" hx-swap="innerHTML" hx-disabled-elt="find fieldset"
-        data-fr-later data-agentdeck-action="later">
-    <input type="hidden" name="action" value="later">
-    <input type="hidden" name="asked" value="{{ later.asked }}">
-    <input type="hidden" name="seen" value="{{ later.seen }}">
-    <fieldset class="fr-later-picks" aria-label="Put off until">
-    {%- for pick, label in (("hours", "In 3 hours"), ("tomorrow", "Tomorrow"), ("monday", "Monday")) %}
-    <button type="submit" name="pick" value="{{ pick }}" class="fr-later-pick">{{ label }} <span class="fr-later-at" data-fr-later-at></span></button>
-    {%- endfor %}
-    </fieldset>
-    <div class="fr-later-result" tabindex="-1" aria-live="polite"></div>
-  </form>
+  {%- with href = card.href, shown = false %}
+  {% include "partials/work_later_form.html" %}
+  {%- endwith %}
   {%- endif %}
 </div>

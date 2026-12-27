@@ -11,7 +11,6 @@ import pytest
 from agentdeck.deck_notices import KEEP_WARM_TEXT
 from agentdeck.gh_shim.classify import target_owner
 from agentdeck.note_text import with_notes
-from agentdeck.pre_review_helpers import Outcome, log_usage
 
 spec = importlib.util.spec_from_file_location(
     "token_report", Path(__file__).parent.parent / "scripts" / "token_report.py"
@@ -512,14 +511,17 @@ def test_use_without_a_transcript_is_counted_and_set_beside_the_meters(tmp_path,
     unit = 1 / token_report.OUTPUT
     tokens = {"input_tokens": 0, "cache_write_tokens": 0, "cache_read_tokens": 0, "cost_usd": 1.0}
     usage = tokens | {"model": "claude-haiku-5-5,claude-opus-5-5", "output_tokens": unit}
-    for account in ("claude_code:main", "claude_code:alt", ""):
-        monkeypatch.setattr("time.strftime", lambda *_: "2026-11-18T22:30:00+0200")
-        log_usage("a/b#1", "abc", account, [Outcome(1, usage=usage)] * (account != ""))
-    monkeypatch.setattr("time.strftime", lambda *_: "2026-11-19T22:30:00+0200")
+
+    def log_run(at, pull, account, usage):
+        with log.open("a") as rows:
+            row = {"at": at, "pull": pull, "head": "abc", "account": account, "helper": 1, **usage}
+            rows.write(json.dumps(row | {"wall_s": 0.0, "exit": "", "why": ""}) + "\n")
+
+    for account in ("claude_code:main", "claude_code:alt"):
+        log_run("2026-11-18T22:30:00+0200", "a/b#1", account, usage)
     lengths = {"reply_chars": 289, "tool_chars": 221, "tool_calls": 2}  # the log's own fields
-    log_usage("a/b#2", "abc", "claude_code:main", [Outcome(1, usage=usage | lengths)])
-    monkeypatch.setattr("time.strftime", lambda *_: "2026-11-17T22:30:00+0200")
-    log_usage("a/b#1", "abc", "", [Outcome(1, usage=usage | {"model": ""})])
+    log_run("2026-11-19T22:30:00+0200", "a/b#2", "claude_code:main", usage | lengths)
+    log_run("2026-11-17T22:30:00+0200", "a/b#1", "", usage | {"model": ""})
     with log.open("a") as rows:
         rows.write('not json\n[]\n{"at": null}\n')
     since = token_report._stamp("2026-11-18T05:40:00+00:00")

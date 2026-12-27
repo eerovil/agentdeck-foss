@@ -26,13 +26,13 @@ _SYSTEM_PROMPT = "Answer exactly as instructed. Reply with the answer only, on o
 _SPACE_RE = re.compile(r"\s+")
 
 
-def guess_command(binary: str) -> list[str]:
-    """The measured call: Haiku with nothing loaded but the prompt on stdin."""
+def guess_command(binary: str, model: str = GUESS_MODEL) -> list[str]:
+    """The measured call: ``model`` with nothing loaded but the prompt on stdin."""
     return [
         binary,
         "-p",
         "--model",
-        GUESS_MODEL,
+        model,
         "--tools",
         "",
         "--setting-sources",
@@ -57,20 +57,25 @@ def _guess_env(account: Account) -> dict[str, str]:
     return env
 
 
-async def run_claude(account: Account, prompt: str) -> str | None:
-    """Ask Haiku on ``account``; the reply's first line, or None on any failure."""
+async def run_claude(
+    account: Account, prompt: str, model: str = GUESS_MODEL, thinking: bool = True
+) -> str | None:
+    """Ask ``model`` on ``account``; the reply's first line, or None on any failure."""
     binary = shutil.which("claude")
     if binary is None:
         log.info("guess skipped: claude is not on PATH")
         return None
+    env = _guess_env(account)
+    if not thinking:
+        env["MAX_THINKING_TOKENS"] = "0"
     try:
         proc = await asyncio.create_subprocess_exec(
-            *guess_command(binary),
+            *guess_command(binary, model),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd="/",
-            env=_guess_env(account),
+            env=env,
         )
     except OSError as exc:
         log.info("guess skipped: %s", exc)
@@ -79,6 +84,10 @@ async def run_claude(account: Account, prompt: str) -> str | None:
         out, err = await asyncio.wait_for(
             proc.communicate(prompt.encode()), timeout=GUESS_TIMEOUT_S
         )
+    except asyncio.CancelledError:  # nobody waits for it any more: it spends nothing further
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        raise
     except TimeoutError:
         with contextlib.suppress(ProcessLookupError):
             proc.kill()

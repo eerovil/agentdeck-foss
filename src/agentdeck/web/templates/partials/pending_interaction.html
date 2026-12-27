@@ -43,13 +43,13 @@
       {%- set pick = (advice or {}).get(question.id) %}
       {%- if pick %}
       {# The epic's view (#4980): the epic chat's pick for its part's question; the owner answers. #}
-      <div class="question-advice"><strong>The epic recommends: {{ pick.option }}.</strong> {{ pick.why }}</div>
+      <div class="question-advice"><strong>{% if pick.work_id == 'standin' %}<a href="/standin">Stand-in suggests</a>{% else %}The epic recommends:{% endif %} {{ pick.option }}.</strong> {{ pick.why }}</div>
       {%- endif %}
       {% for option in question.options %}
       <label class="interaction-option">
         <input type="{{ 'checkbox' if question.multiselect else 'radio' }}" name="answer__{{ question.id }}"
                value="{{ option.value or option.label }}"{% if not interaction.dismissible and not question.allow_other and not question.multiselect %} required{% endif %}>
-        <span><strong>{{ option.label }}{% if pick and pick.option == option.label %} <em class="question-advice-mark">epic's pick</em>{% endif %}</strong>{% if option.description %}<small>{{ option.description }}</small>{% endif %}</span>
+        <span><strong>{{ option.label }}{% if pick and pick.option == option.label %} <em class="question-advice-mark">{% if pick.work_id == 'standin' %}stand-in{% else %}epic's pick{% endif %}</em>{% endif %}</strong>{% if option.description %}<small>{{ option.description }}</small>{% endif %}</span>
       </label>
       {% endfor %}
       {% if question.allow_other or not question.options %}

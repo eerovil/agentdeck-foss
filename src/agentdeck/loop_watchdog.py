@@ -36,6 +36,11 @@ error reporting sends it to Sentry (#3993): the person otherwise learns of a min
 freeze only from pages that will not open. It is written while the block lasts, since a
 person often restarts a frozen deck before the block ends. Shorter blocks stay warnings,
 which reach Sentry only as breadcrumbs.
+
+A page can take over a second on holds far too short for any of that, and its log line said
+only that it waited (#6340). In a process that serves pages, a second thread therefore notes
+what the loop runs every `STEP_S`, in memory only, and a slow page's line lists the notes from
+while it was open (`steps_since`).
 """
 
 from __future__ import annotations
@@ -48,6 +53,8 @@ import sys
 import threading
 import time
 import traceback
+from collections import Counter, deque
+from time import perf_counter
 from types import FrameType
 
 logger = logging.getLogger(__name__)
@@ -76,6 +83,12 @@ OTHER_THREADS_MAX = 20
 # lasted minutes would flood the journal.
 LOOP_NOTES_MAX = 20
 
+STEP_S = 0.05
+# The last 20 s of notes: when each was taken, and what the loop was running.
+_steps: deque[tuple[float, str]] = deque(maxlen=400)
+IDLE = "idle"
+BETWEEN = "between steps"
+
 _OWN_CODE = os.path.dirname(os.path.abspath(__file__)) + os.sep
 # What a thread stands inside while it waits, on its way to the place that parked it.
 _WAIT_FILES = ("/threading.py", "/queue.py", "/sentry_sdk/_queue.py")
@@ -93,7 +106,11 @@ _PARKED = (
 
 
 async def watch(
-    blocked_s: float = BLOCKED_S, tick_s: float = TICK_S, report_s: float = REPORT_S
+    blocked_s: float = BLOCKED_S,
+    tick_s: float = TICK_S,
+    report_s: float = REPORT_S,
+    *,
+    pages: bool = False,
 ) -> None:
     loop_thread = threading.get_ident()
     beat = [time.monotonic()]
@@ -104,6 +121,10 @@ async def watch(
         name="loop-watchdog",
         daemon=True,
     ).start()
+    if pages:
+        threading.Thread(
+            target=_note_steps, args=(loop_thread, stop), name="loop-steps", daemon=True
+        ).start()
     logger.info("loop watchdog: the loop's stack is logged after a %.0f s block", blocked_s)
     try:
         while True:
@@ -161,6 +182,44 @@ def _watch_beat(
         except Exception:
             # Never at the cost of the next block's report.
             logger.warning("could not list the other threads", exc_info=True)
+
+
+def _note_steps(loop_thread: int, stop: threading.Event) -> None:
+    while not stop.wait(STEP_S):
+        frame = sys._current_frames().get(loop_thread)
+        if frame is not None:
+            _steps.append((perf_counter(), _step(frame)))
+
+
+def _step(frame: FrameType) -> str:
+    """The loop's running callback: our outermost call in it, then the innermost two.
+
+    ``IDLE`` is the loop waiting for work, or its wait over and the Python lock not back yet:
+    the two look alike from here. ``BETWEEN`` is a busy loop: with work already queued asyncio
+    asks the selector with a timeout of 0, which gives up the lock, so a note often lands there.
+    """
+    if (frame.f_code.co_name, frame.f_code.co_filename[-13:]) == ("select", "/selectors.py"):
+        return BETWEEN if frame.f_locals.get("timeout") == 0 else IDLE
+    ours: list[str] = []
+    found: FrameType | None = frame
+    while found is not None:
+        code = found.f_code
+        if code.co_name == "_run" and code.co_filename.endswith("/asyncio/events.py"):
+            break  # below it is only what started the loop
+        if code.co_filename.startswith(_OWN_CODE):
+            ours.append(f"{os.path.basename(code.co_filename)[:-3]}.{code.co_name}")
+        found = found.f_back
+    else:
+        ours = []  # outside a callback: only what started the loop
+    if not ours:
+        return f"{os.path.basename(frame.f_code.co_filename)[:-3]}.{frame.f_code.co_name}"
+    return ">".join([*ours[2:][-1:], *reversed(ours[:2])])
+
+
+def steps_since(started: float) -> str:
+    """What the loop ran since ``started`` (``perf_counter``), most seen first."""
+    seen = Counter(step for at, step in _steps.copy() if at >= started)
+    return ", ".join(f"{step} x{count}" for step, count in seen.most_common(8))
 
 
 def _where(frame: FrameType) -> str:

@@ -18,7 +18,6 @@ from pydantic import (
     BaseModel,
     Field,
     PrivateAttr,
-    StrictBool,
     field_validator,
     model_validator,
 )
@@ -69,14 +68,17 @@ class PollerConfig(BaseModel):
     """
 
     root: str = Field(default_factory=_default_poller_root)
-    # The wake interval instance freshness is judged against: the poller timer's
-    # `OnUnitInactiveSec` (`poller_engine.health.WAKE_INTERVAL_S`, 120 s since #3010).
+    # How long the services process waits between passes over the projects, which is also
+    # what a project's freshness is judged against (#6096).
     interval_s: int = 120
     # How often the deck refreshes the declared repositories' issue and pull
     # request lists into the shared GitHub cache. The board strip reads that
     # cache and never refreshes it, so without this loop the front page shows
     # whatever the last refresher left behind (#1115). Zero turns it off.
     issue_refresh_interval_s: float = 600.0
+    # The services process files the poller projects' issues (#6096). A second deck on the
+    # same accounts, such as staging, must switch this off or it files them twice.
+    file_issues: bool = True
 
 
 class UsageConfig(BaseModel):
@@ -376,8 +378,10 @@ class ClaudeWorkersConfig(BaseModel):
     # passed as CLAUDE_CODE_AUTO_COMPACT_WINDOW. On the 1M model the CLI otherwise
     # waits until about 1M, and every call re-reads that whole history: calls past
     # 200k were 53 % of a week's use, and compacting there would have saved about
-    # 30 % (#4058). 0 leaves the CLI's own default.
-    auto_compact_window: int = 200_000
+    # 30 % (#4058). But each summary stops the chat for about 45 s, and the agent then
+    # reads much of the same code again. So 300k: against 200k about half the stops, for
+    # -8 to +11 % quota (#6380, #6389). 0 leaves the CLI's own default.
+    auto_compact_window: int = 300_000
     # Taken out of each worker's tool list and plugins, through its settings file (#4252).
     disabled_tools: list[str] = list(DEFAULT_DISABLED_TOOLS)
     disabled_plugins: list[str] = list(DEFAULT_DISABLED_PLUGINS)
@@ -634,7 +638,8 @@ class WorkControllerRepository(BaseModel):
     #: branches carry this repository's name (``issue-<n>-<name>``), the poller's own names
     #: (#1087), so issue N never meets the workspace's issue N.
     workspace: str = ""
-    #: The branch every pull request targets.
+    #: The branch every pull request targets, except a part of an ``epic-branch`` epic, which
+    #: may name its epic's ``epic/<n>`` (#6372).
     base: str = "main"
     #: The start labels: an open issue with any of them is a Work (owner, 2026-12-19: the deck
     #: starts on both ``agent`` and ``claude``). A single ``label`` is read as a list of one.
@@ -656,8 +661,11 @@ class WorkControllerRepository(BaseModel):
     merge_method: str = "merge"
     #: Stops wrong code (#5825): only the owner's Merge press on the Work page approves a
     #: merge, as today's project without ``auto_release``. The Controller reads no
-    #: ``auto_release``: set this off for a project that merges on its own.
+    #: ``auto_release``: set this off for a project that merges on its own. A part merging
+    #: into its epic's branch needs no press (#6372).
     merge_press: bool = True
+    #: [Help] Stand-in replies can hold this repository's Works, regardless of PR target.
+    standin_hold: bool = True
     #: The deck's review and the owner's Merge press alone prove a pull request here, with no
     #: checks or tests (owner, 2026-12-19, #5827); the press is always asked for. A pull
     #: request is released by the rules of the repository it goes into.
@@ -677,7 +685,8 @@ class WorkControllerRepository(BaseModel):
     copy_questions: bool = False
     #: Helps the agent (#5825): after its last merge the deck asks the agent to check it
     #: live, as today for every merged Work, and the Work completes only on a passing result
-    #: for that version. Off for a project with nothing to check live (#5818's ruling).
+    #: for that version. Off for a project with nothing to check live (#5818's ruling), and
+    #: never asked for a merge into an epic's branch (#6372).
     live_check: bool = True
 
     @model_validator(mode="before")
@@ -723,7 +732,7 @@ class WorkControllerConfig(BaseModel):
     #: before anything is sent. Switched on by hand once that read looks right.
     dispatch: bool = False
     repositories: list[WorkControllerRepository] = []
-    #: Seconds between full scans; webhooks and commands reconcile sooner.
+    #: Seconds between scans; webhooks and commands reconcile sooner.
     scan_interval_s: float = 120.0
 
     @model_validator(mode="after")
@@ -758,129 +767,22 @@ class WorkControllerConfig(BaseModel):
         return self
 
 
-class ReviewCheckConfig(BaseModel):
-    """The GitHub check that shows each pull request's review (#4152).
-
-    On, every ready pull request of a repository the deck follows gets a review and a check
-    named ``AgentDeck review``, a person's too. Staging must turn it off (its fence refuses
-    otherwise), and an edition without a reviewer never runs it.
-    """
-
-    enabled: bool = True
-
-
-class ChatBoardConfig(BaseModel):
-    """The issue-as-chat board for one repository, and the nudges that work it (#1807).
-
-    Every issue in ``repository`` is one ChatGPT web chat (#1804). A worker used to be a
-    ChatGPT **scheduled task**, and #1992 replaced that: a worker is now one **new chat in
-    ``project_url``**, started by sending ``.`` into it. The board is read from that
-    repository's webhook stream, so it costs no GitHub quota beyond one read to build the
-    store and one after a gap.
-
-    ``project_url`` is the ChatGPT project whose own instructions carry the worker brief. The
-    paths below are the same two facts the poller's own ``chatgpt-nudge`` extension needs: where to
-    keep the press markers, and what program drives the browser. ``nudge_state_file`` is only
-    an anchor — the markers and receipts are written beside it, and nothing here ever writes
-    the file itself.
-
-    Off unless a deck asks for it. This board is tied to one specific private
-    repository, and the store's first build is a real ``gh`` call — a deck that
-    has no review-chat repository should spend nothing on it. Empty by default (#3623): a
-    deck that uses one names it here, and with none the board is off whatever ``enabled`` says.
-    """
-
-    enabled: bool = False
-    repository: str = ""
-    closed_tail: int = 10
-    store_file: str = "~/.local/share/agentdeck/chat-board.json"
-    project_url: str = ""
-    nudge_state_file: str = "~/.local/share/agentdeck/chat-board-nudge.json"
-    nudge_program: str = "~/agentdeck/scripts/chatgpt-nudge-run.sh"
-
-    # The deck's own automatic pressing (`auto_nudge` and its two timings) was removed in
-    # #2864; an old config that still sets them loads, because unknown keys are ignored.
-    # When a claimed chat counts as stalled: `in-progress` and nothing has happened on
-    # the issue for this long. Thirty minutes, which the requester set on 2026-09-24: every
-    # review a first run finished that day took 15 minutes or less from claim to close, and
-    # the workers' own PROTOCOL.md frees a claim after the same 30 silent minutes.
-    auto_nudge_stalled_after_s: float = 30 * 60.0
-    # When a chat nobody claimed counts as not coming: no `Claimed:` and no `in-progress` for
-    # this long. Ten minutes (#4227): a Work waits 20 minutes for its review's verdict before
-    # its agent asks the owner, so the fallback reviewer must start well inside that.
-    auto_nudge_unclaimed_after_s: float = 10 * 60.0
-    # The Claude fallback reviewer (#2736), used only while its switch is on. The checkout is
-    # where the reviewer runs and reads ChatGPT's own instructions from; the account is empty
-    # for the `agentdeck` Poller instance's worker account, which the owner asked for.
-    review_fallback_checkout: str = ""
-    review_fallback_account: str = ""
-    # How many Claude reviewers the switch runs at once. Two at first (D5); raised to four by
-    # the owner on 2026-10-08 when eight review chats queued behind two. A setting so the next
-    # change needs no deploy. A person's Agent review press is never refused by it.
-    review_fallback_max_reviewers: int = 4
-    # The Codex reviewer beside Claude (#2766), sharing the waiting chats. The account is empty
-    # for the deck's first Codex account; zero reviewers leaves Claude alone. Off since #3224:
-    # one Codex review used millions of tokens, and two at once filled the Codex 5-hour limit
-    # in minutes. `review-fallback only codex` still runs one.
-    review_fallback_codex_account: str = ""
-    review_fallback_codex_max_reviewers: int = 0
-
-    @field_validator("closed_tail")
-    @classmethod
-    def _not_negative(cls, value: int) -> int:
-        if value < 0:
-            raise ValueError("chat_board.closed_tail must be non-negative")
-        return value
-
-    @field_validator("review_fallback_max_reviewers")
-    @classmethod
-    def _one_reviewer_at_least(cls, value: int) -> int:
-        if value < 1:
-            raise ValueError("chat_board.review_fallback_max_reviewers must be at least one")
-        return value
-
-    @field_validator("review_fallback_codex_max_reviewers")
-    @classmethod
-    def _codex_reviewers_not_negative(cls, value: int) -> int:
-        if value < 0:
-            raise ValueError("chat_board.review_fallback_codex_max_reviewers must be non-negative")
-        return value
-
-    @field_validator("auto_nudge_stalled_after_s", "auto_nudge_unclaimed_after_s")
-    @classmethod
-    def _above_zero(cls, value: float, info) -> float:
-        if value <= 0:
-            raise ValueError(f"chat_board.{info.field_name} must be greater than zero")
-        return value
-
-    @property
-    def store_path(self) -> Path:
-        return Path(self.store_file).expanduser()
-
-
 class ReviewConfig(BaseModel):
     """Who reviews each new ready head of a Work's pull request (#3640).
 
-    ``chatgpt`` is a ChatGPT review chat (``[chat_board]``); an edition without review chats
-    reads it as ``off``, where a person's Merge press stands for the review. ``claude`` and
-    ``codex`` start a deck-owned review chat of that provider in a throwaway checkout of the
-    head (``agent_review``), on ``account`` (empty: the deck's first account of that provider).
-    ``max_reviewers`` caps how many run at once host-wide; unset, none is capped (the owner's
-    decision on #5500: a cap of two left older queued reviews unstarted for hours).
-
-    With ``claude`` or ``codex`` and a ``pool_account`` of the same provider every code review
-    is one prepared call, in every repository (Claude: #5749). Without the pool a code review
-    could only be a chat, so none starts until ``chat_reviews = true`` allows it (#5601): a
-    missing or misspelt setting starts no chat.
+    The Work Controller starts a deck-owned review chat in a throwaway checkout of the head
+    (``agent_review``): a Claude one, or a Codex one on a deck with no Claude account.
+    ``account`` is the account it prefers. ``reviewer`` is still accepted, so that old configs
+    load, but nothing reads it: neither ``off`` nor ``chatgpt`` stops a review.
+    ``max_reviewers`` caps how many run at once host-wide; unset,
+    none is capped (the owner's decision on #5500: a cap of two left older queued reviews
+    unstarted for hours).
     """
 
     reviewer: Literal["chatgpt", "claude", "codex", "off"] = "chatgpt"
     account: str = ""
     astra_design: bool = False
     pool_account: str = ""  # the review pool's account key, "<provider>:<label>"
-    # Allow code review chats where there is no pool (#5601). Strict: only a real ``true``
-    # does; "yes" or 1 stops the config from loading, as any wrong value here does.
-    chat_reviews: StrictBool = False
     max_reviewers: int | None = None
     ledger_file: str = "~/.local/share/agentdeck/agent-reviews.json"
 
@@ -946,6 +848,16 @@ class AutoDreamConfig(BaseModel):
 
     Off unless a deck asks for it (#3623): it starts chats that spend the account's leftover
     week, which nobody installing the deck has agreed to yet.
+    """
+
+    enabled: bool = False
+
+
+class HelpersConfig(BaseModel):
+    """Chats that keep investigating by themselves while token pressure is low (#6270).
+
+    Off unless a deck asks for it: they spend the accounts' budget, which a second deck on the
+    same host (staging, canary) must not do beside the live one.
     """
 
     enabled: bool = False
@@ -1107,8 +1019,9 @@ class ContainersConfig(BaseModel):
     """Stopping the podman containers agent chats leave running (#4884, ``containers``).
 
     Every ``sweep_minutes`` the web reads the running containers. One an owning chat of
-    this deck made is stopped once every Work it belongs to is finished, or its chats were
-    idle ``idle_hours``; one nobody owns is listed after ``unowned_hours`` for a person to
+    this deck made is stopped once every Work it belongs to is finished, or is closed and its
+    chats were quiet ``closed_quiet_hours`` (#6385), or its chats were idle ``idle_hours``;
+    one nobody owns is listed after ``unowned_hours`` for a person to
     stop. ``keep`` (name or compose-project patterns) is never stopped or listed.
 
     Off unless the host's config turns it on: canary and staging share production's podman
@@ -1120,6 +1033,7 @@ class ContainersConfig(BaseModel):
     enabled: bool = False
     sweep_minutes: float = Field(default=10.0, ge=1.0)
     idle_hours: float = Field(default=24.0, gt=0)
+    closed_quiet_hours: float = Field(default=1.0, gt=0)
     min_age_hours: float = Field(default=1.0, ge=0)
     unowned_hours: float = Field(default=24.0, ge=0)
     # Empty by default: which stacks are a host owner's own long-running ones is for the
@@ -1160,10 +1074,9 @@ class AppConfig(BaseModel):
     epic_preview: EpicPreviewConfig = Field(default_factory=EpicPreviewConfig)
     services: ServicesConfig = ServicesConfig()
     work_controller: WorkControllerConfig = WorkControllerConfig()
-    chat_board: ChatBoardConfig = ChatBoardConfig()
     review: ReviewConfig = ReviewConfig()
-    review_check: ReviewCheckConfig = ReviewCheckConfig()
     auto_dream: AutoDreamConfig = AutoDreamConfig()
+    helpers: HelpersConfig = HelpersConfig()
     meta_chat: MetaChatConfig = MetaChatConfig()
     speech: SpeechConfig = SpeechConfig()
     containers: ContainersConfig = Field(default_factory=ContainersConfig)

@@ -6,6 +6,7 @@ a label or a ``/claude`` comment and only does the project's housekeeping.
 
 from __future__ import annotations
 
+import threading
 from datetime import timedelta
 
 from poller_engine_fakes import NOW as _NOW
@@ -84,3 +85,36 @@ def test_a_paused_instance_does_no_work_but_stays_fresh(tmp_path):
     assert outcome.halted == "paused"
     assert outcome.verdict.state is HealthState.PAUSED
     assert port.live_query_checks == 0
+
+
+def test_a_second_pass_on_one_project_waits_and_starts_from_what_the_first_saved(tmp_path):
+    """P10 (#6096): the loop and a ``cycle`` run by hand never work on one project at once."""
+    store = store_for(tmp_path)
+    inside, release, second = threading.Event(), threading.Event(), FakePort()
+
+    class SlowPort(FakePort):
+        def live_queries_halt(self, **kwargs):
+            inside.set()
+            assert release.wait(5)
+            return super().live_queries_halt(**kwargs)
+
+    outcomes = {}
+
+    def wake(name, port):
+        outcomes[name] = run_wake(store_for(tmp_path), port, now=_NOW, github_every_s=600)
+
+    threads = [
+        threading.Thread(target=wake, args=("first", SlowPort())),
+        threading.Thread(target=wake, args=("second", second)),
+    ]
+    threads[0].start()
+    assert inside.wait(5)
+    threads[1].start()
+    threads[1].join(0.05)
+    assert "second" not in outcomes and second.live_query_checks == 0
+    release.set()
+    for thread in threads:
+        thread.join(5)
+    assert outcomes["first"].quiet != "read-recently"
+    assert outcomes["second"].quiet == "read-recently"
+    assert store.read()["last_live_wake"] == _NOW.isoformat()

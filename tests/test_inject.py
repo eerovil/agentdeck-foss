@@ -159,6 +159,7 @@ class _FakeProcess:
 
 
 async def test_inject_session_passes_prompt_on_stdin(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTDECK_PUBLIC_URL", "https://live.example")
     monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
     monkeypatch.setattr(
         "agentdeck.providers.codex.inject.gh_shim.worker_path",
@@ -196,6 +197,7 @@ async def test_inject_session_passes_prompt_on_stdin(tmp_path, monkeypatch):
     assert result.accepted
     assert process.input == b"do the next thing\n"
     assert "do the next thing" not in spawned["args"]
+    assert "AGENTDECK_PUBLIC_URL" not in spawned["kwargs"]["env"]
     assert spawned["args"][:4] == ("codex", "exec", "resume", session.session_id)
     assert spawned["args"][4:14] == (
         "--config",
@@ -1865,6 +1867,7 @@ async def test_new_start_answer_is_the_providers_answer_or_none_when_unknown(tmp
 
 
 async def test_start_session_passes_first_prompt_on_stdin(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTDECK_PUBLIC_URL", "https://live.example")
     monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
     monkeypatch.setattr(
         "agentdeck.providers.codex.inject.gh_shim.worker_path",
@@ -1889,6 +1892,7 @@ async def test_start_session_passes_first_prompt_on_stdin(tmp_path, monkeypatch)
         process_factory=factory,
     )
     assert result.accepted
+    assert "AGENTDECK_PUBLIC_URL" not in spawned["kwargs"]["env"]
     assert spawned["args"] == (
         "codex",
         "exec",
@@ -2967,6 +2971,7 @@ async def test_the_cold_chat_bar_asks_on_a_phone_and_starts_a_new_chat(tmp_path,
     and is remembered; New chat sends the typed text through Continue, refuses a file it
     could not carry, and closes the box once the new chat runs (#4169)."""
     from agentdeck import issue_post
+    from agentdeck.web import routes_actions
 
     app, _gone = _cold_chat_app(tmp_path)
     source = app.state.app_state.sessions["codex:test:sid"]
@@ -3044,6 +3049,24 @@ async def test_the_cold_chat_bar_asks_on_a_phone_and_starts_a_new_chat(tmp_path,
         posts = []
         page.on("request", lambda r: posts.append(r.url) if r.method == "POST" else None)
         await page.locator("#inject-message").fill("Fix the button.")
+        # A refused start says why on a line inside the box, and the text stays (#6334).
+        with monkeypatch.context() as refused:
+            refused.setattr(
+                routes_actions, "_continue_refusal", lambda *_: (routes_actions._RUN_UNKNOWN, None)
+            )
+            await page.locator("#inject-message").press("Enter")
+            why = page.locator("#inject-result")
+            await expect(why).to_contain_text("Could not tell")
+        # htmx shows the new text with the old line's class for a moment (#6381).
+        await expect(why).to_have_class(re.compile(r"\bfailed\b"))
+        assert received == [] and len(posts) == 1
+        posts.clear()
+        await expect(page.locator("#inject-message")).to_have_value("Fix the button.")
+        line = await why.bounding_box()
+        typed = await page.locator("#inject-message").bounding_box()
+        assert line and typed and line["x"] >= 0 and line["x"] + line["width"] <= 390
+        assert line["width"] > 300 and line["y"] >= typed["y"] + typed["height"]
+        assert await why.evaluate("el => el.scrollWidth <= el.clientWidth")
         # An attached file would not reach the new chat, so the start waits for its removal.
         await page.locator("#inject-images").set_input_files(
             files=[{"name": "shot.png", "mimeType": "image/png", "buffer": b"\x89PNG"}]
@@ -3203,6 +3226,7 @@ async def test_continue_chat_leaves_a_link_and_stop_reply_in_the_source_chat(
         )
         page = await context.new_page()
         await page.goto(f"{base_url}/sessions/codex:test:sid")
+        await page.click(".chat-more-open")
         await page.locator("#continue-chat-account").select_option("claude_code:alt")
         pressed_url = page.url
         await page.get_by_role("button", name="Continue in new chat").click()
@@ -3534,6 +3558,7 @@ async def test_a_refused_continue_shows_its_reason_instead_of_a_status_number(
             )
             page = await context.new_page()
             await page.goto(f"{base_url}/sessions/codex:test:sid")
+            await page.click(".chat-more-open")
             control = page.locator(".continue-chat")
             await control.get_by_role("button", name="Continue in new chat").wait_for()
             # The card merges and its worktree goes while the chat page is open.
@@ -3626,6 +3651,7 @@ async def test_continue_chat_control_fits_desktop_and_mobile(tmp_path, monkeypat
                 await page.wait_for_function(
                     "document.body.classList.contains('mobile-session-stack-ready')"
                 )
+            await page.click(".chat-more-open")
             control = page.locator(".continue-chat")
             box = await control.bounding_box()
             layouts.append(
@@ -3698,6 +3724,7 @@ async def test_handoff_button_posts_its_mode_and_swaps_status_at_both_widths(
             )
             page = await context.new_page()
             await page.goto(f"{base_url}/sessions/codex:test:sid")
+            await page.click(".chat-more-open")
             control = page.locator(".continue-chat")
             await control.get_by_role("button", name="Hand off to new chat").click()
             result = control.locator("#continue-session-result.running")
@@ -4287,6 +4314,7 @@ async def test_one_question_takes_one_answer_from_wherever_it_comes(tmp_path, mo
     # #5753: its epic is told the question and the answer from that one claim.
     chat = state.chat_identity_key(session.key)
     assert app.state.db.claimed_answers(chat, ["tok-1"]) == [("tok-1", "q1?", "yes")]
+    assert app.state.db._query("SELECT source FROM question_answer_claims") == [("owner_form",)]
 
     # Replacing the options under the same ID and prompt starts a new question.
     from agentdeck import step_questions
@@ -4322,6 +4350,24 @@ async def test_one_question_takes_one_answer_from_wherever_it_comes(tmp_path, mo
     assert unsure.json()["detail"].startswith("Delivery unknown — check the chat")
     monkeypatch.setattr(provider, "answer_interaction", slow)
     assert (await _answer(app, {"interaction_id": "tok-3", "other__q1": "B"})).status_code == 409
+
+    assert db._query("SELECT source FROM question_answer_claims WHERE answer='A'") == [("unknown",)]
+
+    # An unmarked agent relay and a subsequent identical form retry are not owner evidence.
+    box["now"] = replace(_box(), id="tok-4")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        relay = await client.post(
+            "/api/sessions/codex:test:sid/interaction",
+            json={"interaction_id": "tok-4", "answers": {"q1": "relay"}},
+            headers={"origin": "http://test"},
+        )
+    assert relay.status_code == 200
+    assert (
+        await _answer(app, {"interaction_id": "tok-4", "other__q1": "relay"})
+    ).status_code == 200
+    assert db._query("SELECT source FROM question_answer_claims WHERE answer='relay'") == [
+        ("unknown",)
+    ]
 
     # The same answer twice at once: the second waits for the first, so the first one's
     # refusal cannot drop the claim the second's success stands on.
@@ -5075,7 +5121,7 @@ async def test_new_session_route_and_enter_to_send_ui(tmp_path, monkeypatch):
         # Only the chat's own composer; New work's form appears only on a host with an
         # issue board, so it is left out of the count (#2464).
         outside_new_work = re.sub(
-            r'<details class="new-chat new-work".*?</details>', "", detail.text, flags=re.S
+            r'<(details|dialog) class="new-chat new-work.*?</\1>', "", detail.text, flags=re.S
         )
         assert outside_new_work.count("＋ Attach file") == 1
         assert 'accept="image/' not in detail.text
@@ -7527,6 +7573,7 @@ async def test_question_while_mobile_list_open_keeps_the_list_usable_e2e(
             "htmx.min.js",
             "sse.js",
             "session_bottom_follow.js",
+            "work_dock.js",
             "mobile_session_stack.js",
             "session_navigation.js",
         )
@@ -7535,7 +7582,7 @@ async def test_question_while_mobile_list_open_keeps_the_list_usable_e2e(
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch()
         context = await browser.new_context(
-            viewport={"width": 320, "height": 800}, service_workers="block"
+            viewport={"width": 320, "height": 480}, service_workers="block"
         )
         page = await context.new_page()
         await page.add_init_script(
@@ -8382,6 +8429,7 @@ async def test_mobile_composer_hides_without_a_jump_while_another_box_is_typed_i
                   const tick = document.createElement('input');
                   tick.type = 'checkbox'; tick.id = 'tick';
                   form.before(filler, other, tick);
+                  document.getElementById('chat-more').showPopover();
                   document.getElementById('session-title-editor').open = true;
                 }"""
             )

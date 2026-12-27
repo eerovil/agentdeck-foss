@@ -1,7 +1,10 @@
 import asyncio
 import contextlib
 import json
+import logging
+import os
 import sqlite3
+import subprocess
 import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -13,7 +16,7 @@ from agentdeck import collector as collector_mod
 from agentdeck.collector import Collector
 from agentdeck.config import AppConfig
 from agentdeck.db import HOST_MEMORY_KEEP_DAYS, Db
-from agentdeck.host_stats import DiskUsage, HostStats, HostStatsSampler, _names
+from agentdeck.host_stats import DiskUsage, HostStats, HostStatsSampler, _names, weak_memory_group
 from agentdeck.state import AppState
 
 
@@ -339,3 +342,141 @@ async def test_the_host_loop_records_memory_and_outlives_a_failed_write(tmp_path
             await task
     assert collector.state.host_stats.memory_used_bytes >= 3
     assert _memory_rows(db)[0] == ("2026-12-15T12:01:00+00:00", 2, 7, {"one": 2, "two": None})
+
+
+DECK_GROUPS = ("user.slice", "user-1000.slice", "user@1000.service", "app.slice", "deck.service")
+
+
+def _groups(root: Path, *lows: str) -> dict:
+    """A process in deck.service, under groups with these ``memory.low`` values from the top."""
+    proc, cgroup = root / "proc", root / "cgroup"
+    (proc / "self").mkdir(parents=True, exist_ok=True)
+    (proc / "self" / "cgroup").write_text("0::/" + "/".join(DECK_GROUPS) + "\n")
+    group = cgroup
+    for name, low in zip(DECK_GROUPS, lows, strict=True):
+        group = group / name
+        group.mkdir(parents=True, exist_ok=True)
+        (group / "memory.low").write_text(low + "\n")
+    return {"proc_root": proc, "cgroup_root": cgroup}
+
+
+@pytest.mark.parametrize(
+    ("lows", "weak"),
+    [
+        (("2147483648",) * 5, None),
+        (("max", "max", "2147483648", "3000000000", "2147483648"), None),
+        (("0", "0", "0", "0", "2147483648"), "app.slice"),  # the live deck on 26 Dec 2026
+        (("0", "2147483648", "2147483648", "2147483648", "2147483648"), "user.slice"),
+        (("0", "0", "0", "0", "0"), None),  # staging asks for no protection
+    ],
+)
+def test_weak_memory_group_names_what_undoes_the_protection(tmp_path, lows, weak):
+    assert weak_memory_group(**_groups(tmp_path, *lows)) == weak
+
+
+def test_weak_memory_group_is_quiet_without_groups(tmp_path):
+    assert weak_memory_group(tmp_path, tmp_path) is None
+
+
+async def test_lost_memory_protection_is_logged_once_per_change(monkeypatch, caplog):
+    seen = iter([None, "user.slice", "user.slice", None, "user.slice"])
+    done = asyncio.Event()
+
+    def weak():
+        try:
+            return next(seen)
+        except StopIteration:
+            done.set()
+            return "user.slice"
+
+    monkeypatch.setattr(collector_mod, "weak_memory_group", weak)
+    config = AppConfig()
+    config.polling.host_interval_s = 0.001
+    task = asyncio.create_task(Collector(config, AppState())._host_loop())
+    try:
+        async with asyncio.timeout(2):
+            await done.wait()
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 2
+    assert all("user.slice" in message for message in errors)
+
+
+URESOURCED = """[Global]
+MaxMemoryMin=10%
+#MaxMemoryLow=0
+
+[ActiveUser]
+MemoryMin=250M
+#MemoryLow=0M
+
+[SessionSlice]
+#MemoryMin=250M
+#MemoryLow=0M
+#
+"""
+
+
+@pytest.mark.parametrize("case", ["done", "no root", "missing key"])
+def test_host_memory_protection_script(tmp_path, case):
+    root = Path(__file__).parents[1]
+    conf = tmp_path / "uresourced.conf"
+    conf.write_text(
+        URESOURCED.replace("#MaxMemoryLow=0\n", "") if case == "missing key" else URESOURCED
+    )
+    bin_dir, cgroup = tmp_path / "bin", tmp_path / "cgroup"
+    bin_dir.mkdir()
+    uid = os.getuid()
+    groups = ["user.slice", f"user-{uid}.slice", f"user@{uid}.service", "app.slice"]
+    (cgroup / "/".join(groups)).mkdir(parents=True)
+    # Stands in for uresourced: user.slice gets MaxMemoryLow, the two below it [ActiveUser]'s.
+    (bin_dir / "systemctl").write_text(f"""#!/bin/sh
+cd {cgroup}/user.slice
+low() {{ if grep -q "$1" {conf}; then echo 2147483648; else echo 0; fi; }}
+case "$*" in
+  "--user daemon-reload") echo 2147483648 > {"/".join(groups[1:])}/memory.low ;;
+  "restart uresourced.service")
+    low '^MaxMemoryLow=2G' > memory.low
+    low '^MemoryLow=2G' > {groups[1]}/memory.low
+    low '^MemoryLow=2G' > {groups[1]}/{groups[2]}/memory.low ;;
+esac
+""")
+    (bin_dir / "sudo").write_text("#!/bin/sh\n" + ("exit 1" if case == "no root" else 'exec "$@"'))
+    for tool in bin_dir.iterdir():
+        tool.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "XDG_CONFIG_HOME": str(tmp_path / "config"),
+        "AGENTDECK_URESOURCED_CONF": str(conf),
+        "AGENTDECK_CGROUP_ROOT": str(cgroup),
+        "AGENTDECK_SETTLE_S": "0",
+    }
+
+    def run():
+        script = root / "scripts" / "host_memory_protection.sh"
+        return subprocess.run([script], env=env, capture_output=True, text=True, timeout=20)
+
+    result = run()
+    link = tmp_path / "config/systemd/user/app.slice.d/50-agentdeck-memory.conf"
+    assert "MemoryLow=2G" in link.read_text()
+    if case == "no root":
+        assert result.returncode == 1
+        assert "need root" in result.stderr
+        assert conf.read_text() == URESOURCED
+        return
+    if case == "missing key":
+        assert result.returncode == 1
+        assert result.stderr.strip() == "Still under 2 GB: user.slice"
+        return
+    assert result.returncode == 0, result.stderr
+    changed = conf.read_text()
+    assert changed == URESOURCED.replace("#MaxMemoryLow=0", "MaxMemoryLow=2G").replace(
+        "#MemoryLow=0M", "MemoryLow=2G", 1
+    ).replace("#MemoryLow=0M", "MemoryLow=0M")
+    assert run().returncode == 0
+    assert conf.read_text() == changed
+    assert (tmp_path / "uresourced.conf.before-agentdeck").read_text() == URESOURCED

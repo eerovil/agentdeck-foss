@@ -78,15 +78,10 @@
         {{ view.last_seen }}
       </span>
       {% if view.paused %}<span class="pill paused">paused</span>{% endif %}
-      {% if view.timer.known and not view.timer.firing %}
-        <span class="pill warn">timer stopped</span>
-      {% elif not view.timer.known %}
-        <span class="pill muted" title="systemd could not be asked">timer unknown</span>
-      {% endif %}
     </header>
 
     {% if not view.exists %}
-      <p class="muted small">Nothing has been activated here yet.</p>
+      <p class="muted small">It has not reported yet; the first pass is within a few minutes.</p>
     {% else %}
       <p class="poller-summary">{{ view.summary }}</p>
 
@@ -173,15 +168,6 @@
         </p>
       {% endif %}
 
-      <details class="poller-details" data-keep-open="pollers-{{ view.instance }}-details">
-        <summary>Version and activation</summary>
-        <dl class="small">
-          <dt>contract</dt><dd>{{ view.version.contract if view.version.contract is not none else 'unknown' }}</dd>
-          <dt>config</dt><dd><code>{{ view.version.config[:12] or 'unknown' }}</code></dd>
-          <dt>approved by</dt><dd>{{ view.version.approved_by or 'unknown' }}</dd>
-        </dl>
-      </details>
-
       {# Controls are collapsed by default so a row keeps its height on mobile. #}
       <details class="poller-controls" data-keep-open="pollers-{{ view.instance }}-controls">
         <summary>Controls</summary>
@@ -243,8 +229,8 @@
               <button type="submit">Save worker accounts</button>
             </form>
             <p class="small muted">
-              Written to this instance's <code>overlay.toml</code> and picked up by the next wake —
-              no re-activation. The primary always leads the order.
+              Written to this instance's <code>overlay.toml</code> and picked up by the next wake.
+              The primary always leads the order.
             </p>
           {% endif %}
         {% endif %}

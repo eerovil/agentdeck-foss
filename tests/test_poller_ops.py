@@ -32,24 +32,10 @@ def _instance(tmp_path, name="reference", *, at=None, **state_parts):
     return base
 
 
-def _no_timer(command):
-    return 1, ""
-
-
-def _timer(active=True, next_wake="1780000000000000"):
-    def runner(command):
-        return 0, (
-            f"ActiveState={'active' if active else 'inactive'}\n"
-            f"NextElapseUSecRealtime={next_wake}\nResult=success"
-        )
-
-    return runner
-
-
 # --- reading an instance ---
 
 def test_an_instance_that_was_never_installed_reads_as_such(tmp_path):
-    view = read_instance(tmp_path, "reference", runner=_no_timer)
+    view = read_instance(tmp_path, "reference")
     assert view.exists is False
     assert view.state_label == "not installed"
     assert view.summary == "not installed"
@@ -57,17 +43,16 @@ def test_an_instance_that_was_never_installed_reads_as_such(tmp_path):
 
 def test_a_healthy_instance_reads_as_ok_and_idle(tmp_path):
     _instance(tmp_path)
-    view = read_instance(tmp_path, "reference", now=_NOW, runner=_timer())
+    view = read_instance(tmp_path, "reference", now=_NOW)
     assert view.exists is True
     assert view.state_label == "ok"
     assert view.believable is True
     assert view.summary == "ok"
-    assert view.timer.firing is True
 
 
 def test_a_dead_poller_never_reads_as_current(tmp_path):
     _instance(tmp_path, at=_NOW - timedelta(hours=2))
-    view = read_instance(tmp_path, "reference", now=_NOW, runner=_timer())
+    view = read_instance(tmp_path, "reference", now=_NOW)
     # State and freshness are different questions, and the answer to the second is what matters.
     assert view.state_label == "stale"
     assert view.believable is False
@@ -81,7 +66,7 @@ def test_a_paused_instance_is_visibly_paused_rather_than_looking_dead(tmp_path):
     with store.transaction() as state:
         engine_health.set_paused(state, True, note="release freeze")
         engine_health.record_cycle(state, engine_health.CycleReport(), now=_NOW)
-    view = read_instance(tmp_path, "reference", now=_NOW, runner=_timer())
+    view = read_instance(tmp_path, "reference", now=_NOW)
     assert view.paused is True
     assert view.state_label == "paused"
     assert view.believable is True          # it still wakes, so it stays fresh
@@ -92,13 +77,13 @@ def test_a_paused_instance_is_visibly_paused_rather_than_looking_dead(tmp_path):
 def test_card_records_left_in_state_are_not_shown_as_work(tmp_path):
     """The poller holds no cards since #3732; an old record is history, not a worker."""
     _instance(tmp_path, issues={"store#5": {"status": "In progress", "blocked_by": ["store#4"]}})
-    view = read_instance(tmp_path, "reference", now=_NOW, runner=_timer())
+    view = read_instance(tmp_path, "reference", now=_NOW)
     assert "working" not in view.summary and "blocked" not in view.summary
 
 
 def test_a_degraded_instance_names_its_reasons(tmp_path):
     _instance(tmp_path, _report={"worker_backend_ok": False, "state_fallback": True})
-    view = read_instance(tmp_path, "reference", now=_NOW, runner=_timer())
+    view = read_instance(tmp_path, "reference", now=_NOW)
     assert view.state_label == "degraded"
     assert "worker-delivery-degraded" in view.reasons
     assert "state-fallback" in view.reasons
@@ -106,14 +91,14 @@ def test_a_degraded_instance_names_its_reasons(tmp_path):
 
 def test_a_budget_hold_is_shown_without_being_called_ill_health(tmp_path):
     _instance(tmp_path, _report={"budget_holds": 2})
-    view = read_instance(tmp_path, "reference", now=_NOW, runner=_timer())
+    view = read_instance(tmp_path, "reference", now=_NOW)
     assert view.budget_holding is True
     assert view.state_label == "ok"
 
 
 def test_errors_and_the_last_failure_are_surfaced(tmp_path):
     _instance(tmp_path, _report={"errors": ["gh: server error 502"]})
-    view = read_instance(tmp_path, "reference", now=_NOW, runner=_timer())
+    view = read_instance(tmp_path, "reference", now=_NOW)
     assert view.errors == ("gh: server error 502",)
     assert view.last_error == "gh: server error 502"
 
@@ -121,47 +106,22 @@ def test_errors_and_the_last_failure_are_surfaced(tmp_path):
 def test_a_failure_later_wakes_ran_past_is_dated_and_no_longer_current(tmp_path):
     """A weeks-old "Last failure" read as today's on the page (#2384)."""
     _instance(tmp_path, at=_NOW - timedelta(days=19), _report={"errors": ["drift"]})
-    failing = read_instance(tmp_path, "reference", now=_NOW - timedelta(days=19), runner=_timer())
+    failing = read_instance(tmp_path, "reference", now=_NOW - timedelta(days=19))
     assert failing.last_error_current is True
     assert failing.last_error_when == "0s ago"
 
     _instance(tmp_path)
-    view = read_instance(tmp_path, "reference", now=_NOW, runner=_timer())
+    view = read_instance(tmp_path, "reference", now=_NOW)
     assert view.last_error == "drift"
     assert view.last_error_when == "19d ago"
     assert view.last_error_current is False
-
-
-def test_the_version_surface_reads_the_record_a_single_apply_writes(tmp_path):
-    """The page shows three facts from the record an apply writes (#2157)."""
-    base = _instance(tmp_path)
-    (base / "activation.json").write_text(
-        '{"contract": 1, "activated_by": "owner", "config_fingerprint": "def456",'
-        ' "binding_fingerprint": "b", "fingerprint": "d"}'
-    )
-    view = read_instance(tmp_path, "reference", now=_NOW, runner=_timer())
-    assert view.version == {"contract": 1, "config": "def456", "approved_by": "owner"}
-
-
-def test_a_timer_systemd_cannot_answer_about_is_unknown_not_off(tmp_path):
-    _instance(tmp_path)
-    view = read_instance(tmp_path, "reference", now=_NOW, runner=_no_timer)
-    assert view.timer.known is False
-    assert view.timer.firing is False       # unknown is not a claim that it is running
-
-
-def test_a_stopped_timer_is_visible(tmp_path):
-    _instance(tmp_path)
-    view = read_instance(tmp_path, "reference", now=_NOW, runner=_timer(active=False))
-    assert view.timer.known is True
-    assert view.timer.firing is False
 
 
 def test_unreadable_durable_state_is_a_fact_not_a_broken_page(tmp_path):
     base = tmp_path / "instances" / "broken"
     base.mkdir(parents=True)
     (base / "state.json").write_text('{"schema_version": 99, "data": {}}')
-    view = read_instance(tmp_path, "broken", runner=_no_timer)
+    view = read_instance(tmp_path, "broken")
     assert view.exists is True
     assert view.errors
 
@@ -169,7 +129,7 @@ def test_unreadable_durable_state_is_a_fact_not_a_broken_page(tmp_path):
 def test_every_installed_instance_is_listed_in_name_order(tmp_path):
     _instance(tmp_path, "trailhead")
     _instance(tmp_path, "agentdeck")
-    views = read_all(tmp_path, now=_NOW, runner=_timer())
+    views = read_all(tmp_path, now=_NOW)
     assert [view.instance for view in views] == ["agentdeck", "trailhead"]
 
 
@@ -186,7 +146,7 @@ def _state(root):
 def test_pausing_takes_effect_immediately(tmp_path):
     _instance(tmp_path)
     set_paused(tmp_path, "reference", True, by="eero")
-    view = read_instance(tmp_path, "reference", now=_NOW, runner=_timer())
+    view = read_instance(tmp_path, "reference", now=_NOW)
     # The pause is durable state the next wake honours, and says who pressed it.
     assert view.paused is True
     assert "eero" in view.pause_note
@@ -197,16 +157,16 @@ def test_pausing_twice_is_still_one_pause(tmp_path):
     _instance(tmp_path)
     set_paused(tmp_path, "reference", True, by="eero")
     set_paused(tmp_path, "reference", True, by="eero")
-    assert read_instance(tmp_path, "reference", now=_NOW, runner=_timer()).paused is True
+    assert read_instance(tmp_path, "reference", now=_NOW).paused is True
     set_paused(tmp_path, "reference", False)
-    assert read_instance(tmp_path, "reference", now=_NOW, runner=_timer()).paused is False
+    assert read_instance(tmp_path, "reference", now=_NOW).paused is False
 
 
 def test_resuming_clears_the_pause(tmp_path):
     _instance(tmp_path)
     set_paused(tmp_path, "reference", True)
     set_paused(tmp_path, "reference", False)
-    assert read_instance(tmp_path, "reference", now=_NOW, runner=_timer()).paused is False
+    assert read_instance(tmp_path, "reference", now=_NOW).paused is False
 
 
 # --- the words an operator reads ---

@@ -58,7 +58,6 @@ from ..titles import normalize_agent_title, title_evidence_signature
 from ..wake_on import (
     KIND_COMMIT,
     KIND_DEPLOYMENT,
-    KIND_REVIEW,
     WATCH_UNAVAILABLE,
     WakeRequest,
     WakeRequestError,
@@ -102,10 +101,25 @@ async def get_presence(request: Request) -> dict:
     return _presence_payload(request)
 
 
+class PagePresence(BaseModel):
+    page: str = Field(min_length=1, max_length=80)
+    seq: int = Field(gt=0)
+    work: str = ""
+    leg: str = ""
+    work_idle: float = Field(ge=0)
+    chat_idle: float = Field(ge=0)
+    input: bool = False
+
+
 @router.post("/presence")
-async def report_presence(request: Request) -> dict:
+async def report_presence(request: Request, report: PagePresence | None = None) -> dict:
     """Record real browser input; the server clock is authoritative."""
-    get_state(request).report_operator_input()
+    state = get_state(request)
+    if report:
+        state.report_page("w:" + report.page, report.seq, report.work, "", report.work_idle)
+        state.report_page("c:" + report.page, report.seq, "", report.leg, report.chat_idle)
+    if not report or report.input:
+        state.report_operator_input()
     return _presence_payload(request)
 
 
@@ -332,24 +346,20 @@ async def get_session_interaction(request: Request, session_key: str) -> dict:
 
 @router.get("/usage")
 async def get_usage(request: Request) -> dict:
+    from .render import usage_gap
+
     state = get_state(request)
+    gap = usage_gap(request.app.state.accounts, state)
     return {
         "stale_after_s": state.usage_stale_after_s,
+        # The top bar's figure for all accounts together, which the owner calls token
+        # pressure or token pace (#6171); None when no account's week can be read.
+        "token_pressure_hours": gap.hours if gap else None,
         "usage": [
             jsonable_encoder(state.usage[account_key])
             for account_key in sorted(state.usage)
         ],
     }
-
-
-@router.get("/review-asked")
-async def get_review_asked(request: Request, pull: str) -> dict:
-    """Whether a review of ``pull`` (``owner/repo#n``) was asked for yet, at any head: the
-    helper checks run only before that (#4726, ``pre_review_helpers.review_asked``)."""
-    from .. import review_history
-
-    events = get_state(request).review_events(pull.strip().lower())
-    return {"pull": pull, "asked": any(item.kind == review_history.ASKED for item in events)}
 
 
 @router.get("/host-stats")
@@ -1255,8 +1265,8 @@ async def put_work_resolution(
 
 # --- Steps for a person ---------------------------------------------------
 # What a Work's agent left for a person while it also waits on a timer, a deploy or its own work
-# (#5039): root commands, a login, a yes/no question. The front-page row shows their count
-# beside what the agent waits on; the Work page is unchanged (the owner's pick). The agent
+# (#5039): root commands, a login, a yes/no question. The Work is under Needs answer with the
+# first as its line, also while it waits for something else (#6346, the owner's pick). The agent
 # replaces the whole list with each PUT and clears it with an empty one or DELETE; a person's
 # own message to the chat clears it as well (``Db.note_person_message``).
 
@@ -1692,12 +1702,6 @@ async def post_session_wake_on(
         fields = parse_request(**body.model_dump())
     except WakeRequestError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    router_service = getattr(request.app.state, "work_router", None)
-    if fields.get("kind") == KIND_REVIEW and getattr(router_service, "reviewer_off", False):
-        # No verdict can ever come (#3849): the wait would only run out its timeout.
-        from ..review_refs import REVIEWER_OFF_TEXT
-
-        raise HTTPException(status_code=409, detail=REVIEWER_OFF_TEXT)
     seen: dict = {}
     if fields.get("kind") == KIND_DEPLOYMENT:
         # The deploys the deck already stored for it (#3584), so the agent never reads the
@@ -1771,7 +1775,7 @@ async def delete_session_wake_on(
     held = [item.id for item in service.registry.for_chat(chat_id)]
     if id is not None and id not in held:
         raise HTTPException(status_code=404, detail="no such wait on this chat")
-    service.registry.remove([id] if id is not None else held)
+    service.registry.remove([id] if id is not None else held, outcome="cancelled")
     return _wake_on_payload(request, session_key, service)
 
 

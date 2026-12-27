@@ -204,15 +204,18 @@ def test_worktree_root_is_the_named_folder():
 # --- whether to stop it ----------------------------------------------------------------------
 
 
-def _decide(container, owner, chats, done=None, *, min_age_s=3600):
+def _decide(container, owner, chats, done=None, *, min_age_s=3600, closed=None, waiting=False):
     return containers.decide(
         container,
         owner,
         now=NOW,
         chat=chats.get,
         work_done=lambda work_id: (done or {}).get(work_id),
+        work_closed=lambda work_id: (closed or {}).get(work_id),
         idle_after_s=24 * 3600,
+        closed_quiet_s=3600,
         min_age_s=min_age_s,
+        waiting=waiting,
     )
 
 
@@ -242,6 +245,36 @@ def test_an_ambiguous_or_workless_chat_never_stops_by_the_finish_rule():
     assert _decide(_box(), OWNED, unclear, {"w1": True}).stop == ""
     pair = {"k1": ChatFacts(False, recent, ("w1",)), "k2": ChatFacts(False, recent, ())}
     assert _decide(_box(), TWO, pair, {"w1": True}).stop == ""
+
+
+def test_a_closed_work_without_the_press_stops_its_container_after_a_quiet_hour():
+    """#6385: 84% of closed Works never get a Finish press."""
+    hour = NOW - timedelta(hours=1)
+    quiet = {"k1": ChatFacts(False, hour, ("w1", "w2"))}
+    both = {"w1": True, "w2": True}
+    assert _decide(_box(), OWNED, quiet, closed=both).stop == containers.STOP_CLOSED
+    # One Work open or unread, or the chat waiting on a wake-on, keeps it.
+    assert _decide(_box(), OWNED, quiet, closed={"w1": True, "w2": False}).stop == ""
+    assert _decide(_box(), OWNED, quiet, closed={"w1": True}).stop == ""
+    assert _decide(_box(), OWNED, quiet, closed=both, waiting=True).stop == ""
+    # Active within the hour, working, activity unknown, or Works unclear: kept.
+    for facts in (
+        ChatFacts(False, hour + timedelta(seconds=1), ("w1",)),
+        ChatFacts(True, hour, ("w1",)),
+        ChatFacts(False, None, ("w1",)),
+        ChatFacts(False, hour, ("w1",), works_known=False),
+        ChatFacts(False, hour, ()),
+    ):
+        assert _decide(_box(), OWNED, {"k1": facts}, closed=both).stop == "", facts
+    # Every owning chat must be quiet, and one the deck cannot read keeps it.
+    pair = {"k1": quiet["k1"], "k2": ChatFacts(False, NOW, ("w1",))}
+    assert _decide(_box(), TWO, pair, closed=both).stop == ""
+    assert _decide(_box(), TWO, quiet, closed=both).stop == ""
+    assert _decide(_box(days=0), OWNED, quiet, closed=both).why == "started recently"
+    # The older rules still win, waiting or not.
+    assert _decide(_box(), OWNED, quiet, both, waiting=True).stop == containers.STOP_FINISHED
+    idle = {"k1": ChatFacts(False, IDLE, ("w1",))}
+    assert _decide(_box(), OWNED, idle, waiting=True).stop == containers.STOP_IDLE
 
 
 def test_idle_chats_stop_it_and_a_working_unknown_or_young_one_never_does():
@@ -450,11 +483,33 @@ async def test_sweep_reads_verifications_without_requesting_release_proof(tmp_pa
     assert inputs.verifying == frozenset({W1})
 
 
+async def test_folders_are_looked_up_once_each_and_never_on_the_event_loop(tmp_path, monkeypatch):
+    """#6340: one lookup per chat ever seen held every page for 850 ms."""
+    import threading
+
+    looked = []
+    real = containers.worktree_root
+
+    def lookup(path):
+        looked.append((path, threading.get_ident()))
+        return real(path)
+
+    monkeypatch.setattr(containers, "worktree_root", lookup)
+    cwds = {"a:1": WT, "a:2": WT, "a:3": WT + "/src", "a:4": os.path.dirname(WT)}
+    sweep, _ = _sweep(tmp_path, [], _Projection({}), tokens={"token": "a:1"}, cwds=cwds)
+    inputs = await sweep._inputs()
+    assert inputs.sessions_by_worktree == {WT: ["a:1", "a:2", "a:3"]}
+    assert inputs.sessions_by_owner == {containers.owner_id("token"): "a:1"}
+    assert sorted(path for path, _ in looked) == sorted(set(cwds.values()))
+    assert threading.get_ident() not in {ident for _, ident in looked}
+
+
 async def test_work_done_needs_the_issue_closed_now_and_a_finish_for_that_close(tmp_path):
     sweep, _ = _sweep(tmp_path, [], _Projection({}))
     inputs = await sweep._inputs()
     sweep._project(inputs, [])
     assert sweep._work_done(inputs, W1) is None  # nothing read: never finished
+    assert sweep._work_closed(inputs, W1) is None
     closed = NOW - timedelta(days=1)
     cutoff = NOW - timedelta(days=30)
     inputs.issues = {
@@ -464,16 +519,20 @@ async def test_work_done_needs_the_issue_closed_now_and_a_finish_for_that_close(
     inputs.signoffs = (cutoff, {W1: (closed, closed + FINISH_SLACK / 2)})
     # The runtime's job queue unread: a verification may be running, so not finished.
     assert sweep._work_done(inputs, W1) is None
+    assert sweep._work_closed(inputs, W1) is None
     inputs.verifying = frozenset()
     assert sweep._work_done(inputs, W1) is True
     # Pass note 2: reopened since its Finish, so its stored finish is not current.
     assert sweep._work_done(inputs, W2) is False
+    assert sweep._work_closed(inputs, W2) is False
     # Closed again later: the old Finish was for the earlier close.
     inputs.issues[W1] = {"state": "closed", "closedAt": (closed + timedelta(hours=5)).isoformat()}
     assert sweep._work_done(inputs, W1) is False
+    assert sweep._work_closed(inputs, W1) is True  # closed all the same (#6385)
     inputs.issues[W1] = {"state": "closed", "closedAt": closed.isoformat()}
     inputs.verifying = frozenset({W1})
     assert sweep._work_done(inputs, W1) is False
+    assert sweep._work_closed(inputs, W1) is False
 
 
 async def test_chat_facts_use_every_membership_every_leg_and_flag_ambiguous_ones(tmp_path):
@@ -745,6 +804,62 @@ async def test_a_restart_or_a_let_go_keeps_owners_and_lists_an_open_works_contai
     running[:] = list(boxes)
     assert "could not read the chats" in (await sweep.stop_unowned("4" * 64))["reason"]
     db.close()
+
+
+async def test_the_sweep_stops_a_closed_works_container_but_not_its_leftover_programs(
+    monkeypatch, tmp_path
+):
+    """#6385: closed with no Finish and quiet two hours. The runtime is asked to check the
+    quiet hour again; an open or unreadable wake-on keeps the container; the chat's leftover
+    programs still wait for the press or the idle day."""
+    last = NOW - timedelta(hours=2)
+    sweep, _ = _sweep(
+        tmp_path,
+        [_session("acct:s1", last=last)],
+        _Projection({"chat:acct:s1": (W1,)}),
+        tokens={"tok": "acct:s1"},
+    )
+    owner = containers.owner_id("tok")
+    asked = []
+
+    async def list_running():
+        return [_tagged(owner=owner)]
+
+    async def finish_facts(inputs, work_ids):
+        inputs.issues = {W1: {"state": "closed", "closedAt": last.isoformat()}}
+        inputs.signoffs = (NOW - timedelta(days=30), {})
+        inputs.verifying = frozenset()
+
+    async def list_scopes():
+        old = (NOW - timedelta(days=2)).timestamp()
+        return [{"unit": "u", "owner": owner, "oldest_at": old, "procs": []}], ""
+
+    async def runtime(body):
+        asked.append(body)
+        return {"stopped": True}
+
+    waits = []
+    sweep._app.state.collector = SimpleNamespace(initial_scans_finished=lambda: True)
+    sweep._app.state.wake_on = SimpleNamespace(
+        registry=SimpleNamespace(open_chat_ids=lambda: frozenset(waits))
+    )
+    sweep._finish_facts, sweep._list_scopes, sweep._runtime = finish_facts, list_scopes, runtime
+    monkeypatch.setattr(containers, "list_running", list_running)
+    monkeypatch.setattr(sweep, "_now", lambda: NOW)
+    assert (await sweep.sweep()).stopped == ("proto",)
+    assert asked[0]["reason"] == "work_closed" and asked[0]["idle_after_s"] == 3600
+    assert sweep.scope_report.left == (("u", "its chats are still in use"),)
+
+    asked.clear()
+    waits.append("chat:acct:s1")
+    assert (await sweep.sweep()).stopped == ()
+
+    def unreadable():
+        raise OSError("wake-ons unreadable")
+
+    sweep._app.state.wake_on.registry.open_chat_ids = unreadable
+    assert (await sweep.sweep()).stopped == ()
+    assert asked == []
 
 
 async def test_a_moved_chats_old_leg_does_not_hold_back_its_idle_stop(tmp_path):

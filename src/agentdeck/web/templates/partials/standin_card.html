@@ -1,0 +1,13 @@
+{#- The stand-in on the chats front page (#6150), a round button before the helpers (#6336). `si`
+    is `standin.report`, None when unread. The number is what it left for the person. -#}
+{%- set on = si and si.switch.enabled -%}
+{%- set state = "trouble" if not si else "off" if not on else "working" if si.reading else "resting" -%}
+{%- set line -%}
+{%- if not si %}Status unavailable.
+{%- elif not on %}Off. Every question waits for you.
+{%- elif si.reading %}Reading a question, #{{ si.reading.work.number }} {{ si.reading.title }}
+{%- elif si.last %}Answered #{{ si.last.work.number }}: “{{ si.last.answer }}”
+{%- else %}On. No answers yet.{% endif -%}
+{%- endset -%}
+<a class="hp is-{{ state }}" href="/standin" aria-label="Stand-in: {{ state }}{% if si and si.left %}, {{ si.left }} left for you{% endif %}" title="Stand-in: {{ line }}
+{%- if si %} ({{ si.left }} left for you, {{ si.merge }} wait for Merge, {{ si.answered }} answered){% endif %}">🤖{% if si and si.left %}<b class="hp-count">{{ si.left }}</b>{% endif %}</a>

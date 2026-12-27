@@ -7,6 +7,7 @@ from fastapi.responses import HTMLResponse
 
 from ..chat_transcript import load_chat_transcript_before
 from ..providers import PROVIDERS
+from .background_view import chat_background
 from .deps import (
     get_accounts,
     get_state,
@@ -76,6 +77,19 @@ async def transcript_earlier(
         chat_id=state.chat_identity_key(session.key),
     )
     return HTMLResponse(html)
+
+
+@router.get("/sessions/{session_key}/background", response_class=HTMLResponse)
+async def chat_background_list(request: Request, session_key: str) -> HTMLResponse:
+    """What the chat has running or scheduled, read when its panel opens (#6137)."""
+    resolve_session(request, session_key)
+    listed = await chat_background(request.app, session_key)
+    url = f"/partials/sessions/{session_key}/background"
+    return get_templates(request).TemplateResponse(
+        request,
+        "partials/background_list.html",
+        {"listed": listed, "refresh_url": url, "owner": "this chat"},
+    )
 
 
 @router.get("/sessions/{session_key}/diff", response_class=HTMLResponse)

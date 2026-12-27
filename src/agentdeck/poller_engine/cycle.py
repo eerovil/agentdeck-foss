@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from . import authorization as auth
-from . import bug_reports, config, health, scheduled_work
+from . import bug_reports, health, scheduled_work
 from . import extensions as ext
 from .health import CycleReport, HealthVerdict
 from .ports import CommentBody, Effect, EffectKind, EnginePort
@@ -42,8 +42,8 @@ class CycleOutcome:
     effects: list[Effect] = field(default_factory=list)
     log: list[str] = field(default_factory=list)
     halted: str | None = None  # the cycle refused to run (drift / paused / query reserve)
-    # The wake ran, with its live GitHub reads declined because the webhook streams proved
-    # there was nothing to read (#1673). Not `halted`: durable state still moved.
+    # The wake ran without reading GitHub, because one read it recently enough (#1673).
+    # Not `halted`: durable state still moved.
     quiet: str = ""
 
 
@@ -58,14 +58,13 @@ def run_cycle(
     mode: ext.Mode = ext.Mode.LIVE,
     policy: auth.Policy | None = None,
     proposal_daily_cap: int | None = None,
-    webhook_skip_s: int = config.DEFAULT_WEBHOOK_SKIP_S,
-    webhook_quiet: bool = False,
+    github_every_s: int = 0,
     spec_only_label: str = "",
 ) -> CycleOutcome:
     """Run one wake and return what it did (see module docstring).
 
-    ``drift`` is the fail-closed signal from the config/engine fingerprint check
-    (#108/#116): when set, the cycle records health and does nothing else.
+    ``drift`` says why the project's settings cannot be used: when set, the cycle records it
+    in the project's health and does nothing else.
     ``enabled_extensions`` are the project's extensions (#179); one loaded refused stays in the
     list because it is still what this project enables — it simply answers nothing, at any hook
     (#2158). ``mode`` is live or shadow, and in shadow mode nothing an extension asks for is
@@ -75,10 +74,8 @@ def run_cycle(
     extension may cause an issue to be *opened* (#393). Naming none permits none.
     ``proposal_daily_cap`` is the ceiling on extension-proposed issues opened in one UTC day
     (#371).
-    ``webhook_quiet`` is the host's claim that the webhook streams prove nothing new landed for
-    this instance and the watcher writing them is alive (#1631). It is a *hint the engine may
-    decline*: with the ``webhook_skip_s`` policy knob on and a full wake recent enough, the wake
-    declines its live GitHub reads — and only those (#1673).
+    ``github_every_s`` is how long after a full wake the next ones leave GitHub unread, and only
+    GitHub (#1673); zero reads it every time.
     ``spec_only_label`` is the project's spec-only label, which an ``open-work`` proposal may ask
     to be opened under (#2874). Naming none refuses such a proposal rather than opening it as a
     build nobody approved.
@@ -91,7 +88,7 @@ def run_cycle(
         if drift:
             report.drift = drift
             outcome.halted = "drift"
-            outcome.log.append(f"cycle refused: {drift} drift — fail closed")
+            outcome.log.append(f"cycle refused: {drift}")
             _finish(state, outcome, now=now)
             return outcome
 
@@ -104,14 +101,12 @@ def run_cycle(
         load = store.last_load
         report.state_fallback = load.used_backup
 
-        quiet_skip = _webhook_skip(
-            state, now=now, webhook_skip_s=webhook_skip_s, webhook_quiet=webhook_quiet
+        # A scheduled run falling due is read for at once (#2517): filing it needs a live read
+        # of the previous one.
+        quiet = _read_recently(state, now=now, github_every_s=github_every_s) and not (
+            scheduled_work.due(state, now)
         )
-        if quiet_skip and scheduled_work.due(state, now):
-            # A scheduled run falling due is local news (#2517): nothing on GitHub changes
-            # when a clock does, and filing the run needs a live read of the previous one.
-            quiet_skip = None
-        budget_halt = port.live_queries_halt(stale_reading_ok=bool(quiet_skip))
+        budget_halt = port.live_queries_halt(stale_reading_ok=quiet)
         if budget_halt:
             halt_reason, _, reading_source = budget_halt.partition(": ")
             outcome.halted = halt_reason
@@ -120,14 +115,11 @@ def run_cycle(
             outcome.log.append(f"{budget_name} reserve reached{source_note} — live wake deferred")
             _finish(state, outcome, now=now)
             return outcome
-        if quiet_skip:
-            # The skip is of the *live GitHub queries*, not of the wake (#1673): what waits
-            # for the ceiling is discovery, the only thing the webhook streams are evidence of.
-            outcome.quiet = "webhook-quiet"
-            outcome.log.append(quiet_skip)
+        if quiet:
+            # Only the live GitHub reads are skipped (#1673); local work is looked at every time.
+            outcome.quiet = "read-recently"
         else:
-            # Any wake past this point runs live GitHub queries, and this stamp is what bounds
-            # how long a quiet skip may trust the streams (#1631).
+            # Any wake past this point runs live GitHub queries; the next read waits from here.
             state["last_live_wake"] = now.astimezone(UTC).isoformat()
 
         installed = list(enabled_extensions or [])
@@ -167,44 +159,19 @@ def _finish(state: dict, outcome: CycleOutcome, *, now: datetime) -> None:
     outcome.verdict = health.evaluate(state, now=now)
 
 
-# How the host offers the quiet hint to the pinned engine artifact (#1631). An environment
-# variable rather than a CLI flag, deliberately: the wake script comes from the checkout while
-# the artifact is pinned, and an unknown flag would make an older engine refuse every wake,
-# where an unknown variable is simply ignored — version skew in either direction degrades to
-# full polling.
-WEBHOOK_QUIET_ENV = "AGENTDECK_POLLER_WEBHOOK_QUIET"
+def _read_recently(state: dict, *, now: datetime, github_every_s: int) -> bool:
+    """Whether a wake read GitHub within ``github_every_s``.
 
-
-def _webhook_skip(
-    state: dict, *, now: datetime, webhook_skip_s: int, webhook_quiet: bool
-) -> str | None:
-    """Why this wake may skip its live GitHub queries, or None to run them (#1631).
-
-    Three conditions, and every one that cannot be proved runs the full wake — the failure
-    mode always points toward more polling. The host proved two of them before offering
-    ``webhook_quiet`` (no new deliveries on this instance's streams, and a fresh heartbeat
-    from the watcher writing them); the engine owns the third: a *full* wake recent enough
-    that trusting an at-most-once delivery channel stays bounded by ``webhook_skip_s``. A
-    missing, unreadable or future ``last_live_wake`` stamp is no evidence, not a skip.
+    A missing, unreadable or future ``last_live_wake`` stamp is no proof of that, so such a
+    wake reads.
     """
-    if webhook_skip_s <= 0 or not webhook_quiet:
-        return None
-    stamp = str(state.get("last_live_wake") or "")
-    if not stamp:
-        return None
     try:
-        last = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        last = datetime.fromisoformat(str(state.get("last_live_wake") or ""))
     except ValueError:
-        return None
+        return False
     if last.tzinfo is None:
         last = last.replace(tzinfo=UTC)
-    age = (now - last).total_seconds()
-    if not 0 <= age < webhook_skip_s:
-        return None
-    return (
-        f"webhook streams quiet ({int(age)}s since the last full wake, "
-        f"ceiling {webhook_skip_s}s) — live wake skipped"
-    )
+    return 0 <= (now - last).total_seconds() < github_every_s
 
 
 def _do(port: EnginePort, outcome: CycleOutcome, effect: Effect) -> bool:
@@ -392,13 +359,9 @@ def _observe(
 def _observe_context(state: dict, *, extension: str = "", quiet: bool = False) -> dict:
     """What an observe hook may see: its own settled keys, its memory and the quiet fact.
 
-    ``quiet`` is the engine's own decision for this wake, not the host's raw hint: the hint
-    says the streams look silent, and the engine still forces a full wake once
-    ``webhook_skip_s`` has elapsed. An extension reading the hint would skip exactly the wake
-    that exists to bound trusting an at-most-once channel, so it is told the decision instead.
-
-    It matters because an extension's GitHub reads are its own — a different token, outside the
-    engine's port — so the quiet skip could never reach them.
+    ``quiet`` is the engine's own decision for this wake (``_read_recently``). It matters
+    because an extension's GitHub reads are its own — a different token, outside the engine's
+    port — so the quiet skip could never reach them.
 
     ``settled`` is every proposal key this extension has already had decided — opened, or
     staged in the manual inbox — with the ``ext:<name>:`` namespace stripped, because a key only
@@ -413,7 +376,7 @@ def _observe_context(state: dict, *, extension: str = "", quiet: bool = False) -
         "settled": sorted(_settled_keys(state, extension)) if extension else [],
         # What this extension's last live observe asked to be handed back (#2691).
         "memory": extension_memory(state, extension),
-        # True when this wake trusted the webhook streams and asked GitHub nothing. An
+        # True when this wake asked GitHub nothing. An
         # extension that reads GitHub should do the same, and must treat it as "not read"
         # rather than "nothing there".
         "quiet": bool(quiet),

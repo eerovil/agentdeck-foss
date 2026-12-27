@@ -6,40 +6,31 @@ whole entry point. It exposes the host operations:
 
 * ``inspect`` — the offline configuration check (#177 stage 1). No network, no secrets, so
   it is safe to run against every checked-in Manifest before a deploy.
-* ``activate`` — dry-run, or apply: resolve the board once, provision, publish the binding (#2157).
+* ``set-up`` — the same check, then the labels a new project's repositories need (#6096).
 * ``cycle`` — one wake (#176).
 * ``propose`` — stage one operator-supplied reference through an extension for the next wake.
 * ``contract-test`` — check an extension program against the hook protocol (#179).
 * ``reap-worktrees`` — list, and only on request release, the host worktrees no Work
   claims. Operator-driven and dry-run by default; no wake ever calls it.
 
-``cycle`` composes the pieces: the config layer loads what was activated and proves it has not
-drifted, and the GitHub adapter supplies the reads and performs the effects. The engine holds no
-cards and starts no workers: the deck runs every Work (#3732).
+``cycle`` composes the pieces: the config layer loads and checks the two settings files, and
+the GitHub adapter supplies the reads and performs the effects. The engine holds no cards and
+starts no workers: the deck runs every Work (#3732).
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import os
-import shutil
 import sys
 import tempfile
-from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
 from . import authorization as auth
 from . import config, extensions, github, github_authority, reaper
-
-_ADAPTER_MISSING = (
-    "this engine has no host adapter installed, so {op} cannot run.\n"
-    "The adapter implements EnginePort (real GitHub reads, worker delivery, and the\n"
-    "effects the engine declares) and lands with the activation state machine (#180)."
-)
 
 
 def allowed_hooks(manifest) -> dict:
@@ -53,12 +44,12 @@ def allowed_hooks(manifest) -> dict:
 def _enabled_extensions(manifest, overlay, *, wake=False) -> tuple[list, list]:
     """The extension programs this Manifest enables, and everything wrong with finding them.
 
-    Offline and at activation, an extension that has no hook allow-list, cannot be found, will
-    not say what it implements, or lacks an allowed hook is a problem rather than a silent
-    omission: a project that activates believing something is being watched, when nothing is,
-    is worse than one that refuses to activate. A ``wake`` loads the same extension refused
-    instead — reported degraded, invoked at no hook — because one broken extension must not
-    stop an otherwise healthy poller, and a refused release gate still holds its release.
+    Offline, an extension that has no hook allow-list, cannot be found, will not say what it
+    implements, or lacks an allowed hook is a problem rather than a silent omission: a project
+    set up believing something is being watched, when nothing is, is worse than one refused. A
+    ``wake`` loads the same extension refused instead — reported degraded, invoked at no hook —
+    because one broken extension must not stop an otherwise healthy poller, and a refused
+    release gate still holds its release.
     """
     roots = [Path(path).expanduser() for path in (overlay.checkouts or {}).values()]
     shared = [Path(overlay.extensions_dir).expanduser()] if overlay.extensions_dir else []
@@ -83,17 +74,23 @@ def _extension_table(draft) -> tuple[dict, list]:
     )
 
 
-def _cmd_inspect(args: argparse.Namespace) -> int:
+def _inspected(args: argparse.Namespace) -> config.Draft:
+    """The offline check with each enabled extension's own settings check in it."""
     first = config.inspect(args.manifest, args.overlay)
     validators, discovery_problems = _extension_table(first)
     draft = config.inspect(args.manifest, args.overlay, extension_validators=validators)
     draft.report.extend(discovery_problems)
+    return draft
+
+
+def _cmd_inspect(args: argparse.Namespace) -> int:
+    draft = _inspected(args)
     if draft.ok:
         print(f"ok: contract {draft.manifest.contract}, {len(draft.manifest.repos)} repositories")
         return 0
     # Collect-all: every problem at once, so one run tells the whole story (#177).
     print(draft.report.render(), file=sys.stderr)
-    print(f"\n{len(draft.report)} problem(s); nothing will activate until they are fixed",
+    print(f"\n{len(draft.report)} problem(s); the project cannot run until they are fixed",
           file=sys.stderr)
     return 1
 
@@ -220,7 +217,6 @@ def _adapter(loaded: config.PollerConfig) -> github.GitHubAdapter:
     return github.GitHubAdapter(
         org=loaded.manifest.board.org,
         issue_repos=loaded.manifest.issue_repos(),
-        project_number=loaded.manifest.board.project_number,
         ownership_label=loaded.manifest.board.ownership_label,
         comment_guide=loaded.manifest.comment_guide,
         api=gh,
@@ -230,29 +226,23 @@ def _adapter(loaded: config.PollerConfig) -> github.GitHubAdapter:
     )
 
 
+# How often a project's passes read GitHub; a timed task that is due is read for
+# at once. Local work (bug report files, Sentry, alerts) is looked at on every pass.
+GITHUB_READ_EVERY_S = 300
+
+
 def _cmd_cycle(args: argparse.Namespace) -> int:
-    """One wake: load what was activated, run the cycle, and log what it did."""
-    from .cycle import WEBHOOK_QUIET_ENV, run_cycle
+    """One wake: read the settings, run the cycle, and log what it did."""
+    from .cycle import run_cycle
     from .state import EnginePaths, StateStore
 
     try:
-        loaded = config.load(args.manifest, args.overlay, args.binding)
-    except config.DriftError as exc:
-        # Fail closed: what is on disk is not what was approved (#109). Record the refusal as
-        # a health fact before returning, or the instance simply goes quiet — and a quiet
-        # instance reads as stale rather than as refused, which is the exact confusion #107's
-        # health record exists to prevent.
+        loaded = config.load(args.manifest, args.overlay)
+    except config.ConfigError as exc:
+        # Settings this host cannot use stop this project alone, and its health says why, or it
+        # would simply go quiet and read as stale (#107).
         print(exc.report.render(), file=sys.stderr)
         _record_drift(args, exc)
-        return 75  # EX_TEMPFAIL: re-activation is the fix, not a retry
-    except config.ConfigError as exc:
-        # The same for configuration this software cannot load at all (#2153): a deploy whose
-        # engine no longer accepts one project's files stops that instance, and its health
-        # says why, while every other project keeps running. An instance never activated has
-        # no health to report yet, and is left exactly as it was.
-        print(exc.report.render(), file=sys.stderr)
-        if Path(args.binding).exists():
-            _record_drift(args, exc)
         return 78
 
     # Each extension runs at the hooks its Manifest allows, whatever build of it is deployed
@@ -295,13 +285,12 @@ def _cmd_cycle(args: argparse.Namespace) -> int:
         enabled_extensions=installed,
         policy=policy,
         proposal_daily_cap=loaded.manifest.proposal_daily_cap,
-        webhook_skip_s=loaded.manifest.webhook_skip_s,
+        github_every_s=min(loaded.manifest.webhook_skip_s, GITHUB_READ_EVERY_S),
         spec_only_label=loaded.manifest.board.spec_only_label,
-        # The host's quiet hint arrives as an environment variable (#1631).
-        webhook_quiet=os.environ.get(WEBHOOK_QUIET_ENV) == "1",
     )
     for line in outcome.log:
-        print(line, file=sys.stderr)
+        # One journal holds every project's lines, so each says whose it is.
+        print(f"{Path(args.manifest).parent.name}: {line}", file=sys.stderr)
     return 0 if not outcome.halted else 75
 
 
@@ -311,14 +300,7 @@ def _cmd_propose(args: argparse.Namespace) -> int:
     from .state import EnginePaths, StateStore
 
     try:
-        loaded = config.load(
-            args.manifest,
-            args.overlay,
-            args.binding,
-        )
-    except config.DriftError as exc:
-        print(exc.report.render(), file=sys.stderr)
-        return 75
+        loaded = config.load(args.manifest, args.overlay)
     except config.ConfigError as exc:
         print(exc.report.render(), file=sys.stderr)
         return 78
@@ -399,26 +381,25 @@ def _cmd_propose(args: argparse.Namespace) -> int:
 
 
 def _record_drift(args: argparse.Namespace, exc) -> None:
-    """Write a refusal to load this instance's configuration into its health record.
+    """Write a refusal to load this project's settings into its health record.
 
-    The config cannot be trusted, so the state path is read from the Overlay alone — the one
-    file the drift check does not fingerprint. The cycle's drift branch returns before
-    it touches the port, which is why none is needed here.
+    The state path is read from the Overlay, or is the file beside it when the Overlay is what
+    does not parse. The cycle's drift branch returns before it touches the port, which is why
+    none is needed here.
     """
     from .cycle import run_cycle
     from .state import EnginePaths, StateStore
 
     draft = config.inspect(args.manifest, args.overlay)
-    if not draft.overlay or not draft.overlay.state_path:
-        return
+    base = draft.overlay.state_path or Path(args.overlay).with_name("state.json")
     try:
-        store = StateStore(EnginePaths.from_base(draft.overlay.state_path))
+        store = StateStore(EnginePaths.from_base(base))
         # The first problem rides along, so the record says *what* no longer loads.
         problems = getattr(getattr(exc, "report", None), "problems", None) or []
         detail = f"{exc}: {problems[0]}" if problems else str(exc)
         run_cycle(store, None, now=datetime.now(UTC), drift=detail)
     except OSError as write_failure:  # an unwritable state dir is already its own symptom
-        print(f"could not record the drift refusal: {write_failure}", file=sys.stderr)
+        print(f"could not record the refusal: {write_failure}", file=sys.stderr)
 
 
 def _format_size(size: int | None) -> str:
@@ -549,7 +530,8 @@ def _save_idle_leftovers(kept: list[reaper.Verdict], args: argparse.Namespace) -
 
     Off unless both ``--save-after-days`` and ``--leftovers`` are given, and only acts on
     ``--apply``. A leftovers folder that is missing (the hard disk not mounted) saves
-    nothing rather than filling the disk being cleaned. False when a save failed.
+    nothing rather than filling the disk being cleaned. False when a save failed; a worktree
+    with submodules, which Git never moves, is a keep and not a failure (#6397).
     """
     if not args.save_after_days or not args.leftovers:
         return True
@@ -584,7 +566,9 @@ def _save_idle_leftovers(kept: list[reaper.Verdict], args: argparse.Namespace) -
             print(f"  would save {item.path}")
             continue
         why = reaper.save_and_remove(item.candidate, leftovers, now=now)
-        if why:
+        if why == reaper.SUBMODULES:  # no retry can change it, so it must not fail every run
+            print(f"  keep  {'submodules':<12} {item.path} ({why})")
+        elif why:
             print(f"  keep  {'save-failed':<12} {item.path} ({why})")
             ok = False
         else:
@@ -592,366 +576,54 @@ def _save_idle_leftovers(kept: list[reaper.Verdict], args: argparse.Namespace) -
     return ok
 
 
-def activation_plan(manifest) -> dict:
-    """What an apply of this Manifest touches on the board side, for the dry run to show."""
-    return {
-        "labels": list(manifest.board.accepted_ownership_labels),
-        "repos": list(manifest.issue_repos()),
-        "board": manifest.board.project_number,
-        # A boardless project's `board` is zero, and zero on its own reads as "not read yet"
-        # rather than as a decision (#1481).
-        "status_backend": "labels" if manifest.board.boardless else "project",
-    }
+def _labels(manifest) -> dict[str, str]:
+    """Every label a project's issue repositories need, and what each one says."""
+    from .schedules import LABEL as SCHEDULED_LABEL
+
+    board = manifest.board
+    labels = dict.fromkeys(board.accepted_ownership_labels, "The Poller Engine owns this card")
+    if board.boardless:
+        # These labels are the project's board (#1481): a status write to a label the
+        # repository does not define fails.
+        for role in config.Role:
+            labels[config.status_label(role)] = f"Poller card status: {role.value}"
+    if board.spec_only_label:
+        labels[board.spec_only_label] = (
+            "Write a specification only; wait for human approval before implementation"
+        )
+    # Every project can hold scheduled tasks (#2517).
+    labels[SCHEDULED_LABEL] = "A repeating task: files a new card on the schedule in its When: line"
+    return labels
 
 
-def _extension_plan(installed: list) -> dict:
-    """What each extension would run as after this apply, for the dry run to show (#2158).
+def _cmd_set_up(args: argparse.Namespace) -> int:
+    """Check a project's settings, then make what its first pass needs (#6096).
 
-    The hooks are what the Manifest allows; ``ignored_hooks`` are ones the program declares that
-    it does not.
+    Only ever adds what is missing, so running it again is harmless.
     """
-    plan = {}
-    for extension in installed:
-        entry = {
-            "source": extension.source,
-            "hooks": sorted(hook.value for hook in extension.hooks),
-        }
-        if extension.ignored_hooks:
-            entry["ignored_hooks"] = sorted(hook.value for hook in extension.ignored_hooks)
-        plan[extension.name] = entry
-    return plan
-
-
-def _cmd_activate(args: argparse.Namespace) -> int:
-    """Apply this project's configuration (#2157): one validated, idempotent operation.
-
-    Without ``--apply`` this is a dry run: it validates, resolves, and prints what an apply
-    would provision and publish, plus a read-only shadow cycle as a diagnostic. It writes
-    nothing and persists nothing, so nothing later has to prove it saw it.
-
-    ``--apply LOGIN`` is the approval. It checks Release authority now, re-inspects and
-    re-resolves the current config, provisions what is missing, and only when every step
-    landed installs ``--manifest`` as the instance's ``poller.toml`` (beside ``--binding``,
-    where the wake reads it) and publishes the binding resolved from it, as one pair. A
-    failure before that leaves the previously installed pair selected and untouched.
-    """
-    from . import activation
-    from .cycle import run_cycle
-    from .extensions import Mode
-    from .state import EnginePaths, StateStore
-
-    now = datetime.now(UTC)
-    # Locate the extension programs exactly as `inspect` does. Without this every enabled
-    # extension is unvalidatable, so a project that inspects clean could never activate.
-    first = config.inspect(args.manifest, args.overlay)
-    installed, discovery_problems = _enabled_extensions(first.manifest, first.overlay)
-    validators = {ext.name: extensions.config_validator(ext) for ext in installed}
-    draft = config.inspect(args.manifest, args.overlay, extension_validators=validators)
-    draft.report.extend(discovery_problems)
+    draft = _inspected(args)
     if not draft.ok:
         print(draft.report.render(), file=sys.stderr)
         return 78
-
+    manifest = draft.manifest
     try:
-        authority = _authority(draft.manifest)
-        policy = _policy(draft.manifest, authority)
+        _policy(manifest, _authority(manifest))
     except github_authority.Refusal as refusal:
         print(f"refused: github: {refusal}", file=sys.stderr)
         return 77  # EX_NOPERM
-    loaded, report = config.resolve(
-        args.manifest, args.overlay, _adapter_for_draft(draft),
-        extension_validators=validators,
-    )
-    if loaded is None or not report.ok:
-        print(report.render(), file=sys.stderr)
-        return 78
-
-    paths = EnginePaths.from_base(loaded.overlay.state_path)
-    adapter = _adapter(loaded)
-    if args.apply is not None:
-        # The one gate, taken after the read-only lookups and before anything is written.
-        # Uncertainty is not approval: an unreadable permission has confirmed nothing.
-        repos = loaded.manifest.issue_repos()
-        permission = adapter.permission(repos[0], args.apply) if repos else None
-        # A deck that is not a shared project's main one runs none of its extensions, takes only
-        # its own person's issues and cannot change what the main deck merges, so turning it on
-        # is Work, not Release (#3755). Merging there still checks Release, merge by merge.
-        main = loaded.manifest.main_deck
-        tier = auth.Tier.WORK if main and not config.is_main_deck(main) else auth.Tier.RELEASE
-        if not auth.holds(policy, tier, login=args.apply, permission=permission):
-            who = args.apply or "nobody"
-            name = "Work" if tier is auth.Tier.WORK else "Release"
-            print(f"refused: {who} does not hold {name} authority", file=sys.stderr)
-            return 77  # EX_NOPERM: refused, not broken
-    steps = _provision_steps(loaded, adapter, paths)
-    installed_manifest = Path(args.binding).with_name("poller.toml")
-    candidate = Path(args.manifest)
-    installs_manifest = candidate.resolve() != installed_manifest.resolve()
-
-    if args.apply is None:
-        # A diagnostic, not a gate. `_ShadowPort` stops every *external* mutation, because
-        # those all leave through one declared-effect chokepoint; durable state is written by
-        # `store.transaction()`, so the cycle runs against a throwaway copy of it (#318).
-        with _scratch_store(paths) as scratch:
-            shadow = run_cycle(
-                scratch,
-                _ShadowPort(adapter),
-                now=now,
-                issue_repos=frozenset(loaded.manifest.issue_repos()),
-                enabled_extensions=installed,
-                policy=policy,
-                proposal_daily_cap=loaded.manifest.proposal_daily_cap,
-                spec_only_label=loaded.manifest.board.spec_only_label,
-                mode=Mode.SHADOW,
+    Path(draft.overlay.state_path).parent.mkdir(parents=True, exist_ok=True)
+    gh = _instance_gh(manifest)
+    failed = False
+    for repo in manifest.issue_repos():
+        slug = f"{manifest.board.org}/{repo}"
+        for name, description in _labels(manifest).items():
+            code, _out, err = gh.run(
+                "label", "create", name, "-R", slug, "--description", description
             )
-        shadow_summary = {
-            "would_apply": [effect.kind.value for effect in shadow.effects],
-        }
-        print(json.dumps({
-            "dry_run": {
-                "instance": args.instance,
-                "plan": activation_plan(loaded.manifest),
-                "provision": [step.name for step in steps],
-                "installs_manifest": str(installed_manifest) if installs_manifest else None,
-                "extensions": _extension_plan(installed),
-                "binding": loaded.binding.as_json(),
-                "shadow": shadow_summary,
-            },
-        }, indent=2))
-        return 0
-
-    failed = activation.provision(steps)
-    if failed:
-        # Nothing is published, so the binding a wake reads is still the previous one.
-        for step in failed:
-            print(f"provisioning failed: {step.name} {step.detail}".rstrip(), file=sys.stderr)
-        print("nothing was published; apply again once the step can complete", file=sys.stderr)
-        return 75
-
-    stamp = now.astimezone(UTC).isoformat()
-    loaded = replace(
-        loaded,
-        binding=replace(
-            loaded.binding, approval={"activated_by": args.apply, "activated_at": stamp}
-        ),
-    )
-    record_path = Path(loaded.overlay.state_path).with_name("activation.json")
-    record: dict = {}
-
-    def audit_for(previous: bytes | None) -> bytes:
-        # Called under the same lock the pair is replaced under, so `previous` is the record
-        # of the pair this apply replaces, even with another apply racing it.
-        try:
-            prior = json.loads(previous) if previous else None
-        except ValueError:
-            prior = None
-        record.update(activation.audit_record(
-            instance=args.instance,
-            contract=loaded.manifest.contract,
-            fingerprint=dict(loaded.binding.fingerprint),
-            activated_by=args.apply,
-            now=now,
-            previous=prior if isinstance(prior, dict) else None,
-        ))
-        return (json.dumps(record, indent=2, sort_keys=True) + "\n").encode()
-
-    # The commit: the candidate Manifest installed where the wake reads it, the binding
-    # resolved from it, and the audit that describes them, as one unit under the config lock.
-    # `publish` re-reads and checks the candidate inside that lock, and puts every file back
-    # if any of them cannot be replaced.
-    try:
-        config.publish(
-            args.binding,
-            loaded.binding,
-            manifest_path=installed_manifest,
-            candidate_path=candidate,
-            audit_path=record_path,
-            audit_for=audit_for,
-        )
-    except config.ConfigError as exc:
-        print(exc.report.render(), file=sys.stderr)
-        return 78
-    except OSError as exc:
-        print(f"nothing was published: {exc}", file=sys.stderr)
-        return 74  # EX_IOERR
-
-    # A postcondition, not a phase: lifting the old hold is idempotent, so a failure here asks
-    # for the same apply again, which recommits the same files and tries once more.
-    if not _release_stand_down(StateStore(paths)):
-        print("published, but the old activation hold is still on; apply again", file=sys.stderr)
-        return 74
-    print(f"applied {args.instance}: binding {record['fingerprint'][:16]} by {args.apply}")
-    return 0
-
-
-# The pause note the staged activation (#180) left on a first activation it rolled back. It is
-# no longer written; an apply that succeeds still lifts one, so no instance stays held by it.
-_STAND_DOWN = "activation rolled back"
-
-
-def _release_stand_down(store) -> bool:
-    """Lift only a hold the old activation placed; an operator's own pause is theirs to lift.
-
-    False only when a hold of ours is, or may still be, in place.
-    """
-    from . import health
-    from .state import StateError
-
-    try:
-        if not health.pause_note(store.read()).startswith(_STAND_DOWN):
-            return True
-        with store.transaction() as state:
-            if health.pause_note(state).startswith(_STAND_DOWN):
-                health.set_paused(state, False)
-    except (OSError, StateError) as exc:
-        print(f"could not release the old activation hold: {exc}", file=sys.stderr)
-        return False
-    return True
-
-
-def _adapter_for_draft(draft) -> github.GitHubAdapter:
-    """A read-only adapter for discovery, before any binding exists."""
-    gh = _instance_gh(draft.manifest)
-    return github.GitHubAdapter(
-        org=draft.manifest.board.org,
-        issue_repos=draft.manifest.issue_repos(),
-        project_number=draft.manifest.board.project_number,
-        ownership_label=draft.manifest.board.ownership_label,
-        api=gh,
-        host=gh,
-    )
-
-
-def _provision_steps(loaded, adapter, paths) -> list:
-    """Add-only, idempotent setup: the project's labels, and this instance's directories."""
-    from .activation import ProvisionStep
-
-    def ensure_label(repo: str, name: str, description: str, step: str):
-        def apply() -> bool:
-            slug = f"{loaded.manifest.board.org}/{repo}"
-            code, _out, err = adapter.api.run(
-                "label", "create", name, "-R", slug, "--description", description,
-            )
-            # Already existing is success: provisioning only ever adds what is missing.
-            return code == 0 or "already exists" in (err or "").lower()
-
-        return ProvisionStep(f"{step}:{repo}", apply)
-
-    def ensure_dirs() -> bool:
-        for directory in (paths.state.parent,):
-            try:
-                Path(directory).mkdir(parents=True, exist_ok=True)
-            except OSError:
-                return False
-        return True
-
-    board = loaded.manifest.board
-    steps = [
-        ensure_label(
-            repo,
-            label,
-            "The Poller Engine owns this card",
-            "label" if label == board.ownership_label else f"ownership-alias-label:{label}",
-        )
-        for repo in loaded.manifest.issue_repos()
-        for label in board.accepted_ownership_labels
-    ]
-    if board.boardless:
-        # These labels are this project's board (#1481). Every role, not only the ones the
-        # engine happens to write first: a status write to a label the repository does not
-        # define fails, and a failed effect is retried every wake rather than dropped.
-        steps += [
-            ensure_label(
-                repo,
-                config.status_label(role),
-                f"Poller card status: {role.value}",
-                "status-label",
-            )
-            for repo in loaded.manifest.issue_repos()
-            for role in config.Role
-        ]
-    if board.spec_only_label:
-        steps += [
-            ensure_label(
-                repo,
-                board.spec_only_label,
-                "Write a specification only; wait for human approval before implementation",
-                "spec-only-label",
-            )
-            for repo in loaded.manifest.issue_repos()
-        ]
-    # Every board can hold scheduled tasks (#2517), so every issue repository gets the label a
-    # worker or a person puts on one.
-    from .schedules import LABEL as SCHEDULED_LABEL
-
-    steps += [
-        ensure_label(
-            repo,
-            SCHEDULED_LABEL,
-            "A repeating task: files a new card on the schedule in its When: line",
-            "scheduled-label",
-        )
-        for repo in loaded.manifest.issue_repos()
-    ]
-    return steps + [ProvisionStep("directories", ensure_dirs)]
-
-
-@contextmanager
-def _scratch_store(paths):
-    """A copy of this instance's durable state that the caller may ruin, and then discard.
-
-    The shadow poll needs the real state to decide anything useful — what is in flight, what the
-    ownership ledger has already seen — but a decision it records is a decision no later wake
-    will make again. Running it against a copy keeps the reads real and throws the writes away.
-
-    Copied rather than mocked, and file-for-file, so the store loads through exactly the path it
-    normally does: a preview that read state differently from a wake would preview a different
-    engine. Only the store's own files come along; the acknowledgement directories stay where
-    they are, because the adapter reads those and the adapter is not what is being sandboxed.
-    """
-    from .state import EnginePaths, StateStore
-
-    with tempfile.TemporaryDirectory(prefix="poller-shadow-") as scratch:
-        base = Path(scratch) / paths.state.name
-        copy = EnginePaths.from_base(base)
-        for source, target in (
-            (paths.state, copy.state),
-            (paths.backup, copy.backup),
-            (paths.controls, copy.controls),
-            (paths.controls_backup, copy.controls_backup),
-            (paths.ownership, copy.ownership),
-        ):
-            # A file that does not exist yet is not an error: an instance activating for the
-            # first time has no state, and the shadow of an empty world is an empty shadow.
-            if source.exists():
-                shutil.copy2(source, target)
-        yield StateStore(copy)
-
-
-class _ShadowPort:
-    """The adapter with its *external* writes turned into records.
-
-    Every mutation the engine wants to make to GitHub leaves through one declared-effect
-    chokepoint, so intercepting that one method covers all of them. It does **not** cover
-    durable state, which never passes through here — see `_scratch_store` and #318.
-    """
-
-    def __init__(self, inner) -> None:
-        self._inner = inner
-        self.recorded: list = []
-
-    def __getattr__(self, name):
-        return getattr(self._inner, name)
-
-    def apply(self, effect) -> bool:
-        self.recorded.append(effect)
-        return True
-
-    def cancel_job(self, job_id) -> bool:
-        # The one engine write that is not a GitHub effect (#2350): a dry run must not stop
-        # a real suite either.
-        self.recorded.append(("cancel_job", job_id))
-        return True
+            if code and "already exists" not in (err or "").lower():
+                print(f"could not make the label {name} in {slug}: {err}".rstrip(), file=sys.stderr)
+                failed = True
+    return 75 if failed else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -965,25 +637,14 @@ def build_parser() -> argparse.ArgumentParser:
         return sub
 
     with_config("inspect", "offline configuration check").set_defaults(handler=_cmd_inspect)
-    activate = with_config(
-        "activate", "dry-run, or with --apply apply, this project's configuration (#2157)"
-    )
-    activate.add_argument("--binding", required=True, help="where to write the resolved binding")
-    activate.add_argument("--instance", required=True, help="this project's instance id")
-    activate.add_argument(
-        "--apply", "--approve", dest="apply", metavar="LOGIN",
-        help="apply the current config as this Release Controller; without it, a dry run",
-    )
-    activate.set_defaults(handler=_cmd_activate)
+    with_config(
+        "set-up", "check a new project's settings and make the labels it needs"
+    ).set_defaults(handler=_cmd_set_up)
     cycle = with_config("cycle", "run one wake")
-    cycle.add_argument("--binding", required=True, help="path to the frozen resolved binding")
-    # Accepted and unused since the engine stopped asking the deck about workers (#3741):
-    # `scripts/poller_wake.py` still passes both, and an unknown flag would refuse every wake.
-    cycle.add_argument("--agentdeck-url", default="", help=argparse.SUPPRESS)
-    cycle.add_argument("--runtime-socket", default="", help=argparse.SUPPRESS)
     cycle.set_defaults(handler=_cmd_cycle)
     propose = with_config("propose", "stage one extension proposal for the next wake")
-    propose.add_argument("--binding", required=True, help="path to the frozen resolved binding")
+    # Accepted and unused (#6096): the issue skill's command still passes it.
+    propose.add_argument("--binding", help=argparse.SUPPRESS)
     propose.add_argument("--extension", required=True, help="enabled extension to resolve the ref")
     propose.add_argument("reference", help="extension-specific reference to propose")
     propose.set_defaults(handler=_cmd_propose)

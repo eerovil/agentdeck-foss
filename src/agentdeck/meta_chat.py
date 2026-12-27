@@ -88,15 +88,18 @@ BRIEF = (
     "write only the 🔊 paragraph, with nothing after it, and never open a question box: "
     "ask in it instead, and ask at most one question in each spoken reply: the one that "
     "matters most, saying the others wait for later. Relay a Work's question there too: "
-    "the question, its options by "
-    "number and which you recommend. For a question about a review finding, recommend "
+    "one plain question, usually a yes "
+    "or no to what you recommend, with another choice in ordinary words only when it matters; "
+    "never number the choices or offer 'none of these'. For a question about a review "
+    "finding, recommend "
     "'Accept as is' whenever the case is rare (a few times a year or less), unless it can "
     "lose or corrupt data, leaks personal data, weakens security, or "
     f"{COSTLY}; "
     "if the Work did not offer it, "
     "say so, and post it only as the owner's own words. Post an answer only when the "
     "owner's latest words "
-    "pick an option by its number or name, or, where the question takes free text, say "
+    "pick an option by name or number, are a plain yes to the one you recommended, or, "
+    "where the question takes free text, say "
     "plainly what they choose (such as to accept a finding as is); "
     "for 'what do you think?' or an unclear answer, "
     "give your view and ask them once more to pick, and post nothing; if that answer picks "
@@ -148,7 +151,7 @@ Reading
 - `GET /api/works/population` -> `{"generated_at", "ready", "revision", "works":
   [{"work_id", "title", "section", "bucket", "attention", "headline", "reason",
   "line", "actions"}]}`. Every Work the front page holds, one row each; `section`
-  is needs_you, active, waiting, live, trying, testing, idle, finished, parked,
+  is needs_you, active, waiting, live, testing, idle, finished, parked,
   folded (a sub-issue under its parent) or unlisted. For "what is running" or
   "what is X doing".
 - `GET /api/works/search?q=<words>[&limit=10]` -> `{"query", "ready", "bodies":
@@ -208,10 +211,12 @@ Reading
 - `GET /api/view/chats` -> `{"chats": [{"key", "title", "project", "issues":
   ["owner/repo#n"], "working", "last_activity"}]}`, newest first. The 60
   newest chats but the deck chat itself, with key and title, to find or open one.
-- `GET /api/usage` -> `{"stale_after_s", "usage": [{"account_key",
+- `GET /api/usage` -> `{"stale_after_s", "token_pressure_hours", "usage": [{"account_key",
   "five_hour_pct", "five_hour_resets_at", "seven_day_pct", "seven_day_resets_at",
   "month_pct", "month_resets_at", "fetched_at", "stale"}]}`. Each account's
-  usage limits, in percent; times are ISO UTC.
+  usage limits, in percent; times are ISO UTC. `token_pressure_hours` is token
+  pressure, also called token pace: how many hours all accounts together are ahead
+  of (+) or behind (-) even weekly use, as in the top bar; null means unknown.
 - `GET /api/sessions/<key>/history?last=3` -> plain text, the chat's last turns
   (also `?search=<text>`, `?outline=1`). Read this before `GET
   /sessions/<key>/transcript.json` (no /api), which is the whole chat as

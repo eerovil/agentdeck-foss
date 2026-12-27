@@ -56,7 +56,7 @@ MESSAGE_KINDS = {
     "reopened": ("Told the agent the Work was reopened", ""),
     "design-refused": ("Told the agent the design review could not start", "bad"),
     "revised-design": ("Sent the revised design to the agent", "ok"),
-    "comment": ("Sent a person's comment to the agent", ""),
+    "comment": ("Sent a comment to the agent", ""),
     "epic-done": ("Told the epic a part finished", "ok"),
 }
 # A finished test run's words by how it ended (``jobs._result_class``) and what it was for.

@@ -51,6 +51,13 @@ address is set, once, by hand:
 python3 scripts/android_autobuild.py set-url https://<your deck host>/
 ```
 
+**The app says when it is old** (#6184). Its user agent carries its version code
+(` AgentDeckApp/<code>`), and `android_update.js` asks the deck for the newest one
+(`GET /android/latest`) when a page opens and when you come back to the app, at most
+once in 10 minutes. With a newer build, **New app version · Update** shows at the foot
+of the page (not in an open chat); it is the same download as on Settings. ✕ hides it until the next version.
+An app from before this tells no code and counts as older than any build that does.
+
 A test build by hand never changes that address, and a loopback address is
 refused. A failed or unfinished build is tried again after 30 minutes, then after
 2 hours, then not until the next `android/` change; Settings says when the newest
@@ -75,9 +82,7 @@ screen), or add the **Deck chat 🎙** tile to Quick Settings (on a locked phone
 tile asks to unlock first). Either opens `/meta?voice=on`, which the deck sends on to
 the deck chat with the flag. There `voice_mode.js` drops the flag from the address and
 starts the conversation once the app has answered. It hears everything from then on,
-a car's radio too. With "Conversation" unticked in the 🎤 menu it starts voice mode
-instead: 🎧 reads replies and 🎤 waits for "Hey Jarvis", or listens as 🎤 last did since
-the app was opened (Always stays Always). Nothing needs a tap: the app lets the page
+a car's radio too. Nothing needs a tap: the app lets the page
 play sound unasked and grants it the microphone once Android has. With the app already open, the deck chat
 loads afresh, and Retry after a failed load (no network yet) opens it with voice on
 too. Opening the app the normal way is unchanged, and so is reopening it from recents
@@ -118,7 +123,9 @@ this app's recording stopped on every drop, so that is no guide). A single press
 on the call link sends the phone nothing, on the AirPods or the AirPods Pro: in the
 phone's Bluetooth log of 10 Dec the Pro's double presses and volume swipes are there,
 and nothing for the single presses the owner tried (#5276). With the microphone open,
-double press. Not yet these, accepted as they are on
+double press. In the voice conversation (#6103), whose microphone stays open also while
+it rests, a press always opens the listening and never ends it; with 🎧 off altogether
+the app is not asked for presses, so none starts it. Not yet these, accepted as they are on
 #5003: "stop listening" after a press turns 🎤 on; "cancel" and "stop" keep
 listening until silence; its own reading heard back keeps listening until silence;
 a question box with several parts reads the next one with the microphone still
@@ -170,7 +177,7 @@ attach field (`input[type=file][name=images]`) the way a paste adds one, and
 remembers in `localStorage` the newest one it attached. The WebView is never
 paused, so their timers, microphone and playback go on with the screen off.
 
-**Headphones only in the background.** The app adds ` AgentDeckApp` to the
+**Headphones only in the background.** The app adds ` AgentDeckApp/<code>` to the
 WebView's user agent and tells the page whether voice may go on: yes while the app
 is in front, and in the background (Home, a locked screen) only while Android lists
 headphones among its outputs: wired, USB, Bluetooth (a car or speaker counts too),

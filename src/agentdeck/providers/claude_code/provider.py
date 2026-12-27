@@ -64,6 +64,7 @@ from .. import transcript_reader as transcript_reader_mod
 from .._filecache import FileCache, SharedFileCache, size_mtime_sig
 from .._tailcache import TranscriptTailCache
 from ..base import (
+    BackgroundCommand,
     EffortChoice,
     ModelChoice,
     NewSessionDefaults,
@@ -1757,14 +1758,10 @@ class ClaudeCodeProvider(SessionProvider):
                 if badge is not None:
                     issue_status, issue_status_kind = badge
             last_prompt = last_prompt or (h.last_prompt if h else None)
-            # When the agent is paused on your answer, surface the question. An
-            # unanswered AskUserQuestion (multiple-choice tool) carries its prompt
-            # on the last event, not in any text block — prefer it; otherwise fall
-            # back to a plain-text question the agent ended its turn on.
+            # An unanswered AskUserQuestion carries its prompt on the last event. A
+            # question mark in the agent's text is never read as a question (#6106).
             last_ev = scan_read.last_event if scan_read is not None else None
-            question = (last_ev.question if last_ev else None) or (
-                transcripts_mod.trailing_question(last_text) if last_role == "agent" else None
-            )
+            question = last_ev.question if last_ev else None
 
             context = scan_read.context if scan_read is not None else None
 
@@ -2120,11 +2117,7 @@ class ClaudeCodeProvider(SessionProvider):
         session.last_role = meta.last_role
         session.last_message_at = meta.last_message_at
         session.last_event_seq = last_event.seq if last_event is not None else 0
-        session.question = (last_event.question if last_event else None) or (
-            transcripts_mod.trailing_question(meta.last_text)
-            if meta.last_role == "agent"
-            else None
-        )
+        session.question = last_event.question if last_event else None
         session.kind = entry.kind if entry else None
         session.worker_type = worker
         session.is_delegated = worker != "you"
@@ -2283,11 +2276,7 @@ class ClaudeCodeProvider(SessionProvider):
                 # Unanswered AskUserQuestion → surface its prompt (see scan_sessions).
                 question_now = last_ev_now.question
             elif live_now:
-                question_now = (
-                    transcripts_mod.trailing_question(last_text_now)
-                    if last_role_now == "agent"
-                    else None
-                )
+                question_now = None
             else:
                 # Idle: no fresh read this sweep — keep whatever the last full scan
                 # surfaced rather than recomputing from stale text.
@@ -2361,6 +2350,17 @@ class ClaudeCodeProvider(SessionProvider):
     # --- transcripts (v0.2) --------------------------------------------
 
     fitted_weights = True
+
+    def background_commands(
+        self, account: Account, session: Session
+    ) -> tuple[BackgroundCommand, ...]:
+        # They are children of the chat's CLI process, so they end with it.
+        if session.status != SessionStatus.LIVE:
+            return ()
+        path = self._transcript_path(account, session)
+        if path is None or not self._cached_task_ledger(path).outstanding:
+            return ()
+        return transcripts_mod.running_commands(path)
 
     def use_transcript(self, account: Account, session: Session) -> Path | None:
         return self._transcript_path(account, session, tolerate_stale_miss=True)

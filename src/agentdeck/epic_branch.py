@@ -120,9 +120,11 @@ async def _call(argv: Sequence[str], repository: str) -> tuple[int, bytes, bytes
         return 1, b"", f"{type(exc).__name__}: {exc}".encode()
 
 
-async def _parent(repository: str, number: int) -> tuple[dict | None, str]:
-    """``(parent, "")``, ``(None, "")`` when the issue has no parent, ``(None, why)`` unread."""
-    code, out, err = await _call(["api", f"repos/{repository}/issues/{number}/parent"], repository)
+async def _parent(repository: str, number: int, *, itself: bool = False) -> tuple[dict | None, str]:
+    """``(parent, "")``, ``(None, "")`` when the issue has no parent, ``(None, why)`` unread;
+    ``itself`` reads the issue instead, the same shape."""
+    path = f"repos/{repository}/issues/{number}" + ("" if itself else "/parent")
+    code, out, err = await _call(["api", path], repository)
     if code != 0:
         if _not_found(err):
             return None, ""
@@ -440,11 +442,18 @@ async def _placed(
 ) -> tuple[str, dict | None, int | None]:
     """``(problem, parent, n)``: "" with the epic's parent issue and number when ``base`` is
     the ``epic/<n>`` of ``repository#number``'s opted-in epic and that epic alone owns it in
-    ``code_repository`` (#5250); else why not, with nothing else. Read live, never raises."""
-    parent, unread = await _parent(repository, number)
+    ``code_repository`` (#5250); else why not, with nothing else. Read live, never raises.
+    A branch numbered as the issue itself is its own: the epic's own Work builds there too, and
+    the issue stands as the parent (owner, #6372)."""
+    own = branch_name(number) == base
+    parent, unread = await _parent(repository, number, itself=own)
     if unread:
-        return f"the parent of {repository}#{number} could not be read ({unread})", None, None
+        what = f"{repository}#{number}"
+        what = what if own else f"the parent of {what}"
+        return f"{what} could not be read ({unread})", None, None
     epic, epic_number_ = _epic_of(parent, repository)
+    if not epic and own:
+        return f"{repository}#{number} is not labelled `{LABEL}`", None, None
     if not epic:
         return f"{repository}#{number} has no parent epic labelled `{LABEL}`", None, None
     if epic_number_ is None:
@@ -464,7 +473,8 @@ async def part_problem(
     repository: str, number: int, base: str, code_repository: str, layout: Layout
 ) -> str:
     """Empty when a pull request of ``code_repository`` into ``base`` is a part of
-    ``repository#number``'s opted-in epic, as ``epic_part`` decides it, else why not (#5260).
+    ``repository#number``'s opted-in epic, or of that epic's own Work, as ``epic_part``
+    decides it, else why not (#5260).
     The rule that lets such a part merge with no person's Merge press; no sub-issue read."""
     try:
         problem, _parent_issue, _n = await _placed(

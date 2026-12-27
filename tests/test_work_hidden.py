@@ -108,11 +108,12 @@ class _NoGh:
 
 
 def _deck(tmp_path, monkeypatch):
-    """A real Needs retry Work — its chat stopped — read through the deck's issue record."""
-    from test_work_ui import WORK, _add, _app, _attention, _board, _insight
+    """A real Release blocked Work — held for the owner — read through the deck's issue record."""
+    from test_work_ui import WORK, _add, _app, _board, _hold
 
     app = _app(tmp_path, board=_board())
-    _attention(app, _insight(_add(app, "claude_code:test:worker", WORK), "stalled"))
+    _add(app, "claude_code:test:worker", WORK)
+    _hold(app, WORK)
     record = {}
     app.state.issues.cached_issues = lambda refs: {
         (WORK.repository, WORK.number): {
@@ -172,6 +173,8 @@ async def test_an_old_plain_hide_keeps_a_work_out_of_nothing(tmp_path, monkeypat
     assert f'data-work-id="{WORK.work_id}"' in front and "Needs you" in page
     assert "ch-row" in chats and f'data-work-id="{WORK.work_id}"' in chats
     panel = client.get(work_href(WORK.work_id) + "/inbox").text
+    # The Work in view, not its chat over it (#6337).
+    assert f'href="{work_href(WORK.work_id)}#work">Work page</a>' in panel
     assert 'value="later"' in panel
     for text in (inbox, front, chats, page, panel):
         assert 'value="hide"' not in text and 'value="unhide"' not in text
@@ -396,7 +399,7 @@ async def test_later_puts_a_work_off_until_its_time_and_it_comes_back_by_itself(
     assert 'name="seen" value=""' in panel and "data-fr-later-open" in panel
 
     # Refused before anything is written: a time Later does not offer. A question the row
-    # never showed: the owning chat's box test below.
+    # never showed: the epic's test below, whose press goes through the same check.
     past = (datetime.now(UTC) - timedelta(minutes=1)).isoformat()
     far = (datetime.now(UTC) + timedelta(days=9)).isoformat()
     assert _later(client, until=past, action_id="p").status_code == 422
@@ -446,3 +449,220 @@ async def test_later_puts_a_work_off_until_its_time_and_it_comes_back_by_itself(
     assert _NoGh.calls == 0
 
 
+# --- an epic's or a map's card (#6113) -----------------------------------------------------------
+
+
+def _epic_deck(tmp_path, monkeypatch, labels=()):
+    """A parent issue whose two sub-issues' chats stopped: one Inbox card for both."""
+    from test_work_ui import OTHER, WORK, _add, _app, _board, _hold
+
+    from agentdeck.work import WorkRef
+
+    epic = WorkRef("eerovil/agentdeck", 40)
+    app = _app(tmp_path, board=_board())
+    _add(app, "claude_code:test:one", WORK)
+    _add(app, "claude_code:test:two", OTHER)
+    _hold(app, WORK, OTHER)
+    parent = {"parent": "https://api.github.com/repos/eerovil/agentdeck/issues/40"}
+    records = {
+        40: {
+            "title": "The epic",
+            "labels": [{"name": name} for name in labels],
+            "subIssues": {"total": 3, "completed": 1},
+        },
+        WORK.number: {"title": "Part one", **parent},
+        OTHER.number: {"title": "Part two", **parent},
+    }
+    app.state.issues.cached_issues = lambda refs: {
+        (repository, number): {"state": "open", "is_pr": False, **records[number]}
+        for repository, number in refs
+        if number in records
+    }
+    monkeypatch.setattr(gh_cli, "run_once", _NoGh())
+    return app, epic, {WORK.work_id, OTHER.work_id}
+
+
+def _press(client, epic, panel, action_id, **changes):
+    """The press the panel's own form sends, its hidden fields read from the page."""
+    import html
+    import re
+    from datetime import UTC, datetime, timedelta
+
+    data = {"client_action_id": action_id}
+    data["until"] = (datetime.now(UTC) + timedelta(hours=3)).isoformat()
+    for name, value in re.findall(r'type="hidden" name="(\w+)" value="([^"]*)"', panel):
+        data.setdefault(name, []).append(html.unescape(value))
+    return client.post(work_href(epic.work_id) + "/visibility", data={**data, **changes})
+
+
+@pytest.mark.parametrize("labels", [(), ("wayfinder:map",)], ids=["epic", "map"])
+@pytest.mark.asyncio
+async def test_later_on_an_epics_card_puts_off_every_part_that_waits(
+    tmp_path, monkeypatch, labels
+):
+    from test_work_ui import OTHER, WORK
+
+    app, epic, parts = _epic_deck(tmp_path, monkeypatch, labels)
+    client = _client(app)
+    overview = await app.state.work_overview.current()
+    assert _ids(overview.front.needs_you) == [epic.work_id]
+    inbox = client.get("/inbox").text
+    assert inbox.count("data-fr-later-card") == 1 and "data-inbox>" not in inbox
+    url = work_href(epic.work_id) + "/later"
+    panel = client.get(url).text
+    assert "Puts off all 2" in panel
+    assert all(f'name="work" value="{part}"' in panel for part in parts)
+
+    # A press that did not show every part that waits, or a malformed one, writes nothing.
+    db = app.state.control_db
+    one = _press(client, epic, panel, "a", work=[WORK.work_id], asked=["[]"], seen=[""])
+    assert one.status_code == 409 and "Another part needs you" in one.text
+    assert _press(client, epic, panel, "b", seen=[""]).status_code == 422
+    # Nor does one where a part got a date meanwhile: all of them, or none.
+    until = "2099-01-04T07:00:00+00:00"
+    works = [(WORK.work_id, [], ""), (OTHER.work_id, [], "an older date")]
+    assert db.put_off_works(until, works) is False
+    # Nor does one where a part the panel showed asks something new.
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "agentdeck.web.routes_works.asked_now",
+            lambda card: frozenset({"new"} if card.work_id == OTHER.work_id else ()),
+        )
+        new = _press(client, epic, panel, "c")
+    assert new.status_code == 409 and "something new" in new.text
+    assert db.work_dates() == {}
+
+    done = _press(client, epic, panel, "d")
+    assert done.status_code == 200 and "2 Works put off until" in done.text
+    assert set(db.work_dates()) == parts
+    front = app.state.work_overview.overview.front
+    assert _ids(front.needs_you) == [] and _ids(front.parked) == [epic.work_id]
+    assert "Nothing here waits for you" in client.get(url).text
+    assert _NoGh.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_later_on_an_epic_that_asks_itself_covers_its_parts(tmp_path, monkeypatch):
+    from test_work_ui import OTHER, WORK, _add, _hold
+
+    app, epic, parts = _epic_deck(tmp_path, monkeypatch)
+    _add(app, "claude_code:test:own", epic)
+    _hold(app, epic, WORK, OTHER)
+    client = _client(app)
+    front = (await app.state.work_overview.current()).front
+    assert _ids(front.needs_you) == [epic.work_id] and front.needs_you[0].lead is None
+    # Its card opens in place too, and the Later inside says how many it covers.
+    panel = client.get(work_href(epic.work_id) + "/inbox").text
+    assert "Puts off all 3 that wait for you here." in panel
+    assert _press(client, epic, panel, "own").status_code == 200
+    assert set(app.state.control_db.work_dates()) == {epic.work_id, *parts}
+    assert _ids(app.state.work_overview.overview.front.needs_you) == []
+
+
+@pytest.mark.browser
+@pytest.mark.asyncio
+async def test_every_inbox_card_has_a_later_button(tmp_path, monkeypatch):
+    """An issue no agent works on, and a Work whose chat stopped (#6113): Later shows on the
+    shut card, opens only the times, and the card opened by its head has one Later."""
+    from conftest import async_playwright
+    from test_web import _live_server
+    from test_work_actions import _no_overflow
+    from test_work_ui import UNSTARTED, _add, _browser_app, _hold
+
+    from agentdeck.work import WorkRef
+
+    stopped = WorkRef("eerovil/agentdeck", 2170)
+    app = _browser_app(tmp_path, UNSTARTED)
+    _add(app, "claude_code:test:stopped", stopped)
+    _hold(app, stopped)
+    monkeypatch.setattr(gh_cli, "run_once", _NoGh())
+    await app.state.work_overview.refresh()
+    shots = os.environ.get("AGENTDECK_SCREENSHOT_DIR")
+
+    async def shot(name):
+        if shots:
+            await page.screenshot(path=str(Path(shots) / f"issue-6113-{name}.png"))
+
+    async with _live_server(app) as base, async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        page = await browser.new_page(
+            viewport={"width": 360, "height": 740}, service_workers="block"
+        )
+        await page.goto(base + "/inbox")
+        await page.wait_for_function("window.htmx")
+        await shot("all-shut")
+        cards = page.locator("article.ib-card")
+        assert await cards.count() == 2
+        assert await page.locator("[data-fr-later-card]:visible").count() == 2
+        for work in (UNSTARTED, stopped):
+            card = page.locator(f'article.ib-card[data-work-id="{work.work_id}"]')
+            later = card.locator("[data-fr-later-card]")
+            await card.locator("a.fr-body").click()
+            await card.locator("[data-fr-later-open]").wait_for()
+            assert not await later.is_visible()
+            await shot(f"{work.number}-head")
+            await card.locator("a.fr-body").click()
+            before = await later.bounding_box()
+            await later.click()
+            picks = card.locator(".fr-later-pick")
+            await picks.first.wait_for()
+            assert await card.locator("[data-fr-later-open], .fr-later-parts").count() == 0
+            after = await later.bounding_box()
+            assert (after["width"], after["height"]) == (before["width"], before["height"])
+            await _no_overflow(page, 360)
+            await shot(f"{work.number}-times")
+            await picks.nth(1).click()
+            await card.locator("[data-fr-panel]").wait_for(state="detached")
+            assert work.work_id in app.state.control_db.work_dates()
+        await shot("all-done")
+        front = app.state.work_overview.overview.front
+        assert _ids(front.needs_you) == []
+        assert {UNSTARTED.work_id, stopped.work_id} <= set(_ids(front.parked))
+        await browser.close()
+
+
+@pytest.mark.browser
+@pytest.mark.asyncio
+async def test_an_epics_later_on_a_phone(tmp_path, monkeypatch):
+    from conftest import async_playwright
+    from test_web import _live_server
+    from test_work_actions import _no_overflow
+
+    app, epic, parts = _epic_deck(tmp_path, monkeypatch)
+    await app.state.work_overview.refresh()
+    shots = os.environ.get("AGENTDECK_SCREENSHOT_DIR")
+    async with _live_server(app) as base, async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        page = await browser.new_page(
+            viewport={"width": 360, "height": 740}, service_workers="block"
+        )
+        await page.goto(base + "/inbox")
+        await page.wait_for_function("window.htmx")
+        card = page.locator(f'article.ib-card[data-work-id="{epic.work_id}"]')
+        later = card.locator("[data-fr-later-card]")
+        if shots:
+            await page.screenshot(path=str(Path(shots) / "issue-6113-shut.png"))
+        await later.click()
+        picks = card.locator(".fr-later-pick")
+        await picks.first.wait_for()
+        times = await card.locator("[data-fr-later-at]").all_text_contents()
+        assert times[1:] == ["08:00", "08:00"] and len(times[0]) == 5
+        assert await card.locator(".fr-later-parts li").count() == 2
+        await _no_overflow(page, 360)
+        if shots:
+            await page.screenshot(path=str(Path(shots) / "issue-6113-open.png"))
+        # A second tap shuts it; the page stays on the Inbox.
+        await later.click()
+        assert await picks.count() == 0 and await later.get_attribute("aria-expanded") == "false"
+        await later.click()
+        await picks.nth(1).click()
+        await page.wait_for_function(
+            "(getComputedStyle(document.querySelector('.ib-card .ib-age'), '::before').content"
+            " || '').includes('Put off')"
+        )
+        assert await card.locator("[data-fr-panel]").count() == 0
+        assert await page.evaluate("location.pathname") == "/inbox"
+        assert set(app.state.control_db.work_dates()) == parts
+        if shots:
+            await page.screenshot(path=str(Path(shots) / "issue-6113-done.png"))
+        await browser.close()

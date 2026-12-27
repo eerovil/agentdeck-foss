@@ -186,12 +186,19 @@ LIVE_NOTHING = "nothing_to_check"
 # Merged, but some of it is not running yet, such as a repository this deck does not deploy
 # (#3220): the Work stays open rather than reading as verified.
 LIVE_NOT_LIVE = "not_live"
-# Live, but only a person can judge it (#4210): their senses or phone, or a try that changes
-# real data or needs another person. A page behind a login the agent cannot open is
-# ``verified`` with a note instead (#5325). The Work waits for a try outside Needs you, and
-# its note says what to try.
+# Retired (#6257): it held the Work until a person tried the change. Old rows still have it.
 LIVE_NEEDS_PERSON = "needs_person"
-LIVE_RESULTS = (LIVE_VERIFIED, LIVE_FAILED, LIVE_NOTHING, LIVE_NOT_LIVE, LIVE_NEEDS_PERSON)
+# [Help] An agent waiting to retry or needing access still owns the test.
+LIVE_WAITING = "waiting"
+LIVE_NEEDS_ACTION = "needs_action"
+LIVE_RESULTS = (
+    LIVE_VERIFIED,
+    LIVE_FAILED,
+    LIVE_NOTHING,
+    LIVE_NOT_LIVE,
+    LIVE_WAITING,
+    LIVE_NEEDS_ACTION,
+)
 # One line on a card; the details go on the issue.
 MAX_LIVE_NOTE = 500
 
@@ -215,19 +222,28 @@ class LiveCheck:
             return "live check failed" + (f": {self.note}" if self.note else "")
         if self.result == LIVE_NOT_LIVE:
             return "not live yet" + (f": {self.note}" if self.note else "")
+        if self.result == LIVE_WAITING:
+            return f"waiting to check live: {self.note}"
+        if self.result == LIVE_NEEDS_ACTION:
+            return f"action needed before live check: {self.note}"
         if self.result == LIVE_NEEDS_PERSON:
-            return self.note or "try it in the app"
+            return "left for a person to try" + (f": {self.note}" if self.note else "")
         return "checked live" + (f": {self.note}" if self.note else "")
 
 
 def normalize_live_check(result: object, note: object) -> tuple[str, str]:
     """A known result and a one-line note, or ``ResolutionError``."""
     value = str(result or "").strip().casefold()
+    if value == LIVE_NEEDS_PERSON:
+        raise ResolutionError(
+            f"{LIVE_NEEDS_PERSON} is no longer a result: check what you can, record"
+            f" {LIVE_VERIFIED} and say in the note what only a person can judge"
+        )
     if value not in LIVE_RESULTS:
         raise ResolutionError(f"result must be one of {', '.join(LIVE_RESULTS)}")
     text = " ".join(str(note or "").split())
-    if value == LIVE_NEEDS_PERSON and not text:
-        raise ResolutionError(f"{LIVE_NEEDS_PERSON} needs a note saying what to try")
+    if value in (LIVE_WAITING, LIVE_NEEDS_ACTION) and not text:
+        raise ResolutionError(f"{value} needs a note explaining the wait or action")
     if len(text) > MAX_LIVE_NOTE:
         raise ResolutionError(f"note is longer than {MAX_LIVE_NOTE} characters")
     return value, text

@@ -540,8 +540,36 @@ def test_a_locked_worktree_is_neither_saved_nor_removed(tmp_path, checkout):
     leftovers.mkdir()
     (item,) = reaper.scan([str(checkout)], now=NOW)
 
-    assert "locked" in reaper.save_and_remove(item, leftovers, now=NOW, busy=_free)
+    why = reaper.save_and_remove(item, leftovers, now=NOW, busy=_free)
+    assert "cannot move a locked working tree" in why
     assert path.exists() and list(leftovers.iterdir()) == []
+
+
+def test_only_a_refusal_other_than_submodules_fails_the_run(
+    tmp_path, checkout, capsys, monkeypatch
+):
+    """Git never moves a worktree with submodules, so failing on one hides new failures (#6397)."""
+    path = _dirty_detached(checkout, "issue-28")
+    (checkout / ".git" / "worktrees" / "issue-28" / "modules").mkdir()
+    _old_tree(path)
+    _later(monkeypatch)
+    monkeypatch.setattr(reaper, "paths_in_use", lambda: reaper.ProcessUse(frozenset(), ()))
+    leftovers = tmp_path / "leftovers"
+    leftovers.mkdir()
+    flags = ("--apply", "--save-after-days", "30", "--leftovers", str(leftovers))
+    files = _instance(tmp_path, checkout)
+
+    assert _reap(files, *flags) == 0
+    assert f"keep  submodules   {path} ({reaper.SUBMODULES})" in capsys.readouterr().out
+    assert (path / "new").exists() and list(leftovers.iterdir()) == []
+
+    locked = _dirty_detached(checkout, "issue-29")
+    _git(checkout, "worktree", "lock", str(locked))
+    _old_tree(locked)
+    assert _reap(files, *flags) == 1
+    out = capsys.readouterr().out
+    assert f"keep  save-failed  {locked}" in out and "cannot move a locked working tree" in out
+    assert locked.exists() and path.exists()
 
 
 def test_apply_saves_only_idle_unused_dirty_worktrees(tmp_path, checkout, capsys, monkeypatch):

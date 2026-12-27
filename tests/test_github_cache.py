@@ -4,6 +4,7 @@ import asyncio
 import sqlite3
 import threading
 import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -415,6 +416,38 @@ async def test_reads_reuse_one_connection_per_thread(tmp_path, monkeypatch):
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         assert pool.submit(in_another_thread).result() == 1
+
+
+def test_every_instance_on_one_file_shares_the_threads_connection(tmp_path):
+    """The web's nine instances held up to nine connections in each thread (#6398)."""
+    path = tmp_path / "github.sqlite3"
+    (tmp_path / "link").symlink_to(tmp_path)
+    first = GitHubMetadataCache(path)
+    second = GitHubMetadataCache(tmp_path / "link" / "github.sqlite3")
+    other = GitHubMetadataCache(tmp_path / "other.sqlite3")
+    assert first.offer("k", GitHubMetadata("v"))
+
+    here = first._connect()
+    assert second._connect() is here
+    assert other._connect() is not here
+    assert other.peek("k").value is None
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        there = pool.submit(first._connect).result()
+        assert there is not here
+        assert pool.submit(second._connect).result() is there
+
+    # A connection that broke under one instance is dropped for them all.
+    here.close()
+    assert first.peek("k").value is None
+    assert second.peek("k").value == "v"
+    assert first._connect() is second._connect() is not here
+
+    # With its last instance gone, a file's connections are let go (#6395).
+    kept = weakref.ref(first._connections)
+    del first
+    assert kept() is not None
+    del second
+    assert kept() is None
 
 
 async def test_resolving_never_touches_sqlite_on_the_event_loop(tmp_path):

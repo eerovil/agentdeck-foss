@@ -120,8 +120,8 @@ def submit_job(
     workspaces: list[str] | None = None,
     max_minutes: int | None = None,
     progress: bool = False,
-    helper_token: str = "",
     if_needed: bool = False,
+    lock: str = "",
 ) -> dict[str, Any]:
     return _call(
         socket_path,
@@ -129,7 +129,6 @@ def submit_job(
         "/jobs/if-needed" if if_needed else "/jobs",
         json={
             "command": command,
-            **({"helper_token": helper_token} if helper_token else {}),
             "cwd": cwd,
             "lane": lane,
             "lane_defaulted": lane_defaulted,
@@ -149,6 +148,7 @@ def submit_job(
             **({"workspaces": workspaces} if workspaces else {}),
             **({"max_minutes": max_minutes} if max_minutes is not None else {}),
             **({"progress": True} if progress else {}),
+            **({"lock": lock} if lock else {}),
         },
     )
 

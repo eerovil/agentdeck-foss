@@ -798,7 +798,7 @@ def test_a_second_continue_refuses_a_chat_whose_card_was_restarted_elsewhere(tmp
 
 
 def test_a_continue_refuses_a_chat_whose_run_cannot_be_read(tmp_path):
-    """Review of #2863: an unreadable store or a chain past the walk's cap does not prove the
+    """Review of #2863: an unreadable store or a Run past the walk's cap does not prove the
     chat serves no Run, so Continue is refused rather than let through."""
     from types import SimpleNamespace
 
@@ -823,6 +823,10 @@ def test_a_continue_refuses_a_chat_whose_run_cannot_be_read(tmp_path):
         db.chat_run_binding(source, max_legs=MAX_CONTINUATIONS)
     refusal, run = _continue_refusal(SimpleNamespace(app=app), source)
     assert "Could not tell" in refusal and run is None
+
+    # A long chat that served no Run, as a helper's one chat does, goes on (#6334).
+    db._write("DELETE FROM session_run_bindings")
+    assert _continue_refusal(SimpleNamespace(app=app), source) == (None, None)
 
     def broken(*_args, **_kwargs):
         raise sqlite3.OperationalError("database is locked")

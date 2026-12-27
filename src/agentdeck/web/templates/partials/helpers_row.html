@@ -1,0 +1,4 @@
+{#- The helpers on the front page (#6270): a ring's color is what each is doing, and the label says it. -#}
+{%- for circle in circles %}
+<a class="hp is-{{ circle.state }}" href="/helpers/{{ circle.slug | urlencode }}" aria-label="{{ circle.name }}: {{ "has something for you" if circle.state == "calling" else circle.state }}" title="{{ circle.name }}: {{ circle.why }}">{{ circle.emoji }}</a>
+{%- endfor %}

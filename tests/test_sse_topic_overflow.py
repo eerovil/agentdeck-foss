@@ -38,6 +38,7 @@ def streams(monkeypatch):
     for name in ("session_issue_chips", "session_pull_request_chips"):
         monkeypatch.setattr(sse, name, lambda *args: ())
     monkeypatch.setattr(sse, "resolve_activity_label", lambda **kwargs: None)
+    monkeypatch.setattr(sse, "has_background", lambda *args: False)
     for name in (
         "render_limit_bars", "render_assistant_session",
     ):
@@ -97,7 +98,7 @@ def streams(monkeypatch):
         def open_stream(mode, *, cycles=1, query_params=None):
             request = _Request(app_state, cycles, query_params)
             return sse._stream(request) if mode == "dashboard" else sse._session_stream(
-                request, session.key
+                request, session.key, work=request.query_params.get("work", "")
             )
 
         return bus, shared, state, open_stream
@@ -220,3 +221,33 @@ async def test_no_stream_sends_a_chat_list(streams, mode, query):
     finally:
         await stream.aclose()
     assert not any(event.startswith("event: sessions\n") for event in events)
+
+
+async def test_a_chat_pushes_its_works_buttons_only_when_they_change(streams, monkeypatch):
+    """#6126: Merge goes and comes back on an open chat page, and nothing else redraws it."""
+    bus, _shared, _state, open_stream = streams()
+    shown = ["merge", "merge", "", "merge 2"]
+
+    def render(*_args):
+        # Each read is followed by one more change to the Works, while any is left.
+        value = shown.pop(0)
+        if shown:
+            bus.publish("works")
+        return value
+
+    monkeypatch.setattr(sse, "render_chat_work_actions", render)
+
+    async def pushed(**kwargs):
+        stream = open_stream("session", cycles=8, **kwargs)
+        try:
+            events = await _rest(stream)
+        finally:
+            await stream.aclose()
+        return [e.split("data: ", 1)[1].strip() for e in events
+                if e.startswith("event: work-actions\n")]
+
+    # A chat with no Work has no slot and asks for nothing.
+    bus.publish("works")
+    assert await pushed() == [] and len(shown) == 4
+    assert await pushed(query_params={"work": "w"}) == ["merge", "", "merge 2"]
+    assert shown == []

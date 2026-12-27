@@ -36,12 +36,7 @@ Two rules fall out, and both bind every consumer of this module:
    the #1623 map). Webhooks accelerate and enrich it; they do not stand in for it, and a
    consumer that treats a flowing stream as permission to stop polling has turned a hint
    back into truth. `last_delivery_seen` exists for display and diagnosis, and is the
-   accessor most likely to be misread this way — see its own docstring. #1631 carves the
-   one deliberate, operator-approved exception: the poller's quiet skip may defer a wake's
-   *live GitHub queries* — never the wake itself — while its own tailer read proves no
-   delivery landed, the watcher heartbeat proves this plumbing alive, and a hard ceiling
-   (`webhook_skip_s`, 900s) bounds how long an at-most-once channel is trusted. Absence of
-   any proof restores full polling.
+   accessor most likely to be misread this way — see its own docstring.
 
 ## Delivery semantics of this module
 
@@ -742,8 +737,6 @@ class WebhookTailer:
         *,
         stop_event: asyncio.Event | None = None,
         watcher: WebhookWatcher | None = None,
-        heartbeat: Callable[[], None] | None = None,
-        keepalive_s: float | None = None,
         yield_on_reset: bool = False,
     ) -> AsyncIterator[list[Delivery]]:
         """Yield batches of new deliveries as they are appended, catching up first.
@@ -756,19 +749,10 @@ class WebhookTailer:
         latency and nothing else, because the next append's read re-reads from the same
         committed offset. There is no timed re-read.
 
-        Without a shared `watcher` the call opens a private one for its own lifetime, with
-        `keepalive_s` as that watcher's keep-alive; a shared watcher's keep-alive is the
-        one it was built with.
+        Without a shared `watcher` the call opens a private one for its own lifetime.
 
         Empty batches are not yielded, and `commit()` is still the caller's to make once
         it has processed a batch.
-
-        ``heartbeat`` is called once per pass and on every keep-alive of the watcher —
-        including the keep-alives a quiet stream produces with no read at all — which is
-        exactly what makes it a liveness proof (#1631): a caller that touches a file from
-        it moves that file's mtime for as long as the watch is actually running, and stops
-        the moment it is not. A heartbeat that raises during a pass ends the watch like any
-        consumer error, so the caller owns making it harmless.
 
         This is a latency optimisation over the streams, never a substitute for polling —
         see the hint-over-truth rules in the module docstring.
@@ -780,8 +764,6 @@ class WebhookTailer:
             batches = self._watch(
                 stop_event=stop_event,
                 watcher=watcher,
-                heartbeat=heartbeat,
-                keepalive_s=keepalive_s,
                 yield_on_reset=yield_on_reset,
             )
             async with contextlib.aclosing(batches):
@@ -793,39 +775,29 @@ class WebhookTailer:
         *,
         stop_event: asyncio.Event | None,
         watcher: WebhookWatcher | None,
-        heartbeat: Callable[[], None] | None,
-        keepalive_s: float | None,
         yield_on_reset: bool,
     ) -> AsyncIterator[list[Delivery]]:
         owned = watcher is None
         if watcher is None:
-            watcher = WebhookWatcher(self.root, keepalive_s=keepalive_s)
+            watcher = WebhookWatcher(self.root)
         wake = watcher.subscribe()
-        if heartbeat is not None:
-            watcher.add_keepalive(heartbeat)
         try:
             # The first read waits for the watch to be open, so an append that lands
             # between this read and the watch cannot sit unseen until the next one.
             if not await _either(watcher.settled, stop_event):
                 return
             wake.clear()
-            if heartbeat is not None:
-                heartbeat()
             batch = self.read()
             if self._worth_yielding(batch, yield_on_reset):
                 yield batch
             while await _either(wake, stop_event):
                 # Cleared before the read, so an append landing during it wakes us again.
                 wake.clear()
-                if heartbeat is not None:
-                    heartbeat()
                 batch = self.read()
                 if self._worth_yielding(batch, yield_on_reset):
                     yield batch
         finally:
             watcher.unsubscribe(wake)
-            if heartbeat is not None:
-                watcher.remove_keepalive(heartbeat)
             if owned:
                 await watcher.stop()
 
@@ -870,19 +842,11 @@ class WebhookWatcher:
     A wake is an `asyncio.Event` per consumer, set on every change and cleared by the
     consumer before it reads, so a burst of appends while a consumer is busy collapses to
     one more read rather than a queue of them.
-
-    ``keepalive_s`` is the one timed thing here, and it reads nothing: when set, the watch
-    also returns that often on a quiet stream, and each registered keep-alive callback is
-    called. The poller's quiet skip needs that — its heartbeat file is the proof that this
-    watch is alive (#1631), and a proof of life has to move while nothing happens. It is a
-    keep-alive in the sense of ADR 0007, like the SSE ``: ping``, not a re-read.
     """
 
-    def __init__(self, root: Path | str, *, keepalive_s: float | None = None) -> None:
+    def __init__(self, root: Path | str) -> None:
         self.root = Path(root).expanduser()
-        self.keepalive_s = keepalive_s if keepalive_s and keepalive_s > 0 else None
         self._wakes: list[asyncio.Event] = []
-        self._keepalives: list[Callable[[], None]] = []
         self._task: asyncio.Task | None = None
         self._stop = asyncio.Event()
         # Set once the first watch is open (or failed to open, so nobody waits for ever):
@@ -902,13 +866,6 @@ class WebhookWatcher:
     def unsubscribe(self, wake: asyncio.Event) -> None:
         with contextlib.suppress(ValueError):
             self._wakes.remove(wake)
-
-    def add_keepalive(self, callback: Callable[[], None]) -> None:
-        self._keepalives.append(callback)
-
-    def remove_keepalive(self, callback: Callable[[], None]) -> None:
-        with contextlib.suppress(ValueError):
-            self._keepalives.remove(callback)
 
     def start(self) -> None:
         if self._task is not None and not self._task.done():
@@ -931,13 +888,6 @@ class WebhookWatcher:
         for wake in tuple(self._wakes):
             wake.set()
 
-    def _keep_alive(self) -> None:
-        for callback in tuple(self._keepalives):
-            try:
-                callback()
-            except Exception:  # noqa: BLE001 - a keep-alive must never take the watch down
-                log.exception("webhook watcher keep-alive failed")
-
     async def _run(self) -> None:
         reopened = False
         while not self._stop.is_set():
@@ -958,12 +908,10 @@ class WebhookWatcher:
                     watch_filter=_stream_change,
                     recursive=True,
                     stop_event=self._stop,
-                    rust_timeout=int(self.keepalive_s * 1000) if self.keepalive_s else 0,
-                    yield_on_timeout=self.keepalive_s is not None,
+                    rust_timeout=0,
                 ):
                     if changes:
                         self.wake_all()
-                    self._keep_alive()
                 return  # the stop event ended the watch
             except asyncio.CancelledError:
                 raise

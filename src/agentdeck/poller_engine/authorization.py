@@ -253,10 +253,3 @@ def decide(
         if _rank(permission) >= _rank(policy.tier(tier).bar)
         else Verdict.DENIED
     )
-
-
-def holds(policy: Policy, tier: Tier, *, login: str, permission: str | None) -> bool:
-    """Does this login positively hold this tier? Used for the activation approval gate (#109)."""
-    return decide(policy, tier, login=login, association="COLLABORATOR", permission=permission) is (
-        Verdict.AUTHORIZED
-    )

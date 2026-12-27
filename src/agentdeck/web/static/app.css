@@ -47,8 +47,7 @@ body {
   background: var(--panel2); }
 .deployment-status-dot { width: 7px; height: 7px; border-radius: 50%;
   background: var(--live); box-shadow: 0 0 0 2px color-mix(in srgb, var(--live) 18%, transparent); }
-.deployment-status-pending .deployment-status-dot,
-.deployment-status-warn .deployment-status-dot { background: var(--warn);
+.deployment-status-pending .deployment-status-dot { background: var(--warn);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--warn) 18%, transparent); }
 /* A refused deploy repeats every two minutes and is otherwise only in deploy.log
    (#747), so it outranks "pending" and reads red, not amber. */
@@ -70,7 +69,6 @@ body {
 .deployment-status-note { margin: 0; padding-top: 7px; border-top: 1px solid var(--line);
   color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
 .deployment-status-pending .deployment-status-note { color: var(--warn); }
-.deployment-status-panel .deployment-status-poller { color: var(--warn); }
 .deployment-status-blocked .deployment-status-note { color: var(--crit); }
 /* The fix line under a GitHub suspension is advice, not the alarm (#2682). */
 .github-status .github-status-fix { color: var(--muted); }
@@ -207,11 +205,6 @@ a.job-queue-chat:hover, a.job-queue-chat:focus-visible { color: var(--fg);
      at these values. The row's height is untouched. */
   .topbar-row { gap: 8px; }
   .topbar-actions { gap: 3px; }
-  /* The reload button (#2240) is the one control an installed app has no other
-     way to reach, so on a phone's chat page — back arrow and diff toggle as
-     well — two shortcuts make room for it instead. Both stay on every other
-     page, one tap away from here. */
-  body.session-page .topbar-actions > .chat-board-nav-link { display: none; }
   /* The deck chat (#3403) is wanted from every page, the owner decided, so on a
      phone's chat page it takes the gear's place: settings is one tap away on the
      front page, and the row keeps its width. */
@@ -220,16 +213,15 @@ a.job-queue-chat:hover, a.job-queue-chat:focus-visible { color: var(--fg);
 /* The always-visible topbar shortcuts. They keep separate class names — not one
    shared class — because browser checks address each by class and a shared one
    makes every such locator ambiguous. */
-.refresh-nav-link, .settings-nav-link, .chat-board-nav-link,
+.refresh-nav-link, .new-work-nav-link, .settings-nav-link,
 .meta-chat-nav-link, .mac-runner-nav-link {
   display: inline-flex; align-items: center;
   justify-content: center; width: 28px; height: 28px; border: 1px solid transparent;
   border-radius: 7px; color: var(--muted); text-decoration: none; }
 .refresh-nav-link:hover, .refresh-nav-link:focus-visible,
+.new-work-nav-link:hover, .new-work-nav-link:focus-visible,
 .settings-nav-link:hover, .settings-nav-link:focus-visible,
 .settings-nav-link[aria-current="page"],
-.chat-board-nav-link:hover, .chat-board-nav-link:focus-visible,
-.chat-board-nav-link[aria-current="page"],
 .meta-chat-nav-link:hover, .meta-chat-nav-link:focus-visible,
 .meta-chat-nav-link[aria-current="page"],
 .mac-runner-nav-link:hover, .mac-runner-nav-link:focus-visible {
@@ -242,7 +234,7 @@ a.job-queue-chat:hover, a.job-queue-chat:focus-visible { color: var(--fg);
    stays out of this deck: the number is in the label, and what is actually
    pending is only ever on the Mac's own page. */
 /* A <button>, unlike its neighbours, so it sheds the button chrome (#2240). */
-.refresh-nav-link { padding: 0; background: none; font: inherit; cursor: pointer; }
+.refresh-nav-link, .new-work-nav-link { padding: 0; background: none; font: inherit; cursor: pointer; }
 .refresh-nav-link.is-refreshing svg { animation: refresh-spin .8s linear infinite; }
 /* The page has not heard its live updates since the app came back (#4591): the
    same amber as the Mac's waiting state, border included, so it shows at 16px. */
@@ -263,41 +255,50 @@ a.job-queue-chat:hover, a.job-queue-chat:focus-visible { color: var(--fg);
 .resume-notice button:disabled { cursor: default; opacity: 1; pointer-events: none; }
 .resume-notice.is-not-live button { cursor: pointer; color: var(--warn);
   border-color: var(--warn); background: color-mix(in srgb, var(--warn) 14%, var(--panel)); }
+/* "New app version" in the Android app (#6184): over the foot of the page, where it covers
+   no control, and not in an open chat, whose message box is there. */
+.android-update { position: fixed; bottom: calc(14px + env(safe-area-inset-bottom)); left: 50%;
+  transform: translateX(-50%); z-index: 10; display: flex; align-items: center;
+  font-size: 13px; line-height: 1.3; white-space: nowrap; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--panel2);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, .25); }
+.android-update[hidden], body:has(.session-detail) .android-update { display: none; }
+.android-update a { padding: 8px 4px 8px 14px; }
+.android-update button { font: inherit; padding: 8px 14px 8px 10px; border: 0;
+  background: none; color: var(--muted); cursor: pointer; }
 @media (prefers-reduced-motion: reduce) { .refresh-nav-link.is-refreshing svg { animation: none; } }
 .mac-runner-nav-link[data-waiting="0"] { color: var(--muted); }
 .mac-runner-nav-link:not([data-waiting="0"]) { color: var(--warn);
   border-color: var(--warn); background: color-mix(in srgb, var(--warn) 14%, transparent); }
-/* Below 380px a chat page carries a back arrow and a diff toggle as well, and
-   is still a couple of dozen pixels short with everything above collapsed. So
-   the smallest phones tighten the row rather than losing a control: every
-   button stays, a little narrower and a little closer together, and the
-   shortest of them is still a 30px target (#1767). The child selectors are
-   deliberate — these two are declared further down the file, and a media query
-   adds no specificity of its own. */
-@media (max-width: 380px) {
+/* Tighter icons on every phone since New work (#6069) joined the row: at 390px a chat with the
+   Mac icon, the bell and a job pill showing had no room left for it. The child selectors are
+   deliberate: a media query adds no specificity of its own. */
+@media (max-width: 430px) {
   .topbar-row { gap: 6px; }
-  /* 1px rather than 2px since the reload button (#2240) joined the row. */
   .topbar-actions { gap: 1px; }
   .topbar-row > .back, .topbar-row > .diff-toggle { min-width: 30px; padding: 0 4px; }
-  /* The chat-board link (#1820) made this row four icons wide. Shrinking the
-     targets buys the list page enough room; 26px is still a bigger target than
-     the bell beside it. */
-  .refresh-nav-link, .settings-nav-link, .chat-board-nav-link,
+  /* 26px is still a bigger target than the bell beside it. */
+  .refresh-nav-link, .new-work-nav-link, .settings-nav-link,
   .meta-chat-nav-link, .mac-runner-nav-link { width: 26px; height: 26px; }
-  /* A chat layered over the list carries a back arrow and a diff toggle too, and
-     no amount of shrinking fits a fourth shortcut beside them at 320px — it
-     overflowed by 17px, which is the #1767 line. So this one control stands down
-     on exactly those pages: the back arrow it makes way for is the route to the
-     list, and the list is where the link still is. Every other page keeps it.
-
-     "Those pages" has to be said as the body class, not as the back arrow (#1827).
-     The front page carries a back arrow of its own — dashboard.html renders one
-     unconditionally, because the same template serves the chat layered over the
-     list — so the rule as first written took the shortcut off the very page the
-     comment says still has it, leaving a narrow phone one 12px line of muted text.
-     The list has room for it: it has no diff toggle, which is the control #1767
-     actually ran out of width for. */
-  body:not(.session-list-page) .topbar-row:has(> .back) .chat-board-nav-link { display: none; }
+  .needs-you-nav-link, .inbox-nav-link { min-width: 26px; height: 26px; padding: 0 2px; gap: 1px; }
+}
+/* Up to 380px every icon can be lit at once, on the front page and on a chat, so they
+   shrink to the smallest comfortable target and the row uses its side padding; none is hidden
+   for it (#1827, #6069). */
+@media (max-width: 380px) {
+  .topbar-row { gap: 4px; margin: 0 -6px; }
+  .topbar-row > .back, .topbar-row > .diff-toggle { min-width: 24px; padding: 0 2px; }
+  .topbar-row > .brand { width: 24px; }
+  .refresh-nav-link, .new-work-nav-link, .settings-nav-link,
+  .meta-chat-nav-link, .mac-runner-nav-link { width: 24px; }
+  .needs-you-nav-link, .inbox-nav-link { min-width: 24px; padding: 0; gap: 0; }
+  .topbar-actions .notif-bell { padding: 4px 2px; }
+}
+/* Below 380px a chat page, with its back arrow and diff toggle, is still too narrow, so the
+   smallest phones also drop icons that are a tap away elsewhere (#1767). */
+@media (max-width: 380px) {
+  /* "Those pages" is said as the body class, not as the back arrow (#1827): the front
+     page carries a back arrow of its own, and has room. */
   /* The deck chat link (#3403) stays on every page; on these it takes the gear's place. */
   body:not(.session-list-page) .topbar-row:has(> .back) .settings-nav-link { display: none; }
   /* The Mac icon stands down on the same pages for the same width, with one
@@ -308,7 +309,6 @@ a.job-queue-chat:hover, a.job-queue-chat:focus-visible { color: var(--fg);
     .mac-runner-nav-link[data-waiting="0"] { display: none; }
   /* The Needs you list (#3239) the same way: dark it stands down where width is short,
      lit it stays — and the list it opens is what the back arrow reaches anyway. */
-  .needs-you-nav-link, .inbox-nav-link { min-width: 26px; height: 26px; padding: 0 2px; gap: 1px; }
   body:not(.session-list-page) .topbar-row:has(> .back)
     .needs-you-menu[data-new="0"] { display: none; }
 }
@@ -382,16 +382,8 @@ main { padding: 12px; max-width: 760px; margin: 0 auto; }
    takes the row's own left inset rather than a card's. */
 .subagent-children.desk-checks { margin: -4px 0 8px 12px; }
 .session.subagent-row.desk-check .card-title { flex: 1 1 auto; min-width: 0; }
-.assistant-kicker { color: var(--remote); font-size: 10px; font-weight: 750;
-  letter-spacing: .11em; text-transform: uppercase; }
-
-.assistant-chat-details { margin: 8px 0 12px; padding: 10px; border: 1px solid var(--line);
-  border-left: 3px solid var(--remote); border-radius: var(--radius);
-  background: color-mix(in srgb, var(--remote) 6%, var(--panel)); }
-.assistant-chat-head { display: flex; align-items: baseline; gap: 7px; margin-bottom: 7px; }
-.assistant-chat-head strong { font-size: 12px; }
-.assistant-git-context { display: grid; gap: 5px; margin-bottom: 8px; font-size: 11.5px; }
-.assistant-git-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; color: var(--muted); }
+.assistant-git-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  margin-bottom: 10px; color: var(--muted); font-size: 12px; }
 .assistant-git-line a { color: inherit; text-decoration: none; }
 .assistant-git-line code { padding: 1px 5px; border-radius: 5px; background: var(--panel2); }
 .assistant-dirty { color: var(--warn); }
@@ -408,7 +400,8 @@ main { padding: 12px; max-width: 760px; margin: 0 auto; }
 .session-work-actions { flex: 1 0 100%; display: flex; flex-direction: column; align-items: center;
   margin: 0 0 10px; }
 .session-work-actions-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; }
-.front-columns .session-work-actions { display: none; }
+.front-columns .session-work-actions,
+.session-work-actions:not(:has(.session-work-actions-row > *, .work-action-result > *)) { display: none; }
 /* Finished pull requests folded behind one chip (#2711). Closed it is one chip like its
    neighbours; opened, it takes a line of its own with its chips wrapped under the summary. */
 .pr-fold { text-align: center; }
@@ -772,16 +765,19 @@ a.session.opening::after { content: "Opening…"; position: absolute; top: 7px; 
 
 /* session detail */
 .session-sidebar { display: none; }
-.session-detail { min-width: 0;
-  /* The pinned header's title line. Its fixed height is where the desktop's
-     sticky chip line parks. */
+/* A column, so a short chat keeps its composer at the bottom of the pane: higher up, the
+   composer's menus open upwards and end up under the top bar (#6054). */
+.session-detail { display: flex; flex-direction: column; min-width: 0;
+  /* The pinned header's one line, at a fixed height. */
   --chat-head-line: 34px; }
+.session-detail > * { flex-shrink: 0; }
+.session-detail > .transcript-stage { flex-grow: 1; }
 /* The header is pinned to the top of this pane's scroll box, so a long
-   transcript keeps naming the chat you are reading (#1571). The phone pins one
-   small line; the desktop pins the chip row under it as a second line. */
+   transcript keeps naming the chat you are reading (#1571). It is one line;
+   everything else about the chat is in its ⋯ panel (#6054). */
 .session-detail-head { position: sticky; top: 0; z-index: 5;
   display: flex; align-items: center; gap: 8px; min-width: 0;
-  height: var(--chat-head-line); font-size: 13px;
+  height: var(--chat-head-line); margin-bottom: 8px; font-size: 13px;
   border-bottom: 1px solid var(--line); background: var(--bg); }
 .session-detail-head > #session-status { flex: 1; min-width: 0; }
 .session-detail-head .session-head { flex-wrap: nowrap; padding: 0; }
@@ -806,6 +802,36 @@ a.session.opening::after { content: "Opening…"; position: absolute; top: 7px; 
 .session-work-link:hover, .session-work-link:focus-visible { color: var(--fg);
   border-color: var(--remote); }
 .front-columns .session-work-link { display: none; }
+/* The ⋯ panel (#6054): the chat's details and controls, over the page. */
+.chat-more-open { flex: none; width: 30px; height: 26px; padding: 0;
+  border: 1px solid var(--line); border-radius: 7px; background: var(--panel2);
+  color: var(--muted); font: inherit; font-size: 16px; line-height: 1; cursor: pointer; }
+.chat-more-open:hover, .chat-more-open:focus-visible { color: var(--fg);
+  border-color: var(--remote); }
+.session-detail.side-mode .chat-more-open { display: none; }
+.chat-more { width: min(560px, calc(100vw - 24px)); max-height: calc(100dvh - 72px);
+  margin: 56px auto auto; padding: 12px; overflow-y: auto; overscroll-behavior: contain;
+  border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg);
+  color: inherit; }
+.chat-more::backdrop { background: rgb(0 0 0 / .45); }
+/* What a chat or a Work has running or scheduled (#6137). */
+.bg-open { flex: none; display: inline-flex; align-items: center; justify-content: center;
+  width: 28px; height: 28px; margin: -6px -4px; padding: 0; border: 0; background: none;
+  color: var(--remote); font: inherit; font-size: 15px; line-height: 1; cursor: pointer; }
+.bg-more { border: 1px solid var(--line); font-family: inherit; cursor: pointer; }
+.bg-title { margin: 0 0 8px; font-size: 13px; font-weight: 600; }
+.bg-rows { list-style: none; margin: 0 0 10px; padding: 0; font-size: 13px; line-height: 1.4; }
+.bg-row { padding: 7px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.bg-head { display: flex; gap: 8px; align-items: baseline; justify-content: space-between; }
+.bg-name { min-width: 0; font-weight: 600; }
+.bg-state { flex: none; color: var(--muted); font-size: 12px; }
+.bg-state.bg-running, .bg-state.bg-ok { color: var(--live); }
+.bg-bad, .bg-state.bg-bad { color: var(--crit); }
+.bg-facts { color: var(--muted); font-size: 12px; }
+.bg-facts a { color: inherit; }
+.bg-note { margin: 0 0 8px; color: var(--muted); font-size: 12px; }
+.bg-note.bg-bad { color: var(--crit); }
+.bg-note .chip { border: 1px solid var(--line); font-family: inherit; cursor: pointer; }
 
 /* An extra chat is a complete page in a same-origin frame. Keeping each chat in
    its own document gives it an independent SSE connection and keeps repeated
@@ -831,13 +857,18 @@ body.session-list-page .session-sidebar-head { display: none; }
   border-radius: 8px; background: var(--panel2); color: var(--muted); }
 .status-tag.live { color: var(--live); }
 .status-tag.failed { color: var(--crit); }
+/* A phone's chat header gives that room to the title: the dot already says it (#6054).
+   A failed turn keeps its word. */
+@media (max-width: 480px) {
+  .session-detail-head .status-tag:not(.failed) { position: absolute; width: 1px; height: 1px;
+    padding: 0; overflow: hidden; clip-path: inset(50%); }
+}
 .detail-meta { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
-/* The chat's controls — rename, model, permission prompts, Mac approvals. They
-   sit below the chip row and scroll with the transcript, because each of them
-   opens into something taller than the pinned header is allowed to be (#1993).
-   Each one is a chip-sized summary while shut, so the row costs a single line. */
-.detail-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+/* The chat's controls, in the ⋯ panel, and the few links that stay above the
+   transcript because only some chats have them. */
+.detail-controls, .detail-links { display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
   margin: 0 0 12px; }
+.detail-links { margin-top: 8px; }
 .chip { background: var(--panel2); border-radius: 8px; padding: 2px 8px; font-size: 12px; color: var(--muted); }
 .chip.cwd { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chip.pr-link { border: 1px solid currentColor; color: var(--remote); text-decoration: none; }
@@ -1156,8 +1187,13 @@ details.ev.deck-notice > .ev-text, details.deck-notes > .ev-text { margin-top: 4
   letter-spacing: 0; cursor: pointer; }
 .ev.message-collapsible .message-collapse-toggle { display: inline; }
 .ev.message-collapse-ready:not(.message-expanded) > .ev-message-body {
-  max-height: calc(3 * 13.5px * 1.5); overflow: hidden;
+  max-height: calc(3 * 13.5px * 1.5 + var(--quote-room, 0px)); overflow: hidden;
 }
+/* A quote it opens with takes two lines of its own and leaves the three to the words. */
+.ev-message-body:has(> .ev-text > blockquote:first-child) { --quote-room: calc(2 * 13.5px * 1.5 + 6px); }
+.calm .ev-message-body:has(> .ev-text > blockquote:first-child) { --quote-room: calc(2 * 15.5px * 1.62 + 6px); }
+.ev.message-collapse-ready:not(.message-expanded) > .ev-message-body > .ev-text > blockquote:first-child {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .ev-images { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 7px; }
 .ev-image { display: block; max-width: 100%; max-height: 420px; object-fit: contain;
   border: 1px solid var(--line); border-radius: 7px; background: var(--panel2); }
@@ -1197,6 +1233,15 @@ details.ev.deck-notice > .ev-text, details.deck-notes > .ev-text { margin-top: 4
 .code-copy .code-copy-done { display: none; }
 .code-copy.copied .code-copy-idle { display: none; }
 .code-copy.copied .code-copy-done { display: block; }
+/* A quoted passage, and the button that quotes a selection (#6180). */
+[data-md] blockquote { margin: 6px 0; padding: 0 0 0 10px; border-left: 3px solid var(--line);
+  color: var(--muted); }
+.message-quote { position: fixed; z-index: 9; padding: 8px 14px; border: 1px solid var(--line);
+  border-radius: 999px; background: var(--panel); color: var(--fg); font: inherit; font-size: 14px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .35); cursor: pointer; user-select: none;
+  -webkit-user-select: none; -webkit-touch-callout: none; }
+.message-quote[hidden] { display: none; }
+.message-quote-copy { position: fixed; top: 0; left: -9999px; width: 600px; }
 /* An expanded session card is a glance-sized preview, not a place to act. */
 .lt-text .code-copy { display: none; }
 .lt-text .md-code pre { padding-right: 10px; }
@@ -1265,14 +1310,13 @@ details.ev.deck-notice > .ev-text, details.deck-notes > .ev-text { margin-top: 4
 
 .continue-chat { margin: 10px 0 4px; padding: 10px 12px; border: 1px solid var(--line);
   border-radius: var(--radius); background: var(--panel); }
-/* Wrapping is a no-op while the row fits, and is what lets the missing-directory
-   block below take a line of its own instead of crushing the pickers. */
-.continue-chat form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.continue-chat label { color: var(--muted); font-size: 12px; font-weight: 600; }
-.continue-chat .model-field { display: flex; align-items: center; gap: 8px; min-width: 0;
-  flex: 1; }
+/* Stacked at every width: the ⋯ panel is narrow on a desktop too (#6054). */
+.continue-chat form { display: flex; flex-wrap: wrap; align-items: stretch; gap: 8px; }
+.continue-chat label { flex-basis: 100%; color: var(--muted); font-size: 12px; font-weight: 600; }
+.continue-chat .model-field { display: flex; flex: 1 1 100%; flex-wrap: wrap; align-items: center;
+  gap: 8px; min-width: 0; }
 .continue-chat .model-field[hidden] { display: none; }
-.continue-chat select { min-width: 0; flex: 1; padding: 8px; border: 1px solid var(--line);
+.continue-chat select { min-width: 0; flex: 1 1 100%; padding: 8px; border: 1px solid var(--line);
   border-radius: 8px; color: var(--fg); background: var(--bg); font: inherit; }
 .continue-chat select:focus { outline: none; border-color: var(--remote); }
 .continue-chat button { flex: none; padding: 8px 12px; border: 0; border-radius: 8px;
@@ -1285,10 +1329,6 @@ details.ev.deck-notice > .ev-text, details.deck-notes > .ev-text { margin-top: 4
 .continue-chat .inject-result:empty { display: none; }
 
 @media (max-width: 480px) {
-  .continue-chat form { align-items: stretch; flex-wrap: wrap; }
-  .continue-chat label { flex-basis: 100%; }
-  .continue-chat .model-field { flex-basis: 100%; flex-wrap: wrap; }
-  .continue-chat select { flex-basis: 100%; }
   .continue-actions { width: 100%; }
   .continue-actions button { flex: 1; min-width: 0; }
 }
@@ -1623,10 +1663,8 @@ details.ev.deck-notice > .ev-text, details.deck-notes > .ev-text { margin-top: 4
    the chat's title stays above it; the chat's info and controls step out. */
 .side-view[hidden] { display: none; }
 .session-detail.side-mode .transcript-stage > :not(.side-view) { display: none; }
-.session-detail.side-mode > :is(.detail-meta, .detail-controls, .continue-chat, .todos,
-  #assistant-session-details, #subagent-activity, .session-action-bar, .wm-strip) { display: none; }
-.session-detail.side-mode { display: flex; flex-direction: column; }
-.session-detail.side-mode > .transcript-stage { flex: 1 0 auto; }
+.session-detail.side-mode > :is(.detail-links, .todos, #subagent-activity,
+  .session-action-bar, .wm-strip) { display: none; }
 .side-view-head { display: flex; align-items: center; gap: 8px; padding: 0 0 6px; }
 .side-view-back { flex: none; padding: 4px 10px; border: 1px solid var(--line);
   border-radius: var(--radius); color: var(--fg); background: var(--panel); font: inherit;
@@ -1720,11 +1758,24 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
    it — and `body.session-page` is `overflow: hidden`, so nothing can scroll it
    back and the deck stays broken until a reload (#1985). */
 .new-chat form { position: relative; }
+/* The New work form over the page (#6069), and the front page's buttons that open it. */
+.new-work-dialog { box-sizing: border-box; width: min(560px, calc(100vw - 24px)); margin: auto;
+  max-height: calc(100dvh - 24px); padding: 0; overflow-y: auto; color: var(--fg); }
+.new-work-dialog::backdrop { background: rgb(0 0 0 / .45); }
+.new-work-dialog .inject-result { min-height: 0; }
+.new-work-head { display: flex; align-items: center; justify-content: space-between;
+  padding: 4px 4px 4px 11px; border-bottom: 1px solid var(--line); }
+.new-work-head h2 { margin: 0; font-size: 14px; }
+.new-chat .new-work-head button { min-width: 40px; min-height: 36px; padding: 0; border: 0;
+  background: none; color: var(--muted); font-size: 20px; cursor: pointer; }
+.new-work-open { display: block; width: 100%; margin: 0 0 10px; padding: 9px 11px;
+  border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); color: var(--remote);
+  font: inherit; font-weight: 650; text-align: left; cursor: pointer; }
 /* New work (#2415) borrows the New chat box. On the chat page it sits in the controls row:
    a chip-sized line while closed, the row's full width once opened. */
 .new-work-check { display: flex; align-items: center; gap: 6px; }
 .new-work [hidden] { display: none; }
-.new-chat .new-work-check input, .wd-draft-only input { width: auto; margin: 0; padding: 0; }
+.new-chat .new-work-check input, .wd-issue-tick input { width: auto; margin: 0; padding: 0; }
 .new-work-note { margin: 2px 0 0; color: var(--muted); font-size: 11px; }
 .new-work .composer-actions > span { color: var(--muted); font-size: 11px; }
 .new-work-receipt { margin: 0; font-size: 13px; }
@@ -1912,8 +1963,8 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
 /* Keep the on-screen keyboard from leaving only the composer visible. On
    mobile the prompt starts at two lines, and attachment + send share one row. */
 @media (max-width: 999px) {
-  /* The live session list stays mounted below the chat. Back or an edge swipe
-     only moves the chat layer, so returning to the list has no network wait and
+  /* The live session list stays mounted below the chat. Back only
+     moves the chat layer, so returning to the list has no network wait and
      preserves its exact scroll position. */
   body.session-page main { padding-bottom: 0; }
   /* --app-height tracks the *visual* viewport (set by mobile_session_stack.js)
@@ -1938,15 +1989,15 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
      sticky row parks below the padding, and rows showed through above it (#4629). */
   .session-sidebar .front-bar { top: -12px; }
   .session-detail { z-index: 2; background: var(--bg); touch-action: pan-y;
-    transform: translate3d(var(--mobile-chat-x, 0), 0, 0);
+    transform: translate3d(0, 0, 0);
     transition: transform 180ms cubic-bezier(.2, .75, .25, 1);
     box-shadow: -12px 0 28px color-mix(in srgb, #000 34%, transparent); }
-  body.mobile-list-open .session-detail { transform: translate3d(100%, 0, 0);
+  /* Parked past the edge by its shadow's reach (12px + 28px), or the shadow stays on the list (#6399). */
+  body.mobile-list-open .session-detail { transform: translate3d(calc(100% + 40px), 0, 0);
     pointer-events: none; }
   body.mobile-list-open .back, body.mobile-list-open .diff-toggle { visibility: hidden; }
   /* A Work under a closed chat is its own page again, so its arrow to `/` stays (#2281). */
   body.work-page.mobile-list-open .back { visibility: visible; }
-  body.mobile-stack-dragging .session-detail { transition: none; }
   /* The picker's track is sized to the picker and the actions' track yields, so
      a crowded row shrinks the price, never the picker to a sliver (#2456). */
   .inject-form { display: grid; grid-template-columns: auto minmax(0, 1fr);
@@ -2090,23 +2141,7 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
     border: 0; background: var(--bg); }
   .session-extra-empty { align-self: center; margin: 0; padding: 18px; color: var(--muted);
     text-align: center; font-size: 12px; }
-  /* Desktop has the width for a second pinned line, so the chips ride along at
-     the page's normal font size. They stay on one row — a chip that runs out of
-     room is trimmed rather than wrapped, which would make the header taller
-     than the two lines it is allowed (#1571). */
-  .session-detail { --chat-head-meta: 34px; }
-  .session-detail-head { font-size: inherit; border-bottom: 0; }
-  /* The gap under the chips is padding rather than margin: a sticky row's
-     margin is transparent, and the transcript would scroll through it. */
-  .session-detail > .detail-meta { position: sticky; top: var(--chat-head-line); z-index: 5;
-    flex-wrap: nowrap; align-items: center; height: var(--chat-head-meta);
-    margin: 0; padding-bottom: 6px;
-    border-bottom: 1px solid var(--line); background: var(--bg); }
-  .session-detail > .detail-meta > .chip { min-width: 0; overflow: hidden;
-    text-overflow: ellipsis; white-space: nowrap; }
-  /* Nothing in the pinned header opens into anything: every control that does
-     lives in .detail-controls below it (#1993). So these two lines really are
-     the fixed height the variables above say they are. */
+  .session-detail-head { font-size: inherit; }
   body.session-page .back { display: none; }
   .session-sidebar .card-latest { height: 4.25em; }
   .session-sidebar .session.expanded .card-latest { max-height: 45vh; }
@@ -2256,7 +2291,7 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
 @media (min-width: 1000px) {
   body.session-page.front-columns-page main { max-width: none; }
   body.session-page.front-columns-page .session-layout.front-columns {
-    grid-template-columns: minmax(250px, 320px) minmax(0, 1fr) minmax(0, 1.35fr);
+    grid-template-columns: clamp(320px, 27vw, 400px) minmax(0, 1fr) minmax(0, 1.35fr);
     justify-content: stretch; gap: 12px; }
   body.session-page.front-columns-page .session-layout.front-columns > .session-sidebar {
     grid-area: 1 / 1; }
@@ -2268,9 +2303,9 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
   body.session-page.front-columns-page .session-layout.front-columns > .session-diff {
     grid-area: 1 / 4; padding-left: 12px; border-left: 1px solid var(--line); }
   body.session-page.front-columns-page.diff-open .session-layout.front-columns {
-    grid-template-columns: minmax(220px, 280px) minmax(0, .8fr) minmax(0, 1fr) minmax(0, 1fr); }
+    grid-template-columns: clamp(280px, 20vw, 340px) minmax(0, .8fr) minmax(0, 1fr) minmax(0, 1fr); }
   body.session-page.front-columns-page.session-extra-active .session-layout.front-columns {
-    grid-template-columns: minmax(220px, 280px) minmax(0, .8fr) repeat(3, minmax(0, 1fr)); }
+    grid-template-columns: clamp(280px, 20vw, 340px) minmax(0, .8fr) repeat(3, minmax(0, 1fr)); }
   body.session-page.front-columns-page .front-columns > .session-extra-pane[data-session-extra-slot="0"] {
     grid-column: 4; }
   body.session-page.front-columns-page .front-columns > .session-extra-pane[data-session-extra-slot="1"] {
@@ -2288,24 +2323,50 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
 
 /* The chats front page (#5763, `chats_front.html`): every Work a row like a messenger's. Its
    rows are `.fr` rows, so a tap, a swipe and the desktop columns work as on the old page. */
-.ch-list, .ch-stars, .ch-bar { --ask: #58a6ff; --run: #3fb950; --try: #a371f7; }
+.ch-list, .ch-stars, .ch-bar, .si { --ask: #58a6ff; --run: #3fb950; --try: #a371f7; }
 @media (prefers-color-scheme: light) {
-  .ch-list, .ch-stars, .ch-bar { --ask: #0b6bcb; --run: #1a7f37; --try: #7c3aed; }
+  .ch-list, .ch-stars, .ch-bar, .si { --ask: #0b6bcb; --run: #1a7f37; --try: #7c3aed; }
 }
 .ch-chips { display: flex; align-items: center; gap: 6px; overflow-x: auto; padding: 6px 0; scrollbar-width: none; }
 .ch-chips::-webkit-scrollbar { display: none; }
-.ch-chip, .ch-projects .front-tab { flex: none; display: inline-flex; align-items: center; gap: .3em; min-height: 34px;
+.ch-chip { flex: none; display: inline-flex; align-items: center; gap: .3em; min-height: 34px;
   box-sizing: border-box; margin: 0; padding: 0 13px; border: 1px solid var(--line); border-radius: 999px;
   background: var(--panel); color: var(--fg); font: inherit; font-size: 13.5px; font-weight: 400;
   text-decoration: none; white-space: nowrap; cursor: pointer; }
-.ch-chip[aria-pressed="true"], .ch-projects .front-tab.on { border-color: var(--fg); background: var(--fg); color: var(--bg); }
+.ch-chip[aria-pressed="true"] { border-color: var(--fg); background: var(--fg); color: var(--bg); }
 .ch-chip[hidden] { display: none; }
-.ch-old { border-color: transparent; background: none; color: var(--muted); }
-.ch-projects { flex: none; }
-.ch-projects[hidden] { display: none; }
-.ch-projects .front-tabs-row { gap: 6px; overflow: visible; border: 0; }
-/* The chips' own All shows every project too. */
-.ch-projects .front-tab[data-project-tab=""] { display: none; }
+/* The filters fit a 390 px phone with every number and the update button in sight (#6336). */
+.ch-bar { flex-wrap: wrap; }
+.ch-bar > .ch-chips { flex-basis: 0; gap: 4px; }
+.ch-bar .ch-chip { gap: 4px; min-height: 32px; padding: 0 7px; font-size: 12px; }
+.ch-bar > .front-find-open { min-width: 28px; padding: 0; text-align: left; }
+/* What a button has (#6336): a blue number asks for the person, green is working, and one with
+   nothing is faded. */
+.ch-chip[data-ch-some=""]:not([aria-pressed="true"]) { color: var(--muted); }
+.ch-chip [data-ch-count]:empty { display: none; }
+.ch-chip [data-ch-count], .ch-projects .front-tab[data-ch-look]::after { min-width: 16px; box-sizing: border-box;
+  padding: 0 4px; border-radius: 999px; background: #1f6feb; color: #fff; font-size: 10.5px; font-weight: 700; line-height: 16px;
+  text-align: center; }
+.ch-chip[data-ch-pick="run"] [data-ch-count] { background: #1a7f37; }
+.ch-chip:is([data-ch-pick="wait"], [data-ch-pick="test"], [data-ch-pick="live"], [data-ch-pick="park"], [data-ch-pick="done"])
+  [data-ch-count] { background: var(--panel2); color: var(--muted); }
+/* The projects on a second line (#6336), hidden while the search has the bar: a circle each with
+   two letters, the name under it. Seven share a phone's width; more scroll sideways. */
+.ch-projects { flex: 1 0 100%; min-width: 0; padding-bottom: 6px; }
+.ch-projects[hidden], .front-find:not([hidden]) ~ .ch-projects { display: none; }
+.ch-projects .front-tabs-row { border: 0; }
+.ch-projects .front-tab { position: relative; display: block; flex: 1 0 48px; max-width: 64px; margin: 0; padding: 4px 1px 3px;
+  border: 0; overflow: hidden; text-overflow: ellipsis; text-align: center; font-size: 10px; font-weight: 400; line-height: 14px; }
+.ch-projects .front-tab::before { content: attr(data-ch-short); display: block; box-sizing: border-box; width: 34px; height: 34px;
+  margin: 0 auto 4px; border-radius: 50%; background: hsl(var(--ch-hue, 0) 45% 38%); color: #fff;
+  font-size: 13px; font-weight: 700; line-height: 34px; }
+.ch-projects .front-tab[data-project-tab=""] { order: -1; }
+.ch-projects .front-tab[data-project-tab=""]::before { background: #57606a; }
+.ch-projects .front-tab:not([data-ch-look], [data-ch-run], .on)::before { opacity: .4; }
+.ch-projects .front-tab[data-ch-run]::before { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--run); }
+.ch-projects .front-tab.on { color: var(--fg); font-weight: 700;
+  background: linear-gradient(var(--fg), var(--fg)) bottom / 24px 2px no-repeat; }
+.ch-projects .front-tab[data-ch-look]::after { content: attr(data-ch-look); position: absolute; top: 0; left: calc(50% + 8px); }
 .ch-strip { display: flex; gap: 12px; overflow-x: auto; padding: 10px 4px 6px; scrollbar-width: none; }
 .ch-strip::-webkit-scrollbar { display: none; }
 .ch-strip:not(:has(> .fr)) { display: none; }
@@ -2327,7 +2388,6 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
 .ch-badge { position: absolute; right: -4px; bottom: -3px; display: grid; place-items: center; width: 19px; height: 19px;
   box-sizing: border-box; border: 2px solid var(--bg); border-radius: 50%; background: var(--ask); color: #fff;
   font: 700 11px/1 sans-serif; }
-.ch-try .ch-badge { background: var(--try); font-size: 8px; }
 .ch-done .ch-badge { background: var(--run); }
 .ch-tidy .ch-badge { background: var(--muted); }
 /* The face with the issue number under it (#5913); the column keeps the row's height. */
@@ -2342,9 +2402,41 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
   overflow: hidden; overflow-wrap: anywhere; color: var(--muted); font-size: 13.5px; line-height: 1.35; }
 .ch-label { font-weight: 600; }
 :is([data-ch-state="ask"], [data-ch-state="stuck"]) .ch-label { color: var(--ask); }
-[data-ch-state="try"] .ch-label { color: var(--try); }
 .ch-foot { display: block; margin-top: 2px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
   color: var(--muted); font-size: 12px; }
+/* An epic is a folder (#6122): a stacked square face, a bar of its sub-issues, and a button at the
+   row's right that lists the open ones under it. */
+.front-page .fr.ch-row.ch-epic { position: relative; }
+.ch-epic .ch-face { width: 42px; height: 42px; margin: 8px 8px 0 0; border-radius: 13px;
+  box-shadow: 4px -4px 0 -1px var(--bg), 4px -4px 0 0 var(--muted), 8px -8px 0 -2px var(--bg), 8px -8px 0 -1px var(--muted); }
+.ch-prog { display: inline-flex; gap: 2px; width: 70px; height: 7px; margin-right: 8px; vertical-align: 1px; }
+.ch-prog > i { flex: 1 1 0; min-width: 4px; border-radius: 3px; }
+.ch-prog > .is-done { background: color-mix(in oklab, var(--run) 65%, var(--panel2)); }
+.ch-prog > .is-working, .is-working > .ch-pdot { background: var(--run); }
+.ch-prog > .is-you, .is-you > .ch-pdot { background: var(--ask); }
+.ch-prog > .is-waiting, .is-waiting > .ch-pdot { background: color-mix(in oklab, var(--muted) 45%, transparent); }
+.ch-epic:has(> .ch-parts):not(:has(> .op-form)) .ch-body, .ch-epic:has(> .ch-parts) > .op-form { margin-right: 58px; }
+.front-page .fr.ch-epic:has(> .op-form) { flex-wrap: wrap; }
+@media (min-width: 1000px) {  /* the side column is too narrow for a name, Start and the button in a line */
+  .ch-epic:has(> .ch-parts) .ch-body { margin-right: 58px; }
+  .ch-epic:has(> .ch-parts) > .op-form { flex: 0 0 100%; box-sizing: border-box; margin: 0; padding: 0 0 8px 68px; }
+}
+.ch-epic > .ch-parts { flex: 0 0 100%; min-width: 0; }
+.ch-open { position: absolute; top: 20px; right: 2px; display: flex; align-items: center; justify-content: center; gap: 5px;
+  min-width: 50px; height: 44px; box-sizing: border-box; padding: 0 8px; border: 1px solid var(--line); border-radius: 22px;
+  background: var(--panel); color: var(--fg); font-size: 14px; list-style: none; cursor: pointer; }
+.ch-open::-webkit-details-marker { display: none; }
+.ch-chev { font-size: 18px; line-height: 1; }
+.ch-parts[open] .ch-chev { transform: rotate(90deg); }
+.ch-plist { margin: 0 4px 10px 26px; padding-left: 14px; border-left: 2px solid var(--line); }
+.ch-part { display: flex; align-items: center; gap: 10px; min-height: 44px; color: var(--fg); text-decoration: none; }
+.ch-pdot { flex: none; width: 10px; height: 10px; border-radius: 50%; }
+.ch-ptext { flex: 1; min-width: 0; }
+.ch-ptitle, .ch-pline { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ch-ptitle { font-size: 13.5px; }
+.ch-pline, .ch-rest { color: var(--muted); font-size: 12px; }
+.ch-part.is-you .ch-pline { color: var(--ask); font-weight: 600; }
+.ch-rest { display: block; padding: 5px 0; }
 .ch-dot { align-self: center; flex: none; width: 11px; height: 11px; border-radius: 50%; background: var(--ask); }
 .front-page .ch-unread:not(.is-open) .ch-name { font-weight: 750; }
 .ch-unread:not(.is-open) .ch-time { color: var(--ask); font-weight: 700; }
@@ -2360,6 +2452,63 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
   background: currentColor; animation: ch-blink 1.2s infinite; }
 .ch-typing i:nth-child(2) { animation-delay: .2s; }
 .ch-typing i:nth-child(3) { animation-delay: .4s; }
+/* The stand-in and the helpers (#6270, #6336): the ring says working, resting, off, trouble, or
+   (blue) that a helper has a question or something to say. */
+.hp-row { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+.hp-row > div { display: contents; }
+.hp { position: relative; display: grid; place-items: center; width: 44px; height: 44px; box-sizing: border-box;
+  border: 2px solid var(--line); border-radius: 50%; background: var(--panel); font-size: 22px; text-decoration: none; }
+.hp.is-working { border-color: #3fb950; box-shadow: 0 0 0 3px color-mix(in srgb, #3fb950 30%, transparent); }
+.hp.is-off { border-style: dashed; filter: grayscale(1); opacity: .5; }
+.hp.is-trouble { border-color: #e5534b; }
+.hp.is-calling { border-color: #1f6feb; background: color-mix(in srgb, #1f6feb 35%, var(--panel));
+  box-shadow: 0 0 0 3px color-mix(in srgb, #1f6feb 40%, transparent); }
+.hp-count { position: absolute; top: -5px; right: -5px; min-width: 18px; box-sizing: border-box; padding: 0 5px;
+  border-radius: 999px; background: #1f6feb; color: #fff; font-size: 11px; line-height: 18px; text-align: center; }
+/* The stand-in's own page (#6150, `standin.html`). */
+.si { max-width: 720px; margin: 0 auto; padding: 4px 12px 90px; overflow-wrap: anywhere; }
+.si a { color: inherit; }
+.si p { margin: .35rem 0; line-height: 1.45; }
+.si h1 { margin: 0; font-size: 1.15rem; }
+.si h2 { margin: 20px 0 8px; color: var(--muted); font-size: 14px; font-weight: 600; }
+.si .muted { color: var(--muted); font-size: 14px; }
+.si .words { white-space: pre-wrap; }
+.si summary { cursor: pointer; }
+.si button, .si textarea, .si select { box-sizing: border-box; min-height: 44px; border: 1px solid var(--line);
+  border-radius: 12px; background: var(--panel2); color: inherit; font: inherit; }
+.si textarea, .si select { display: block; width: 100%; margin: .4rem 0 .6rem; padding: .6rem; }
+.si button { padding: 0 16px; font-weight: 600; cursor: pointer; }
+.si button[aria-checked="true"] { background: var(--run); color: #fff; }
+.si button.ch-chip { min-height: 34px; border-radius: 17px; font-weight: inherit; }
+.si-head { display: flex; gap: 12px; align-items: center; padding: 8px 0; }
+.si-set { margin: 6px 0; padding: 0 12px; border: 1px solid var(--line); border-radius: 14px; }
+.si-set > summary, .si-more > summary { display: flex; align-items: center; min-height: 40px; color: var(--muted); font-size: 14px; }
+.si-set form { display: flex; justify-content: space-between; align-items: center; padding: 6px 0; }
+.si-box { margin: 8px 0; padding: 12px; border: 1px solid var(--line); border-left: 4px solid var(--ask); border-radius: 14px;
+  background: var(--panel); }
+.si-box.is-merge { border-left-color: var(--try); }
+.si-box h3 { margin: 6px 0; font-size: 16px; line-height: 1.35; }
+.si-ask { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+.si-who { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 12.5px; }
+.si a.si-who { color: var(--muted); text-decoration: none; }
+.si .si-go { display: inline-flex; align-items: center; min-height: 44px; padding: 0 16px; margin-top: 6px; border: 0;
+  border-radius: 12px; background: var(--ask); color: #fff; font-weight: 600; text-decoration: none; }
+.si .is-merge .si-go { background: var(--try); }
+.si-new { position: fixed; right: 12px; bottom: 24px; z-index: 3; }
+.si-row { border-bottom: 1px solid var(--line); scroll-margin-top: 60px; }
+.si-row[hidden], .si-day[hidden] { display: none; }
+.si-row > summary { display: flex; gap: 10px; padding: 10px 0; list-style: none; }
+.si-row > summary::-webkit-details-marker { display: none; }
+.si-icon { flex: none; display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%;
+  background: var(--panel2); font-size: 14px; }
+.si-text { flex: 1; min-width: 0; }
+.si-q { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 14.5px; }
+.si-says { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; color: var(--muted);
+  font-size: 13.5px; }
+.si-says b { font-weight: 600; }
+.is-answered .si-says b { color: var(--run); }
+.is-merge .si-says b { color: var(--try); }
+.is-open .si-says b { color: var(--ask); }
 @keyframes ch-blink { 0%, 60%, 100% { opacity: .25; } 30% { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .ch-typing i { animation: none; } }
 .ch-row.fr-opening .ch-face { opacity: .5; }
@@ -2367,7 +2516,6 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
 .ch-list[data-ch-show="ask"] .ch-row:not([data-ch-state="ask"], [data-ch-state="stuck"]),
 .ch-list[data-ch-show="unread"] .ch-row:not([data-ch-unread]),
 .ch-list[data-ch-show="run"] .ch-row:not([data-ch-state="run"]),
-.ch-list[data-ch-show="try"] .ch-row:not([data-ch-state="try"]),
 .ch-list[data-ch-show="wait"] .ch-row:not([data-ch-group="wait"]),
 .ch-list[data-ch-show="test"] .ch-row:not([data-ch-group="test"]),
 .ch-list[data-ch-show="live"] .ch-row:not([data-ch-group="live"]),
@@ -2376,6 +2524,15 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
 .ch-list:not([data-ch-show="all"]) .front-older-bar { display: none; }
 /* Quiet rows fold under All (#6047); the Work open beside the list stays. */
 .ch-list[data-ch-quiet-fold] #works-chats > .ch-row[data-ch-quiet]:not(.is-open) { display: none; }
+/* A list being looked at keeps its rows where they stand (`chats_order.js`, #6063). */
+.front-page .fr.ch-row:is([data-order-held], [data-order-pin="hide"]) { display: none !important; }
+.front-page #works-chats > .fr.ch-row[data-order-pin="show"]:not(:has(> .op-form)) { display: block; }
+.front-page #works-chats > .fr.ch-row[data-order-pin="show"]:has(> .op-form) { display: flex; }
+.ch-row[data-order-gone],
+.ch-list[data-ch-show="unread"] .ch-row[data-order-pin="show"]:not([data-ch-unread], .is-open) { opacity: .45; }
+.ch-row[data-order-gone] .ch-dot { visibility: hidden; }
+.ch-row[data-order-tight] .ch-says { -webkit-line-clamp: 1; }
+.ch-newer { justify-content: center; min-width: 34px; margin-left: 4px; padding: 0 8px; border-color: var(--ask); background: var(--ask); color: #fff; font-weight: 600; }
 .ch-quiet { display: block; width: 100%; min-height: 44px; margin: 0; padding: 0 12px; border: 0; background: none;
   color: var(--muted); font: inherit; font-size: 13.5px; text-align: center; cursor: pointer; }
 .ch-quiet[hidden] { display: none; }
@@ -2397,6 +2554,7 @@ body.bg-paused *, body.bg-paused *::before, body.bg-paused *::after {
    on a phone (the issue's limit). */
 .front-tests { margin: .5rem 0; font-size: .72rem; color: var(--muted);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.front-tests a { color: inherit; }
 
 /* What voice mode's fast helper heard and said in one chat (#3475). */
 body.voice-log-page main { width: min(800px, 100%); }
@@ -2466,9 +2624,7 @@ body.local-file-page main { width: min(1100px, 100%); }
 .poller-reasons .reason { font-size: .85rem; opacity: .85; }
 .poller-buttons { display: flex; flex-wrap: wrap; gap: .35rem; margin: .4rem 0; }
 .poller-buttons button { font-size: .85rem; padding: .3rem .55rem; }
-.poller-details dl, .poller-queue ol { margin: .3rem 0; }
-.poller-details dt { font-weight: 600; opacity: .8; }
-.poller-details dd { margin: 0 0 .25rem; }
+.poller-queue ol { margin: .3rem 0; }
 .poller-board { margin: .35rem 0 .2rem; }
 .poller-board summary .pill { margin-left: .25rem; }
 .poller-board-filters { display: flex; flex-wrap: wrap; gap: .35rem; margin: .45rem 0 .2rem; }
@@ -2532,6 +2688,7 @@ body.local-file-page main { width: min(1100px, 100%); }
    no Builder running pays nothing for it. The summary wraps instead of
    truncating: which account holds a run is the one thing worth reading from
    the closed state on a phone. */
+.poller-last-failure { overflow-wrap: anywhere; }
 .poller-runs { margin: .4rem 0 .8rem; }
 .poller-runs > summary { overflow-wrap: anywhere; }
 .poller-run { border-top: 1px solid var(--line, #2a2e35); margin-top: .5rem; padding-top: .5rem; }
@@ -2736,55 +2893,6 @@ body.local-file-page main { width: min(1100px, 100%); }
   outline: 2px solid var(--remote); outline-offset: 2px; }
 .chat-filters a.filter-clear { align-self: center; }
 
-/* The review-chat board (#1807). Four short lists and a collapsed nudge section:
-   the whole page is read-only apart from Run now, so it needs no controls chrome. */
-.chat-board-main { padding: .5rem .65rem 1.2rem; }
-.chat-board-group { margin: .9rem 0 0; }
-.chat-board-group h2 { margin: 0 0 .35rem; font-size: .85rem; letter-spacing: .02em; }
-.chat-board-list { list-style: none; margin: 0; padding: 0;
-  display: flex; flex-direction: column; gap: .35rem; }
-.chat-board-row { padding: .45rem .6rem; border: 1px solid var(--line);
-  border-radius: var(--radius); background: var(--panel); }
-.chat-board-row a { display: flex; gap: .45rem; align-items: baseline;
-  color: inherit; text-decoration: none; }
-.chat-board-number { color: var(--muted); font-variant-numeric: tabular-nums; }
-.chat-board-title { font-weight: 600; }
-.chat-board-row p { margin: .2rem 0 0; }
-/* Needs you is the only group that should catch an eye across the page. */
-.chat-board-needs_you .chat-board-row { border-color: var(--warn); }
-
-/* Shut by default so the section costs one line of height on a phone at rest,
-   which is the whole reason it is a <details> and not a panel. */
-.chat-board-nudges { margin: 1.1rem 0 0; }
-.chat-board-nudges > summary { padding: .45rem .65rem; border: 1px solid var(--line);
-  border-radius: var(--radius); background: var(--panel); cursor: pointer; font-size: .9rem; }
-.chat-board-nudges > summary:focus-visible { outline: 2px solid var(--remote); outline-offset: 2px; }
-.chat-board-nudge { margin: .55rem 0; }
-.chat-board-nudge p { margin: 0 0 .3rem; }
-
-/* The chat board's own two controls. The composer is a <details> so the section
-   costs one line of height until somebody opens it (#1820), and the review box is
-   one row because it takes one short reference. */
-/* The front page's own way in, so the topbar dropping its shortcut at 320px does
-   not strand the page. Sized like the strip's own links, not like a button. */
-/* At the top of the board now, and the page's primary action rather than a footnote
-   under the machinery (#1827) — so the summary reads at body size and in the page's own
-   colour. Still one line of height until it is tapped. */
-.chat-board-new { margin: 10px 0; }
-.chat-board-new > summary { cursor: pointer; color: var(--fg); font-size: 13px; }
-.chat-board-new > form { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
-.chat-board-new textarea { resize: vertical; font: inherit; }
-.chat-board-review { display: flex; gap: 6px; margin-top: 8px; }
-.chat-board-review input { flex: 1 1 auto; min-width: 0; }
-
-/* Who reviews (#2736): one line at rest like the composer above it. While Claude reviews the
-   summary itself says until when, so the fact shows without opening anything. */
-.chat-board-review-fallback { margin: 10px 0; }
-.chat-board-review-fallback > summary { cursor: pointer; font-size: 13px; }
-.chat-board-review-fallback.is-on > summary { color: var(--warn); font-weight: 600; }
-.chat-board-review-fallback form { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
-.chat-board-review-fallback input[type="datetime-local"] { flex: 1 1 12rem; min-width: 0; }
-
 /* Small counts and notes beside a Work page's titles and rows. */
 .rt-count { text-transform: none; letter-spacing: 0; }
 .rt-note { color: var(--muted); font-size: .75rem; }
@@ -2853,6 +2961,14 @@ body.local-file-page main { width: min(1100px, 100%); }
   /* The strip of faces scrolls sideways under a finger. */
   .front-page .fr.ch-star { touch-action: auto; }
 }
+/* A swipe to the right goes up a level (#6178, swipe_up.js): where letting go leads. */
+.swipe-up { position: fixed; z-index: 60; left: 0; top: 45%; padding: .6rem .9rem; pointer-events: none;
+  border-radius: 0 999px 999px 0; background: var(--line); color: var(--fg); font-size: .85rem; font-weight: 700;
+  transform: translateX(min(0px, -100% + var(--swipe-x, 0px) * 1.4)); white-space: nowrap; }
+.swipe-up.ready { background: #2470c8; color: #fff; transform: none; }
+@media (max-width: 999px) {
+  html:has(main.work-main[data-work-id]) { touch-action: pan-y pinch-zoom; }
+}
 /* A row whose Work page is on its way (#2422): its mark turns into a spinner. */
 .fr.fr-opening .fr-mark { font-size: 0; }
 .fr.fr-opening .fr-mark::before { display: none; }
@@ -2918,7 +3034,7 @@ button.fr-action:disabled { opacity: .5; cursor: progress; }
 /* Finish (#3187): at the end of the status headline, so the section keeps its height. */
 .wd-finish { margin-left: auto; text-transform: none; letter-spacing: normal; font-weight: 400; }
 /* Star (#3116): after the other buttons on the same line; at the line's end itself when there are none. */
-.wd-star { margin-left: .4rem; text-transform: none; letter-spacing: normal; font-weight: 400; }
+.wd-star { flex: none; white-space: nowrap; margin-left: .4rem; text-transform: none; letter-spacing: normal; font-weight: 400; }
 .wd-mark + .wd-star { margin-left: auto; }
 /* A starred Work's front-page row leads its title with a star, on the same line. */
 .fr-star { color: var(--warn); margin-right: .25rem; }
@@ -3005,6 +3121,16 @@ button.fr-action:disabled { opacity: .5; cursor: progress; }
 .front-find-note[hidden] { display: none; }
 .front-find-note button { padding: 0; border: 0; background: none; color: var(--fg); font: inherit;
   text-decoration: underline; cursor: pointer; }
+/* The Works a description may mean (#6179): one line while typing, its rows under it. */
+.smart-find { margin: 0 0 .5rem; }
+.smart-find[hidden] { display: none; }
+.smart-find-line { margin: 0; line-height: 36px; font-size: .9rem; color: var(--muted); }
+summary.smart-find-line { cursor: pointer; }
+.smart-find-row { display: block; padding: .55rem 0; border-bottom: 1px solid var(--line); color: var(--fg);
+  text-decoration: none; overflow-wrap: anywhere; }
+.smart-find-row small, .smart-find-said { color: var(--muted); font-size: .8rem; }
+.smart-find-row small { display: block; }
+.smart-find-said { margin: 0; }
 /* No tabs (one project): no line of its own; the search icon ends the counts line, hanging up
    out of the empty line (#5324). With no counts either, it keeps its line: there is nothing
    to hang over but the top bar. */
@@ -3025,6 +3151,12 @@ a.fs-item:hover .fs-words, a.fs-item:focus-visible .fs-words { text-decoration: 
 .front-bar.finding ~ :is(.front-sec, .front-cols .front-sec) :is(.work-more, .front-rows:not(.front-older-rows) > .front-empty),
 .front-bar.finding ~ :is(.front-sec, .front-cols .front-sec) [data-front-group="finished"] .fr-group-count,
 .front-bar.finding ~ .front-cols :is(.front-stopped, .front-created) { display: none; }
+/* What a search finds on the chats page is one list, newest first (#6079): its three places give
+   up their boxes, and `front_filters.js` orders the rows. What is said under them stays last. */
+.front-bar.finding ~ .ch-list { display: flex; flex-direction: column; }
+.front-bar.finding ~ .ch-list:has(.fr-swiping) { overflow-x: clip; }
+.front-bar.finding ~ .ch-list :is(.front-rows, .front-older) { display: contents; }
+.front-bar.finding ~ .ch-list :is(.front-found-more, .front-older-rows > .front-empty, .front-older-bar, .ch-none) { order: 99999; }
 .front-tabs[hidden] { display: none; }
 .front-tabs-row { display: flex; overflow-x: auto; border-bottom: 1px solid var(--line);
   scrollbar-width: none; }
@@ -3116,6 +3248,8 @@ a.fr-group-note:hover, a.fr-group-note:focus-visible { color: var(--fg); }
 .fr-later-at { color: var(--muted); font-variant-numeric: tabular-nums; }
 .fr-later-result { flex-basis: 100%; }
 .fr-later-result:empty { display: none; }
+.fr-later-parts { margin: 4px 0 0; padding-left: 18px; }
+.fr-later-parts a { display: inline-block; padding: 6px 0; color: var(--remote); overflow-wrap: anywhere; }
 .front-page .fr-panel { grid-column: 3; }
 /* The Inbox page (#5349, `inbox.html`): a big count, the Needs you groups, each Work a card
    with its main buttons; a tap on the head opens the card in place (the panel above). Sizes
@@ -3180,11 +3314,15 @@ a.fr-group-note:hover, a.fr-group-note:focus-visible { color: var(--fg); }
   min-height: 44px; padding: 0 14px; border: 0; border-radius: 10px; background: var(--panel2); color: var(--fg);
   font: inherit; font-weight: 600; text-decoration: none; }
 .ib-actions .op-form:first-child .fr-action { background: var(--live); color: #08140b; }
-.ib-card.fr-open > .ib-actions { order: 3; gap: 10px; padding: 0 12px 12px; }
+/* The card's own Later (#6113) opens the times under its buttons, which stay as they are. */
+.ib-card.fr-open:not(:has(> [data-fr-later-panel])) > .ib-actions { order: 3; gap: 10px; padding: 0 12px 12px; }
 .ib-card.fr-open > .fr-panel { order: 2; }
-.ib-card.fr-open .ib-actions .op-form { flex: 2; }
-.ib-card.fr-open .ib-actions .op-form + .op-form { flex: 1; }
-.ib-card.fr-open .ib-actions .fr-action { width: 100%; min-height: 52px; border-radius: 12px; font-size: 16px; font-weight: 700; }
+.ib-card.fr-open:not(:has(> [data-fr-later-panel])) .ib-actions .op-form { flex: 2; }
+.ib-card.fr-open:not(:has(> [data-fr-later-panel])) .ib-actions .op-form + .op-form { flex: 1; }
+.ib-card.fr-open:not(:has(> [data-fr-later-panel])) .ib-actions .fr-action { width: 100%; min-height: 52px; border-radius: 12px; font-size: 16px; font-weight: 700; }
+/* Opened by its head, the panel has a Later of its own. */
+.ib-card.fr-open:not(:has(> [data-fr-later-panel])) .ib-actions > [data-fr-later-card],
+.ib-card.fr-open:not(:has(> [data-fr-later-panel])) > .ib-actions:not(:has(> .op-form, > a)) { display: none; }
 /* A press the deck took (`inbox_rows.js`): its words stand where the button was, plainly not a
    button, at the button's size so nothing moves. */
 .ib-actions .op-form .fr-action.fr-taken { background: transparent; color: var(--fg);
@@ -3227,6 +3365,26 @@ a.fr-tree:hover, a.fr-tree:focus-visible { color: var(--fg); text-decoration: un
 .front-page .fr:has(> .fr-tree)::before { grid-row: span 2; }
 .front-page .fr:has(> .fr-tree) .fr-mark { grid-row: 1; }
 /* The Work page's tree (#3622): the parent it is part of, and a line per sub-issue. */
+/* An epic's line (#6187): on top of its Work and of each part's, there while the Work scrolls. */
+.work-main #work-sec-epic { position: sticky; top: 0; z-index: 5; }
+.work-page .work-main #work-sec-epic { position: static; }
+.wd-epic { margin-bottom: .6rem; background: var(--bg); border-bottom: 1px solid var(--line); font-size: .85rem; }
+.wd-epic a { color: var(--fg); text-decoration: none; }
+.wd-epic a[aria-busy] { opacity: .5; }
+.wd-epic summary, .wd-epic-only { display: flex; align-items: center; gap: .5rem; min-height: 40px; cursor: pointer; list-style: none; }
+.wd-epic summary::-webkit-details-marker { display: none; }
+.wd-epic summary::after { content: "▾"; color: var(--muted); }
+.wd-epic details[open] > summary::after { content: "▴"; }
+.wd-epic b { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.wd-epic-done, .wd-epic small { color: var(--muted); }
+.wd-epic-asks, .wd-epic small.wd-epic-asks { color: var(--warn); }
+.wd-epic ul { list-style: none; margin: 0; padding: 0 0 .4rem; max-height: 60vh; overflow-y: auto; }
+.wd-epic li > a { display: flex; align-items: center; gap: .55rem; min-height: 42px; padding: .25rem .5rem; border-left: 3px solid transparent; }
+.wd-epic li > a[aria-current] { border-left-color: var(--remote); background: color-mix(in srgb, var(--remote) 14%, transparent); }
+.wd-epic li > a > span:last-child { min-width: 0; overflow-wrap: anywhere; }
+.wd-epic li .ep-dot { flex: none; margin: 0; }
+.wd-epic li.is-closed { opacity: .6; }
+.wd-epic small { display: block; }
 .wd-tree-parent { margin: 0 0 .35rem; color: var(--muted); font-size: .85rem; }
 .wd-tree-done { color: var(--muted); font-weight: 400; font-size: .8rem; }
 .wd-tree-list { list-style: none; margin: .2rem 0 0; padding: 0; }
@@ -3273,9 +3431,6 @@ a.fr-tree:hover, a.fr-tree:focus-visible { color: var(--fg); text-decoration: un
 .front-page .fr-line > .fr-when:has(> .fr-room) { max-width: none; }
 .front-page .fr-side .fr-action, .front-page .fr-room .fr-action { min-height: 0; padding: .05rem .55rem;
   font-size: .72rem; line-height: 1.35; white-space: nowrap; }
-/* Waiting for a try (#4210): Doesn't work, after Works, close, is a plain link. */
-.front-page .fr-tried > * + .fr-action { border: 0; padding: 0; background: none;
-  color: var(--muted); text-decoration: underline; font-weight: 500; }
 .fr-ref { font-family: ui-monospace, monospace; font-size: .66rem; }
 .front-page .fr.fr-cat-ready_for_merge, .fr-group-ready_for_merge { --cat: var(--cat-ready_for_merge); }
 .front-page .fr.fr-cat-merged_issue_open, .fr-group-merged_issue_open { --cat: var(--cat-merged_issue_open); }
@@ -3356,12 +3511,21 @@ a.fr-tree:hover, a.fr-tree:focus-visible { color: var(--fg); text-decoration: un
 .wd-source { display: flex; flex-wrap: wrap; align-items: baseline; gap: .1rem .45rem; margin: 0; }
 .wd-diagram { flex: none; white-space: nowrap; }
 .wd-title { margin: .15rem 0 .2rem; font-size: 1.15rem; overflow-wrap: anywhere; }
-/* Rename (#2328): an inline ✎ that adds no height; its form stays hidden until pressed. */
-.wd-rename-btn { margin-left: .35rem; padding: 0 .3rem; border: 0; background: none; color: var(--muted);
-  font-size: .9rem; line-height: 1; vertical-align: middle; cursor: pointer; }
-.wd-rename-btn:hover, .wd-rename-btn:focus-visible { color: var(--fg); }
+/* The ⋯ button (#6070), at the right of the reference line, adds no height. */
+.wd-head .wd-source { position: relative; padding-right: 42px; }
+.wd-more-open { position: absolute; top: 0; right: 0; width: 34px; height: 26px; padding: 0; border: 1px solid var(--line);
+  border-radius: 7px; background: var(--panel2); color: var(--muted); font: inherit; line-height: 1; cursor: pointer; }
+.wd-more-open:hover, .wd-more-open:focus-visible { color: var(--fg); border-color: var(--remote); }
+/* The ⋯ panel (#6070), over the page. */
+.wd-panel { width: min(560px, calc(100vw - 24px)); max-height: calc(100dvh - 72px); margin: 56px auto auto;
+  padding: 12px; overflow-y: auto; border: 1px solid var(--line); border-radius: var(--radius);
+  background: var(--bg); color: inherit; font-size: .88rem; }
+.wd-panel::backdrop { background: rgb(0 0 0 / .45); }
+.wd-more-star { display: flex; align-items: center; gap: .5rem; margin: 0 0 .7rem; color: var(--muted); }
+.wd-panel .wd-rows { margin: 0 0 .7rem; }
+.wd-panel .wd-rename button { padding: .35rem .7rem; border: 1px solid var(--line); border-radius: 8px;
+  background: transparent; color: var(--fg); font: inherit; font-size: .85rem; cursor: pointer; }
 .wd-rename { display: flex; flex-wrap: wrap; gap: .35rem .45rem; margin: 0 0 .55rem; }
-.wd-rename[hidden] { display: none; }
 .wd-rename input { flex: 1 1 14rem; min-width: 0; box-sizing: border-box; padding: .35rem .5rem; color: var(--fg);
   background: var(--panel2); border: 1px solid var(--line); border-radius: var(--radius); font: inherit; }
 .wd-resolution-text { margin: 0 0 .7rem; overflow-wrap: anywhere; }
@@ -3371,7 +3535,7 @@ a.fr-tree:hover, a.fr-tree:focus-visible { color: var(--fg); text-decoration: un
 .wd-resolution-text > :last-child { margin-bottom: 0; }
 /* The issue's own text (#4101). Shut, a long one shows three lines in its summary, whose
    small capitals it must not take; `work_view.ISSUE_PREVIEW_LINES` says the same three. */
-.wd-draft-only { margin: .6rem 0; font-size: .85rem; color: var(--muted); }
+.wd-issue-tick { margin: .6rem 0; font-size: .85rem; color: var(--muted); }
 .wd-issue-text { overflow-wrap: anywhere; }
 .wd-issue-text pre { overflow-x: auto; }
 .wd-issue-text > :first-child { margin-top: 0; }
@@ -3407,7 +3571,7 @@ a.fr-tree:hover, a.fr-tree:focus-visible { color: var(--fg); text-decoration: un
 .works-search select { max-width: 100%; }
 .works-pages { display: flex; align-items: baseline; justify-content: space-between; gap: .5rem;
   margin: .5rem 0 0; font-size: .85rem; }
-/* The Work page's story (#2218): one status block, the message box, four milestones, then
+/* The Work page's story (#2218): one status block, the message box, then
    compact Result and Workspace lines; Runs, Chats and Technical details fold shut. Healthy
    automation stays calm; only a person's dependency gets the strong treatment, and every
    state carries a text mark as well as a colour. */
@@ -3428,8 +3592,10 @@ a.fr-tree:hover, a.fr-tree:focus-visible { color: var(--fg); text-decoration: un
 .wd-summary-fold > summary { cursor: pointer; }
 .wd-summary-fold > .wd-status-detail { margin-top: .2rem; }
 .wd-status-detail { margin: .1rem 0 0; color: var(--muted); overflow-wrap: anywhere; }
+.wd-last { margin: 0; color: var(--muted); overflow-wrap: anywhere; }
 .wd-status-asks { margin: .3rem 0 0; }
 .wd-status-lines { display: grid; grid-template-columns: auto 1fr; gap: .1rem .6rem; margin: .35rem 0 0; }
+.wd-status-lines:not(:has(> div)) { display: none; }
 .wd-status-lines > div { display: contents; }
 .wd-status-lines dt { color: var(--muted); font-size: .75rem; letter-spacing: .04em; text-transform: uppercase;
   align-self: baseline; }
@@ -3445,10 +3611,11 @@ a.fr-tree:hover, a.fr-tree:focus-visible { color: var(--fg); text-decoration: un
 /* Beside the Work a desktop already shows that chat (#2345), and a click would load it again
    and drop what is typed in it, so the You line's small link stands in for the button: the
    column beside may show another chat. */
-.wd-where-repeat { display: none; }
+.wd-where-repeat, .wd-status-lines > .wd-you.is-quiet { display: none; }
 @media (min-width: 1000px) {
   .front-columns .wd-open-chat { display: none; }
   .front-columns .wd-where-repeat { display: inline; }
+  .front-columns .wd-status-lines > .wd-you.is-quiet { display: contents; }
 }
 .wd-mark { display: inline-block; min-width: .8em; margin-right: .25rem; text-align: center; }
 .wd-message-result:empty { display: none; }
@@ -3649,6 +3816,13 @@ details.ev.chat-note > summary .ev-time { margin-left: auto; flex: none; }
   border-radius: 0; background: none; color: var(--muted); font-size: inherit;
   font-weight: inherit; pointer-events: auto; }
 .inject-form > .inject-result.start-status.failed { color: var(--crit); }
+/* So does the reason a new chat was refused: the badge's corner cannot hold a sentence (#6334). */
+.inject-form[data-cold-new-chat] > .inject-result.failed { position: static; display: block;
+  grid-column: 1 / -1; width: auto; height: auto; margin: 8px 2px 0; padding: 0; border-radius: 0;
+  background: none; color: var(--crit); font-size: 13px; font-weight: inherit; line-height: 1.35;
+  pointer-events: auto; }
+.inject-form[data-cold-new-chat] > .inject-result.failed .send-error { display: none; }
+.calm .inject-form[data-cold-new-chat] > .inject-result.failed { margin: 0; padding: 0 12px 10px; }
 /* Once the new chat runs, the box keeps only the line that links to it (#4169). */
 .inject-form[data-cold-started] > :not(#inject-result) { display: none !important; }
 .inject-form[data-cold-started] > .inject-result.start-status { margin-top: 0; }
@@ -3733,4 +3907,240 @@ body:has(.work-presentation[open]) { overflow: hidden; }
 @media (hover: none) and (pointer: coarse) {
   .dot.thinking, .subagent-hint.working, .ch-typing i,
   .subagent-row.working .subagent-state, .subagent-row.quiet .subagent-state { animation: none; }
+}
+
+/* The chat page's own look (#6121): answers sit straight on the page, your messages are soft
+   bubbles, steps are one quiet line and the message box is one card. It is scoped to `.calm`,
+   which only session.html carries: the kitchen screen, the front page and the new-chat form
+   keep the shared rules above. */
+.calm, body.session-page:not(.mobile-list-open):has(.calm) .topbar {
+  --bg: #111318; --panel: #191c23; --panel2: #20242d; --fg: #e4e7ed; --muted: #8d96a6;
+  --line: #2a2f3a; --mine: #1f2b45; --remote: #7ea4ff; --live: #4cc07c; --warn: #d8a64a;
+  --crit: #ef6f68; }
+@media (prefers-color-scheme: light) {
+  .calm, body.session-page:not(.mobile-list-open):has(.calm) .topbar {
+    --bg: #fff; --panel: #fff; --panel2: #f1f3f6; --fg: #171a21; --muted: #667080;
+    --line: #e3e6ec; --mine: #eaf0fb; --remote: #2f5fd0; --live: #1f8a4c; --warn: #99650b;
+    --crit: #c93a34; }
+}
+.calm { --chat-head-line: 42px; color: var(--fg); background: var(--bg); }
+
+/* the pinned header: the same buttons without their frames */
+.calm .session-detail-head { gap: 2px; font-size: 14px; }
+.calm .session-detail-head :is(.last-user-jump, .chat-more-open, .session-work-link, .session-extra-add) {
+  height: 34px; min-width: 34px; border-color: transparent; border-radius: 8px; background: none; }
+.calm .session-detail-head :is(.last-user-jump, .chat-more-open, .session-work-link, .session-extra-add):is(:hover, :focus-visible) {
+  background: var(--panel2); }
+.calm .session-work-link { color: var(--remote); font-size: 13px; }
+.calm .status-tag { font-size: 12px; text-transform: none; letter-spacing: 0; }
+
+/* messages */
+.calm :is(.transcript, .side-view-log) { gap: 0; }
+.calm :is(.transcript, .side-view-log) > * { margin-top: 10px; }
+.calm .ev { padding: 0; border: 0; border-radius: 0; background: none; }
+.calm .ev:is(.user, .assistant, .system):not(.ev-folded) { display: flex; flex-direction: column;
+  margin-top: 16px; }
+.calm .ev-text { font-size: 15.5px; line-height: 1.62; }
+.calm .ev.message-collapse-ready:not(.message-expanded) > .ev-message-body {
+  max-height: calc(3 * 15.5px * 1.62 + 10px + var(--quote-room, 0px)); }
+.calm .ev.user:not(.ev-folded) { align-items: flex-end; width: fit-content; max-width: 86%;
+  margin: 26px 0 0 auto; }
+.calm .ev.user > :is(.ev-message-body, .ev-text) { max-width: 100%; padding: 10px 14px;
+  border-radius: 12px; background: var(--mine); }
+.calm .ev.user > .ev-text + .ev-text { margin-top: 4px; }
+/* A table is a size container and adds no width of its own, so its bubble takes the full share. */
+.calm .ev.user:not(.ev-folded):has(.md-table-scroll) { width: 86%; }
+.calm .ev.user > :is(.ev-message-body, .ev-text):has(.md-table-scroll) { width: 100%; }
+.calm :is(.optimistic-message.failed, .unsent-message) > :is(.ev-message-body, .ev-text) {
+  box-shadow: inset 0 0 0 1px var(--crit); }
+.calm .ev.user .message-error { text-align: right; }
+.calm .unsent-resend { margin-left: auto; }
+/* The time and a message's buttons stand under it. Who wrote it is plain to see, so the name is
+   for screen readers, except on a turn that failed and on a system message. */
+.calm .ev:not(.ev-folded) > .ev-head { order: 5; align-items: center; justify-content: flex-start;
+  gap: 8px; margin: 4px 0 0; font-size: 12px; text-transform: none; letter-spacing: 0; }
+.calm .ev-head-meta { align-items: center; margin-left: 0; }
+.calm .message-state { margin-left: 0; font-size: 12px; }
+.calm .ev:not(.failed, .system) .ev-role { position: absolute; width: 1px; height: 1px; overflow: hidden;
+  clip-path: inset(50%); }
+.calm .ev-model { display: none; }
+.calm .ev-head button { margin-right: 0; }
+/* a question the agent asked: the text of a reply under the open question box's own heading */
+.calm .ev-question { display: block; margin: 0; color: var(--fg); font-size: 15.5px; line-height: 1.62; }
+.calm .ev-question::before { content: "Question"; display: block; color: var(--remote);
+  font-size: 13px; font-weight: 600; }
+.calm .ev-question .q-dot { display: none; }
+.calm .ev-question .q-text { font-weight: 400; }
+/* a GitHub comment: a thin-edged card, as the agent never sees it, with a reply's text */
+.calm details.ev.chat-note { margin-top: 16px; padding: 10px 14px; border: 1px solid var(--line);
+  border-radius: 8px; background: none; }
+.calm .chat-note-icon { display: none; }
+.calm .chat-note-label a { color: var(--fg); text-decoration: none; }
+.calm .chat-note-badge { padding: 0; border: 0; font-size: 12px; }
+.calm .chat-note-badge::before { content: "· "; }
+.calm .chat-note-body { margin-top: 8px; font-size: 14.5px; line-height: 1.55; }
+.calm .chat-note-md li { margin: 4px 0; }
+.calm .chat-note-md pre { padding: 10px 12px; border-radius: 8px; }
+.calm .chat-note-md table { font-size: 13px; }
+.calm .chat-note-md :is(th, td) { padding: 6px 12px 6px 0; border-width: 0 0 1px; text-align: left;
+  vertical-align: top; }
+.calm .chat-note-md th { color: var(--muted); font-weight: 600; }
+.calm .chat-note-foot { margin-top: 8px; font-size: 12px; }
+.calm .chat-note-foot a { text-decoration: none; }
+.calm .ev.assistant.failed .ev-text { color: var(--crit); }
+
+/* text: a little more air around lists, code and tables */
+.calm .ev-text[data-md] ul { margin: 8px 0; padding-left: 20px; }
+.calm .ev-text[data-md] li { margin: 4px 0; }
+.calm .ev-text[data-md] .md-h { margin: 14px 0 4px; font-size: 1.08em; }
+.calm .ev-text[data-md] > :first-child { margin-top: 0; }
+.calm .ev-text .md-code { margin: 4px 0; }
+.calm .ev-text[data-md] pre { padding: 12px 36px 12px 14px; border-radius: 8px; line-height: 1.5; }
+.calm .ev-text .md-table-scroll { margin: 2px 0; border-radius: 8px; }
+.calm .ev-text :is(th, td) { border-right: 0; }
+.calm .ev-text th { color: var(--muted); background: none; font-weight: 600; }
+
+/* steps: one quiet line, and quiet rows when it is open */
+.calm :is(.transcript, .side-view-log) > .ev:is(.tool, .ev-folded):not(.subagent-update) { margin-top: 0; }
+.calm .transcript > :not(.tool, .ev-folded, .tool-block-summary) + .ev.tool { margin-top: 10px; }
+.calm .tool-block-summary { padding: 4px 0; border: 0; background: none; font-size: 13px; }
+.calm .tool-block-summary .tool-block-count, .calm .ev.tool:not(.subagent-update) .tool-name { color: var(--fg);
+  font-size: 13px; font-weight: 600; }
+.calm :is(.tool-block-summary, details.ev.tool > summary, .ev.ev-folded)::before { content: "";
+  flex: none; align-self: center; box-sizing: border-box; width: 7px; height: 7px; margin: 0 4px 0 2px;
+  border: solid var(--muted); border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); }
+.calm :is(.tool-block-summary.open, details.ev.tool[open] > summary, .ev.ev-folded.ev-unfolded)::before {
+  content: ""; transform: rotate(45deg); }
+.calm details.ev.tool > summary, .calm .tool-call-head { align-items: center; min-height: 28px;
+  font-size: 13px; text-transform: none; letter-spacing: 0; }
+.calm .ev.tool-call > .tool-call-head { padding-left: 21px; }
+.calm .ev.tool-call.tool-run-item > :is(summary, .tool-call-head) > .tool-name { display: inline; }
+.calm .tool-run-count { display: none; }
+.calm .tool-peek { flex: 1; }
+.calm details.ev.tool > .ev-text { margin: 2px 0 8px 21px; padding: 10px 12px; border-radius: 8px;
+  background: var(--panel2); font-size: 12px; line-height: 1.5; }
+.calm .ev.ev-folded, .calm .ev.ev-folded.tool-quiet:not(.ev-unfolded) { padding: 5px 0 5px 21px; }
+.calm .ev.ev-folded::before, .calm .ev.ev-folded.tool-quiet:not(.ev-unfolded)::before { left: 0; top: 11px; }
+.calm .ev.ev-folded:not(.ev-unfolded) > .ev-text { font-size: 13px; }
+.calm details.ev.deck-notice > .ev-text, .calm details.deck-notes > .ev-text { padding: 8px 12px; border: 0;
+  border-radius: 8px; background: var(--panel2); line-height: 1.5; }
+
+/* working now: a plain line with a dot, not a floating card */
+.calm #tool-activity { right: 0; bottom: 4px; left: 0; max-width: none; }
+.calm .ev.tool-wait { padding: 4px 0; background: var(--bg); box-shadow: none; font-size: 13px; }
+.calm .ev.tool-wait::before { content: ""; flex: none; width: 8px; height: 8px; margin: 0 9px 0 2px;
+  border-radius: 50%; background: var(--remote); animation: calm-working 1.4s ease-in-out infinite; }
+@media (hover: none) and (pointer: coarse) {
+  .calm .ev.tool-wait::before { animation: none; }
+}
+@media (prefers-reduced-motion: reduce) { .calm .ev.tool-wait::before { animation: none; } }
+@keyframes calm-working { 50% { opacity: .3; } }
+
+/* the message box: one card, the text on top and the tools under it. The form keeps the page's
+   colour round the card, so the chat never shows through below it. */
+.calm .inject-form { --card-gap: calc(8px + env(safe-area-inset-bottom, 0)); --edge: var(--line);
+  container: calm-box / inline-size; gap: 0; margin: 10px 0 0; padding: 0 0 var(--card-gap); border: 0; border-radius: 0;
+  background: var(--bg); box-shadow: 0 -14px 14px -4px var(--bg), 0 16px 0 var(--bg); backdrop-filter: none; }
+.calm .inject-form::before { content: ""; position: absolute; inset: 0 0 var(--card-gap); z-index: -1;
+  border: 1px solid var(--edge); border-radius: 8px; background: var(--panel); }
+.calm .inject-form:focus-within { --edge: var(--remote); }
+.calm .inject-form.side-mode { --edge: var(--wt-cloud); }
+.calm .inject-form[data-cold-new-chat] > .composer-label { margin: 0; padding: 10px 12px 0; }
+.calm .inject-form[data-cold-started] { padding: 12px 12px calc(12px + var(--card-gap)); }
+.calm .inject-form .paste-previews:not(:empty) { margin: 0; padding: 4px 10px 10px; }
+.calm .inject-form .composer-box { border: 0; background: none; }
+.calm .inject-form .composer-box textarea { min-height: 42px; padding: 10px 12px 8px 4px; font-size: 16px;
+  line-height: 1.45; }
+.calm .inject-form[data-cold-new-chat] .composer-box textarea { padding-left: 12px; }
+.calm .inject-form .composer-box :is(.image-picker, .clipboard-image-button) { align-self: flex-start;
+  width: 34px; height: 34px; margin: 4px 0 0 4px; color: var(--muted); font-size: 0; }
+.calm .inject-form .composer-box .clipboard-image-button { margin-left: 0; }
+.calm .inject-form .composer-actions { gap: 2px; margin: 0; padding: 0 6px 6px; }
+.calm .inject-form .composer-hint { padding-left: 6px; }
+.calm .side-switch { border: 0; background: var(--panel2); }
+.calm .inject-form .side-switch button { padding: 5px 9px; }
+.calm .inject-form .side-switch button[aria-selected="true"]:not([data-side-mode="side"]) {
+  background: var(--bg); box-shadow: 0 1px 2px rgb(0 0 0 / .14); }
+.calm .inject-form :is(.speech-button, .phrase-menu summary) { width: 34px; height: 34px;
+  font-size: 0; }
+.calm .inject-form :is(.speech-button:not([aria-pressed="true"], [data-voice-hears], [data-voice-state]), .phrase-menu summary) {
+  border-color: transparent; background: none; }
+.calm .inject-form :is(.speech-button, .phrase-menu summary, .clipboard-image-button)::before { content: "";
+  flex: none; width: 19px; height: 19px; background: currentColor;
+  -webkit-mask: var(--icon) center / contain no-repeat; mask: var(--icon) center / contain no-repeat; }
+.calm .speech-button { --icon: url("icon-mic.svg"); }
+.calm .voice-button { --icon: url("icon-headphones.svg"); }
+.calm .pocket-button { --icon: url("icon-moon.svg"); }
+.calm .phrase-menu { --icon: url("icon-bolt.svg"); }
+.calm .clipboard-image-button { --icon: url("icon-clipboard.svg"); }
+.calm .issue-post-menu:not(.is-on) summary { border-color: transparent; background: none; }
+.calm .inject-form .composer-controls :is(button[type="submit"], .stop-button) { width: 34px; height: 34px;
+  color: var(--bg); background: var(--remote); }
+.calm .inject-form.side-mode .composer-controls button[type="submit"]:not(.stop-button) { color: #fff; background: var(--wt-cloud); }
+.calm .inject-form .composer-controls button[type="submit"].stop-button { color: var(--crit); background: var(--panel2); }
+
+/* the agent's question: each option is a row to press */
+.calm .pending-interaction { border-color: var(--remote); border-radius: 8px; background: var(--panel); }
+.calm .pending-interaction h2 { color: var(--remote); font-size: 14px; }
+.calm .interaction-option { padding: 11px 12px; }
+.calm .interaction-option input { accent-color: var(--remote); }
+.calm .interaction-option:has(:checked) { border-color: var(--remote);
+  background: color-mix(in srgb, var(--remote) 10%, transparent); }
+.calm .interaction-actions { align-items: stretch; }
+.calm .pending-interaction button:not(.interaction-dismiss, .secondary, .danger) { min-height: 38px;
+  color: var(--bg); }
+
+@media (max-width: 999px) {
+  .session-detail.calm.keyboard-up .inject-form .composer-actions { margin: 0 4px 4px 0; padding: 0; }
+}
+@media (min-width: 1000px) {
+  /* The shadow carries the pane's colour over the gap to the column line on its left. */
+  body.session-page .calm { padding: 0 12px 20px 4px; box-shadow: -12px 0 0 var(--bg); }
+}
+/* The fullest tools row needs smaller buttons to keep Send inside a narrow box: on a phone, and in
+   the middle-sized window's third column. So it asks the box's width, not the screen's. */
+@container calm-box (max-width: 440px) {
+  .calm .inject-form :is(.speech-button, .phrase-menu summary) { width: 30px; }
+  .calm .inject-form .side-switch button { padding: 5px 7px; }
+  .calm .inject-form .side-switch-more { display: none; }
+}
+/* On a phone a chat is docked over its Work on one page (#6187, work_dock.js). */
+.phone-work { display: none; }
+.session-layout[data-dock] .session-work-actions { display: none; }
+@media (max-width: 999px) {
+  /* The Work ends where the chat begins, so its last line can be scrolled into sight. */
+  .phone-work { display: block; position: absolute; inset: 0 0 calc(52% - 16px); z-index: 1; overflow-y: auto;
+    overscroll-behavior-y: contain; padding: 0 0 16px; background: var(--bg);
+    touch-action: pan-y pinch-zoom; }  /* its sideways swipe is swipe_up.js's */
+  body.session-stack-page .phone-work .work-main { flex: none; overflow: visible; padding: .5rem .65rem 1.2rem; }
+  [data-dock="low"] > .phone-work { bottom: calc(var(--dock-low, 186px) - 16px); }
+  .dock-dragging > .phone-work, .work-typing > .phone-work { bottom: 0; }
+  body.mobile-list-open .phone-work { visibility: hidden; }
+  [data-dock] > .session-detail { transition: top 200ms ease-out, transform 180ms cubic-bezier(.2, .75, .25, 1); }
+  [data-dock="half"] > .session-detail { top: 48%; }
+  [data-dock="low"] > .session-detail { top: calc(100% - var(--dock-low, 186px)); }
+  [data-dock]:not([data-dock="full"]) > .session-detail { border-top: 1px solid var(--dock-grip);
+    border-radius: 16px 16px 0 0; box-shadow: 0 -8px 24px color-mix(in srgb, #000 45%, transparent); }
+  .dock-dragging > .session-detail { transition: none; }
+  [data-dock] > .session-detail.keyboard-up { top: 0; border-radius: 0; }
+  .work-typing > .session-detail { top: 100%; }
+  .dock-handle { position: sticky; top: 0; z-index: 6; flex: none; height: 24px; margin: 0 -12px; padding: 0;
+    border: 0; border-radius: 16px 16px 0 0; background: var(--dock-bar); touch-action: pan-x; cursor: pointer; }
+  .dock-handle::before { content: ""; display: block; width: 44px; height: 5px; margin: auto; border-radius: 9px;
+    background: var(--dock-grip); }
+  /* The chat and the Work behind it are near the same shade, so the chat's top is a coloured
+     bar that names it (#6216). */
+  [data-dock] > .session-detail { --dock-bar: #263d70; --dock-grip: #a9bdec; --dock-muted: #c3d0ee; }
+  .dock-handle::after { content: "CHAT"; position: absolute; left: 14px; top: 7px; color: var(--dock-muted);
+    font: 700 11px/1 system-ui, sans-serif; letter-spacing: .08em; }
+  [data-dock] .session-detail-head { --muted: var(--dock-muted); top: 24px; margin-inline: -12px; padding-inline: 12px;
+    background: var(--dock-bar); touch-action: pan-x; }
+  [data-dock] .session-work-link { display: none; }
+}
+@media (max-width: 999px) and (prefers-color-scheme: light) {
+  [data-dock] > .session-detail { --dock-bar: #cfdefa; --dock-grip: #6d88c4; --dock-muted: #47587d; }
+}
+@media (min-width: 1000px) { .dock-handle { display: none; } }
+@media (max-width: 999px) and (prefers-reduced-motion: reduce) {
+  [data-dock] > .session-detail { transition: none; }
 }

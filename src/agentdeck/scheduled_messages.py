@@ -87,8 +87,11 @@ SPEC_APPROVAL_STALE_MID_SEND_REASON = (
 
 #: A message whose send began and whose agent cannot say whether it got it (#5625).
 MAYBE_SENT_REASON = "the deck cannot tell whether this message reached the agent"
-#: A message still waiting for the agent its chat moved to (#5625).
-AGENT_NOT_LOADED_REASON = "the agent this chat moved to did not show up in 10 minutes"
+#: A message still waiting for its chat's newest agent, which could not be loaded (#5625,
+#: #6322): most often its transcript is gone.
+AGENT_NOT_LOADED_REASON = "the deck could not load this chat's agent in 10 minutes"
+#: How rows that failed before #6322 say it: they still show.
+OLD_AGENT_NOT_LOADED_REASON = "the agent this chat moved to did not show up in 10 minutes"
 #: How often a begun send nobody can settle yet is looked at, and for how long (#5625).
 OUTCOME_LOOK = timedelta(seconds=60)
 OUTCOME_LIMIT = timedelta(minutes=10)
@@ -571,6 +574,7 @@ class ScheduledMessageService:
         alive: Callable[[Hashable], bool] = still_running,
         stop_predecessor: Callable[[Hashable], None] = stop_process,
         chat_leg: Callable[[str], tuple[str | None, str | None]] | None = None,
+        load_leg: Callable[[str], Awaitable[None]] | None = None,
         owner: str | None = None,
         exited: Callable[[str], bool] = owner_exited,
     ) -> None:
@@ -636,6 +640,8 @@ class ScheduledMessageService:
         self._waiting_for: set[Hashable] = set()
         # The chat's last stored agent and the agent it is with, loaded here or not (#5625).
         self._chat_leg = chat_leg
+        # Brings back an agent this process let go, as opening its chat does (#6322).
+        self._load_leg = load_leg
         self._owner = owner or process_owner()
         self._exited = exited
         # When a row nobody can settle yet is looked at again, and when the deck gives up
@@ -757,6 +763,14 @@ class ScheduledMessageService:
             self._wake.set()
         return cancelled
 
+    def take_back(self, message_id: str, chat_id: str) -> bool:
+        """Cancel the deck's own message if its send has not begun (#6355)."""
+        taken = self._store.take_back_scheduled_message(message_id, chat_id)
+        if taken:
+            self._on_change(chat_id)
+            self._wake.set()
+        return taken
+
     def _fail_waiting(self, message: ScheduledMessage, reason: str) -> None:
         """Report a message that never left the store unsent, and drop its files."""
         if self._store.fail_waiting_scheduled_message(message.id, reason):
@@ -805,9 +819,11 @@ class ScheduledMessageService:
         return _Next.UNKNOWN
 
     def _gave_up_on_agent(self, message: ScheduledMessage) -> bool:
-        """Whether a waiting row's newest agent never showed up (#5625)."""
+        """Whether a waiting row's newest agent never showed up (#5625). Until then it is
+        asked for again each minute: a read that failed once may work (#6322)."""
         if not self._out_of_time(message.id):
-            self._looks[message.id] = self._give_ups[message.id]
+            self._look_again(message.id)
+            self._looks[message.id] = min(self._looks[message.id], self._give_ups[message.id])
             return False
         self._forget(message.id)
         self._fail_waiting(message, AGENT_NOT_LOADED_REASON)
@@ -827,6 +843,15 @@ class ScheduledMessageService:
         loaded = session is not None and session.key == leg
         behind = leg is not None and not loaded
         return _Choice(None if behind else target, leg, (newest,), behind, loaded)
+
+    async def _choose_loaded(self, chat_id: str) -> _Choice:
+        """``_choose``, after asking for an agent that is not loaded: a finished Work's chat
+        is let go from memory, and no scan brings it back by itself (#6322)."""
+        choice = self._choose(chat_id)
+        if not choice.behind or self._load_leg is None:
+            return choice
+        await self._load_leg(choice.leg)
+        return self._choose(chat_id)
 
     async def _got_it(self, message: ScheduledMessage) -> bool:
         """Whether the agent this message went to has a receipt that proves it (#5625)."""
@@ -994,7 +1019,7 @@ class ScheduledMessageService:
                 continue
             if message.state == "dispatching":
                 # Another process may be sending it, or its old agent may know (#5625).
-                message, step = await self._recover(message, self._choose(chat_id))
+                message, step = await self._recover(message, await self._choose_loaded(chat_id))
                 if step in (_Next.HELD, _Next.UNKNOWN):
                     live.append(message)  # each has a limit of its own
                     continue
@@ -1034,7 +1059,7 @@ class ScheduledMessageService:
             # checks its files, exactly like a fresh row (#2847 review).
             answer = message.interaction_answer
             choice = (
-                self._choose(chat_id)
+                await self._choose_loaded(chat_id)
                 if answer is None
                 else _Choice(self._resolve_answer_target(answer.session_key), answer.session_key)
             )
@@ -1125,7 +1150,7 @@ class ScheduledMessageService:
         turn or owes an answer, ``GATHER_LIMIT`` past the oldest at most. Then as many as
         fit one message go as one; one alone goes as itself. False while they wait.
         """
-        choice = self._choose(chat_id)
+        choice = await self._choose_loaded(chat_id)
         if choice.behind:
             return all([self._gave_up_on_agent(message) for message in rows])
         for message in rows:

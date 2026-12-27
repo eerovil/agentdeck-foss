@@ -32,8 +32,6 @@ CHAT_CATCH_UP = "chat_catch_up"
 CHAT_FRAGMENT = "chat_fragment"
 # One front-page or /works row rendered to HTML (#3228): once per revision, for every tab.
 WORK_ROW = "work_row"
-# One Work's card inputs read and compared (#3228): skipped for a Work no change named.
-WORK_CARD_CHECK = "work_card_check"
 # One build of a Work page's sections (#3228), for every tab showing it.
 WORK_PAGE_BUILD = "work_page_build"
 # One read and render of the /pollers rows (#3228), for every tab showing it.

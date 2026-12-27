@@ -94,8 +94,6 @@ ALLOWED = {
     "scripts/check_locked_chat.py": {"CLAUDE.md"},
     # Policy files an agent's approval is cached against; read from a worker's checkout.
     "src/agentdeck/approval_cache.py": {"AGENTS.md", "CLAUDE.md"},
-    # Which changed files a light review leaves out, by name.
-    "src/agentdeck/light_review.py": {"README.md", "docs/"},
     # The list itself.
     "src/agentdeck/live_check_scope.py": {
         ".claude/",
@@ -109,8 +107,6 @@ ALLOWED = {
         "docs/",
         "tests/",
     },
-    # The reviewed commit's root guide, read from git for a packaged review (#5553).
-    "src/agentdeck/review_package.py": {"AGENTS.md", "CLAUDE.md"},
     # The guide in a starting Work's own worktree, measured at each start (#4724).
     "src/agentdeck/guide_size.py": {"AGENTS.md", "CLAUDE.md"},
     # The guide in a locked chat's own folder, never this repository's.

@@ -209,6 +209,7 @@ def test_a_build_publishes_the_apk_before_naming_it_and_keeps_one_previous(host)
     assert code == 480500 and latest["file"] == f"agentdeck-{code}.apk"
     assert "--version-code" not in seen[0]
     assert latest["version_name"] == f"3-{commit[:12]}"
+    assert latest["tells_version"] is True  # #6184: an app that tells no version is older
     # A deck served under a path opens there; the query is dropped.
     assert latest["deck_url"] == "https://deck.example.net/deck/"
     assert seen[0][2] == "https://deck.example.net/deck/"
@@ -263,8 +264,9 @@ def test_settings_links_the_newest_build_and_the_link_serves_it(tmp_path, monkey
 
     empty = client.get("/settings")
     assert "No Android app has been built on this deck yet." in empty.text
-    assert "/android/agentdeck.apk" not in empty.text
+    assert "data-android-app-download" not in empty.text
     assert client.get("/android/agentdeck.apk").status_code == 404
+    assert client.get("/android/latest").json() == {"version_code": 0, "tells_version": False}
 
     (folder / "agentdeck-7.apk").write_bytes(b"PK-apk")
     (folder / "key.jks").write_bytes(b"never")
@@ -286,6 +288,9 @@ def test_settings_links_the_newest_build_and_the_link_serves_it(tmp_path, monkey
     assert '<a href="/android/agentdeck.apk" download="agentdeck-7-abc.apk"' in page.text
     assert "Version 7-abc, built" in page.text and "2026-11-30 10:05 UTC" in page.text
     assert "The newest build failed at 2026-11-30 11:00 UTC." in page.text
+
+    # A build from before #6184 says nothing of telling its version.
+    assert client.get("/android/latest").json() == {"version_code": 7, "tells_version": False}
 
     download = client.get("/android/agentdeck.apk")
     assert download.status_code == 200 and download.content == b"PK-apk"
@@ -445,3 +450,108 @@ def test_settings_shows_a_failure_for_a_new_address_of_the_same_tree(tmp_path, m
 def test_a_hand_written_address_with_a_password_is_not_baked_in(tmp_path):
     (tmp_path / "deck-url").write_text("https://user:secret@deck.example/\n")
     assert autobuild.release_url(tmp_path) == ""
+
+
+@pytest.mark.browser
+async def test_the_app_hears_of_a_newer_build_and_can_put_it_off(tmp_path, monkeypatch):
+    """#6184: the notice shows only in an app older than the newest build, comes on a
+    return to the app too, and ✕ hides it until the next version."""
+    pytest.importorskip("playwright")
+    from conftest import async_playwright
+    from playwright.async_api import expect
+    from test_inject import _live_server
+    from test_web import _app_with_state
+
+    from agentdeck.android_apk import APK_DIR_ENV
+
+    folder = tmp_path / "apk-web"
+    folder.mkdir()
+    monkeypatch.setenv(APK_DIR_ENV, str(folder))
+    app = _app_with_state(tmp_path)
+    chat = next(iter(app.state.app_state.sessions))
+
+    def publish(code, **more):
+        (folder / f"agentdeck-{code}.apk").write_bytes(b"PK")
+        autobuild.write_json(
+            folder / "latest.json", {"file": f"agentdeck-{code}.apk", "version_code": code, **more}
+        )
+
+    async with _live_server(app) as url, async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+
+        async def settle(page):
+            # A later request's answer: the page has acted on the one before, so a
+            # notice still hidden is its answer and not a wait.
+            await page.evaluate("fetch('/healthz').then(r => r.text())")
+
+        async def open_deck(agent):
+            context = await browser.new_context(
+                user_agent=f"Mozilla/5.0 (Linux; Android 10){agent}",
+                viewport={"width": 390, "height": 800},
+                service_workers="block",
+            )
+            page = await context.new_page()
+            page.asked = []
+            page.on("request", lambda r: page.asked.append(r.url) if "/latest" in r.url else None)
+            await page.clock.install()
+            if "AgentDeckApp" in agent:
+                async with page.expect_response("**/android/latest"):
+                    await page.goto(url)
+                await settle(page)
+            else:
+                await page.goto(url)
+            return page, page.locator("#android-update")
+
+        async def come_back(page):
+            async with page.expect_response("**/android/latest"):
+                await page.clock.fast_forward("11:00")
+                await page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+
+        # Nothing built, then a build finishes while the page stays open.
+        page, notice = await open_deck(" AgentDeckApp/100")
+        await expect(notice).to_be_hidden()
+        publish(200, tells_version=True)
+        await come_back(page)
+        await expect(notice).to_be_visible()
+        assert await notice.locator("a").get_attribute("href") == "/android/agentdeck.apk"
+        box = await notice.bounding_box()
+        assert box["x"] >= 0 and box["x"] + box["width"] <= 390
+        # Back again at once: the deck is not asked again.
+        asked = len(page.asked)
+        await page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        assert len(page.asked) == asked
+
+        # Put off: a reload keeps it hidden, the next version shows it again.
+        await notice.get_by_role("button").click()
+        await expect(notice).to_be_hidden()
+        async with page.expect_response("**/android/latest"):
+            await page.reload()
+        await settle(page)
+        await expect(notice).to_be_hidden()
+        publish(300, tells_version=True)
+        await come_back(page)
+        await expect(notice).to_be_visible()
+
+        # An open chat has its message box there: the notice waits for the way out.
+        async with page.expect_response("**/android/latest"):
+            await page.goto(f"{url}/sessions/{chat}")
+        await settle(page)
+        await expect(page.locator(".session-detail").first).to_be_attached()
+        await expect(notice).to_be_hidden()
+
+        # The newest app, and a hand build after it: no notice.
+        for agent in (" AgentDeckApp/300", " AgentDeckApp/301"):
+            page, notice = await open_deck(agent)
+            await expect(notice).to_be_hidden()
+            assert len(page.asked) == 1
+        # An app from before versions were told is old, once the newest build tells one.
+        page, notice = await open_deck(" AgentDeckApp")
+        await expect(notice).to_be_visible()
+        publish(400)
+        page, notice = await open_deck(" AgentDeckApp")
+        await expect(notice).to_be_hidden()
+        # A browser is never told, and asks nothing.
+        page, notice = await open_deck(" Chrome/140")
+        await page.wait_for_load_state("load")
+        assert await notice.is_hidden() and page.asked == []
+        await browser.close()

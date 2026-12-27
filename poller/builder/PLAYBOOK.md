@@ -9,8 +9,8 @@ Two rules bound everything you do:
 1. **Discovery is read-only.** You may read repositories, the board, labels, statuses and
    collaborators. You must not write to GitHub, create labels, install units, or start any timer.
    Writing the two *draft config files* is your job and is not an external effect.
-2. **You stop at a validated draft.** Completing the draft is **not** activation. Say so plainly at
-   the end: a Release Controller activates the project separately (#109/#110), because the person
+2. **You stop at a validated draft.** Completing the draft does **not** turn the project on. Say so plainly at
+   the end: a person turns the project on separately (#109/#110), because the person
    drafting may hold only Work authority.
 
 ## The conversation, step by step
@@ -44,7 +44,7 @@ per repo. Do not ask three separate list questions: the one-entry-per-repo model
 full role is readable in one place.
 
 For every repository that holds code, and every issue tracker that takes pull requests, also ask: **does it have tests, and where do they run?** The
-answer becomes its `verification` line, which activation requires where there is code (#2832); a
+answer becomes its `verification` line, which the check requires where there is code (#2832); a
 tracker without the line needs a verification job for each pull request (#5581):
 
 - tests a worker runs on this host → `agentdeck_job`
@@ -57,8 +57,7 @@ Without this line a repository with no tests waits forever at "Verification not 
 ### 4. Draft the Manifest
 
 Show the draft `poller.toml` inline as a code block, then write it to the path you were given. It
-must contain no secrets, no machine paths and no GitHub node ids: those belong in the Overlay or
-are resolved at activation.
+must contain no secrets, no machine paths and no GitHub node ids: those belong in the Overlay.
 
 ### 5. Draft the Overlay
 
@@ -83,23 +82,23 @@ scripts/poller_engine.py inspect --manifest <manifest> --overlay <overlay>
 ```
 
 Every problem names its location and a fix. Work through them with the operator and re-run until
-the report is empty. Do not proceed on a non-empty report — nothing can activate while it is.
+the report is empty. Do not proceed on a non-empty report — the project cannot run while it is.
 
 ### 8. Handoff card
 
 Finish with a card that says exactly this much:
 
 ```
-Draft ready — not activated
+Draft ready — not turned on
   manifest: <path>            (commit it when you are ready; the Builder does not)
   overlay:  <path>            (host-local, never committed)
   validated: yes — 0 problems
 
-Next: a Release Controller applies it with `activate --apply`, after an optional dry run.
-Approving a draft is not activation.
+Next: a person merges the manifest, then runs `scripts/poller_engine.py set-up` and links it into
+the project's folder (poller/reference/README.md, steps 3 and 4). From then on it files real issues.
 ```
 
-Then stop. Do not offer to activate, and do not run `activate --apply` yourself.
+Then stop. Do not offer to turn it on, and do not run `set-up` or link the file yourself.
 
 ## Keep the draft durable
 

@@ -21,6 +21,7 @@ import os
 import re
 import resource
 import shutil
+import sys
 import tempfile
 import time
 import uuid
@@ -153,6 +154,8 @@ def pytest_configure(config: pytest.Config) -> None:
     The underlying product bug is #720; this only stops it from being every
     browser test's problem.
     """
+    _whole_suite_file_limit(config)
+
     from playwright.async_api import Browser
 
     for owner, name in ((Browser, "new_page"), (Browser, "new_context")):
@@ -768,7 +771,7 @@ def _no_live_guesses(request, monkeypatch, tmp_path_factory):
     """
     from agentdeck import guess_cli
 
-    async def no_guess(account, prompt):
+    async def no_guess(account, prompt, **options):
         return None
 
     monkeypatch.setattr(guess_cli, "run_claude", no_guess)
@@ -1117,6 +1120,17 @@ _SHARED_BROWSER_FIXTURE = "_shared_chromium_browser"
 _TOO_SLOW_LIST = Path(__file__).with_name("too_slow.txt")
 _GATE_SKIPPED = "--gate-skipped"
 _WHOLE_SUITE = "--whole-suite"
+
+
+def _whole_suite_file_limit(config: pytest.Config) -> None:
+    # Even with LeftoverFiles, a nightly worker exhausted the inherited 1024
+    # descriptors (#6220). Leave room between collections in each worker.
+    if sys.platform != "linux" or not config.getoption(_WHOLE_SUITE):
+        return
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target = 8192 if hard == resource.RLIM_INFINITY else min(8192, hard)
+    if soft != resource.RLIM_INFINITY and soft < target:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
 
 
 def pytest_addoption(parser) -> None:

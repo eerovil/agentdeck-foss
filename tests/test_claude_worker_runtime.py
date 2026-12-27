@@ -150,7 +150,7 @@ def test_runtime_host_applies_account_overrides(tmp_path):
     assert workers.host("alt").start_bypassed is False
     assert AppConfig().claude_workers.start_bypassed is False
     # Early compaction reaches each account's host, and 0 opts one out (#4058).
-    assert workers.host("main").auto_compact_window == 200_000
+    assert workers.host("main").auto_compact_window == 300_000
     assert workers.host("alt").auto_compact_window == 0
 
 

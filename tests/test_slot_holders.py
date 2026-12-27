@@ -10,6 +10,7 @@ reported as a mystery process.
 
 from __future__ import annotations
 
+import fcntl
 import os
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from agentdeck.host_slots import (
     _mount_devices,
     _superblock_device,
     describe_heavy_slots,
+    flock_is_held,
     slot_holders,
     slot_paths,
     try_take_slot,
@@ -305,3 +307,20 @@ def test_a_free_pool_describes_every_slot_as_free(slots):
     described = describe_heavy_slots(slots)
     assert [entry["kind"] for entry in described] == ["free", "free"]
     assert [entry["slot"] for entry in described] == [0, 1]
+
+
+def test_a_lock_one_read_missed_is_still_held(tmp_path, monkeypatch):
+    """The queue asks this before starting a job that needs the lock (#6287)."""
+    lock = tmp_path / "live.lock"
+    assert not flock_is_held(lock), "a file nobody made yet"
+    with lock.open("a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        reads: list[int] = []
+
+        def torn_then_whole():
+            reads.append(1)
+            return {} if len(reads) == 1 else _flock_holders()
+
+        monkeypatch.setattr("agentdeck.host_slots._flock_holders", torn_then_whole)
+        assert flock_is_held(lock)
+    assert not flock_is_held(lock)

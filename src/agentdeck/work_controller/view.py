@@ -5,9 +5,10 @@ process once per overview pass (``views``) for every listed Work in a managed re
 keeps the answers here, and ``gather_facts`` puts each on its Work's facts, so the front
 page, Needs you, the Work page and the agent's Work read all show the same one.
 
-A Work the services process has no decision for yet (it just started, and the Work is not
-stored as completed, #6047) or cannot be asked about reads as unknown: never stopped,
-finished or waiting for the owner, and it offers no control that needs a decision.
+A Work the services process has no decision for yet (none made and none kept from before its
+restart, #6076, and the Work is not stored as completed, #6047) or cannot be asked about reads
+as unknown: never stopped, finished or waiting for the owner, and it offers no control that
+needs a decision.
 """
 
 from __future__ import annotations
@@ -18,12 +19,15 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from .policy import NEEDS_PRESS, TRY_LIVE
+from .policy import LIVE_ACTION, NEEDS_PRESS
 
 log = logging.getLogger(__name__)
 
 #: The parties a blocker names (``policy.Blocker.party``).
 OWNER = "owner"
+#: What the owner is not asked while the Work's own agent runs a turn: its Ready may change
+#: (#6126), or it works on the answer and has not recorded a new live check yet (#6257).
+HELD_WHILE_WORKING = frozenset({NEEDS_PRESS, LIVE_ACTION})
 
 
 @dataclass(frozen=True)
@@ -66,11 +70,38 @@ class ControllerView:
     ready_seq: int | None = None
     why: str = ""
     early_merge: bool = False
+    #: The Work's own agent runs a turn now (#6126). Set by the screens
+    #: (``work_overview.build_work_card``), never by the Controller: its Ready may be about to
+    #: change, so Merge is not offered until the agent stops. It refuses no press. Its own request
+    #: before a live check waits too (``HELD_WHILE_WORKING``).
+    agent_working: bool = False
 
     @property
     def owner_blockers(self) -> tuple[Blocker, ...]:
         # A refused close is shown on the Work page and blocks nothing (spec 5, #5827).
-        return tuple(b for b in self.blockers if b.party == OWNER and b.cause != "close refused")
+        return tuple(
+            b
+            for b in self.blockers
+            if b.party == OWNER and b.cause != "close refused" and b not in self.held
+        )
+
+    @property
+    def held(self) -> tuple[Blocker, ...]:
+        """The owner's blockers that are not asked while the agent works."""
+        if not self.agent_working:
+            return ()
+        return tuple(b for b in self.blockers if b.party == OWNER and b.cause in HELD_WHILE_WORKING)
+
+    @property
+    def press_held(self) -> bool:
+        """The Merge press is all that is left, and waits while the agent works (#6126)."""
+        return self.known and self.agent_working and self.has(NEEDS_PRESS)
+
+    @property
+    def action_held(self) -> bool:
+        """The agent's request before its live check waits while it works, as on the answer to
+        it (#6257). It is back when the agent stops without a new result."""
+        return self.known and self.agent_working and self.has(LIVE_ACTION)
 
     @property
     def lead(self) -> Blocker | None:
@@ -86,6 +117,14 @@ class ControllerView:
         return any(b.cause == cause and b.party == party for b in self.blockers)
 
     @property
+    def close_left(self) -> bool:
+        """Nothing is left but closing the issue: no blocker, or only the deck's own failed
+        close. A live check still to do is work left (#6119), and an unread decision may
+        hide one."""
+        failed = ("close unknown", "close refused")
+        return (self.known or self.not_run) and all(b.cause in failed for b in self.blockers)
+
+    @property
     def not_run(self) -> bool:
         """The Controller never acted for this Work (#5883), so no scan of a closed one decides
         it: such a Work reads as it did before the Controller."""
@@ -96,14 +135,10 @@ class ControllerView:
         """Merge is offered: the Controller waits for the owner's press of this Ready."""
         return (
             self.known
+            and not self.agent_working
             and self.ready_seq is not None
             and (self.early_merge or self.has(NEEDS_PRESS))
         )
-
-    @property
-    def try_offered(self) -> bool:
-        """Tried it is offered: the agent asked the owner to try the change live."""
-        return self.known and self.has(TRY_LIVE)
 
     @property
     def pull_refs(self) -> frozenset[str]:

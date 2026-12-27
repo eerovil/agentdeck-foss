@@ -12,8 +12,8 @@ Work does not offer at that moment, and a Work that needs nobody offers nothing.
 
 **What each action does:**
 
-- ``merge`` and ``tried_ok`` on a Controller Work are its owner's press, which the Work
-  Controller records (#5826). Every other press of the retired release, router and spec gate
+- ``merge`` on a Controller Work is its owner's press, which the Work Controller records
+  (#5826). Every other press of the retired release, router and spec gate
   (``RETIRED_ACTIONS``) is refused as unavailable (#5829).
 - ``start`` adds the ownership label for normal Controller intake (#5980).
 - ``close`` closes the source issue, of a Work not started (#3562) or one whose merges are
@@ -65,12 +65,11 @@ FINAL_ACTIONS = {
     "final_ship": "Ship now, fix later",
     "final_decline": "Keep held",
 }
-# It works on a Controller Work waiting for a person to try it live (#4210, #5826): records the
-# result with the Work Controller.
+# It works, on a Work that waited for a person to try it live: no longer offered (#6257).
 TRIED_OK = "tried_ok"
 #: Presses whose only executor was the retired Work release, router or spec gate (#5829):
-#: refused as unavailable before anything is reserved or written. Merge and It works on a
-#: Controller Work go to the Work Controller first (#5826); with no Controller answer they are
+#: refused as unavailable before anything is reserved or written. Merge on a
+#: Controller Work goes to the Work Controller first (#5826); with no Controller answer it is
 #: refused too, never pressed the old way.
 RETIRED_ACTIONS = frozenset(
     {
@@ -84,11 +83,9 @@ RETIRED_ACTIONS = frozenset(
         TRIED_OK,
     }
 )
-# Doesn't work: only a link to the Work's message box; what the person types reaches the agent.
-TRIED_BAD = "tried_bad"
-# Not a press (#5789): the deck closed the issue, as nobody tried it in time (``work_try_waits``).
+# Not a press (#5789): the deck closed the issue, as nobody tried it in time.
 TRY_TIMEOUT = "try_timeout"
-WRITES = frozenset({CLOSE, MERGE, START, TRIED_OK})
+WRITES = frozenset({CLOSE, MERGE, START})
 # A side chat started from the Work's page (#2388). Its press is reserved in the same store,
 # so a replay of its action id answers with that press, but it has its own route, not
 # ``/action``, and is never one of the Work's offered actions.
@@ -130,8 +127,8 @@ LABELS = {
     "pause": "Pause",
     "resume": "Resume",
     START: "Start agent",
+    # No longer offered (#6257, #5789): only old presses name them.
     TRIED_OK: "Works, close",
-    TRIED_BAD: "Doesn't work",
     TRY_TIMEOUT: "Automatic close",
     LATER: "Later",
     FINISH: "Finish",
@@ -337,8 +334,8 @@ def star_control(card: Any) -> ActionButton:
 def finish_control(card: Any, attention: OperatorAttention | None) -> ActionButton | None:
     """The Work page's own Finish while its issue is closed and its actions offer none (#3187).
 
-    A pull request still open reads first, so Finish is not among its actions; it stays
-    reachable here, and asks before it finishes.
+    Another decision, such as the Work Controller's, can read first, so Finish is not among
+    its actions; it stays reachable here, and asks first while a pull request is open.
     """
     if not getattr(card, "awaiting_finish", False) or getattr(card, "finish_held", ""):
         return None
@@ -347,21 +344,8 @@ def finish_control(card: Any, attention: OperatorAttention | None) -> ActionButt
     return finish_button(card)
 
 
-def tried_offered(card: Any) -> bool:
-    """Whether a Controller Work's owner blocker asks a person to try it live now (#4210,
-    #5826)."""
-    view = getattr(card, "controller", None)
-    return view is not None and view.try_offered
-
-
-CONTROLLER_TRIED = "It works"
-
-
 def _label(action: str, card: Any) -> str:
-    """The button's words: on a Controller Work, Tried it records the result and closes
-    nothing, so it does not say close (#5826)."""
-    if action == TRIED_OK and getattr(card, "controller", None) is not None:
-        return CONTROLLER_TRIED
+    """The button's words."""
     if action == MERGE and card.controller.early_merge:
         return LABELS[APPROVE_MERGE]
     return LABELS[action]
@@ -376,12 +360,9 @@ def controller_ready(card: Any) -> str:
 
 def controller_buttons(card: Any) -> tuple[ActionButton, ...]:
     """A Controller Work's owner control on its front-page row (#5826): Merge for the Ready
-    it shows, or It works; none while the Controller asks the owner for nothing of these."""
+    it shows; none while the Controller does not ask for it."""
     if ready := controller_ready(card):
         return (ActionButton(MERGE, _label(MERGE, card), confirm=CONFIRMS[MERGE], confirmed=ready),)
-    view = getattr(card, "controller", None)
-    if view is not None and view.try_offered:
-        return (ActionButton(TRIED_OK, CONTROLLER_TRIED),)
     return ()
 
 
@@ -396,19 +377,6 @@ def _chat_button(
         href = getattr(card, "chat_href", "")
         return (ActionButton(action, label, card.href, chat_href=href),)
     return (ActionButton(action, label, chat[1], chat_key=chat[0]),) if chat else ()
-
-
-def tried_buttons(
-    card: Any, *, page: bool = False, chat: tuple[str, str] | None = None
-) -> tuple[ActionButton, ...]:
-    """Doesn't work, while a Controller Work waits for a try (#4210, #5826); else none.
-
-    Its Needs you row already offers It works. Doesn't work opens the Work's chat, where a
-    message wakes the agent.
-    """
-    if not tried_offered(card):
-        return ()
-    return _chat_button(TRIED_BAD, LABELS[TRIED_BAD], card, page, chat)
 
 
 def buttons(
@@ -437,9 +405,11 @@ def buttons(
             quiet = False
             if action == CLOSE:
                 # Its merges are done (#4631): closing is the suggested step, and reopening
-                # the issue undoes it. With nothing merged the work may be half done, so it
-                # asks first and stays quiet (#6067).
-                quiet = attention.category == UNSTARTED or not merged
+                # the issue undoes it. With nothing merged (#6067), or the live check still to
+                # do (#6119), the work may be half done, so it asks first and stays quiet.
+                view = getattr(card, "controller", None)
+                left = view is not None and not view.close_left
+                quiet = attention.category == UNSTARTED or not merged or left
                 confirm = confirm if quiet else ""
             # The Ready the page shows: a press from an older page is refused (#5826).
             confirmed = controller_ready(card) if action == MERGE else ""

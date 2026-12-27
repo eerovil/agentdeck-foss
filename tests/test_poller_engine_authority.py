@@ -73,7 +73,7 @@ def test_host_and_api_are_one_path():
     gh = github.Gh(token="t")
 
     adapter = github.GitHubAdapter(
-        org="eerovil", issue_repos=(), project_number=1, api=gh
+        org="eerovil", issue_repos=(), api=gh
     )
 
     assert adapter.host is adapter.api is gh
@@ -139,7 +139,9 @@ def test_a_manifest_naming_another_bot_is_refused(agent):
 def test_the_engine_can_never_authorize_itself(agent):
     policy = engine_main._policy(_manifest("eerovil"), agent)
 
-    assert not auth.holds(policy, auth.Tier.RELEASE, login="eerovil-agent", permission="admin")
+    assert auth.decide(
+        policy, auth.Tier.RELEASE, login="eerovil-agent", permission="admin"
+    ) is auth.Verdict.DENIED
     assert not policy.names("EEROVIL-AGENT")
 
 
@@ -215,7 +217,7 @@ def test_a_wake_with_no_authority_stops_before_github_and_records_why(monkeypatc
     monkeypatch.setattr(
         engine_main, "_adapter", lambda *_a, **_k: pytest.fail("an adapter was built")
     )
-    args = argparse.Namespace(manifest="m", overlay="o", binding="b")
+    args = argparse.Namespace(manifest="m", overlay="o", binding="b", filer="timer")
 
     assert engine_main._cmd_cycle(args) == 77
     assert "refused: github: no GitHub authority configured for owner stranger" in (
@@ -236,7 +238,7 @@ def test_a_transient_mint_failure_defers_the_wake_without_recording_a_refusal(mo
         raise github_authority.TransientRefusal("GitHub refused a token (HTTP 502)")
 
     monkeypatch.setattr(engine_main, "_authority", outage)
-    args = argparse.Namespace(manifest="m", overlay="o", binding="b")
+    args = argparse.Namespace(manifest="m", overlay="o", binding="b", filer="timer")
 
     assert engine_main._cmd_cycle(args) == 75
     assert "deferred: github" in capsys.readouterr().err

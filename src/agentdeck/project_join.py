@@ -5,15 +5,14 @@ A project several people's decks watch keeps its settings in one of its own repo
 there instead of being sent a copy:
 
 * ``join <owner/repo>`` reads the file as the deck's own App, writes this machine's half (the
-  overlay: checkouts and the agent account) when there is none yet, and turns the project on
-  with the usual ``activate --apply``. Checkouts already cloned under the folder it is given
-  are found by their ``origin``; missing ones are cloned there.
+  overlay: checkouts and the agent account) when there is none yet, checks both with the
+  engine's ``set-up``, and points the instance at the kept file. Checkouts already cloned
+  under the folder it is given are found by their ``origin``; missing ones are cloned there.
 * ``update <instance>`` reads the file again and applies it when it changed.
 
-Where the file came from is kept beside the instance in ``source.json``, which the deploy's
-own manifest step reads to leave such an instance alone, and the Pollers page reads to say
-when the file has moved on since it was applied. Nothing applies a change by itself: the
-activation is a person's approval (#2157).
+Where the file came from is kept beside the instance in ``source.json``, which the Pollers page
+reads to say when the file has moved on since it was applied. Nothing applies a change by
+itself: a deck runs the copy it has until a person here runs ``update``.
 """
 
 from __future__ import annotations
@@ -214,7 +213,7 @@ def _add_checkouts(
     own and stays as it is. ``base`` defaults to the folder the present checkouts share.
     """
     if not overlay.exists():
-        return  # activation names the missing overlay itself
+        return  # set-up names the missing overlay itself
     have = _overlay_checkouts(overlay)
     present = [Path(path).expanduser() for path in have.values()]
     parents = [path.parent for path in present]
@@ -235,29 +234,6 @@ def _add_checkouts(
     setup_init._say(f"✓ added checkouts for {', '.join(added)} to {overlay}.")
 
 
-def _start_timer(instance_id: str) -> None:
-    """Switch the project's own wakes on, as ``agentdeck-init`` does; the deck's services are
-    already running wherever a deck joins a project."""
-    root = Path(poller_host.DEFAULT_ROOT).expanduser()
-    if sys.platform == "darwin":
-        from . import launchd
-
-        home = Path.home()
-        failures = launchd.install(
-            [launchd.poller_job(setup_init.REPO, home, root, instance_id)], home
-        )
-        if failures:
-            raise JoinError("; ".join(failures))
-        return
-    for command in (
-        ["systemctl", "--user", "daemon-reload"],
-        ["systemctl", "--user", "enable", "--now", poller_host.timer_unit(instance_id)],
-    ):
-        ran = subprocess.run(command, capture_output=True, text=True)
-        if ran.returncode != 0:
-            raise JoinError(f"`{' '.join(command)}` failed: {ran.stderr.strip()}")
-
-
 def _account() -> str:
     from .config import config_path, load_config
 
@@ -267,32 +243,32 @@ def _account() -> str:
     return f"{accounts[0].provider}:{accounts[0].label}"
 
 
-def _activate(
-    instance_id: str, manifest: Path, instance: Path, login: str, *, extensions: bool = False
-) -> None:
+def _turn_on(instance_id: str, text: str, instance: Path, *, extensions: bool = False) -> None:
+    """Check ``text`` as this project's settings, and only then keep and run it.
+
+    A refused file changes nothing: the instance goes on with the copy it had.
+    """
+    manifest = setup_init.PROJECTS.expanduser() / instance_id / "poller.toml"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    fresh = manifest.with_name("poller.toml.new")
+    fresh.write_text(text)
     applied = subprocess.run(
         [
             sys.executable,
             str(setup_init.REPO / "scripts" / "poller_engine.py"),
-            "activate",
-            "--instance",
-            instance_id,
+            "set-up",
             "--manifest",
-            str(manifest),
+            str(fresh),
             "--overlay",
             str(instance / "overlay.toml"),
-            "--binding",
-            str(instance / "binding.json"),
-            "--apply",
-            login,
         ],
         text=True,
         capture_output=True,
     )
     if applied.returncode != 0:
+        fresh.unlink()
         said = applied.stderr.strip() or applied.stdout.strip()
         if extensions:
-            # Activation checks every setting before it publishes anything, so nothing is on.
             said += (
                 "\nThis is the main deck, so it runs the project's extensions: add each one's "
                 f"machine settings (tokens, kubeconfigs) under [extensions.<name>] in "
@@ -300,22 +276,9 @@ def _activate(
                 "and run this again."
             )
         raise JoinError(f"turning the project on failed:\n{said}")
-
-
-def _instance(instance_id: str) -> Path:
-    root = Path(poller_host.DEFAULT_ROOT).expanduser()
-    if not poller_host.instance_dir(root, instance_id).exists() and sys.platform != "darwin":
-        poller_host.install(root, poller_host.DEFAULT_UNIT_DIR, instances=[instance_id])
-    instance = poller_host.instance_dir(root, instance_id)
-    instance.mkdir(parents=True, exist_ok=True)
-    return instance
-
-
-def _keep(instance_id: str, text: str) -> Path:
-    manifest = setup_init.PROJECTS.expanduser() / instance_id / "poller.toml"
-    manifest.parent.mkdir(parents=True, exist_ok=True)
-    manifest.write_text(text)
-    return manifest
+    os.replace(fresh, manifest)
+    poller_host.link_manifest(instance, manifest)
+    poller_host.stop_old_timer(instance_id)
 
 
 def join(
@@ -331,7 +294,8 @@ def join(
             "~/.config/agentdeck/github-authority.toml first"
         )
     owner = repository.split("/", 1)[0]
-    instance = _instance(instance_id)
+    instance = poller_host.instance_dir(Path(poller_host.DEFAULT_ROOT).expanduser(), instance_id)
+    instance.mkdir(parents=True, exist_ok=True)
     joined = read_source(instance)
     if joined is not None and (joined.repository.lower(), joined.path) != (
         repository.lower(),
@@ -354,22 +318,9 @@ def join(
             f"✓ {manifest.main_deck}'s deck is the main one: this deck takes only issues "
             f"assigned to {person} and runs none of the project's extensions."
         )
-    login = person or _activator(instance)
-    if not login:
-        raise JoinError("name the person who approves this project in [deck] person first")
-    manifest_file = _keep(instance_id, text)
-    _activate(instance_id, manifest_file, instance, login, extensions=bool(manifest.extensions))
+    _turn_on(instance_id, text, instance, extensions=bool(manifest.extensions))
     write_source(instance, Source(repository, path, sha))
-    _start_timer(instance_id)
-    setup_init._say(f"✓ {instance_id} now runs {repository}/{path} at {sha[:12]}, and wakes.")
-
-
-def _activator(instance: Path) -> str:
-    try:
-        login = json.loads((instance / "activation.json").read_text()).get("activated_by")
-    except (OSError, ValueError, AttributeError):
-        return ""
-    return login if isinstance(login, str) else ""
+    setup_init._say(f"✓ {instance_id} now runs {repository}/{path} at {sha[:12]}.")
 
 
 def update(instance_id: str, opener=None) -> bool:
@@ -380,16 +331,12 @@ def update(instance_id: str, opener=None) -> bool:
         raise JoinError(f"{instance_id} was not joined from a repository; run project join first")
     text, sha = fetch(source.repository, source.path, opener)
     if sha == source.sha:
+        poller_host.stop_old_timer(instance_id)
         setup_init._say(f"✓ {instance_id} already runs {source.repository} at {sha[:12]}.")
         return False
     manifest = check(text, source.repository)
-    login = github_authority.deck_person() or _activator(instance)
-    if not login:
-        raise JoinError("name the person who approves this project in [deck] person first")
     _add_checkouts(instance / "overlay.toml", manifest, source.repository.split("/", 1)[0], None)
-    _activate(
-        instance_id, _keep(instance_id, text), instance, login, extensions=bool(manifest.extensions)
-    )
+    _turn_on(instance_id, text, instance, extensions=bool(manifest.extensions))
     write_source(instance, Source(source.repository, source.path, sha))
     setup_init._say(f"✓ {instance_id} now runs {source.repository} at {sha[:12]}.")
     return True

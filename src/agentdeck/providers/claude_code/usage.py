@@ -14,6 +14,7 @@ Observed response shape (CLI v2.1.198):
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -24,7 +25,13 @@ from ...models import Account, UsageSnapshot
 
 # The meter-failure hierarchy lives once, in ``..usage``, so the shared loop can
 # recognize a refused credential without knowing which provider raised it.
-from ..usage import UsageAuthError, UsagePoller, UsageRateLimited, UsageUnavailable
+from ..usage import (
+    UsageAuthError,
+    UsagePoller,
+    UsageRateLimited,
+    UsageUnavailable,
+    usage_cache_path,
+)
 from .credentials import read_access_token
 
 log = logging.getLogger(__name__)
@@ -124,4 +131,7 @@ class ClaudeUsagePoller(UsagePoller):
                 return self.interval_s * self._jitter()
             except UsageUnavailable:
                 pass
+        # A previous reading can still be displayed, but must not admit new work.
+        with contextlib.suppress(OSError):
+            usage_cache_path(self.account, self.cache_dir).with_suffix(".failed").touch()
         return await super()._on_error(exc, client)

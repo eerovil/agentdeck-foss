@@ -485,6 +485,21 @@ def test_an_evidence_line_is_recorded_once_and_a_torn_line_is_skipped(tmp_path):
     assert credited_head(ledger.rows(work_id=WORK)[-1], run_id=RUN, work_id=WORK) == "a1"
 
 
+def test_an_unreadable_evidence_file_is_tried_again_and_spares_the_other_works(tmp_path):
+    """#6283: the front page keeps what it read, so a failed read must never be kept."""
+    from agentdeck.run_evidence import RunEvidenceLedger
+
+    ledger = RunEvidenceLedger(tmp_path / "evidence")
+    bad, none = "github_issue:o/bad#1", "github_issue:o/none#1"
+    assert ledger.record(_job(_snap(A, "a1")))
+    ledger.path(bad).mkdir()  # reading a directory is an OSError
+    first = ledger.changed({WORK: "", bad: "", none: ""})
+    assert [row["id"] for row in first[WORK]["rows"]] == ["job-1"]
+    assert first[none]["rows"] == []
+    held = {work_id: entry["mark"] for work_id, entry in first.items()}
+    assert ledger.changed(held) == {bad: {"mark": "", "rows": []}}
+
+
 def test_no_amount_of_other_evidence_evicts_a_runs_lines(tmp_path, monkeypatch):
     """Review of #2182: retention follows the Work, never a global count."""
     from agentdeck import run_evidence

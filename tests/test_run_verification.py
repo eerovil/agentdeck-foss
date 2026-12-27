@@ -16,6 +16,7 @@ from dataclasses import replace
 import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
+from review_rows import add_review_event
 
 from agentdeck import __main__ as cli
 from agentdeck.app import create_app
@@ -204,6 +205,24 @@ def test_an_ordinary_job_named_by_session_key_alone_is_unlinked(monkeypatch, tmp
     sent = _submit(monkeypatch, tmp_path, _Args(session="s:1"))
 
     assert (sent["session_key"], sent["work_id"], sent["run_id"]) == ("s:1", "", "")
+
+
+def test_an_ordinary_job_without_a_token_takes_its_work_from_the_shell(monkeypatch, tmp_path):
+    # Another merged Work's live-check jobs named no Work, so they kept their place (#6300).
+    monkeypatch.setenv("AGENTDECK_SESSION_KEY", "s:1")
+    monkeypatch.setenv("AGENTDECK_SESSION_TOKEN", "tok-1")
+    sent = _submit(
+        monkeypatch, tmp_path, _Args(), resolved={"session_key": "s:1", "work_id": WORK}
+    )
+    assert (sent["session_key"], sent["work_id"], sent["purpose"]) == ("s:1", WORK, "")
+    # Another chat's job is not this chat's Work.
+    assert _submit(monkeypatch, tmp_path, _Args(session="s:2"))["work_id"] == ""
+
+    def unreachable(_token):
+        raise JobClientError("could not resolve the session token")
+
+    monkeypatch.setattr(cli, "_resolve_session_token", unreachable)
+    cli._job_submit(None, tmp_path / "runtime.sock", _Args(cwd=str(tmp_path), label="still queued"))
 
 
 def test_session_key_prints_the_token_s_chat_or_fails(monkeypatch, capsys):
@@ -992,7 +1011,7 @@ def test_failed_job_points_only_to_its_current_direct_review(tmp_path, monkeypat
         return job_review_pointer(db, cache, run, original)
 
     def event(kind, at, **data):
-        return db.append_review_event(pull, head, kind, str(at), at, data)
+        return add_review_event(db, pull, head, kind, str(at), at, data)
 
     offer()
     event("chat", 1, chat="o/reviews#1")

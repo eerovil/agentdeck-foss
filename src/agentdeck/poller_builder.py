@@ -23,9 +23,8 @@ exists. What this module adds is the small part that is genuinely new.
   inline discovery, draft, validation and handoff cards are just what the agent posts into its own
   transcript.
 
-The Builder stops at a validated draft. It never activates anything: drafting may be done by
-someone holding only Work authority, while switching a project on requires a Release Controller
-(#110), and the domain is explicit that approving a draft is not activation.
+The Builder stops at a validated draft. It never switches a project on: that takes the merged
+settings file and this host's set-up.
 """
 
 from __future__ import annotations

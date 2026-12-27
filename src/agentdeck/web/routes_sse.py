@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from datetime import UTC, datetime
 from typing import NamedTuple
 
@@ -21,10 +21,10 @@ from markupsafe import escape
 
 from .. import mac_runner, step_questions, work_counter
 from ..board_watch import BOARD_TOPIC
-from ..chat_board import TOPIC as CHAT_BOARD_TOPIC
 from ..chat_jump import JUMP_TOPIC, jump_topic
 from ..chat_notes import TOPIC as CHAT_NOTES_TOPIC
 from ..chat_transcript import chat_event_id, parse_chat_event_id, switch_into_leg
+from ..helpers import TOPIC as HELPERS_TOPIC
 from ..memory_retry import wake_pending as memory_wake_pending
 from ..models import (
     ACTIVITY_LOOKBACK,
@@ -37,7 +37,7 @@ from ..providers import PROVIDERS
 from ..runtime_feed import RUNTIME_TOPIC
 from ..state import ALL_CHATS_TOPIC, REVIEWS_TOPIC, chat_topic
 from ..view_commands import VIEW_TOPIC
-from .chat_board_page import chat_board_context
+from .background_view import has_background
 from .deps import (
     get_accounts,
     get_chat_renders,
@@ -53,8 +53,6 @@ from .render import (
     SESSION_FRAGMENTS_BY_NAME,
     SessionView,
     render_assistant_session,
-    render_chat_board_freshness,
-    render_chat_board_rows,
     render_chat_notes,
     render_deployment_status,
     render_job_queue,
@@ -67,11 +65,14 @@ from .render import (
     session_labels,
     session_pull_request_chips,
 )
+from .routes_helpers import render_row
 from .routes_works import (
     WORKS_INDEX_TOPICS,
+    chat_work_events,
     render_works_index,
     works_index_context,
 )
+from .standin import render_card
 from .work_view import (
     FRONT_PARTS,
     FRONT_ROW_PARTS,
@@ -79,12 +80,14 @@ from .work_view import (
     WORKS_CHATS_VIEW,
     WORKS_INBOX_VIEW,
     WORKS_INDEX_VIEW,
+    WORKS_TOPIC,
     WORKS_VIEWS,
     SentRows,
     chats_front,
     chats_starred,
     opened_rows,
     render_chat_rows,
+    render_chat_work_actions,
     render_chats_more,
     render_work_front,
     render_work_other,
@@ -369,6 +372,10 @@ async def _stream(request: Request) -> AsyncIterator[str]:
             return mac_runner_event(shared, templates)
         if topic == NEEDS_YOU_TOPIC:
             return needs_you_event(shared, templates)
+        if topic == "standin":
+            return format_sse("standin-card", render_card(request))
+        if topic == HELPERS_TOPIC:
+            return format_sse("helpers-row", render_row(request))
         if topic == "works":
             if view not in WORKS_VIEWS:
                 return ""
@@ -437,6 +444,7 @@ async def _stream(request: Request) -> AsyncIterator[str]:
                 )
                 parts += format_sse("works-chats-more", render_chats_more(templates, overview))
                 parts += format_sse("works-board", part_html("board"))
+                parts += render("standin")
             else:
                 parts = "".join(
                     format_sse(f"works-{part}", part_html(part)) for part in FRONT_PARTS
@@ -471,6 +479,8 @@ async def _stream(request: Request) -> AsyncIterator[str]:
     topics = ["usage", "host", "deployment", "jobs", "mac_runner", NEEDS_YOU_TOPIC, VIEW_TOPIC]
     if view in WORKS_VIEWS:
         topics.append("works")
+    if view == WORKS_CHATS_VIEW:
+        topics += ["standin", HELPERS_TOPIC]
     if view == WORKS_INDEX_VIEW:
         # Its rows read chats and the board the overview may not list (#3228).
         topics.extend(t for t in WORKS_INDEX_TOPICS if t not in topics)
@@ -498,6 +508,8 @@ async def _stream(request: Request) -> AsyncIterator[str]:
             index_read_at = loop.time()
         if works := render("works"):
             yield works
+        if view == WORKS_CHATS_VIEW:  # A page drawn just after a start has no helpers yet.
+            yield render(HELPERS_TOPIC)
         if view == POLLERS_VIEW:
             # A change between the page render and this subscription is sent; the keyed swap
             # keeps every row that did not move.
@@ -556,7 +568,12 @@ async def _stream(request: Request) -> AsyncIterator[str]:
                 dirty.add("works")
                 await read_index()
                 index_read_at = loop.time()
-            for t in ("usage", "jobs", "works", "deployment", "mac_runner", NEEDS_YOU_TOPIC):
+            if "works" in dirty:  # Its render carries the stand-in's card.
+                dirty.discard("standin")
+            for t in (
+                "usage", "jobs", "works", "standin", HELPERS_TOPIC, "deployment", "mac_runner",
+                NEEDS_YOU_TOPIC,
+            ):  # fmt: skip
                 if t in dirty and (fragment := render(t)):
                     yield fragment
             if VIEW_TOPIC in dirty and (view_change := view_event(request)):
@@ -655,93 +672,6 @@ async def topbar_events(request: Request) -> StreamingResponse:
                 if sent := icons(dirty):
                     last_sent = loop.time()
                     yield sent
-
-    return StreamingResponse(
-        stream(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
-
-
-@router.get("/events/chat-board")
-async def chat_board_events(request: Request, signature: str = "") -> StreamingResponse:
-    """Push the chat rows when a delivery actually changed one, and never otherwise.
-
-    Two targets on one connection: the rows, and the freshness line. They move apart —
-    the hourly GitHub read changes when the board was last checked (and whether that read
-    failed) without touching a single row, and that quiet case is the one the line exists
-    to answer (#1872). The nudge section is outside both on purpose, so a chat closing on
-    GitHub cannot close a nudge row somebody has open on their phone.
-    """
-
-    async def stream() -> AsyncIterator[str]:
-        state = get_state(request)
-        templates = get_templates(request)
-        shared = get_shared_fragments(request)
-        last_signature = signature
-        # Not carried in the page's query string like the rows signature: this text is
-        # relative ("3m ago"), so a signature taken at render would differ from the same
-        # state a second later and every connection would open on a pointless swap.
-        last_freshness: str | None = None
-
-        def fragments(context: dict) -> Iterator[str]:
-            nonlocal last_signature, last_freshness
-            current = str(context["signature"])
-            if current != last_signature:
-                last_signature = current
-                yield format_sse("chat-board", render_chat_board_rows(templates, context))
-            # The cooldown line is part of this fragment's identity (#1945). Left out, a 429
-            # recorded while somebody has the board open would only appear on their next
-            # deliberate press — which is the press this is there to stop them making.
-            fresh = (
-                f"{context['freshness']}\n{context['backfill_error']}\n{context['rate_limited']}"
-            )
-            # The first subscribed pass sends this fragment whatever it says, because
-            # nothing here knows what the page was rendered with. A GitHub read landing
-            # between that render and this subscription is exactly the window the rows
-            # path repairs by carrying its signature, and freshness cannot carry one —
-            # so it repairs the same window by re-sending one small paragraph on connect.
-            if last_freshness is None or fresh != last_freshness:
-                yield format_sse(
-                    "chat-board-freshness", render_chat_board_freshness(templates, context)
-                )
-            last_freshness = fresh
-
-        with state.bus.subscribe(
-            CHAT_BOARD_TOPIC, "mac_runner", NEEDS_YOU_TOPIC, VIEW_TOPIC
-        ) as sub:
-            watching_needs_you(request)
-            # A delivery can land between the page render and this subscription. Comparing
-            # once inside the subscription repairs that without pushing an unchanged
-            # fragment — the signature is of what the page shows, not of when it was read.
-            for fragment in fragments(chat_board_context(request, with_nudges=False)):
-                yield fragment
-            # The Mac icon once per connection, for the same window as above (#2864).
-            if mac := mac_runner_event(shared, templates):
-                yield mac
-            yield needs_you_event(shared, templates)
-            while True:
-                if await request.is_disconnected():
-                    break
-                try:
-                    topic, _ = await asyncio.wait_for(sub.get(), timeout=HEARTBEAT_S)
-                except TimeoutError:
-                    yield ": ping\n\n"
-                    continue
-                # The top bar's Mac icon rides this page's only stream too (#2864).
-                if topic == "mac_runner":
-                    if mac := mac_runner_event(shared, templates):
-                        yield mac
-                    continue
-                if topic == NEEDS_YOU_TOPIC:
-                    yield needs_you_event(shared, templates)
-                    continue
-                if topic == VIEW_TOPIC:
-                    if view_change := view_event(request):
-                        yield view_change
-                    continue
-                for fragment in fragments(chat_board_context(request, with_nudges=False)):
-                    yield fragment
 
     return StreamingResponse(
         stream(),
@@ -1124,8 +1054,11 @@ async def _tail_session(
     jumps = getattr(request.app.state, "chat_jumps", None)
     jump_chat = state.chat_identity_key(leg_key)
     jump_topics = (jump_topic(jump_chat),) if jumps is not None else ()
+    # The Work's buttons under the chips follow the Work (#6126), on a chat that has one.
+    work_topics = (WORKS_TOPIC,) if work else ()
+    work_buttons: str | None = None
     with state.bus.subscribe(
-        *sorted(chat_topics), *CHAT_PAGE_TOPICS, *jump_topics
+        *sorted(chat_topics), *CHAT_PAGE_TOPICS, *jump_topics, *work_topics
     ) as sidebar_sub:
         watching_needs_you(request)
         presentation = state.session_presentation()
@@ -1364,6 +1297,7 @@ async def _tail_session(
                     memory_waking=memory_wake_pending(
                         current, request.app.state.scheduled_messages.pending_ids()
                     ),
+                    has_background=has_background(request.app, current),
                     **step_questions.view_parts(request.app, current, interaction, watching_steps),
                 )
                 added = set(map(chat_topic, watching_steps)) - chat_topics
@@ -1431,6 +1365,13 @@ async def _tail_session(
                 yield mac
             if NEEDS_YOU_TOPIC in sidebar_dirty:
                 yield needs_you_event(shared, templates)
+            # Primed once per connection, then only when a button changed (#6126).
+            if work and (work_buttons is None or WORKS_TOPIC in sidebar_dirty):
+                before, work_buttons = work_buttons, render_chat_work_actions(
+                    templates, request.app, work, leg_key
+                )
+                if work_buttons != before:
+                    yield format_sse("work-actions", work_buttons)
             if (
                 jump_topics
                 and jump_topics[0] in sidebar_dirty
@@ -1537,9 +1478,51 @@ def _chat_view_deadline(
     return min(future, default=float("inf"))
 
 
+async def _with_work(
+    chat: AsyncGenerator[str], work: AsyncGenerator[str]
+) -> AsyncIterator[str]:
+    """The chat's events and its Work's on one connection (#6187).
+
+    Each is read by its own task, so a slow Work build never holds up a message. The chat
+    decides: when it ends or fails, so does the connection, and the browser comes back as it
+    does today. Room for one event keeps a slow phone slowing both down, as one stream does."""
+    events: asyncio.Queue[str | Exception | None] = asyncio.Queue(maxsize=1)
+
+    async def feed(source: AsyncIterator[str], *, decides: bool) -> None:
+        ended = None
+        try:
+            async for event in source:
+                await events.put(event)
+        except Exception as exc:
+            ended = exc
+        if decides:
+            await events.put(ended)
+
+    tasks = [
+        asyncio.create_task(feed(chat, decides=True)),
+        asyncio.create_task(feed(work, decides=False)),
+    ]
+    try:
+        while isinstance(event := await events.get(), str):
+            yield event
+        if event is not None:
+            raise event
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for source in (chat, work):
+            await source.aclose()
+
+
 @router.get("/events/sessions/{session_key}")
 async def session_events(
-    request: Request, session_key: str, after_seq: str | None = None, work: str = ""
+    request: Request,
+    session_key: str,
+    after_seq: str | None = None,
+    work: str = "",
+    sig: str | None = None,
+    chat: bool = False,
 ) -> StreamingResponse:
     # Both spellings are chat-level identities now: leg 0 is still the bare seq
     # it always was, and a later leg is "<leg>.<seq>" — so a reconnect after the
@@ -1547,8 +1530,19 @@ async def session_events(
     last_event_id = request.headers.get("last-event-id")
     if parse_chat_event_id(last_event_id) is not None:
         after_seq = last_event_id
+    if sig is not None and work:
+        # The page shows the chat with its Work (#6187): ``sig`` names the Work's sections that
+        # page has, ``chat`` asks which chat is the Work's own (``_work_stream``), and the
+        # chat's own set of the Work's buttons is not drawn. A browser coming back after a
+        # break has been sent more since, so it is sent them all.
+        stream = _with_work(
+            _session_stream(request, session_key, after_seq=after_seq),
+            chat_work_events(request, work, "" if last_event_id else sig, name_chat=chat),
+        )
+    else:
+        stream = _session_stream(request, session_key, after_seq=after_seq, work=work)
     return StreamingResponse(
-        _session_stream(request, session_key, after_seq=after_seq, work=work),
+        stream,
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

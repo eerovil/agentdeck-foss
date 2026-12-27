@@ -31,9 +31,9 @@ PREFIX = "AgentDeck presentation request for "
 
 def prompt(work: str, batch: str) -> str:
     return (
-        f"{PREFIX}{work}. The owner tapped Show changes. This is separate from any open "
-        "question or approval. Keep the Work and code unchanged. Prepare the saved presentation "
-        "now. Read the PR list and saving instructions with "
+        f"{PREFIX}{work}. Show changes was opened, by the owner or by you for them. This is "
+        "separate from any open question or approval. Keep the Work and code unchanged. "
+        "Prepare the saved presentation now. Read the PR list and saving instructions with "
         f'curl -fsS "$AGENTDECK_URL/api/work-presentations/{batch}/brief" '
         "and follow them. Report any gaps briefly in chat."
     )

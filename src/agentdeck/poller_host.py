@@ -1,23 +1,18 @@
-"""Installing the poller on a host: its unit files and its directories (#178).
+"""Where a host keeps its Poller Instances, and turning one on (#178, #6096).
 
-The templated timer and oneshot service live in ``systemd/`` as real files with placeholders
-for the host's poller root and the checkout, so what is installed is the reviewed file with a
-path substituted, not a string built in code. The installer is idempotent and writes only
-inside the two directories it is given — it must never touch a pre-existing poller
-installation on the same host.
-
-There is no engine to install: the unit runs the wake script, and the wake runs the engine,
-both from the same deployed AgentDeck checkout (#2153).
+Each project has one directory under the root, holding its state, lock, log and overlay (this
+machine's half of the settings). Its ``poller.toml`` is a link straight to the settings file
+the project is written in, so there is no second copy to go out of date. The services process
+visits every directory that has both files; nothing is installed per project.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+import os
+import subprocess
+import sys
 from pathlib import Path
 
-ROOT_PLACEHOLDER = "@POLLER_ROOT@"
-REPO_PLACEHOLDER = "@REPO@"
-UNIT_NAMES = ("agentdeck-poller@.service", "agentdeck-poller@.timer")
 DEFAULT_ROOT = "~/.local/share/agentdeck/poller"
 DEFAULT_UNIT_DIR = "~/.config/systemd/user"
 
@@ -27,61 +22,27 @@ def instance_dir(root: Path, instance_id: str) -> Path:
     return root / "instances" / instance_id
 
 
-# --- units and directories ---
+def link_manifest(instance: Path, manifest: Path) -> None:
+    """Point the project's ``poller.toml`` at ``manifest``, in one step for whoever reads it."""
+    fresh = instance / "poller.toml.new"
+    fresh.unlink(missing_ok=True)
+    fresh.symlink_to(manifest.expanduser().resolve())
+    os.replace(fresh, instance / "poller.toml")
 
-def unit_source_dir() -> Path:
-    """Where the reviewed unit templates live in this repository."""
-    return Path(__file__).resolve().parent.parent.parent / "systemd"
 
+def stop_old_timer(instance_id: str) -> None:
+    """Switch off the timer a project set up before #6096 still has.
 
-def render_unit(template: str, root: Path, repo: Path | None = None) -> str:
-    """Substitute the host's paths into a unit template, leaving systemd's own %i alone.
-
-    ``repo`` is where the wake script and its virtualenv live. It defaults to this checkout,
-    which is the answer on every host that installs from a checkout — the only one so far.
+    Best effort: the timer starts a script that no longer exists, so one left on does nothing.
     """
-    return template.replace(ROOT_PLACEHOLDER, str(root)).replace(
-        REPO_PLACEHOLDER, str(repo or _repo_root())
-    )
-
-
-def _repo_root() -> Path:
-    """The checkout this module was imported from."""
-    return Path(__file__).resolve().parent.parent.parent
-
-
-def install(
-    root: str | Path,
-    unit_dir: str | Path,
-    *,
-    instances: Iterable[str] = (),
-    source_dir: Path | None = None,
-    repo: Path | None = None,
-) -> list[Path]:
-    """Create the host layout and install the unit templates. Idempotent; returns what it wrote.
-
-    Only the named instances' directories are created, and only the two templated units are
-    written — an installer that reached further could disturb a poller
-    already running on this host, which is explicitly out of scope for this effort.
-    """
-    poller_root = Path(root).expanduser()
-    written: list[Path] = []
-    for instance_id in instances:
-        instance_dir(poller_root, instance_id).mkdir(parents=True, exist_ok=True)
-
-    units = Path(unit_dir).expanduser()
-    units.mkdir(parents=True, exist_ok=True)
-    source = source_dir or unit_source_dir()
-    for name in UNIT_NAMES:
-        rendered = render_unit((source / name).read_text(), poller_root, repo)
-        target = units / name
-        if not target.exists() or target.read_text() != rendered:
-            target.write_text(rendered)
-        written.append(target)
-    return written
-
-
-def timer_unit(instance_id: str) -> str:
-    return f"agentdeck-poller@{instance_id}.timer"
-
-
+    if sys.platform == "darwin":
+        label = f"com.agentdeck.poller.{instance_id}"
+        command = ["launchctl", "bootout", f"gui/{os.getuid()}/{label}"]
+        (Path.home() / "Library" / "LaunchAgents" / f"{label}.plist").unlink(missing_ok=True)
+    else:
+        timer = f"agentdeck-poller@{instance_id}.timer"
+        command = ["systemctl", "--user", "disable", "--now", timer]
+    try:
+        subprocess.run(command, capture_output=True, text=True, check=False)
+    except OSError:
+        pass

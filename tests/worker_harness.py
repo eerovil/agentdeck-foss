@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -89,6 +91,22 @@ def claude_host(tmp_path: Path, **kwargs) -> tuple[ClaudeWorkerHost, list]:
         **kwargs,
     )
     return host, spawned
+
+
+def leave_command_running(tmp_path: Path, session_id: str, *, started_ago: float = 0.0) -> None:
+    """The transcript of a chat that ended its turn with one background command running."""
+    path = tmp_path / "cfg" / "projects" / "project" / f"{session_id}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    at = datetime.fromtimestamp(time.time() + 1 - started_ago, UTC).isoformat()
+    call = {"type": "tool_use", "id": "toolu_1", "name": "Bash",
+            "input": {"command": "make film", "description": "Review the film"}}
+    lines = [
+        {"type": "assistant", "message": {"role": "assistant", "content": [call]}},
+        {"type": "user", "timestamp": at, "toolUseResult": {"backgroundTaskId": "bfilm1"},
+         "message": {"role": "user",
+                     "content": [{"type": "tool_result", "tool_use_id": "toolu_1"}]}},
+    ]
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines))
 
 
 # --- Codex: a fake app-server client ---------------------------------------

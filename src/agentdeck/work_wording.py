@@ -4,9 +4,6 @@ The operator's category (``work_attention``) keeps the engine's own reason, and 
 shows it word for word. A front-page row has one short line, so a few known engine sentences
 are rewritten here into what they mean for the person reading; anything not in the table is
 shown as it is, so a new engine sentence is never hidden, only not yet shortened.
-
-``question`` picks what a parked Work is asking out of the last thing its worker said, so a
-Needs answer row can show the question instead of the column the card rests in.
 """
 
 from __future__ import annotations
@@ -136,7 +133,6 @@ def plain_words(text: str, limit: int) -> str:
 
 
 _SENTENCE = re.compile(r"[^.!?\n]*[?](?=\s|$)|[^.!?\n]+[.!]?")
-QUESTION_LIMIT = 200
 
 
 _BLOCKED_LINE = re.compile(r"^[ \t]*(?:[-*][ \t]+)?\**blocked\b", re.I | re.M)
@@ -157,22 +153,4 @@ def blocked_reason(text: str) -> str:
     picked = " ".join(clause.split()).rstrip(".;:")
     if len(picked) > REASON_LIMIT:
         picked = picked[: REASON_LIMIT - 1].rstrip() + "…"
-    return picked
-
-
-def question(text: str) -> str:
-    """What a worker's last message asks, in one line; "" when it says nothing usable.
-
-    The last sentence that ends in a question mark. A message that asks nothing gives "":
-    its first sentence is usually what the worker did, not what it needs from a person.
-    """
-    plain = _MARKUP.sub(lambda match: match.group(1) or "", text or "").strip()
-    if not plain:
-        return ""
-    sentences = [item.strip() for item in _SENTENCE.findall(plain) if item.strip()]
-    asked = [item for item in sentences if item.endswith("?")]
-    picked = asked[-1] if asked else ""
-    picked = " ".join(picked.split())
-    if len(picked) > QUESTION_LIMIT:
-        picked = picked[: QUESTION_LIMIT - 1].rstrip() + "…"
     return picked

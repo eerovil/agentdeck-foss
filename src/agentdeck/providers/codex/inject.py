@@ -10,6 +10,7 @@ from pathlib import Path
 from ... import gh_shim, github_identity
 from ...job_scratch import point_chat_temp_files
 from ...models import Account, InjectResult, Session
+from ...public_origin import PUBLIC_URL_ENV
 from . import (
     APPROVALS_REVIEWER_CONFIG_OVERRIDE,
     LOGIN_SHELL_CONFIG_OVERRIDE,
@@ -60,6 +61,7 @@ async def inject_session(
 
     factory = process_factory or asyncio.create_subprocess_exec
     env = os.environ.copy()
+    env.pop(PUBLIC_URL_ENV, None)
     env["CODEX_HOME"] = str(account.root)
     # Every GitHub transport goes through the owner rule, never the host login (#2289):
     # `gh` through the shim, `git` through AgentDeck's helper.
@@ -130,6 +132,7 @@ async def start_session(
         return InjectResult(False, "working directory does not exist")
     factory = process_factory or asyncio.create_subprocess_exec
     env = os.environ.copy()
+    env.pop(PUBLIC_URL_ENV, None)
     env["CODEX_HOME"] = str(account.root)
     # Every GitHub transport goes through the owner rule, never the host login (#2289):
     # `gh` through the shim, `git` through AgentDeck's helper.

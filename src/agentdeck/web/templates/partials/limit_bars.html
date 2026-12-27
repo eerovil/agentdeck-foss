@@ -12,7 +12,7 @@
   <button class="usage-mini-toggle" type="button" aria-label="toggle usage details"
           data-body-toggle="usage-open" data-toggle-key="agentdeck.usageOpen"
           {#- The whole line's hover lands on this button, so the small chart's words are here. #}
-          {% if g %}title="All accounts together, the last 5 hours: {{ g.used }}% used, even use is {{ g.even }}% (dashed). {% if g.hours > 0 %}{{ gap_text }}: ahead of even use. With no use at all, the accounts together would be back on it in about {{ g.hours }} h, if no week resets first.{% elif g.hours %}{{ gap_text }}: behind even use. Together the accounts have about {{ g.hours | abs }} h of even use saved up.{% else %}0h: right on even use.{% endif %}{% if g.counted < g.accounts %} {{ g.counted }} of {{ g.accounts }} accounts: the rest have no fresh reading or reset time.{% endif %}"{% endif %}></button>
+          {% if g %}title="Token pressure (token pace). All accounts together, the last 5 hours: {{ g.used }}% used, even use is {{ g.even }}% (dashed). {% if g.hours > 0 %}{{ gap_text }}: ahead of even use. With no use at all, the accounts together would be back on it in about {{ g.hours }} h, if no week resets first.{% elif g.hours %}{{ gap_text }}: behind even use. Together the accounts have about {{ g.hours | abs }} h of even use saved up.{% else %}0h: right on even use.{% endif %}{% if g.counted < g.accounts %} {{ g.counted }} of {{ g.accounts }} accounts: the rest have no fresh reading or reset time.{% endif %}"{% endif %}></button>
   {% for row in rows %}{% set u = row.usage %}
   {# ``data-account-key`` last, after every attribute this row already had: this
      fragment is the live one, and the New chat account tiles copy their own

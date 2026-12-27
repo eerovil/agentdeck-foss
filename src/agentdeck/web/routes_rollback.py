@@ -143,7 +143,8 @@ def _cancel_waits(request: Request, session_key: str, since: float | None) -> in
         return 0
     chat_id = get_state(request).chat_identity_key(session_key)
     return service.registry.remove(
-        item.id for item in service.registry.for_chat(chat_id) if item.registered_at >= since
+        [item.id for item in service.registry.for_chat(chat_id) if item.registered_at >= since],
+        outcome="cancelled",
     )
 
 

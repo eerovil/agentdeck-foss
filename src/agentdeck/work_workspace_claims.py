@@ -1086,28 +1086,40 @@ def _unlink_links(path: str) -> None:
 
 
 def read_claims(db_path: Path | str, work_id: str) -> list[WorkspaceClaim] | None:
-    """One Work's active claims, read-only, for the web's read model.
+    """One Work's active claims (``read_claims_of``)."""
+    return read_claims_of(db_path, [work_id])[work_id]
 
-    ``[]`` when there are none yet (no database, no table); None when the store exists
+
+def read_claims_of(
+    db_path: Path | str, work_ids: Sequence[str]
+) -> dict[str, list[WorkspaceClaim] | None]:
+    """Each Work's active claims, read-only, for the web's read model: one connection and one
+    statement for them all. The overview used to open a connection per listed Work (#6358).
+
+    ``[]`` when a Work has none yet (no database, no table); None when the store exists
     and could not be read, which the read model reports as unknown rather than absent.
     """
+    found: dict[str, list[WorkspaceClaim] | None] = {work_id: [] for work_id in work_ids}
     path = Path(db_path).expanduser()
-    if not path.exists():
-        return []
+    if not found or not path.exists():
+        return found
+    unknown = dict.fromkeys(found)
     try:
         conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
     except sqlite3.Error:
-        return None
+        return unknown
     try:
         rows = conn.execute(
-            f"SELECT {_COLUMNS} FROM work_workspace_claims"
-            " WHERE released_at IS NULL AND work_id = ? ORDER BY claimed_at, rowid",
-            (work_id,),
+            f"SELECT {_COLUMNS} FROM work_workspace_claims WHERE released_at IS NULL"
+            f" AND work_id IN ({','.join('?' * len(found))}) ORDER BY claimed_at, rowid",
+            tuple(found),
         ).fetchall()
     except sqlite3.OperationalError as exc:
-        return [] if "no such table" in str(exc) else None
+        return found if "no such table" in str(exc) else unknown
     except sqlite3.Error:
-        return None
+        return unknown
     finally:
         conn.close()
-    return [_row(row) for row in rows]
+    for claim in map(_row, rows):
+        found[claim.work_id].append(claim)
+    return found

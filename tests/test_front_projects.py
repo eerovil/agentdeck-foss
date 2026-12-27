@@ -437,7 +437,7 @@ async def test_a_hidden_project_stays_hidden_through_a_push_and_a_reload(tmp_pat
         # A fast swipe can be sampled as only a start and an end.
         for points in ([[120, 300], [190, 305]], []):
             await deck_row.evaluate(swipe_row, ["touchend", points])
-            await page.wait_for_url(base + work_href(DECK.work_id))
+            await page.wait_for_url(re.compile(r"/(chats|sessions)/"))
             await page.go_back()
             await deck_row.wait_for()
         await tabs.first.wait_for()

@@ -51,7 +51,20 @@ def test_a_stated_address_wins_over_an_observed_one(tmp_path, monkeypatch):
     record_public_origin("https://observed.example", path=store)
     monkeypatch.setenv(PUBLIC_URL_ENV, "https://stated.example/")
 
-    assert public_origin(path=store) == "https://stated.example"
+    monkeypatch.setenv(ORIGIN_FILE_ENV, str(store))
+    with monkeypatch.context() as copy:
+        copy.delenv(PUBLIC_URL_ENV)
+        record_public_origin("http://deck.example:6150/")
+        assert public_origin() == "http://deck.example:6150"
+
+    for provider in ("claude_code", "codex"):
+        guide = agentdeck_session_instructions(role="work", provider=provider)
+        assert "https://stated.example/home/me/project/worker.py:42" in guide
+    assert public_url("/file") == "https://stated.example/file"
+    store.unlink()
+    assert public_url("/file") == "https://stated.example/file"
+    store.write_text("{")
+    assert public_origin() == "https://stated.example"
 
 
 def test_the_port_is_part_of_the_address(tmp_path):
@@ -99,7 +112,7 @@ def test_a_session_guide_carries_the_address(tmp_path, monkeypatch):
     assert "https://other.example/home/me/project/worker.py:42" in stated
 
 
-async def test_a_request_teaches_the_deck_its_address_and_a_worker_reads_it(tmp_path):
+async def test_a_request_teaches_the_deck_its_address_and_a_worker_reads_it(tmp_path, monkeypatch):
     """The one lookup an owned worker already makes now carries the address."""
     from test_web import _app_with_state, _client
 
@@ -114,6 +127,11 @@ async def test_a_request_teaches_the_deck_its_address_and_a_worker_reads_it(tmp_
         # The worker asks over loopback, which teaches the deck nothing and
         # must not displace the address a browser arrived on.
         lookup = await client.get("http://127.0.0.1:8756/api/sessions/by-token/tok-1838")
+
+        monkeypatch.setenv(PUBLIC_URL_ENV, "https://live.example")
+        await client.get("http://deck.example:6150/")
+        pinned = await client.get("http://127.0.0.1:8756/api/sessions/by-token/tok-1838")
+        assert pinned.json()["public_origin"] == "https://live.example"
 
     payload = lookup.json()
     assert payload["public_origin"] == "http://deck.example"

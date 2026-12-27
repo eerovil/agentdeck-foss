@@ -121,7 +121,7 @@ def test_a_dead_poller_can_never_show_a_green_light():
     verdict = health.evaluate(state, now=_NOW + timedelta(hours=1))
     assert verdict.state is HealthState.STALE
     assert verdict.freshness is Freshness.STALE
-    assert HealthReason.TIMER_NOT_FIRING in verdict.reasons
+    assert HealthReason.NOT_WAKING in verdict.reasons
     assert verdict.age_seconds == 3600
 
 
@@ -139,10 +139,6 @@ def test_drift_is_fail_closed_and_outranks_everything():
     verdict = health.evaluate(state, now=_NOW)
     assert verdict.state is HealthState.FAILING
     assert HealthReason.CONFIG_DRIFT in verdict.reasons
-
-    other: dict = {}
-    _cycle(other, drift="engine")
-    assert HealthReason.ENGINE_DRIFT in health.evaluate(other, now=_NOW).reasons
 
 
 def test_a_stuck_lock_fails_closed():
@@ -217,8 +213,8 @@ def test_a_paused_instance_that_stopped_reporting_is_still_stale():
     _cycle(state, scans=1)
     verdict = health.evaluate(state, now=_NOW + timedelta(hours=1))
     assert verdict.state is HealthState.STALE
-    # Pause explains silence only while the instance keeps waking, so no timer reason.
-    assert HealthReason.TIMER_NOT_FIRING not in verdict.reasons
+    # Pause explains silence only while the instance keeps waking, so it is not a reason.
+    assert HealthReason.NOT_WAKING not in verdict.reasons
 
 
 def test_resuming_clears_the_pause_note():

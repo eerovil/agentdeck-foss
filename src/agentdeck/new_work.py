@@ -313,6 +313,31 @@ def is_draft_only(text: str) -> bool:
     return any(line.startswith("Draft-only Work:") for line in text.splitlines())
 
 
+#: The same for a Work whose owner wants its Show changes page filled before the merge (#6124).
+#: The steps are the agent's guide, so a tick on a running Work needs no newer brief.
+_SHOW_FIRST_GUIDE = "`GET $AGENTDECK_URL/api/guide/show-before-merge`"
+SHOW_FIRST = (
+    "Show changes before merge: save this Work's Show changes presentation before reporting"
+    f" Ready, as {_SHOW_FIRST_GUIDE} says."
+)
+SHOW_FIRST_ON = (
+    "Show changes before merge: I want to see this Work's presentation before it is merged."
+    f" Read {_SHOW_FIRST_GUIDE} and follow it, also if you have reported Ready already. Add this"
+    f" as a line of its own at the end of the issue's text, changing nothing else in it:"
+    f" {SHOW_FIRST}"
+)
+SHOW_FIRST_OFF = (
+    "Show changes before merge is off: this Work needs no presentation and no yes from me about"
+    ' one. Remove the line that starts "Show changes before merge:" from the issue\'s text,'
+    " changing nothing else in it. If only that held the work back, carry on: take out of draft"
+    " what you put there for it and report Ready. A Draft-only line still holds."
+)
+
+
+def is_show_first(text: str) -> bool:
+    return any(line.startswith("Show changes before merge:") for line in text.splitlines())
+
+
 def compose_body(
     text: str,
     *,
@@ -320,10 +345,13 @@ def compose_body(
     chat_url: str = "",
     press: str = "",
     draft_only: bool = False,
+    show_first: bool = False,
 ) -> str:
     parts = [text.strip()]
     if draft_only:
         parts.append(DRAFT_ONLY)
+    if show_first:
+        parts.append(SHOW_FIRST)
     if chat_url:
         parts.append(f"Started from [this chat]({chat_url})")
     kept = tuple(kept)
@@ -405,6 +433,7 @@ async def file(
     on_body: Callable[[str], object] | None = None,
     assignee: str = "",
     draft_only: bool = False,
+    show_first: bool = False,
 ) -> Outcome:
     """Keep the attachments, then create the issue. Called once per reserved press; its body
     carries the press's ``marker`` (``folder`` is the press id).
@@ -420,7 +449,14 @@ async def file(
             kept = await asyncio.to_thread(_keep, target, folder, attachments)
         except _NotKept as exc:
             return Outcome("failed", str(exc))
-    body = compose_body(text, kept=kept, chat_url=chat_url, press=folder, draft_only=draft_only)
+    body = compose_body(
+        text,
+        kept=kept,
+        chat_url=chat_url,
+        press=folder,
+        draft_only=draft_only,
+        show_first=show_first,
+    )
     if on_body is not None:
         on_body(body)
     outcome = await _create(target, title, body, spec_only, assignee)

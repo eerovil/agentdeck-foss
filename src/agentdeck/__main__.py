@@ -6,9 +6,11 @@ import argparse
 import asyncio
 import base64
 import contextlib
+import errno
 import json
 import logging
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -24,7 +26,7 @@ from . import loop_watchdog, shutdown
 from .app import create_app
 from .command_artifact_client import ArtifactClientError, request_artifact
 from .command_artifacts import ACCOUNT_KEY_ENV
-from .config import DEFAULT_DELEGATION_TIMEOUT_S, config_path, load_config
+from .config import DEFAULT_DELEGATION_TIMEOUT_S, AppConfig, config_path, load_config
 from .error_reporting import initialize_error_reporting
 from .job_client import (
     JobClientError,
@@ -43,7 +45,6 @@ from .jobs import RUNNING as JOB_RUNNING
 from .jobs import (
     canonical_lane,
     default_lane,
-    is_helpers_command,
     kube_image_notice,
     lane_label,
     lane_settings,
@@ -55,8 +56,26 @@ from .restart_nudge import RestartNudgeRegistry
 from .session_secrets import SecretRuntimeError, claim_runtime_secret
 from .test_timings import read_timings, summarize, timings_path_for_log
 
+#: Preserve the specific removal diagnostic for old callers.
+_REMOVED_COMMANDS = ("pre-review-helpers", "review-package", "chat-review", "review-fallback")
+
 
 def main() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] in ("--help", "-h"):
+        parser = argparse.ArgumentParser(
+            prog="agentdeck",
+            usage="agentdeck [COMMAND ...]",
+            description="With no arguments, start the dashboard on the configured address.",
+            epilog=(
+                "Commands: job, delegate, chat-read, session-key, bookkeep, artifact, "
+                "research, read, github-account, gh, git-credential, mcp-call, secret-run, "
+                "resolve-context-delivery, deck-request, codex-runtime, services, "
+                "restart-runtime, nudge-on-restart. "
+                "For example, use agentdeck job --help to see job options."
+            ),
+        )
+        parser.print_help()
+        raise SystemExit(0)
     ensure_local_bin_on_path()
     raise_open_file_limit()
     if len(sys.argv) > 1 and sys.argv[1] == "resolve-context-delivery":
@@ -80,14 +99,9 @@ def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] == "delegate":
         _delegate(sys.argv[2:])
         return
-    if len(sys.argv) > 1 and sys.argv[1] == "pre-review-helpers":
-        from .pre_review_helpers import main as pre_review_helpers
-
-        raise SystemExit(pre_review_helpers(sys.argv[2:]))
-    if len(sys.argv) > 1 and sys.argv[1] == "review-package":
-        from .review_package import main as review_package
-
-        raise SystemExit(review_package(sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] in _REMOVED_COMMANDS:
+        print(f"agentdeck: unknown command {sys.argv[1]} (removed, #6096)", file=sys.stderr)
+        raise SystemExit(2)
     if len(sys.argv) > 1 and sys.argv[1] == "research":
         raise SystemExit(_research(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == "read":
@@ -103,19 +117,8 @@ def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] == "restart-runtime":
         _restart_runtime(sys.argv[2:])
         return
-    if len(sys.argv) > 1 and sys.argv[1] in ("chat-review", "review-fallback"):
-        from .review_refs import reviewer_available
-
-        if not reviewer_available():
-            # Refused rather than dropped: an unknown command starts the web server (#3623).
-            print(f"agentdeck {sys.argv[1]}: this edition has no review chats", file=sys.stderr)
-            raise SystemExit(2)
-    if len(sys.argv) > 1 and sys.argv[1] == "chat-review":
-        raise SystemExit(_chat_review(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == "deck-request":
         raise SystemExit(_deck_request(sys.argv[2:]))
-    if len(sys.argv) > 1 and sys.argv[1] == "review-fallback":
-        raise SystemExit(_review_fallback(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == "project":
         # Its own command, as `agentdeck-init` is: joining runs the poller engine's activation,
         # and the deck stays on its side of that boundary (#3755).
@@ -135,12 +138,53 @@ def main() -> None:
         raise SystemExit(git_credential(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == "init":
         # Refused rather than run: setup is its own command, because it runs the poller engine
-        # and the deck stays on its side of that boundary; an unknown word starts the server.
+        # and the deck stays on its side of that boundary.
         print("agentdeck init: run `uv run agentdeck-init` instead", file=sys.stderr)
         raise SystemExit(2)
     if len(sys.argv) > 1 and sys.argv[1] == "nudge-on-restart":
         _nudge_on_restart(sys.argv[2:])
         return
+    if len(sys.argv) > 1:
+        print("usage: agentdeck [COMMAND ...]", file=sys.stderr)
+        print(f"agentdeck: unknown command or option {sys.argv[1]}. Try --help.", file=sys.stderr)
+        raise SystemExit(2)
+
+    path = config_path()
+    config = load_config(path)
+    host, port = config.server.bind, config.server.port
+    # Uvicorn normally runs lifespan before binding. Keep every resolved listener
+    # from before app construction through shutdown so a second start cannot touch
+    # workers, even when two processes start together (#6276).
+    with contextlib.ExitStack() as stack:
+        try:
+            addresses = socket.getaddrinfo(
+                host or None, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
+            )
+            listeners = []
+            for family, address in sorted({(af, addr) for af, _, _, _, addr in addresses}):
+                try:
+                    listener = socket.create_server(address, family=family, backlog=2048)
+                except OSError as exc:
+                    # As in asyncio, allow hosts with a disabled address family.
+                    if exc.errno in (
+                        errno.EADDRNOTAVAIL,
+                        errno.EAFNOSUPPORT,
+                        errno.EPROTONOSUPPORT,
+                    ):
+                        continue
+                    raise
+                stack.enter_context(listener)
+                # Uvicorn closes its copies before lifespan teardown finishes.
+                listeners.append(stack.enter_context(listener.dup()))
+            if not listeners:
+                raise OSError("no usable listening address")
+        except OSError as exc:
+            print(f"agentdeck: cannot listen on {host}:{port}: {exc}", file=sys.stderr)
+            raise SystemExit(1) from exc
+        _serve_web(path, config, listeners)
+
+
+def _serve_web(path: Path, config: AppConfig, listeners: list[socket.socket]) -> None:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -149,8 +193,6 @@ def main() -> None:
     _install_redaction_filter()
     initialize_error_reporting("web")
 
-    path = config_path()
-    config = load_config(path)
     app = create_app(config)
     logging.getLogger(__name__).info(
         "agentdeck starting on %s:%d (%d account(s))",
@@ -177,7 +219,9 @@ def main() -> None:
             timeout_graceful_shutdown=2,
         )
     )
-    server.run()
+    server.run(sockets=listeners)
+    if not server.started:
+        raise SystemExit(STARTUP_FAILURE)
 
 
 class _WebServer(uvicorn.Server):
@@ -198,7 +242,9 @@ class _WebServer(uvicorn.Server):
         await super().startup(sockets)
         # Here rather than in the app's lifespan: a test that builds the app must not
         # start a watchdog thread that outlives it (#3970).
-        self._loop_watchdog = asyncio.create_task(loop_watchdog.watch(), name="loop-watchdog")
+        self._loop_watchdog = asyncio.create_task(
+            loop_watchdog.watch(pages=True), name="loop-watchdog"
+        )
 
     async def shutdown(self, sockets=None) -> None:
         watchdog = getattr(self, "_loop_watchdog", None)
@@ -239,188 +285,6 @@ def _local_deck_url() -> str:
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
     return f"http://{host}:{config.server.port}"
-
-
-def _chat_review(argv: list[str]) -> int:
-    """Ask ChatGPT chats to review one issue each, and start a worker on them (#1820).
-
-    Through the running deck rather than in this process, because the press it can end with
-    shares marker, lock and receipt files with the board's own buttons — two writers
-    would be two claims on one browser profile. The kanban poller calls this after a pull
-    request is ready, so a refusal has to be a status a script can read, not a traceback.
-
-    Several targets are one call (#2069), because the poller now asks about every pull request
-    that went ready rather than the oldest one. They are opened one at a time and each answers
-    for itself: one malformed target must not lose the chats the others opened, so the receipt
-    carries a row per target and the exit status is only the summary of them.
-    """
-    parser = argparse.ArgumentParser(
-        prog="agentdeck chat-review",
-        description="Open a review chat for each issue, and nudge a worker onto them.",
-    )
-    parser.add_argument(
-        "targets",
-        nargs="+",
-        metavar="target",
-        help="the issues to review, each as owner/repo#123 or its GitHub URL",
-    )
-    parser.add_argument(
-        "--no-start",
-        dest="start",
-        action="store_false",
-        help=(
-            "open the chats without starting a worker; the deck's own auto-nudge presses "
-            "for a waiting chat within its hourly ceiling"
-        ),
-    )
-    args = parser.parse_args(argv)
-
-    def chat_opened(outcome: dict) -> dict | None:
-        """The review chat this call opened or reused, as the poller needs to name it (#1876).
-
-        The poller records a head as reviewed on evidence the review happened, and the chat is
-        that evidence, so the receipt has to say which chat it was. The outcome carries the
-        chat's number and its URL; the repository comes off the URL, because that is where the
-        deck's own configured chat board is already spelled out.
-
-        It also says which commit that chat is about (#2088). A chat already open for this
-        target was opened about an earlier head and reviews that one, so the poller has to
-        record *its* commit as reviewed rather than the newer one it asked about — otherwise
-        a pushed commit is credited to a chat that never saw it.
-        """
-        number = outcome.get("issue_number")
-        if not isinstance(number, int) or isinstance(number, bool) or number <= 0:
-            return None
-        url = str(outcome.get("issue_url") or "")
-        rest = url.removeprefix("https://github.com/").strip("/").split("/")
-        if len(rest) < 2 or not rest[0] or not rest[1]:
-            return None
-        row = {"repository": f"{rest[0]}/{rest[1]}", "number": number}
-        head = str(outcome.get("head_sha") or "")
-        if head:
-            row["head"] = head
-        return row
-
-    def report(rows: list[dict]) -> None:
-        """Answer the poller launch that started this, when one did (#1820).
-
-        The kanban poller launches this detached, so an exit status reaches nobody. It records
-        a head as reviewed only once a receipt says the review happened; without one, the same
-        pull request is asked about on every wake until the extension gives up on it. The file
-        is the same shape the click program writes, so the settle path reads both alike.
-
-        `refused` is the part a click never had to say. A click that failed is worth trying
-        again — the browser was busy, the page had not loaded. A review the deck *answered* by
-        refusing is not: the target is malformed, or this deck has no chat board, and the next
-        wake would put the same question to the same deck and get the same sentence back. So a
-        refusal says so, and carries the reason, because "the poller learns why instead of
-        retrying" is the thing this was for.
-
-        `rows` is one entry per target, and `targets` in the receipt is how the poller settles
-        each head on its own evidence (#2069). The top-level `ok`, `refused`, `target`, `chat`
-        and `detail` stay exactly as a single-target call always wrote them: the click program
-        writes only the first two, and a receipt left over from the release before this one is
-        still read by the same settle path.
-        """
-        path = os.environ.get("CHATGPT_NUDGE_RECEIPT", "").strip()
-        if not path:
-            return
-        first = rows[0] if rows else {"ok": False, "refused": False, "detail": "", "target": ""}
-        try:
-            receipt = Path(path)
-            receipt.parent.mkdir(parents=True, exist_ok=True)
-            answer = {
-                # Every target had to open for the launch as a whole to have succeeded, and a
-                # launch is only *refused* when nothing about it is worth asking again.
-                "ok": all(row["ok"] for row in rows) if rows else False,
-                "refused": bool(rows)
-                and all(row["ok"] or row["refused"] for row in rows)
-                and not all(row["ok"] for row in rows),
-                "at": time.time(),
-                "target": first.get("target", ""),
-                "detail": first.get("detail", ""),
-                "targets": {
-                    row["target"]: {
-                        key: row[key]
-                        for key in ("ok", "refused", "detail", "chat")
-                        if row.get(key) is not None
-                    }
-                    for row in rows
-                },
-            }
-            if first.get("chat") is not None:
-                answer["chat"] = first["chat"]
-            receipt.write_text(json.dumps(answer, sort_keys=True))
-        except OSError:
-            # Nothing to do about it here, and failing the review over its own receipt would
-            # turn a review that happened into one the poller retries.
-            pass
-
-    def row(
-        target: str, ok: bool, detail: str, *, refused: bool = False, chat: dict | None = None
-    ) -> dict:
-        return {"target": target, "ok": ok, "refused": refused, "detail": detail, "chat": chat}
-
-    base = os.environ.get("AGENTDECK_URL", "").strip() or _local_deck_url()
-    if not base:
-        # A deck that was never pointed at is a configuration fact, not a bad moment, and it
-        # is the same fact for every target — so all of them are answered, and refused.
-        detail = "AGENTDECK_URL is not set and this host has no deck config to read"
-        report([row(target, False, detail, refused=True) for target in args.targets])
-        parser.exit(1, "agentdeck chat-review: AGENTDECK_URL is not set\n")
-
-    rows: list[dict] = []
-    outcomes: list[dict] = []
-    for target in args.targets:
-        try:
-            response = httpx.post(
-                urljoin(base + "/", "api/chat-review"),
-                json={"target": target, "start": args.start},
-                timeout=60.0,
-            )
-            response.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            status = exc.response.status_code
-            detail = exc.response.text
-            try:
-                detail = exc.response.json().get("detail", detail)
-            except ValueError:
-                pass
-            # Only a 4xx is the deck saying no. `/api/chat-review` answers a refusal as 400
-            # with the reason, and that is worth nobody's second wake. A 5xx is the deck having
-            # a bad moment — mid-deploy, or a bug it may not hit twice — which is the same kind
-            # of thing as never reaching it at all, so it keeps its retry and its detail.
-            rows.append(row(target, False, str(detail), refused=400 <= status < 500))
-            continue
-        except httpx.HTTPError as exc:
-            # Never reached the deck — a restart or a deploy. That is worth another wake.
-            rows.append(row(target, False, str(exc)))
-            continue
-        outcome = response.json()
-        outcome = outcome if isinstance(outcome, dict) else {}
-        outcomes.append(outcome)
-        rows.append(
-            row(
-                target,
-                True,
-                str(outcome.get("summary") or outcome.get("issue_url") or ""),
-                chat=chat_opened(outcome),
-            )
-        )
-
-    report(rows)
-    print(json.dumps(outcomes[0] if len(outcomes) == 1 else outcomes, sort_keys=True))
-    failed = [entry for entry in rows if not entry["ok"]]
-    if failed:
-        # Named rather than counted: a wake that opened two of three chats has to be able to
-        # say which one it did not, and the log line is the only place a person sees it.
-        parser.exit(
-            1,
-            "agentdeck chat-review: "
-            + "; ".join(f"{entry['target']}: {entry['detail']}" for entry in failed)
-            + "\n",
-        )
-    return 0
 
 
 #: How long ``agentdeck deck-request`` keeps asking a deck that does not answer (#2974). Under
@@ -521,87 +385,6 @@ def _deck_request(argv: list[str]) -> int:
     if response.status_code >= 400:
         parser.exit(1, f"agentdeck deck-request: {detail}\n")
     print(detail)
-    return 0
-
-
-def _tell_deck_review_fallback_changed() -> None:
-    """Wake the deck's review fallback after a switch write (#2865). Best effort.
-
-    The deck no longer looks every 30 seconds, so a switch flipped here would otherwise
-    wait for the next board change. A deck that cannot be reached reads the file on start.
-    """
-    base = os.environ.get("AGENTDECK_URL", "").strip() or _local_deck_url()
-    if not base:
-        return
-    with contextlib.suppress(httpx.HTTPError):
-        httpx.post(urljoin(base + "/", "api/review-fallback/changed"), timeout=5.0)
-
-
-def _review_fallback(argv: list[str]) -> int:
-    """Switch the fallback reviewers on until a time, off, or say how it stands (#2736)."""
-    from . import review_fallback
-
-    parser = argparse.ArgumentParser(
-        prog="agentdeck review-fallback",
-        description="Have Claude and Codex do every review instead of ChatGPT, until a set time.",
-    )
-    sub = parser.add_subparsers(dest="action", required=True)
-    on = sub.add_parser("on", help="switch on until a time")
-    on.add_argument(
-        "--until",
-        default="",
-        help=f"6h, 90m, 18:30 or 2026-10-08T18:30 (default {review_fallback.DEFAULT_HOURS:g}h)",
-    )
-    only = sub.add_parser(
-        "only", help="let one kind do every review until a time, then both again (#2906)"
-    )
-    only.add_argument("kind", choices=sorted(review_fallback.KINDS))
-    only.add_argument("--until", required=True, help="47h, 18:30 or 2026-10-14T10:23")
-    sub.add_parser("off", help="switch off now; reviews already running finish")
-    sub.add_parser("status", help="say whether it is on, and until when")
-    args = parser.parse_args(argv)
-    chat_board = load_config(config_path()).chat_board
-    path = review_fallback.switch_path(chat_board)
-    who = review_fallback.names(chat_board)
-    now = time.time()
-    if args.action == "on":
-        try:
-            until = review_fallback.parse_until(args.until, now=now)
-            switch = review_fallback.turn_on(path, until, by="cli", now=now)
-        except review_fallback.SwitchError as exc:
-            parser.exit(2, f"agentdeck review-fallback: {exc}\n")
-        _tell_deck_review_fallback_changed()
-        print(f"Reviews go to {who} instead of ChatGPT until {switch.until_iso()}.")
-        return 0
-    if args.action == "only":
-        try:
-            until = review_fallback.parse_until(args.until, now=now)
-            switch = review_fallback.limit_to(path, args.kind, until, by="cli", now=now)
-        except review_fallback.SwitchError as exc:
-            parser.exit(2, f"agentdeck review-fallback: {exc}\n")
-        _tell_deck_review_fallback_changed()
-        print(
-            f"Reviews go to {review_fallback.KINDS[args.kind]} only until "
-            f"{switch.only_until_iso()}"
-            + (
-                f", then to {who} until {switch.until_iso()}."
-                if switch.until > switch.only_until
-                else ", then back to ChatGPT."
-            )
-        )
-        return 0
-    if args.action == "off":
-        was = review_fallback.turn_off(path)
-        _tell_deck_review_fallback_changed()
-        print("Switched off; reviews go back to ChatGPT." if was else "It was already off.")
-        return 0
-    switch = review_fallback.active(path, now)
-    if switch is None:
-        print("Off: ChatGPT does the reviews.")
-    else:
-        print(f"On: reviews go to {who} until {switch.until_iso()}.")
-        if switch.only_now(now):
-            print(f"{switch.only_words(now)}.")
     return 0
 
 
@@ -806,6 +589,16 @@ def _job(argv: list[str]) -> int:
         ),
     )
     submit.add_argument(
+        "--lock",
+        default="",
+        metavar="FILE",
+        help=(
+            "the flock file the command takes itself, for something only one run may use at a "
+            "time (a phone, a live service). The job waits for it without holding a slot, so "
+            "other jobs run meanwhile. The command must still take the lock. Runs on this host"
+        ),
+    )
+    submit.add_argument(
         "--wait",
         action="store_true",
         help="block, stream the output, and exit with the command's own status",
@@ -880,18 +673,14 @@ def _job_submit(parser: argparse.ArgumentParser, socket_path: Path, args) -> int
         parser.error("--work names the Work a --verification job proves")
     if args.max_minutes is not None and args.max_minutes < 0:
         parser.error("--max-minutes is 0 (no limit) or more")
-    work_id, run_id = _job_run(args, binding)
-    helper = is_helpers_command(command)
+    work_id, run_id = _job_run(args, binding or _ambient_binding(args))
     conditional = getattr(args, "if_needed", False)
     if conditional and (
-        not args.verification or not work_id or run_id or args.workspace or args.wait or helper
+        not args.verification or not work_id or run_id or args.workspace or args.wait
     ):
         raise JobClientError(
             "--if-needed requires a single Work --verification without --workspace or --wait"
         )
-    if helper and binding and len(binding.get("works", ())) > 1:
-        # --issue selects the owning Work, not the submitting leg's most recent Run.
-        work_id = run_id = ""
     if args.workspace and not records_other_workspaces(socket_path):
         # Queued anyway, the job would record only --cwd and still read as complete
         # one-repository evidence, crediting a tree whose other repositories nobody proved.
@@ -911,7 +700,11 @@ def _job_submit(parser: argparse.ArgumentParser, socket_path: Path, args) -> int
             raise JobClientError(
                 f"unknown lane {args.where!r}; expected one of {', '.join(JOB_LANES)}"
             )
-    lane = args.where or (LOCAL_LANE if args.workspace else default_lane(cwd, command))
+    # So does one that names a lock file of this host (#6287).
+    lock = getattr(args, "lock", "")
+    lock = os.path.realpath(os.path.expanduser(lock)) if lock else ""
+    here = args.workspace or lock
+    lane = args.where or (LOCAL_LANE if here else default_lane(cwd, command))
 
     def submit(lane: str) -> dict:
         return submit_job(
@@ -929,7 +722,7 @@ def _job_submit(parser: argparse.ArgumentParser, socket_path: Path, args) -> int
             max_minutes=args.max_minutes,
             progress=args.progress,
             **({"if_needed": True} if conditional else {}),
-            **({"helper_token": args.session_token} if helper and args.session_token else {}),
+            **({"lock": lock} if lock else {}),
         )
 
     try:
@@ -981,6 +774,13 @@ def _job_submit(parser: argparse.ArgumentParser, socket_path: Path, args) -> int
         print(
             f"job {job['id']} was queued as an ordinary job: the AgentDeck runtime does not "
             "record verification jobs yet, so this run will not count as release evidence.",
+            file=sys.stderr,
+        )
+    if lock and "lock" not in job:
+        sys.stdout.flush()
+        print(
+            f"job {job['id']}: the AgentDeck runtime does not know --lock yet, so the job may "
+            "wait for its lock in a slot.",
             file=sys.stderr,
         )
     if args.verification and args.workspace:
@@ -1230,6 +1030,22 @@ def _chat_read(argv: list[str]) -> int:
     return 0
 
 
+def _ambient_binding(args) -> dict | None:
+    """The binding of the token in this chat's own shell, for an ordinary job that names none.
+
+    Without it the job tells its chat but names no Work, so a merged Work's live check waited
+    behind plain jobs (#6300). It only decides a place in the queue: a deck that does not
+    answer leaves the job without a Work, never unqueued.
+    """
+    token = os.environ.get("AGENTDECK_SESSION_TOKEN", "").strip()
+    if args.verification or args.session or not token:
+        return None
+    try:
+        return _resolve_session_token(token)
+    except JobClientError:
+        return None
+
+
 def _job_run(args, binding: dict | None) -> tuple[str, str]:
     """The Work and Run a job submitted from this chat belongs to (#2154, #2622).
 
@@ -1448,6 +1264,8 @@ def _job_line(job: dict, command_chars: int = 0) -> str:
     command = job.get("label") or " ".join(job.get("command", []))
     if command_chars and len(command) > command_chars:
         command = command[: command_chars - 1] + "…"
+    if job.get("lock") and job["state"] == "queued":
+        parts.append(f"[needs lock {job['lock']}]")
     parts.append(command)
     if job.get("purpose") == "verification":
         from .poller_engine.verification import describe, snapshots_tested

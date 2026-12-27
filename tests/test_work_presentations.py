@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from test_work_ui import WORK, _add, _app
 
+from agentdeck.config import WorkControllerRepository
 from agentdeck.db import Db
 from agentdeck.models import Capability
 from agentdeck.scheduled_messages import ScheduledMessage
@@ -150,6 +151,54 @@ def test_unconfirmed_revisions_or_no_agent_do_not_claim(deck):
     app.state.config.inject.enabled = False
     assert all("gap" in r for r in client.post(POST, json=heads).json()["items"])
     assert not app.state.db.pending_scheduled_message_ids()
+
+
+def test_the_agent_asks_for_its_own_heads_and_learns_if_a_press_holds_the_merge(deck):
+    """#6124: the guide's request, by the issue's plain address and for one pull request."""
+    app, details = deck
+    (pull, head), *_ = details[0].presentation_heads.items()
+    path = f"/api/works/{WORK.repository}/{WORK.number}/presentation"
+
+    def ask():
+        answer = TestClient(app).post(path, json={pull: head}).json()
+        return answer["merge_press"], [bool(item.get("batch")) for item in answer["items"]]
+
+    assert ask() == (False, [True, False])
+    repo = WorkControllerRepository(repository="Org/Shop", merge_press=False)
+    cases = (({}, False), ({"merge_press": True}, True), ({"review_only": True}, True))
+    for fields, press in cases:
+        app.state.config.work_controller.repositories = [repo.model_copy(update=fields)]
+        assert ask()[0] is press
+    # A part merging into its epic's branch has no press to hold it (#6372).
+    app.state.config.work_controller.repositories = [repo.model_copy(update={"merge_press": True})]
+    plain = details[0]
+    epic = tuple(replace(o, base="epic/5") for o in plain.card.outputs)
+    details[0] = replace(plain, card=replace(plain.card, outputs=epic))
+    assert ask()[0] is False
+    shouted = TestClient(app).post(path, json={pull.upper(): head}).json()
+    assert shouted["merge_press"] is False
+    details[0] = plain
+    # A big stand-in choice holds the merge on a project that has no press.
+    app.state.config.work_controller.repositories = [repo]
+    db = app.state.control_db
+    with db._lock, db._conn as c:
+        c.execute(
+            "INSERT INTO work_actions(action_id,work_id,action,reserved_at,result)"
+            " VALUES('wc-standin:auto:a',?,'wc_standin','2026-12-24','{\"big\":true}')",
+            (WORK.work_id,),
+        )
+    assert ask()[0] is True
+    issue = WorkControllerRepository(repository=WORK.repository, standin_hold=False)
+    app.state.config.work_controller.repositories = [issue, repo]
+    assert ask()[0] is False
+    repo.merge_press = True
+    assert ask()[0] is True
+    repo.merge_press = False
+    app.state.config.work_controller.repositories = [repo]
+    with db._lock, db._conn as c:
+        c.execute("UPDATE work_actions SET outcome='failed'")
+    assert ask()[0] is False
+    assert len(app.state.db.pending_scheduled_message_ids()) == 1
 
 
 def test_simultaneous_taps_and_atomic_rollback(tmp_path):

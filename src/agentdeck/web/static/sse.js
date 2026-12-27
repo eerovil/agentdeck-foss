@@ -72,6 +72,8 @@ This extension adds support for Server Sent Events to htmx.  See /www/extensions
               type: 'nodeReplaced',
             })
             internalData.sseEventSource.close()
+            // AgentDeck: its children bind to the next stream above it, not a closed one (#6187).
+            delete internalData.sseEventSource
           }
 
           return
@@ -218,6 +220,10 @@ This extension adds support for Server Sent Events to htmx.  See /www/extensions
       if (sseURL == null) {
         return
       }
+      // AgentDeck: nothing opens a stream while the page keeps them shut (#6344).
+      if (window.AgentDeckStreamsPaused && window.AgentDeckStreamsPaused()) {
+        return
+      }
       // AgentDeck: a page may add what it already shows to every (re)connect (#3228).
       if (typeof htmx.sseConnectUrl === 'function') {
         sseURL = htmx.sseConnectUrl(elt, sseURL)
@@ -247,6 +253,10 @@ This extension adds support for Server Sent Events to htmx.  See /www/extensions
         retryCount = Math.max(Math.min(retryCount * 2, 128), 1)
         var timeout = retryCount * 500
         window.setTimeout(function() {
+          // AgentDeck: closed or replaced meanwhile; retrying would run a second copy (#6344).
+          if (api.getInternalData(elt).sseEventSource !== source) {
+            return
+          }
           ensureEventSourceOnElement(elt, retryCount)
         }, timeout)
       }

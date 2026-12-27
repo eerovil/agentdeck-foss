@@ -15,6 +15,7 @@ import dataclasses
 import errno
 import json
 import os
+import re
 import stat
 import time
 from types import SimpleNamespace
@@ -590,19 +591,22 @@ def test_unticking_spec_only_leaves_its_label_off(tmp_path, monkeypatch):
     assert _labels(call) == ["agent"]
 
 
-@pytest.mark.parametrize("draft_only", [False, True])
-def test_draft_only_adds_its_line_to_the_issue(tmp_path, monkeypatch, draft_only):
-    """#6035: also in what the early agent reads, and beside Spec only."""
+@pytest.mark.parametrize("draft_only, show_first", [(False, True), (True, False), (True, True)])
+def test_each_tick_adds_its_line_to_the_issue(tmp_path, monkeypatch, draft_only, show_first):
+    """#6035, #6124: also in what the early agent reads, and beside Spec only."""
     app, gh = _app(tmp_path, monkeypatch)
     starts = _early(app, monkeypatch, tmp_path)
     data = {"message": "Fix it", "repository": "eerovil/agentdeck", "spec_only": "1",
-            "client_action_id": "press-0001", "draft_only": str(int(draft_only))}
+            "client_action_id": "press-0001", "draft_only": str(int(draft_only)),
+            "show_first": str(int(show_first))}
     assert _client(app).post("/works/new", data=data).status_code == 200
     (call,) = _creates(gh)
     body = json.loads(call[1])["body"]
     assert new_work.is_draft_only(body) is draft_only
+    assert new_work.is_show_first(body) is show_first
     assert "spec-only" in _labels(call)
     ((_press, brief),) = starts
+    assert new_work.is_show_first(brief) is show_first
     assert new_work.is_draft_only(brief) is draft_only and brief.startswith("Spec-only Work.")
 
 
@@ -926,14 +930,16 @@ def test_the_front_page_offers_a_closed_new_work_form(tmp_path, monkeypatch):
     page = _client(app).get("/")
 
     assert page.status_code == 200
-    assert '<details class="new-chat new-work" id="new-work">' in page.text
-    # First on both front pages, and each page's only one (#6041), before the pinned project
-    # line rather than in it, where it crowded the tabs (#5324).
+    # One form per page (#6069), opened from the top bar, from above everything on both front
+    # pages (#6041) and before the pinned project line, where it crowded the tabs (#5324),
+    # and again after the list.
     chats = _client(app).get("/?front=chats")
     for text, first in ((page.text, 'class="front-top"'), (chats.text, 'id="chats-starred"')):
         assert text.count('id="new-work"') == 1
-        assert text.index('id="new-work"') < text.index(first) < text.index('id="front-bar"')
-    assert "<summary>＋ New work</summary>" in page.text
+        bar, top, bottom = [m.start() for m in re.finditer("data-new-work-open", text)]
+        assert bar < text.index("</header>") < top < text.index(first)
+        assert text.index(first) < text.index('id="front-bar"') < bottom
+        assert bottom < text.index('id="front-board"')
     assert 'data-agentdeck-action="new_work"' in page.text
     assert 'value="eerovil/agentdeck"' in page.text
     assert "the issue lists only their links and paths. Don't attach secrets." in page.text
@@ -942,9 +948,20 @@ def test_the_front_page_offers_a_closed_new_work_form(tmp_path, monkeypatch):
     # Nor once chats may start: no Work is started from this deck while it is rewritten (#5829).
     _startable(app, monkeypatch)
     assert "new-work-advanced" not in _client(app).get("/").text
+    # A form with no default of its own starts on the deck's repository (#6082).
+    assert 'data-new-work-home="eerovil/agentdeck"' in page.text
+    assert "data-new-work-default" not in page.text
     # It guesses its project from what is typed (#3367); a chat's own form does not.
     assert "data-guess-project" in page.text
-    assert "data-guess-project" not in _client(app).get("/sessions/claude_code:test:sid1").text
+    chat = _client(app).get("/sessions/claude_code:test:sid1").text
+    own = chat.split('id="session-new-work"', 1)[1].split("</form>", 1)[0]
+    assert "data-guess-project" not in own
+    # The top bar's form is on a chat's page too, after the chat's own forms; a chat shown as
+    # a pane has no top bar, so it carries neither.
+    assert chat.index('id="session-new-work"') < chat.index('id="new-work"')
+    assert 'class="new-work-nav-link"' in chat
+    pane = _client(app).get("/sessions/claude_code:test:sid1?pane=extra").text
+    assert "data-new-work-open" not in pane and 'id="new-work"' not in pane
 
 
 async def test_haiku_picks_a_new_works_project_only_from_the_offered_ones(tmp_path, monkeypatch):
@@ -978,12 +995,119 @@ async def test_haiku_picks_a_new_works_project_only_from_the_offered_ones(tmp_pa
     assert "data-guess-project" not in client.get("/").text
 
 
+async def _clipboard_note_is_on_top(page, form):
+    """📋's answer is drawn over the layer its form is in, not behind it (#6069)."""
+    await page.evaluate("navigator.clipboard.read = async () => []")
+    await form.locator("[data-clipboard-image]").click()
+    note = page.locator(".clipboard-image-note")
+    assert await note.inner_text() == "No image in the clipboard"
+    # It ignores taps, which would hide it from elementFromPoint too.
+    assert await note.evaluate(
+        """note => {
+          note.style.pointerEvents = 'auto';
+          const box = note.getBoundingClientRect();
+          return document.elementFromPoint(
+            box.left + box.width / 2, box.top + box.height / 2) === note;
+        }"""
+    )
+
+
+@pytest.mark.browser
+@pytest.mark.asyncio
+async def test_new_work_opens_over_a_chat_and_keeps_its_draft(tmp_path, monkeypatch):
+    """#6069: the top bar's ＋ on a chat's page, on the narrowest phone too."""
+    import os
+
+    from conftest import async_playwright
+    from test_web import _live_server
+
+    app, _gh = _app(tmp_path, monkeypatch)
+    chat = "/sessions/claude_code:test:sid1"
+    shots = os.environ.get("AGENTDECK_SCREENSHOT_DIR")
+    async with _live_server(app) as base, async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        page = await browser.new_page(service_workers="block")
+        page.set_default_timeout(8000)
+        for width in (320, 341, 360, 380, 390, 1100):
+            await page.set_viewport_size({"width": width, "height": 800})
+            for path in ("/", chat, "/settings"):
+                await page.goto(base + path)
+                bar = page.locator(".new-work-nav-link")
+                assert await bar.is_visible()
+                fits = await page.evaluate(
+                    """() => {
+                      const row = document.querySelector('.topbar-row');
+                      return row.scrollWidth <= row.clientWidth
+                        && document.documentElement.scrollWidth <= window.innerWidth;
+                    }"""
+                )
+                if shots:
+                    name = f"bar-{width}-{path.split('/')[1] or 'front'}.png"
+                    await page.screenshot(path=os.path.join(shots, name))
+                assert fits, (width, path)
+                # The fullest row: the bell a phone shows, both lists lit with their numbers, the
+                # Mac icon waiting, a chat's diff button, and the deploy and job pills (at the
+                # live deck's widths).
+                right = await page.evaluate(
+                    """() => {
+                      document.querySelector('.notif-bell').hidden = false;
+                      document.querySelectorAll('.needs-you-menu').forEach(
+                        menu => { menu.dataset.new = '1'; });
+                      const diff = document.querySelector('.topbar-row .diff-toggle');
+                      if (diff) diff.hidden = false;
+                      for (const [link, number] of [['inbox', '12'], ['needs-you', '3']]) {
+                        const count = document.createElement('span');
+                        count.className = 'needs-you-count';
+                        count.textContent = number;
+                        document.querySelector(`.${link}-nav-link`).append(count);
+                      }
+                      const mac = document.createElement('a');
+                      mac.className = 'mac-runner-nav-link';
+                      mac.dataset.waiting = '1';
+                      document.querySelector('.notif-bell').before(mac);
+                      // A previous test may have warmed the deploy cache (#6145).
+                      // Fill each real slot once, even if it already has a pill.
+                      for (const [slot, width] of [['deployment-status', 19], ['job-queue', 27]]) {
+                        const pill = document.createElement('span');
+                        pill.style.cssText = `flex: none; width: ${width}px; height: 20px`;
+                        document.getElementById(slot + '-slot').replaceChildren(pill);
+                      }
+                      return document.querySelector('#job-queue-slot > span')
+                        .getBoundingClientRect().right;
+                    }"""
+                )
+                assert right <= width, (width, path, right)
+        await page.set_viewport_size({"width": 390, "height": 800})
+        await page.goto(base + chat)
+        opener = page.locator(".new-work-nav-link")
+        dialog = page.locator("dialog#new-work")
+        text = dialog.locator("textarea[name=message]")
+        await opener.click()
+        await page.keyboard.type("Labels overlap")  # the caret is in the form already
+        if shots:
+            await page.screenshot(path=os.path.join(shots, "dialog-chat.png"))
+        await page.keyboard.press("Escape")
+        assert await dialog.is_hidden()
+        await opener.click()
+        assert await text.input_value() == "Labels overlap"
+        await _clipboard_note_is_on_top(page, dialog)
+        if shots:
+            await page.screenshot(path=os.path.join(shots, "dialog-note.png"))
+        await page.mouse.click(5, 5)  # the page behind the form
+        assert await dialog.is_hidden()
+        # The draft is the front page's too.
+        await page.goto(base + "/")
+        await page.locator(".new-work-open").last.click()
+        assert await text.input_value() == "Labels overlap"
+        await browser.close()
+
+
 def test_no_form_without_a_poller_repository(tmp_path, monkeypatch):
     app, _gh = _app(tmp_path, monkeypatch, board=BoardView())
 
     page = _client(app).get("/")
 
-    assert 'class="new-chat new-work"' not in page.text
+    assert 'class="new-chat new-work' not in page.text and "data-new-work-open" not in page.text
 
 
 @pytest.mark.browser
@@ -1008,15 +1132,18 @@ async def test_the_front_page_form_files_keeps_words_on_failure_and_follows_the_
         page = await browser.new_page(viewport={"width": 390, "height": 844},
                                       service_workers="block")
         await page.goto(base + "/")
-        box = page.locator("details#new-work")
-        summary = box.locator("summary")
-        await summary.wait_for()
-        # Shut, it is one line: the page is no taller than its summary.
-        assert await box.get_attribute("open") is None
-        closed = await box.evaluate("el => el.getBoundingClientRect().height")
-        assert closed <= await summary.evaluate("el => el.getBoundingClientRect().height") + 3
-
-        await summary.click()
+        box = page.locator("dialog#new-work")
+        await page.locator(".new-work-nav-link").wait_for()
+        assert await box.is_hidden()
+        # The top bar's ＋, the row above the list and the one below it open the same form.
+        openers = page.locator("[data-new-work-open]")
+        assert await openers.count() == 3
+        for index in range(3):
+            await openers.nth(index).click()
+            assert await box.is_visible()
+            await box.locator("[data-new-work-close]").click()
+            assert await box.is_hidden()
+        await openers.first.click()
         form = box.locator("form")
         message = form.locator('textarea[name="message"]')
         repository = form.locator('select[name="repository"]')
@@ -1035,8 +1162,9 @@ async def test_the_front_page_form_files_keeps_words_on_failure_and_follows_the_
         assert await form.locator("[data-new-work-spec-only]").is_hidden()
         await repository.select_option("eerovil/agentdeck")
         await message.fill("Usage chart labels overlap on phone")
-        draft_only = form.locator('input[name="draft_only"]')
-        await draft_only.check()
+        ticks = [form.locator(f'input[name="{name}"]') for name in ("draft_only", "show_first")]
+        for tick in ticks:
+            await tick.check()
 
         # A refusal answers in words and keeps what was typed.
         await form.locator('button[type="submit"]').click()
@@ -1058,7 +1186,8 @@ async def test_the_front_page_form_files_keeps_words_on_failure_and_follows_the_
         await result.locator('[data-new-work-receipt="sent"]').wait_for()
         assert "Filed eerovil/agentdeck#77" in await result.inner_text()
         assert await message.input_value() == ""
-        assert not await draft_only.is_checked()  # the tick was for that Work alone (#6035)
+        for tick in ticks:  # each was for that Work alone (#6035, #6124)
+            assert not await tick.is_checked()
         assert await page.evaluate(
             "() => localStorage.getItem('agentdeck:new-work:last-repository')"
         ) == "eerovil/agentdeck"
@@ -1067,16 +1196,16 @@ async def test_the_front_page_form_files_keeps_words_on_failure_and_follows_the_
         assert len(_creates(gh)) == 2
 
         await page.reload()
-        await page.locator("details#new-work summary").click()
+        await page.locator("[data-new-work-open]").first.click()
         assert await page.locator(
-            'details#new-work select[name="repository"]'
+            'dialog#new-work select[name="repository"]'
         ).input_value() == "eerovil/agentdeck"
 
         # The project is guessed from the words (#3367): a project named in them, for
         # free, else Haiku's pick once typing pauses; never over a project picked by hand.
-        select = page.locator('details#new-work select[name="repository"]')
-        message = page.locator('details#new-work textarea[name="message"]')
-        guessed_note = page.locator("details#new-work [data-new-work-guessed]")
+        select = page.locator('dialog#new-work select[name="repository"]')
+        message = page.locator('dialog#new-work textarea[name="message"]')
+        guessed_note = page.locator("dialog#new-work [data-new-work-guessed]")
         # A bare repository name is a common word ("issues"), so it decides nothing.
         await message.fill("Tidy the issues")
         await page.wait_for_timeout(1300)
@@ -1084,7 +1213,7 @@ async def test_the_front_page_form_files_keeps_words_on_failure_and_follows_the_
         assert await guessed_note.is_hidden()
         await message.fill("The Minecraft server forgets the world on restart")
         await page.wait_for_function(
-            "document.querySelector('details#new-work select').value"
+            "document.querySelector('dialog#new-work select').value"
             " === 'eerovil/game-mod'"
         )
         assert await guessed_note.is_visible()
@@ -1097,7 +1226,7 @@ async def test_the_front_page_form_files_keeps_words_on_failure_and_follows_the_
         await page.route("**/works/new/guess-project", haiku)
         await message.fill("The checkout shows the wrong shipping price for Finland")
         await page.wait_for_function(
-            "document.querySelector('details#new-work select').value"
+            "document.querySelector('dialog#new-work select').value"
             " === 'Northwind/store'"
         )
         assert len(asked) == 1
@@ -1113,7 +1242,7 @@ async def test_the_front_page_form_files_keeps_words_on_failure_and_follows_the_
         # "Guess for me" switched off: a named project moves nothing (#3367).
         app.state.db.record_guessing_enabled(False)
         await page.reload()
-        await page.locator("details#new-work summary").click()
+        await page.locator("[data-new-work-open]").first.click()
         assert await select.input_value() == "eerovil/agentdeck"
         await message.fill("The Minecraft server forgets the world on restart")
         await page.wait_for_timeout(1300)
@@ -1122,7 +1251,7 @@ async def test_the_front_page_form_files_keeps_words_on_failure_and_follows_the_
         await message.fill("")
         app.state.db.record_guessing_enabled(True)
         await page.reload()
-        await page.locator("details#new-work summary").click()
+        await page.locator("[data-new-work-open]").first.click()
 
         # A list filtered to one project files there (#3253); a pick already in
         # that project stays.
@@ -1135,19 +1264,23 @@ async def test_the_front_page_form_files_keeps_words_on_failure_and_follows_the_
           }
           window.AgentDeckFront.apply();
         }""")
-        select = page.locator('details#new-work select[name="repository"]')
+        select = page.locator('dialog#new-work select[name="repository"]')
+        await page.locator("[data-new-work-close]").click()
         await page.locator('[data-project-tab="trailhead"]').click()
+        await page.locator("[data-new-work-open]").first.click()
         # Its tracker, though docker sorts first (#3882).
         assert await select.input_value() == "Northwind/issues"
         if shots:
             await page.screenshot(path=os.path.join(shots, "new-work-follows-filter.png"))
         await select.select_option("Northwind/store")
-        await page.locator("details#new-work summary").click()
-        await page.locator("details#new-work summary").click()
+        await page.locator("[data-new-work-close]").click()
+        await page.locator("[data-new-work-open]").first.click()
         assert await select.input_value() == "Northwind/store"
+        await page.locator("[data-new-work-close]").click()
         await page.locator('[data-project-tab="minecraft"]').click()
+        await page.locator("[data-new-work-open]").first.click()
         assert await select.input_value() == "eerovil/game-mod"
-        assert await page.locator("details#new-work .new-work-attach").is_visible()
+        assert await page.locator("dialog#new-work .new-work-attach").is_visible()
 
         # A project that sorts first starts on its docker only as the browser's automatic
         # first option, which is no one's choice: its tab and its name still land on the
@@ -1159,14 +1292,14 @@ async def test_the_front_page_form_files_keeps_words_on_failure_and_follows_the_
         fresh = await browser.new_page(viewport={"width": 390, "height": 844},
                                        service_workers="block")
         await fresh.goto(base + "/")
-        await fresh.locator("details#new-work summary").click()
-        select = fresh.locator('details#new-work select[name="repository"]')
+        await fresh.locator("[data-new-work-open]").first.click()
+        select = fresh.locator('dialog#new-work select[name="repository"]')
         assert await select.input_value() == "Northwind/docker"
-        await fresh.locator('details#new-work textarea[name="message"]').fill(
+        await fresh.locator('dialog#new-work textarea[name="message"]').fill(
             "Trailhead: the checkout shows the wrong price"
         )
         await fresh.wait_for_function(
-            "document.querySelector('details#new-work select').value === 'Northwind/issues'"
+            "document.querySelector('dialog#new-work select').value === 'Northwind/issues'"
         )
         await fresh.reload()
         await fresh.evaluate("""() => {
@@ -1179,7 +1312,7 @@ async def test_the_front_page_form_files_keeps_words_on_failure_and_follows_the_
           window.AgentDeckFront.apply();
         }""")
         await fresh.locator('[data-project-tab="trailhead"]').click()
-        await fresh.locator("details#new-work summary").click()
+        await fresh.locator("[data-new-work-open]").first.click()
         assert await select.input_value() == "Northwind/issues"
         await browser.close()
 
@@ -1223,8 +1356,8 @@ async def test_a_long_repository_list_is_folded_until_show_all(tmp_path, monkeyp
                                       service_workers="block")
         page.set_default_timeout(8000)
         await page.goto(base + "/")
-        box = page.locator("details#new-work")
-        await box.locator("summary").first.click()
+        box = page.locator("dialog#new-work")
+        await page.locator("[data-new-work-open]").first.click()
         options = box.locator("select[name=repository] option")
         assert await options.evaluate_all(listed) == ["eerovil/agentdeck", "Northwind/store"]
         if shots:
@@ -1242,6 +1375,17 @@ async def test_a_long_repository_list_is_folded_until_show_all(tmp_path, monkeyp
         assert await options.count() == 10
         assert await show_all.is_hidden()
         assert await box.locator("select[name=repository]").input_value() == "aaa/quiet"
+        # Once filed there, the next Work starts on the deck's own repository again, and so
+        # does a fresh page, whatever was filed to last (#6082).
+        await box.locator('button[type="submit"]').click()
+        await box.locator('[data-new-work-receipt="sent"]').wait_for()
+        assert await page.evaluate(
+            "() => localStorage.getItem('agentdeck:new-work:last-repository')"
+        ) == "aaa/quiet"
+        assert await box.locator("select[name=repository]").input_value() == "eerovil/agentdeck"
+        await page.reload()
+        await page.locator("[data-new-work-open]").first.click()
+        assert await box.locator("select[name=repository]").input_value() == "eerovil/agentdeck"
 
         # A chat's own repository is offered in both its forms, however little used.
         await page.goto(base + f"/sessions/{key}")
@@ -1280,8 +1424,8 @@ async def test_edit_advanced_hides_and_clears_its_picks_for_a_poller_repository(
         page = await browser.new_page(viewport={"width": 390, "height": 844},
                                       service_workers="block")
         await page.goto(base + "/")
-        await page.locator("details#new-work > summary").click()
-        form = page.locator("details#new-work form")
+        await page.locator("[data-new-work-open]").first.click()
+        form = page.locator("dialog#new-work form")
         box = form.locator("[data-new-work-advanced]")
         repository = form.locator('select[name="repository"]')
         for chosen in ("eerovil/agentdeck", "Northwind/store", "eerovil/agentdeck"):
@@ -1360,6 +1504,7 @@ async def test_the_chat_page_control_is_one_chip_until_opened(tmp_path, monkeypa
         page = await browser.new_page(viewport={"width": 390, "height": 844},
                                       service_workers="block")
         await page.goto(base + f"/sessions/{key}")
+        await page.click(".chat-more-open")
         box = page.locator("details#session-new-work")
         await box.locator("summary").wait_for()
         # Closed, it is no taller than the other controls in its row.
@@ -1383,6 +1528,7 @@ async def test_the_chat_page_control_is_one_chip_until_opened(tmp_path, monkeypa
         await form.locator('textarea[name="message"]').fill(
             "Webhook tailer re-reads the whole stream after restart"
         )
+        await _clipboard_note_is_on_top(page, form)
         await form.locator('button[type="submit"]').click()
         await box.locator('[data-new-work-receipt="sent"]').wait_for()
         if shots:
@@ -1610,6 +1756,7 @@ async def test_a_press_whose_agent_started_stays_and_links_its_chat_on_a_phone(
         page = await browser.new_page(viewport={"width": 390, "height": 844},
                                       service_workers="block")
         await page.goto(base + f"/sessions/{key}")
+        await page.click(".chat-more-open")
         box = page.locator("details#session-new-work")
         await box.locator("summary").click()
         form = box.locator("form")
@@ -1709,6 +1856,10 @@ def test_the_early_agent_starts_on_its_own_branch_with_what_was_asked(tmp_path, 
         return answers.pop(0)
 
     monkeypatch.setattr(new_work_start, "prepare_worktree", prepare)
+    refreshed = []
+    monkeypatch.setattr(
+        new_work_start, "refresh_for_start", lambda config, repo: refreshed.append(repo)
+    )
     app.state.injector = SimpleNamespace(start_new=start_new, new_start_answer=new_start_answer)
     request = SimpleNamespace(app=app)
 
@@ -1738,3 +1889,5 @@ def test_the_early_agent_starts_on_its_own_branch_with_what_was_asked(tmp_path, 
     other = repo.model_copy(update={"account": "codex:none"})
     none = asyncio.run(new_work_start.start_agent(request, other, None, "p", "x"))
     assert none["early"] == "none"
+    # Only the start that began refreshes the project's shared checkouts (#6396).
+    assert refreshed == ["eerovil/agentdeck"]

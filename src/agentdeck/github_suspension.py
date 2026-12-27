@@ -155,14 +155,6 @@ def suspensions() -> tuple[Suspension, ...]:
     return tuple(shown)
 
 
-def for_owner(owner: str | None) -> Suspension | None:
-    """The suspension that covers ``owner``, if its authority was seen suspended for it."""
-    key = str(owner or "").strip().lower()
-    if not key:
-        return None
-    return next((item for item in suspensions() if key in item.owners), None)
-
-
 def sentence(item: Suspension) -> str:
     """The one line a person reads, wherever it shows."""
     owners = ", ".join(f"{owner}/*" for owner in item.owners) or "its owners"

@@ -73,6 +73,37 @@ def _skipped(mount: str) -> bool:
     return any(mount == skip or mount.startswith(skip + "/") for skip in _SKIPPED_MOUNTS)
 
 
+def weak_memory_group(
+    proc_root: Path = Path("/proc"), cgroup_root: Path = Path("/sys/fs/cgroup")
+) -> str | None:
+    """The group above this process's own that undoes its ``MemoryLow`` (#6320), or None.
+
+    Linux limits a group's memory protection by the same setting on every group above it, so
+    one 0 there leaves the deck with none. None too when the own group asks for no protection
+    or there are no such groups to read (a Mac).
+    """
+
+    def low(group: Path) -> float:
+        raw = (group / "memory.low").read_text().strip()
+        return float("inf") if raw == "max" else int(raw)
+
+    try:
+        lines = (proc_root / "self" / "cgroup").read_text().splitlines()
+        path = next((line[3:] for line in lines if line.startswith("0::/")), "/").strip("/")
+        if not path:
+            return None
+        group = cgroup_root / path
+        wanted = low(group)
+        for parent in group.parents:
+            if parent == cgroup_root:
+                return None
+            if low(parent) < wanted:
+                return parent.name
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 class HostStatsSampler:
     def __init__(self, proc_root: Path = Path("/proc"), statvfs=os.statvfs) -> None:
         self.proc_root = proc_root

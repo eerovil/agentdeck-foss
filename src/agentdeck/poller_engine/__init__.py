@@ -13,22 +13,15 @@ load the providers package, whose import cost every engine command would pay.
 
 from __future__ import annotations
 
-from .activation import ProvisionStep
 from .authorization import Policy, Tier, Verdict
 from .config import (
     CONTRACT,
-    BoardSnapshot,
     ConfigError,
-    Discovery,
-    DriftError,
     Manifest,
     Overlay,
     PollerConfig,
     Problem,
-    Reachability,
-    RepoCheck,
     Report,
-    ResolvedBinding,
     Role,
 )
 from .cycle import CycleOutcome, run_cycle
@@ -46,7 +39,6 @@ from .state import (
 )
 
 __all__ = [
-    "BoardSnapshot",
     "CONTRACT",
     "CURRENT_SCHEMA_VERSION",
     "Command",
@@ -54,8 +46,6 @@ __all__ = [
     "ConfigError",
     "CycleOutcome",
     "CycleReport",
-    "Discovery",
-    "DriftError",
     "Effect",
     "EffectKind",
     "EnginePaths",
@@ -71,13 +61,9 @@ __all__ = [
     "Policy",
     "PollerConfig",
     "Problem",
-    "ProvisionStep",
-    "Reachability",
-    "RepoCheck",
     "Report",
     "Request",
     "RequestKind",
-    "ResolvedBinding",
     "Role",
     "StateError",
     "StateSchemaError",

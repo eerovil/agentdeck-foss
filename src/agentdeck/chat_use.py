@@ -27,8 +27,8 @@ READ, WRITE, OUTPUT, INPUT = 0.0065e-6, 0.28e-6, 1.4e-6, 0.28e-6
 
 WINDOW_S = 24 * 3600
 INTERVAL_S = 60.0
-# Context sizes, also the ``ctx`` badge's: #4059 compacts near 200k, and 352 real compacts
-# seen on 2026-11-07 all fired between 160k and 175k, so red is a chat about to compact.
+# Context sizes, also the ``ctx`` badge's. They mark what the next message costs, not how
+# near a compact is: with the 300k window (#6389) a chat compacts at about 268k.
 CONTEXT_MIDDLING = 100_000
 CONTEXT_EXPENSIVE = 150_000
 

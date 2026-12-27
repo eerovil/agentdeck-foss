@@ -1,10 +1,10 @@
 """Reading and steering Poller Instances from AgentDeck (#182, designed in #107).
 
-A Poller Instance is a oneshot timer job: it wakes, works, and exits, so there is no process to
-call between wakes. Everything here follows from that.
+The services process wakes each Poller Instance in turn (#6096), and between wakes there is
+nothing to call. Everything here follows from that.
 
-* **Observation is reading its durable artifacts** — the state file, the health record it writes
-  every wake, its activation record, and systemd's view of the timer. Never a live channel.
+* **Observation is reading its durable artifacts** — the state file, and the health
+  record it writes every wake. Never a live channel.
 * **Freshness is a first-class signal, separate from state.** What the instance last reported and
   whether that is still believable are different questions, so the view carries both: an overdue
   instance reads as *stale — last seen N ago*, never as current. This is what stops a dead poller
@@ -24,16 +24,14 @@ import json
 import logging
 import os
 import re
-import subprocess
 import time
 import tomllib
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from .poller_engine import activation
 from .poller_engine import health as engine_health
 from .poller_engine.config import AUTO_RELEASE, DEFAULT_OWNERSHIP_LABEL
 from .poller_engine.state import EnginePaths, StateStore
@@ -51,20 +49,6 @@ def humanize_age(seconds: float) -> str:
     if count < 172800:
         return f"{count // 3600}h ago"
     return f"{count // 86400}d ago"
-
-
-@dataclass(frozen=True)
-class TimerView:
-    """What systemd says about this instance's timer, or nothing when it cannot be asked."""
-
-    known: bool = False
-    active: bool = False
-    next_wake: str = ""
-    last_result: str = ""
-
-    @property
-    def firing(self) -> bool:
-        return self.known and self.active
 
 
 @dataclass
@@ -86,9 +70,6 @@ class InstanceView:
     last_error_age_seconds: float | None = None
     # A failure the wakes since have not repeated is history, not the instance's state (#2384).
     last_error_current: bool = False
-    version: dict = field(default_factory=dict)
-    activation: dict = field(default_factory=dict)
-    timer: TimerView = field(default_factory=TimerView)
 
     @property
     def state_label(self) -> str:
@@ -138,56 +119,17 @@ class InstanceView:
         return " · ".join(parts)
 
 
-def _systemctl(*args: str, runner=None) -> tuple[int, str]:
-    run = runner or _run
-    return run(["systemctl", "--user", *args])
-
-
-def _run(command: list[str]) -> tuple[int, str]:
-    try:
-        done = subprocess.run(command, capture_output=True, text=True, timeout=10, check=False)
-    except (OSError, subprocess.SubprocessError):
-        return 1, ""
-    return done.returncode, (done.stdout or "").strip()
-
-
-def timer_view(instance: str, *, runner=None) -> TimerView:
-    """Ask systemd about the timer. An unanswerable question is 'unknown', not 'off'."""
-    unit = f"agentdeck-poller@{instance}.timer"
-    code, out = _systemctl(
-        "show",
-        unit,
-        "-p",
-        "ActiveState",
-        "-p",
-        "NextElapseUSecRealtime",
-        "-p",
-        "Result",
-        runner=runner,
-    )
-    if code != 0 or not out:
-        return TimerView(known=False)
-    values = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
-    return TimerView(
-        known=True,
-        active=values.get("ActiveState") == "active",
-        next_wake=values.get("NextElapseUSecRealtime", ""),
-        last_result=values.get("Result", ""),
-    )
-
-
 def read_instance(
     root: str | Path,
     instance: str,
     *,
     now: datetime | None = None,
     interval_s: int = DEFAULT_INTERVAL_S,
-    runner=None,
 ) -> InstanceView:
-    """Build one instance's view from its durable files plus systemd — never a live call."""
+    """Build one instance's view from its durable files — never a live call."""
     moment = now or datetime.now(UTC)
     base = Path(root).expanduser() / "instances" / instance
-    view = InstanceView(instance=instance, timer=timer_view(instance, runner=runner))
+    view = InstanceView(instance=instance)
     state_path = base / "state.json"
     if not state_path.exists() and not (base / "state.json.bak").exists():
         return view
@@ -222,15 +164,6 @@ def read_instance(
         {"last_cycle_at": record.get("last_error_at")}, moment
     )
     view.last_error_current = int(record.get("error_streak") or 0) > 0
-    view.activation = _read_json(base / "activation.json")
-    # Read through the one normalizer, so a record the staged activation wrote before #2157
-    # still shows who activated it without the project having to be applied again.
-    audit = activation.audit_view(view.activation)
-    view.version = {
-        "contract": audit["contract"],
-        "config": audit["config_fingerprint"],
-        "approved_by": audit["activated_by"],
-    }
     return view
 
 

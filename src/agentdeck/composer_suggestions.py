@@ -37,7 +37,8 @@ _CLAUDE_SDK_COMMANDS = (
 def _metadata(path: Path) -> dict[str, str]:
     """Read the small, single-line part of Markdown YAML frontmatter we need."""
     try:
-        text = path.read_bytes()[:_MAX_METADATA_BYTES].decode("utf-8", errors="replace")
+        with path.open("rb") as source:
+            text = source.read(_MAX_METADATA_BYTES).decode("utf-8", errors="replace")
     except OSError:
         return {}
     lines = text.splitlines()

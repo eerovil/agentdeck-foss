@@ -228,8 +228,12 @@
     });
   }
 
+  // Only a larger box contains another. Boxes of one size would each be the other's parent,
+  // and colour()'s walk up the parents would never end: a hidden frame measures every
+  // group as 0 by 0, and that froze the whole page (#6391).
   function contains(o, b) {
-    return o.x <= b.x && o.y <= b.y && o.x + o.width >= b.x + b.width && o.y + o.height >= b.y + b.height;
+    return o.width * o.height > b.width * b.height && o.x <= b.x && o.y <= b.y &&
+      o.x + o.width >= b.x + b.width && o.y + o.height >= b.y + b.height;
   }
 
   // Colour coding, in two layers. Each top-level group gets its own hue, carried by its
@@ -443,8 +447,26 @@
     start();
   }
 
+  // A frame in a hidden part of the page (a folded section of a comment) has no sizes to
+  // measure, and a diagram drawn there comes out squashed. So it draws once it is on the
+  // screen. The frame's own width is no sign of that: it can get one while hidden (#6391).
+  function onScreen() {
+    document.body.dataset.layout = 'waiting';
+    return new Promise(function (resolve) {
+      new IntersectionObserver(function (entries, observer) {
+        if (!entries.some(function (e) { return e.isIntersecting; })) return;
+        observer.disconnect();
+        resolve();
+      }).observe(el);
+    });
+  }
+
   if (!window.mermaid) { fail('Mermaid did not load'); return; }
-  import(VENDOR + 'mermaid-elk/mermaid-layout-elk.esm.min.mjs').then(function (m) {
+  // Or Mermaid draws by itself when the frame has loaded, while this still waits.
+  mermaid.initialize({ startOnLoad: false });
+  onScreen().then(function () {
+    return import(VENDOR + 'mermaid-elk/mermaid-layout-elk.esm.min.mjs');
+  }).then(function (m) {
     mermaid.registerLayoutLoaders(m.default);
     return 'elk';
   }, function () { return 'dagre'; }).then(function (layout) {

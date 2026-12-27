@@ -20,7 +20,6 @@ import pytest
 
 from agentdeck.poller_engine import github as github_module
 from agentdeck.poller_engine import rate_limits
-from agentdeck.poller_engine.config import Reachability
 from agentdeck.poller_engine.github import (
     BOT_MARKER,
     CHATGPT_REVIEW_MARKER,
@@ -82,7 +81,6 @@ def adapter(api=None, host=None, **kwargs) -> GitHubAdapter:
     defaults = {
         "org": "eerovil",
         "issue_repos": ("agentdeck",),
-        "project_number": 2,
     }
     defaults.update(kwargs)
     return GitHubAdapter(api=api or FakeGh(), host=host or FakeGh(), **defaults)
@@ -627,100 +625,6 @@ def test_malformed_comment_links_are_omitted_without_losing_the_issue():
     body = _posted_body(api)
     assert "AgentDeck" not in body and "PR #959" not in body
     assert "[Issue #5](https://github.com/eerovil/agentdeck/issues/5)" in body
-
-
-# --- activation discovery, against a payload recorded from a real board ---
-
-def test_a_real_boards_payload_yields_its_ids_and_columns():
-    """The shape here was recorded from a live board (ids redacted), not invented."""
-    api = FakeGh([(("projectV2",), ok(recorded("board_discovery")))])
-    board = adapter(api=api).board("example", 2)
-    assert board is not None
-    assert board.project_id == "PVT_kwDOEXAMPLE"
-    assert board.status_field_id == "PVTSSF_lADOEXAMPLE"
-    # Every role the engine moves a card through is present, and so is a column it does not know
-    # about — which it must simply ignore rather than object to.
-    for role in ("Todo", "In progress", "In review", "Done", "Needs More Info", "Blocked"):
-        assert role in board.status_options, role
-    assert "Bot-issues" in board.status_options
-
-
-def test_a_user_owned_board_is_found_under_user_when_organization_is_empty():
-    payload = recorded("board_discovery")
-    user_shaped = {"data": {"user": payload["data"]["organization"]}}
-    api = FakeGh(
-        [
-            (("organization(login:$org)",), ok({"data": {"organization": None}})),
-            (("user(login:$org)",), ok(user_shaped)),
-        ]
-    )
-    # A personal board answers under `user`, so discovery has to ask both ways.
-    assert adapter(api=api).board("eerovil", 1) is not None
-
-
-def test_a_board_nobody_can_read_is_unknown_rather_than_empty():
-    api = FakeGh(default=(1, "", "INSUFFICIENT_SCOPES"))
-    assert adapter(api=api).board("example", 2) is None
-
-
-def test_repo_reachability_distinguishes_absent_from_unverifiable():
-    absent = FakeGh(default=(1, "", "gh: Not Found (HTTP 404)"))
-    assert adapter(api=absent).repo_check("example", "nope").reach is Reachability.ABSENT
-    blocked = FakeGh(default=(1, "", "HTTP 502 bad gateway"))
-    # Unverifiable must not read as absent: activation fails closed instead of dropping a repo.
-    assert adapter(api=blocked).repo_check("example", "store").reach is Reachability.UNAVAILABLE
-    fine = FakeGh(default=(0, '"store"', ""))
-    assert adapter(api=fine).repo_check("example", "store").reach is Reachability.REACHABLE
-
-
-def test_a_rate_limited_repo_read_is_not_reported_as_a_credential_failure():
-    """#707: both arrive as HTTP 403, and only one of them is anyone's job to fix."""
-    limited = FakeGh(
-        default=(1, "", "gh: API rate limit exceeded for user ID 42. (HTTP 403)")
-    )
-    throttled = adapter(api=limited).repo_check("example", "store")
-    assert throttled.reach is Reachability.UNAVAILABLE
-    assert "API rate limit exceeded" in throttled.detail
-
-    refused = FakeGh(default=(1, "", "gh: Resource not accessible by integration (HTTP 403)"))
-    denied = adapter(api=refused).repo_check("example", "store")
-    assert denied.reach is Reachability.DENIED
-    assert "Resource not accessible by integration" in denied.detail
-
-
-def test_a_repo_read_that_never_reached_github_reads_as_unavailable():
-    for blob in (
-        "gh api timed out",
-        'Get "https://api.github.com/repos/example/store": dial tcp: lookup api.github.com: '
-        "no such host",
-        "error connecting to api.github.com",
-    ):
-        api = FakeGh(default=(1, "", blob))
-        check = adapter(api=api).repo_check("example", "store")
-        assert check.reach is Reachability.UNAVAILABLE, blob
-        assert check.detail
-
-
-def test_an_unrecognized_repo_failure_does_not_accuse_the_credentials():
-    """The default has to be "unanswered": that is the half the reader cannot act on."""
-    api = FakeGh(default=(1, "", "gh: something nobody has seen before"))
-    check = adapter(api=api).repo_check("example", "store")
-    assert check.reach is Reachability.UNAVAILABLE
-    assert check.detail == "something nobody has seen before"
-
-
-def test_the_adapter_still_carries_every_lookup_name_activation_discovers_with():
-    """Activation's Discovery is duck-typed, so a renamed lookup breaks at nobody's compile."""
-    from agentdeck.poller_engine.config import Discovery
-
-    assert isinstance(adapter(), Discovery)
-
-
-def test_a_repo_failure_detail_is_one_short_line():
-    api = FakeGh(default=(1, "", "gh: " + "x" * 400 + "\nsecond line\n"))
-    detail = adapter(api=api).repo_check("example", "store").detail
-    assert len(detail) == 120
-    assert "\n" not in detail
 
 
 # --- the port contract, and the budget question it asks (#183) ---
@@ -1287,11 +1191,12 @@ def test_the_reserve_gate_reuses_a_reading_too_old_to_report_rather_than_buying_
 ):
     """#2082: a quiet wake must not spend a core call to find out whether it may spend core calls.
 
-    `live_queries_halt` reaches here on every wake including the webhook-quiet ones, and those
-    make no other GitHub call — so at the 30s reporting freshness the store was always empty by
-    the time the gate looked, and the gate bought its own answer. Seven instances, ~670 wakes an
-    hour. A reading minutes old still answers "is there room?" correctly, and errs towards
-    refusing rather than towards overspending, because `remaining` only rises at the reset.
+    `live_queries_halt` reaches here on every wake, including the ones that leave GitHub
+    unread, and those make no other GitHub call — so at the 30s reporting freshness the store was
+    always empty by the time the gate looked, and the gate bought its own answer. Seven
+    instances, ~670 wakes an hour. A reading minutes old still answers "is there room?"
+    correctly, and errs towards refusing rather than towards overspending,
+    because `remaining` only rises at the reset.
 
     That last sentence is only true while every spender records what it spends, and on a *full*
     wake one need not: an extension may read GitHub over its own HTTP client from a separate
@@ -1344,14 +1249,15 @@ def test_the_reserve_gate_reuses_a_reading_too_old_to_report_rather_than_buying_
     assert calls.count(["api", "user"]) > probes, "a full wake trusted an unaccountable reading"
 
 
-def test_only_a_webhook_quiet_wake_is_offered_the_stale_reserve_reading(tmp_path, monkeypatch):
+def test_only_a_wake_that_reads_nothing_is_offered_the_stale_reserve_reading(tmp_path, monkeypatch):
     """#2082 review: the stale-reading proof does not cover the nudge extension's raw calls.
 
     `chatgpt_nudge_core._get` (retired in #3741) spent the same core budget through `urllib` and
     threw the `x-ratelimit-*` response headers away, as any extension may, so between two full
     wakes inside `GATE_MAX_AGE_S` the real bucket can fall below the reserve while the gate still
-    reads the older, higher number. A webhook-quiet wake is the one an extension is told to ask
-    GitHub nothing on, so the tolerance is handed out per wake, not globally.
+    reads the older, higher number. A wake that leaves GitHub unread is the one an
+    extension is told to ask GitHub nothing on, so the tolerance is handed out per
+    wake, not globally.
     """
     cache = tmp_path / "github.sqlite3"
     monkeypatch.setenv("AGENTDECK_GITHUB_CACHE", str(cache))

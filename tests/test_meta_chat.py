@@ -138,6 +138,10 @@ def test_the_chat_view_hides_the_brief_behind_a_mark():
     assert "post it only as the owner's own words" in brief
     assert "say plainly what they choose (such as to accept a finding as is)" in brief
     assert f"or {rare_fault.COSTLY}; if the Work did not offer it" in brief
+    # #6354: a question is one plain question, never numbered; a plain yes picks its advice.
+    assert "options by number" not in brief
+    assert "never number the choices or offer 'none of these'" in brief
+    assert "are a plain yes to the one you recommended" in brief
     # #3816: the owner can send the deck chat's page to another chat by asking.
     assert "to $AGENTDECK_URL/api/view/open-chat; your page moves there" in brief
     # #4643's spoken merge went with the Work rewrite (#5829): the owner presses Merge (#5826).
@@ -290,6 +294,7 @@ async def test_a_recent_deck_chat_or_any_other_chat_keeps_the_message_where_it_i
 async def test_meta_starts_the_deck_chat_once_then_redirects_to_it(tmp_path):
     app, starts, _sends = _app(tmp_path, idle_minutes=5, deck_chat=False)
     app.state.templates.env.globals["host_speech"] = True
+    app.state.templates.env.globals["speech_language"] = "fi"
     async with _client(app) as client:
         page = await client.get("/meta")
         assert page.status_code == 200 and 'hx-post="/meta/new"' in page.text
@@ -297,6 +302,8 @@ async def test_meta_starts_the_deck_chat_once_then_redirects_to_it(tmp_path):
         plain = (await client.get(f"/sessions/{KEY}")).text
         assert "data-deck-voice-hold" not in plain and "data-deck-chat" not in plain
         assert "data-voice-talk" not in plain
+        assert 'title="Read replies aloud">🎧' in plain
+        assert "numbering the options" in plain
         started = await client.post("/meta/new", data={"message": "Hello deck"})
         assert started.status_code == 202, started.text
         [start] = starts
@@ -318,9 +325,13 @@ async def test_meta_starts_the_deck_chat_once_then_redirects_to_it(tmp_path):
         # on it while another chat is open (#4959, deck_voice_hold.js).
         assert f'data-deck-chat="{state.chat_path_for_session(KEY)}"' in deck_page.text
         assert 'role="menuitemcheckbox" aria-checked="false" data-deck-voice-hold' in deck_page.text
-        # And the switch between the voice conversation and voice mode (#5767), whose script
+        # Its sends ask for one plain question, not numbered options (#6354).
+        assert "numbering the options" not in deck_page.text
+        assert deck_page.text.count("Never number the choices") == 2  # English and Finnish
+        # The voice conversation is its only voice mode, with no switch (#6348). Its script
         # must load between the microphone helpers it uses and the voice mode that asks it.
-        assert 'role="menuitemcheckbox" aria-checked="true" data-voice-talk\n' in deck_page.text
+        assert ">Conversation</button>" not in deck_page.text
+        assert 'title="Talk with the deck chat">🎧' in deck_page.text
         assert 'role="menuitemcheckbox" aria-checked="true" data-voice-talk-over' in deck_page.text
         assert (deck_page.text.index("composer_speech.js") < deck_page.text.index("voice_talk.js")
                 < deck_page.text.index("voice_mode.js"))

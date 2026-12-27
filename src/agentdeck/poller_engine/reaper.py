@@ -60,6 +60,9 @@ UNREADABLE = "unreadable"
 # ...and the one verdict that releases anything.
 ORPHAN = "orphan"
 
+# Why ``save_and_remove`` keeps a worktree with submodules: a keep for a person, not a failure.
+SUBMODULES = "it contains submodules, which git never moves"
+
 # Remote-tracking branches to try when a checkout has no ``origin/HEAD`` to ask.
 _BASE_FALLBACKS = ("origin/master", "origin/main")
 
@@ -183,6 +186,19 @@ def _git(runner, *args: str, cwd: str) -> tuple[int, str]:
     except (OSError, subprocess.SubprocessError):
         return -1, ""
     return done.returncode, done.stdout
+
+
+def _refused(runner, *args: str, cwd: str) -> str:
+    """Run a Git command that changes a worktree; ``""`` or Git's own reason for refusing."""
+    try:
+        done = runner(
+            ["git", "-C", cwd, *args], capture_output=True, text=True, timeout=60, check=False
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return str(exc)
+    if done.returncode == 0:
+        return ""
+    return " ".join(done.stderr.split()) or f"exit status {done.returncode}"
 
 
 def _age_days(path: Path, *, now: datetime) -> float | None:
@@ -726,10 +742,12 @@ def save_and_remove(
         why = note_moved(item.checkout, aside, original)
         if why:
             return why
-        code, _out = _git(runner, "worktree", "move", original, aside, cwd=str(repo))
-        if code != 0:
+        refused = _refused(runner, "worktree", "move", original, aside, cwd=str(repo))
+        if refused:
             _forget_moved(item.checkout, aside)
-            return "git refused to move it aside (locked?)"
+            if "containing submodules cannot be moved" in refused:
+                return SUBMODULES
+            return f"git refused to move it aside: {refused}"
     why, before = _save_aside(item, original, aside, leftovers, now=now, runner=runner)
     if not why:
         why = _remove_unseen(original, aside, repo, before, runner=runner, busy=busy)
@@ -738,9 +756,9 @@ def save_and_remove(
             return ""
     if os.path.lexists(original):
         return f"{why}; {original} exists, so it stays at {aside}"
-    code, _out = _git(runner, "worktree", "move", aside, original, cwd=str(repo))
-    if code != 0:
-        return f"{why}; it could not be moved back and is at {aside}"
+    refused = _refused(runner, "worktree", "move", aside, original, cwd=str(repo))
+    if refused:
+        return f"{why}; it could not be moved back and is at {aside}: {refused}"
     _forget_moved(item.checkout, aside)
     return why
 
@@ -752,22 +770,22 @@ def _remove_unseen(original: str, aside: str, repo: Path, before, *, runner, bus
     if why:
         return why
     hidden = str(trash / f"{Path(original).name}.{secrets.token_hex(16)}")
-    code, _out = _git(runner, "worktree", "move", aside, hidden, cwd=str(repo))
-    if code != 0:
-        return "git refused to move it into the private folder"
+    refused = _refused(runner, "worktree", "move", aside, hidden, cwd=str(repo))
+    if refused:
+        return f"git refused to move it into the private folder: {refused}"
     why = ""
     if _snapshot(hidden) != before:
         why = "it changed while being saved"
     else:
         why = busy(original, aside, hidden)
     if not why:
-        code, _out = _git(runner, "worktree", "remove", "--force", hidden, cwd=str(repo))
-        if code == 0:
+        refused = _refused(runner, "worktree", "remove", "--force", hidden, cwd=str(repo))
+        if not refused:
             return ""
-        why = "git refused to remove it"
-    code, _out = _git(runner, "worktree", "move", hidden, aside, cwd=str(repo))
-    if code != 0:
-        return f"{why}; it could not be moved back and is at {hidden}"
+        why = f"git refused to remove it: {refused}"
+    refused = _refused(runner, "worktree", "move", hidden, aside, cwd=str(repo))
+    if refused:
+        return f"{why}; it could not be moved back and is at {hidden}: {refused}"
     return why
 
 

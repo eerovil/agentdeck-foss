@@ -975,6 +975,7 @@ def test_read_claims_is_read_only_and_says_unknown_when_unreadable(tmp_path, ser
 
     found = claims.read_claims(service.store.path, WORK)
     assert [claim.path for claim in found] == [first.claim.path]
+    assert claims.read_claims_of(service.store.path, [WORK, "other"]) == {WORK: found, "other": []}
     assert claims.read_claims(tmp_path / "missing.sqlite3", WORK) == []
     broken = tmp_path / "broken.sqlite3"
     broken.write_text("not a database")

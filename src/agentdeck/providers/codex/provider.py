@@ -43,7 +43,7 @@ from ...models import (
     turn_stalled,
     waits_on_person,
 )
-from .. import instructions as instructions_mod
+from .. import session_guide_markers as session_guide_markers_mod
 from .. import transcript_reader as transcript_reader_mod
 from .._filecache import FileCache, SharedFileCache, size_mtime_sig
 from .._tailcache import TranscriptTailCache
@@ -370,7 +370,7 @@ class CodexProvider(SessionProvider):
         cache_version_paths = (
             Path(transcripts_mod.__file__),
             Path(transcript_reader_mod.__file__),
-            Path(instructions_mod.__file__),
+            Path(session_guide_markers_mod.__file__),
             Path(images_mod.__file__),
             Path(models_mod.__file__),
         )

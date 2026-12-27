@@ -1,15 +1,13 @@
-"""The front page's plain words for a Work's wait, and a parked Work's question (#2254)."""
+"""The front page's plain words for a Work's wait (#2254)."""
 
 from __future__ import annotations
 
 import pytest
 
 from agentdeck.work_wording import (
-    QUESTION_LIMIT,
     blocked_reason,
     plain_reason,
     plain_words,
-    question,
 )
 
 
@@ -48,29 +46,6 @@ from agentdeck.work_wording import (
 )
 def test_known_engine_sentences_become_plain(reason, plain):
     assert plain_reason(reason) == plain
-
-
-@pytest.mark.parametrize(
-    ("text", "asked"),
-    [
-        ("I checked the transfers.\n\nShould the **159 transfers** older than 30 days be "
-         "cancelled, or flagged for a manual check?", "Should the 159 transfers older than 30 "
-         "days be cancelled, or flagged for a manual check?"),
-        ("Is this ok? Tell me which of `A` or `B` to take next?",
-         "Tell me which of A or B to take next?"),
-        ("The first batch is live on staging. Details follow.", ""),
-        ("## Which one?\n- done", "Which one?"),
-        ("", ""),
-    ],
-    ids=["last-question", "last-of-two", "no-question", "markdown", "empty"],
-)
-def test_the_question_is_what_the_worker_last_asked(text, asked):
-    assert question(text) == asked
-
-
-def test_a_long_question_is_cut_to_one_line():
-    found = question("Why " + "x" * 400 + "?")
-    assert len(found) == QUESTION_LIMIT and found.endswith("…")
 
 
 # --- a Blocked card says what blocks it, and release parks read plainly (#2332) -------------
@@ -147,15 +122,6 @@ def test_a_blocked_card_is_no_longer_called_a_question():
 )
 def test_release_parks_read_plainly(reason, plain):
     assert plain_reason(reason) == plain
-
-
-def test_a_bazaar_277_report_gives_its_question():
-    report = (
-        "Investigated cancellation. Customers can cancel orders already sent to the warehouse.\n\n"
-        "Should self-service cancellation be limited to `new` orders, with anything later "
-        "going through support?\n\n<!-- ignored -->"
-    )
-    assert question(report).startswith("Should self-service cancellation be limited to new orders")
 
 
 def test_a_chats_message_reads_as_plain_words_in_an_open_row():

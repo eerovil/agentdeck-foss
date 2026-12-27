@@ -56,8 +56,6 @@ from typing import Any
 
 SLOT_DIR_ENV = "AGENTDECK_SLOT_DIR"
 HEAVY_SLOT_ENV = "AGENTDECK_HEAVY_SLOTS"
-HELPER_SLOT_ENV = "AGENTDECK_HELPER_SLOTS"
-DEFAULT_HELPER_SLOTS = 2
 HEAVY_SLOT_HELD_ENV = "AGENTDECK_HEAVY_SLOT_HELD"
 # Set on everything the job queue runs, here or in a pod (#2666). Unlike the
 # held-slot marker it is not also a manual escape hatch, so the conftest can tell
@@ -154,7 +152,8 @@ class MemoryGate:
 
     Low priority keeps a busy job from taking the deck's CPU, but not its memory, so a job
     waits while less than ``local_job_min_memory_bytes`` is free. Each start reserves that
-    much for ``MEMORY_RESERVE_S``, until its real use shows in ``MemAvailable``; one gate
+    much for ``MEMORY_RESERVE_S``, until its real use shows in ``MemAvailable``, or until it
+    ends, because ended work uses none and its share only kept others waiting (#6296). One gate
     is shared by the job queue and the slot leases, so neither can spend what the other just
     took. A host whose ``/proc/meminfo`` cannot be read is not held back: the slot count
     still bounds it.
@@ -172,12 +171,12 @@ class MemoryGate:
         self._floor = floor
         self._clock = clock
         self._reserve_s = reserve_s
-        self._reserved: list[tuple[float, int]] = []
+        self._reserved: list[tuple[float, int, Callable[[], bool]]] = []
 
     def reserved_bytes(self) -> int:
         now = self._clock()
-        self._reserved = [(until, size) for until, size in self._reserved if until > now]
-        return sum(size for _until, size in self._reserved)
+        self._reserved = [entry for entry in self._reserved if entry[0] > now and entry[2]()]
+        return sum(size for _until, size, _running in self._reserved)
 
     def ok(self) -> bool:
         """Whether one more start fits now, counting the starts still reserved."""
@@ -187,11 +186,12 @@ class MemoryGate:
         available = self._available()
         return available is None or available - self.reserved_bytes() >= floor
 
-    def admit(self) -> None:
-        """Record a start: its share stays reserved until its own use is visible."""
+    def admit(self, running: Callable[[], bool]) -> None:
+        """Record a start: its share stays reserved until its own use is visible, or until
+        ``running`` says it has ended. Asked at each check, so no way of ending is missed."""
         floor = self._floor()
         if floor:
-            self._reserved.append((self._clock() + self._reserve_s, floor))
+            self._reserved.append((self._clock() + self._reserve_s, floor, running))
 
 
 def slot_root() -> Path:
@@ -474,6 +474,29 @@ def _is_locked(path: Path) -> bool:
     return False
 
 
+def _lock_key(
+    path: Path, mounts: list[tuple[str, tuple[int, int]]]
+) -> tuple[int, int, int] | None:
+    """``path`` as ``_flock_holders`` keys it; None with no file, which nobody can hold."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    device = _superblock_device(path, mounts) or (os.major(stat.st_dev), os.minor(stat.st_dev))
+    return (*device, stat.st_ino)
+
+
+def flock_is_held(path: Path) -> bool:
+    """Whether anyone on this host holds ``path``'s exclusive ``flock``, only by reading.
+
+    Never probes: even a momentary shared lock makes a caller that will not wait fail, and
+    this file is somebody else's (#6287). One read can miss a held lock (``slot_holders``),
+    so a free answer takes a few.
+    """
+    key = _lock_key(path, _mount_devices())
+    return key is not None and any(key in _flock_holders() for _ in range(_LOCKS_REREADS))
+
+
 def slot_holders(paths: list[Path]) -> dict[Path, SlotHolder | None]:
     """Who holds each of ``paths`` right now; None where the slot is free.
 
@@ -487,17 +510,7 @@ def slot_holders(paths: list[Path]) -> dict[Path, SlotHolder | None]:
     mounts = _mount_devices()
     keys: dict[Path, tuple[int, int, int] | None] = {}
     for path in paths:
-        try:
-            stat = path.stat()
-        except OSError:
-            # No file yet means nobody has ever taken this slot: free.
-            keys[path] = None
-            continue
-        device = _superblock_device(path, mounts) or (
-            os.major(stat.st_dev),
-            os.minor(stat.st_dev),
-        )
-        keys[path] = (*device, stat.st_ino)
+        keys[path] = _lock_key(path, mounts)
     flocks = _flock_holders()
     for _ in range(_LOCKS_REREADS):
         missed = [
@@ -637,20 +650,6 @@ def _configured_count(variable: str, default: int) -> int:
         if requested >= 1:
             return requested
     return default
-
-
-def helper_slot_count() -> int:
-    """How many ``agentdeck pre-review-helpers`` runs may go at once on this host (#4437).
-
-    Two, so at most six ``claude -p`` helpers and six parallel calls on the accounts. A pool
-    of its own rather than ``heavy``: a heavy slot is held by whole test suites, and a helper
-    run is network-bound and light on CPU, so it would wait behind them for nothing.
-    """
-    return _configured_count(HELPER_SLOT_ENV, DEFAULT_HELPER_SLOTS)
-
-
-def helper_slot_paths(count: int | None = None, directory: Path | None = None) -> list[Path]:
-    return slot_paths("helpers", helper_slot_count() if count is None else count, directory)
 
 
 def heavy_slot_paths(count: int | None = None, directory: Path | None = None) -> list[Path]:

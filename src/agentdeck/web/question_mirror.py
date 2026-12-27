@@ -71,6 +71,7 @@ class QuestionChanges:
         stamp = (box, frozenset(pending), chat_id, leg)
         if self.seen.get(key) == stamp:
             return
+        self.state.bus.publish("standin-observe")
         if pending:
             self.seen[key] = stamp
         else:

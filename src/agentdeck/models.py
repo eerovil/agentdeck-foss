@@ -603,7 +603,7 @@ class Session:
     # activity/progress, which also advances for reasoning, tools and descendants.
     last_message_at: datetime | None = None
     last_event_seq: int = 0  # provider-normalized cursor for derived transcript state
-    question: str | None = None  # trailing question from the agent's latest reply (awaiting you)
+    question: str | None = None  # what the chat waits for you to answer: a question box
     muted: bool = False  # a live mute lease is held on this chat (#823)
     activity: str | None = None  # what it's doing now: "Using tools" / "Working"
     subagent_count: int = 0  # currently-running Codex spawned agents owned by this chat

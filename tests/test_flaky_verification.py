@@ -30,6 +30,7 @@ _EMPTY = hashlib.sha256(b"").hexdigest()
 REPO = "eerovil/agentdeck"
 FLAKE = "tests/test_work_stops.py::test_a_folded_group_stays_folded"
 BROKEN = "tests/test_work_resolution.py::test_rename_a_work_on_a_phone_and_back"
+SLOW = "AGENTDECK_RUN_TOO_SLOW=1"
 REAL = "tests/test_cycle.py::test_the_branch_broke_this"
 
 
@@ -147,9 +148,14 @@ def test_only_a_plain_pytest_verification_is_followed_up():
     for command in (
         ["pytest", "-q"], ["uv", "run", "pytest"], [".venv/bin/pytest"],
         ["python", "-m", "pytest", "-q"],
+        ["env", SLOW, "uv", "run", "pytest"], ["env", "AGENTDECK_RUN_TOO_SLOW=", "pytest"],
     ):
         assert flaky.runs_pytest(command), command
-    for command in (["bin/test.sh"], ["sh", "-c", "pytest"], ["make", "test"], [], None):
+    for command in (["bin/test.sh"], ["sh", "-c", "pytest"], ["make", "test"], [], None,
+                    ["env", "pytest"], ["env", SLOW], ["env", "-i", SLOW, "pytest"],
+                    ["env", SLOW, "-u", "B", "pytest"], ["env", SLOW, "bin/test.sh"],
+                    ["env", SLOW, "PYTEST_ADDOPTS=-x", "pytest"],
+                    ["env", "PYTHONPATH=/w", "pytest"]):
         assert not flaky.runs_pytest(command), command
     wrapped = _verif(command=["bin/test.sh"])
     rerun = _follow("r", flaky.RERUN, [FLAKE])
@@ -159,6 +165,10 @@ def test_only_a_plain_pytest_verification_is_followed_up():
     assert flaky.not_pytest(wrapped) is True
     assert flaky.not_pytest(_verif()) is False
     assert flaky.not_pytest(_verif(command=["bin/test.sh"], failures=())) is False
+    # Names hidden: the log says whether tests failed, or a build did (#6360).
+    hidden = {**wrapped, "failures": [], "failures_complete": False}
+    assert flaky.not_pytest(hidden, log_reports_failures=True)
+    assert not flaky.not_pytest(hidden)
 
 
 def test_a_failure_the_merge_base_run_also_failed_is_forgiven_as_broken_on_master():
@@ -799,7 +809,8 @@ async def test_the_queue_reruns_a_failed_verification_by_itself_and_forgives_it(
     await queue.start()
     try:
         failed = queue.submit(
-            command=[str(pytest_bin), "-q"], cwd=str(repo),
+            command=["env", SLOW, str(pytest_bin), "--gate-skipped", "-q"],
+            cwd=str(repo),
             purpose=VERIFICATION, run_id="gen-1", work_id="github_issue:org/store#5",
             lane_defaulted=True,
         )
@@ -834,7 +845,11 @@ async def test_the_queue_reruns_a_failed_verification_by_itself_and_forgives_it(
     [record] = quarantine.records()
     assert (record["label"], record["verification"], record["issue"]) == ("agent", failed.id, None)
     assert rerun.follow_kind == flaky.RERUN
-    assert rerun.command == [str(pytest_bin), "-rA", "-q", FLAKE]
+    # #6360: the setting and the option that turns skipped tests on go along, or the rerun
+    # skips the very test it is for.
+    assert rerun.command == [
+        "env", SLOW, str(pytest_bin), "--gate-skipped", "-rA", "-q", FLAKE,
+    ]
     # #3040: as free to move as the verification was, so a full slot here sends it to a pod.
     assert (rerun.lane, rerun.lane_defaulted) == (failed.lane, True)
     assert f"as job {rerun.id}" in queue.get(failed.id).note
@@ -950,6 +965,7 @@ async def test_the_deck_runs_a_works_last_verification_again_at_a_new_head(
     first = queue.submit(
         command=["uv", "run", "pytest", "-q"], cwd=str(repo), purpose=VERIFICATION,
         run_id="gen-1", work_id=REPO_WORK, session_key="claude_code:chat", max_minutes=30,
+        lock=str(tmp_path / "db.lock"),
     )
     (repo / "a.txt").write_text("base merged in\n")
     subprocess.run(["git", "-C", str(repo), "commit", "-qam", "merge"], check=True)
@@ -976,6 +992,7 @@ async def test_the_deck_runs_a_works_last_verification_again_at_a_new_head(
         VERIFICATION, "claude_code:chat", REPO_WORK, "gen-1",
     )
     assert again.max_minutes == 30
+    assert again.lock == str(tmp_path / "db.lock")
     assert (repo / "a.txt").read_text() == "the chat's own edit\n", "its worktree is left alone"
     assert await queue.rerun_verification(REPO_WORK, REPO, head) is None, "one at a time"
 
@@ -1062,6 +1079,8 @@ def test_the_decks_own_checkout_installs_the_extra_that_holds_pytest(tmp_path):
     with_extra = ["uv", "run", "--extra", "dev", "pytest", "-rA", "-q", FLAKE]
     for folder in ("verify-rerun-abc", "verify-base-abc", "verify-head-abc"):
         assert argv(folder, _EXTRA) == with_extra, folder
+    setting = ["env", SLOW]
+    assert argv("verify-rerun-abc", _EXTRA, [*setting, *command]) == [*setting, *with_extra]
     assert argv("issue-5312", _EXTRA) == command
     named = ["uv", "run", "--frozen", "--extra", "dev", "pytest"]
     assert argv("verify-head-abc", _EXTRA, named) == named
@@ -1105,6 +1124,7 @@ async def test_a_rerun_whose_pytest_cannot_start_is_the_last_one(tmp_path, monke
         failed = queue.submit(
             command=[str(pytest_bin), "-q"], cwd=str(repo),
             purpose=VERIFICATION, run_id="gen-1", work_id="github_issue:org/store#5",
+            lock=str(tmp_path / "db.lock"),
         )
         follow = await _until(
             queue,
@@ -1118,12 +1138,85 @@ async def test_a_rerun_whose_pytest_cannot_start_is_the_last_one(tmp_path, monke
     assert [job.id for job in queue.list() if job.follows == failed.id] == [follow.id]
     assert "pytest stopped before it ran any test (exit code 4)" in follow.note
     assert "does not try again" in follow.note
+    assert follow.lock == str(tmp_path / "db.lock")
     # A merge-base run that stops the same way says so, without naming a retry.
     base = replace(queue.get(follow.id), id="base", follow_kind=flaky.BASE, note="")
     queue._jobs["base"] = base
     queue._say_not_followed(base)
     said = queue.get("base").note
     assert said.endswith("counts neither way. The verification stays red.")
+
+
+def test_a_red_pytest_run_that_gets_no_rerun_has_a_reason():
+    """#6360: seven of seven failed browser runs got no rerun, and the chat was not told why."""
+    many = [f"tests/test_a.py::test_{n}" for n in range(flaky.MAX_FOLLOWED_FAILURES + 1)]
+    for row, words in (
+        # `-rs` hides the names, as six of the seven did.
+        ({"failures_complete": False, "exit_code": 1}, "`-rfE`"),
+        ({"failures": many, "base_present": many}, "11 failed"),
+        ({"command": ["pytest", "-x"]}, "stops at a failure"),
+        ({"base_present": None}, "could not read"),
+        ({"base_present": []}, "merge base does not have them all"),
+    ):
+        red = _verif(**row)
+        assert flaky.follow_up(red, [red]) is None, words
+        assert words in flaky.unfollowable_result(red)
+        assert "\n" not in flaky.unfollowable_result(red)
+    dirty = _tested("h", clean=False)
+    unnamed = {"failures": (), "failures_complete": False, "state": "failed",
+               "result_class": "failure"}
+    assert "`-rfE`" in flaky.unfollowable_result(_verif(**unnamed, exit_code=1))
+    for quiet in (
+        _verif(), _verif(failures=()), _verif(command=["bin/test.sh"]),
+        _verif(tested_workspace=dirty, verified_workspace=dirty),
+        _verif(purpose="", failures_complete=False),
+        # No test result to rerun: nothing selected, and a resubmitted run that lost its pod.
+        _verif(**unnamed, exit_code=5),
+        _verif(**unnamed, exit_code=69, follow_kind=flaky.RESUBMIT),
+        _verif(follow_kind=flaky.RERUN, base_present=None),
+    ):
+        assert flaky.unfollowable_result(quiet) is None, quiet
+
+
+@pytest.mark.parametrize(
+    ("name", "prefix", "count", "said"),
+    [
+        ("pytest", ["env", SLOW], "1 failed, 1 skipped in 1.0s",
+         "The queue did not rerun its failing tests: its output does not name"),
+        ("script.sh", ["env", "FOO=1", "sh"], "1 failed in 1.0s", "not a plain pytest call"),
+        ("build.sh", ["sh"], "no space left", ""),
+    ],
+)
+async def test_a_verification_that_hides_its_failures_says_why_it_gets_no_rerun(
+    tmp_path, name, prefix, count, said
+):
+    """#6360: `-rs` prints only the skips, so the failed test has no name to rerun. A script
+    says so too when its log counts failed tests; a failed build stays quiet."""
+    from test_jobs import _queue
+
+    script = tmp_path / "bin" / name
+    script.parent.mkdir()
+    script.write_text(
+        "#!/bin/sh\necho '=== short test summary info ==='\n"
+        "echo 'SKIPPED [1] tests/test_a.py:3: no browser'\n"
+        f"echo '=== {count} ==='\nexit 1\n"
+    )
+    script.chmod(0o755)
+    queue = _queue(tmp_path)
+    await queue.start()
+    try:
+        failed = queue.submit(
+            command=[*prefix, str(script), "-rs"], cwd=str(_git_repo(tmp_path / "repo")),
+            purpose=VERIFICATION, run_id="gen-1", work_id="github_issue:org/store#5",
+        )
+        await _until(queue, lambda: queue.get(failed.id).is_final, "the verification")
+    finally:
+        await queue.stop()
+
+    assert [job for job in queue.list() if job.follows] == []
+    note = queue.get(failed.id).note or ""
+    assert said in note
+    assert said or "rerun" not in note, note
 
 
 async def test_a_verification_of_an_uncommitted_tree_says_why_it_gets_no_rerun(tmp_path):
@@ -1208,6 +1301,15 @@ async def test_a_wrapper_script_verification_is_read_whole_and_never_rerun_alone
     assert (done.failures, done.failures_complete) == (tuple(sorted((FLAKE, REAL))), True)
     assert [job for job in queue.list() if job.follows] == []
     assert "Its command is not a plain pytest call" in done.note
+    assert "Keep that setup for rechecks and final verification" in done.note
+    assert "rerun the whole command" not in done.note
+
+    nested = replace(done, command=["pytest"], cwd=str(repo / "backend"), note="")
+    queue._jobs[nested.id] = nested
+    queue._say_not_followed(nested)
+    note = queue.get(nested.id).note
+    assert "Use the original directory for rechecks and final verification" in note
+    assert "rerun the selected suite" not in note
 
 
 def _fixing_pytest(tmp_path: Path) -> Path:
@@ -1278,6 +1380,7 @@ async def test_a_killed_verification_is_resubmitted_once_by_the_queue(tmp_path):
             purpose=VERIFICATION, run_id="gen-1", work_id="github_issue:org/store#5",
             max_minutes=0,
             progress=True,
+            lock=str(tmp_path / "db.lock"),
         )
         resubmitted = await _until(
             queue,
@@ -1296,6 +1399,7 @@ async def test_a_killed_verification_is_resubmitted_once_by_the_queue(tmp_path):
     # The retry keeps the submitter's time limit (#3038): here, none at all.
     assert (again.max_minutes, again.time_limit_s) == (0, None)
     assert again.progress is True
+    assert again.lock == str(tmp_path / "db.lock")
     assert [job.id for job in queue.list()] == [killed.id, again.id], "resubmitted once only"
 
 

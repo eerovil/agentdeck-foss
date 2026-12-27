@@ -31,6 +31,7 @@ from ..providers.base import DETAIL_WINDOW, SessionProvider
 from ..usage_week_chart import WEEK, ZEROED_LOOKBACK, week_chart, week_start
 from .account_settings import choice_label, effective_new_session_defaults
 from .action_timing import action_timing, timing_span
+from .background_view import has_background
 from .deps import (
     get_accounts,
     get_db,
@@ -56,7 +57,7 @@ from .routes_actions import (
 )
 from .routes_mac_runner import session_context as mac_runner_session_context
 from .routes_rollback import rollback_context
-from .routes_works import new_work_form
+from .routes_works import chat_page_work, new_work_form
 from .side_chat import side_chat_context
 
 router = APIRouter()
@@ -302,6 +303,21 @@ async def android_app_download(request: Request) -> Response:
     )
 
 
+@router.get("/android/latest", dependencies=[Depends(require_access)])
+async def android_app_latest(request: Request) -> JSONResponse:
+    """The newest app build's version, for android_update.js to compare with the app's (#6184)."""
+    from ..android_apk import latest_build
+
+    build = latest_build()
+    return JSONResponse(
+        {
+            "version_code": build.version_code if build else 0,
+            "tells_version": bool(build and build.tells_version),
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 def _process_chats(request: Request) -> dict:
     from ..host_processes import ChatOwner
 
@@ -445,6 +461,8 @@ async def dashboard(request: Request) -> Response:
     accounts = get_accounts(request)
     state = get_state(request)
     from .render import _usage_rows
+    from .routes_helpers import render_row
+    from .standin import render_card
 
     # The snapshot is the refresher's, so a page load costs no Run-trace reads unless nothing
     # has been built yet or it is stale — and nothing here builds the chat list or its
@@ -468,6 +486,8 @@ async def dashboard(request: Request) -> Response:
                 templates, chats_starred(work_overview), "starred", renders=renders
             ),
             "chat_more": render_chats_more(templates, work_overview) if work_overview else "",
+            "standin_card": render_card(request, work_overview),
+            "helpers_row": render_row(request),
         }
     else:
         page = "dashboard.html"
@@ -1033,7 +1053,7 @@ async def _render_session_detail(
         request.headers.get("x-agentdeck-session-navigation") == "detail"
         or session_pane
     )
-    from .work_view import StepTimes
+    from .work_view import StepTimes, _page_thread
 
     times = StepTimes(getattr(request.state, "received_at", None))
     account, session, provider = resolve_session(request, session_key)
@@ -1122,6 +1142,7 @@ async def _render_session_detail(
         memory_waking=memory_wake_pending(
             session, request.app.state.scheduled_messages.pending_ids()
         ),
+        has_background=has_background(request.app, session),
         **step_questions.view_parts(request.app, session, interaction),
     )
     times.lap("chips")
@@ -1141,10 +1162,10 @@ async def _render_session_detail(
     from ..work_overview import work_href
     from .work_view import (
         chat_map_strip,
-        chat_work_actions,
         chat_work_id,
         note_work_opened,
         note_work_visited,
+        render_chat_work_actions,
     )
 
     work_id = chat_work_id(
@@ -1154,16 +1175,25 @@ async def _render_session_detail(
         wanted=request.query_params.get("work", ""),
     )
     work_path = work_href(work_id) if work_id is not None else None
-    # The Work's own buttons under the chat's Issue/PR chips (#2972), read once on load.
-    work_card, work_buttons = chat_work_actions(
-        request.app,
-        work_id,
-        (state.chat_path_for_session(session.key), f"/sessions/{session.key}"),
-    )
+    # The Work's own buttons under the chat's Issue/PR chips (#2972), then live (#6126).
+    work_buttons = render_chat_work_actions(templates, request.app, work_id, session.key)
     if work_id is not None:
         note_work_opened(request.app, work_id)
         if visit:
             note_work_visited(request.app, work_id)
+    # The Work itself, for a phone to dock the chat on and for a desktop's middle column
+    # (#6187), so neither asks for it separately. A chat opened in place names the header when
+    # its Work is not on the page yet.
+    times.mode = "in_place" if detail_navigation else "full"
+    page_work = None
+    if (
+        work_id is not None
+        and template == "session.html"
+        and not session_pane
+        and (not detail_navigation or request.headers.get("x-agentdeck-with-work") == "1")
+    ):
+        page_work = await chat_page_work(request, work_id, times)
+        times.lap("work")
     # Continuing in the same account is allowed: the new chat re-reads the source
     # transcript, so it works whether or not the destination account matches.
     continue_chat_accounts = list(controls_context["new_chat_accounts"])
@@ -1172,7 +1202,20 @@ async def _render_session_detail(
     )
     # "Also post to issue" (#2416) is offered only when the chat belongs to exactly one Work.
     issue_post_target = issue_post.issue_post_target(state, session.key)
+    can_inject = request.app.state.config.inject.enabled and (
+        Capability.INJECT in session.capabilities
+        or request.app.state.injector.can_queue(session.key)
+        # A send while the runtime restarts is held for it (#2847).
+        or provider.runtime_unreachable(account, session)
+    )
     times.lap("context")
+    suggestions = ()
+    if can_inject and template == "session.html":
+        # Keep the scan separate from the embedded Work's frozen deadline trace.
+        with timing_span(request, "suggestions"):
+            suggestions = await _page_thread(times, composer_suggestions, account, session.cwd)
+        times.lap("suggestions")
+        times.embedded = f"{times.embedded} {times.trace()}".strip()
     resp = templates.TemplateResponse(
         request,
         template,
@@ -1204,9 +1247,9 @@ async def _render_session_detail(
             "work_path": work_path,
             "work_column_path": None if detail_navigation else work_path,
             "work_id": work_id,
+            "page_work": page_work,
             # Opened just now: the top bar's list leaves it out before the rebuild has (#3289).
             "seen_now": (work_id,) if work_id is not None else (),
-            "work_card": work_card,
             "work_buttons": work_buttons,
             # A wayfinder ticket's chat (#3696): its map above the question form.
             "map_strip": chat_map_strip(request.app, work_id),
@@ -1226,15 +1269,7 @@ async def _render_session_detail(
             # Its address as cards and jumps link it, which may differ from this page's
             # (#4959: a link to it from a page open over it closes that page).
             "deck_chat_path": state.chat_path_for_session(session.key) if is_deck_chat else "",
-            "can_inject": (
-                request.app.state.config.inject.enabled
-                and (
-                    Capability.INJECT in session.capabilities
-                    or request.app.state.injector.can_queue(session.key)
-                    # A send while the runtime restarts is held for it (#2847).
-                    or provider.runtime_unreachable(account, session)
-                )
-            ),
+            "can_inject": can_inject,
             "inject_max_chars": request.app.state.config.inject.max_message_chars,
             "cold_chat": _cold_chat(
                 request, account, session, provider, interaction_open=interaction is not None
@@ -1243,9 +1278,7 @@ async def _render_session_detail(
             "issue_post_notice": issue_post.notice(
                 getattr(request.app.state, "control_db", None), issue_post_target
             ),
-            "composer_suggestions": [
-                asdict(item) for item in composer_suggestions(account, session.cwd)
-            ],
+            "composer_suggestions": [asdict(item) for item in suggestions],
             "composer_phrases": composer_phrases(get_db(request)),
             **session_title_context(request, effective_session),
             "permission_prompts_available": (
@@ -1307,13 +1340,16 @@ async def _render_session_detail(
     # The same URL answers with and without the deck sidebar depending on this
     # header. Say so, so no cache can hand the sidebar-less body to a plain
     # visit — a chat page with no list under it has no way back (#2047).
-    resp.headers["Vary"] = "X-AgentDeck-Session-Navigation"
+    resp.headers["Vary"] = "X-AgentDeck-Session-Navigation, X-AgentDeck-With-Work"
     times.lap("render")
-    if not detail_navigation:
-        # The in-page open has its own timing header (``action_timing``); this is the full
-        # page a phone or a fresh tab loads.
+    if not session_pane:
+        # In-place opens have their own action timing header, but need the same slow log.
         _note_slow_page(
-            resp, "chat page", session.key, times, header=action_timing(request) is None
+            resp,
+            "chat page",
+            session.key,
+            times,
+            header=not detail_navigation and action_timing(request) is None,
         )
     return resp
 

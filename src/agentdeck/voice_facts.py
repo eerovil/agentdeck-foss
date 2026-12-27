@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, NamedTuple
 
 #: The front-page sections told besides the Works that wait for the owner.
-RUNNING = ("active", "waiting", "live", "trying")
+RUNNING = ("active", "waiting", "live")
 MAX_WAITING = 10
 MAX_RUNNING = 15
 MAX_MERGED = 25

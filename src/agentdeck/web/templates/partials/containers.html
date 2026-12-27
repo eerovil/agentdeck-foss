@@ -9,7 +9,8 @@
   {% else %}
   <p class="muted small">
     Read {{ report.at | reltime_ago }}. A container an agent chat started is stopped once every
-    Work it belongs to is finished, or its chats were idle a day; one with no owner, or whose
+    Work it belongs to is finished, or closed with its chats quiet a while, or its chats were
+    idle a day; one with no owner, or whose
     chats the deck no longer shows, is listed here and stopped only by a press.
     {%- if report.error %} Last read failed: {{ report.error }}{% endif %}
   </p>

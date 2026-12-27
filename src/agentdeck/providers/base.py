@@ -155,6 +155,16 @@ class NewSessionDefaults(NamedTuple):
 
 
 @dataclass(frozen=True)
+class BackgroundCommand:
+    """A shell command a chat's CLI left running (#6137). ``command`` never reaches a page:
+    only the name of its program does, when the agent gave no description."""
+
+    description: str = ""
+    command: str = ""
+    started_at: datetime | None = None
+
+
+@dataclass(frozen=True)
 class ContextObservation:
     """One provider-versioned context reading for an exact keyed worker leg."""
 
@@ -215,6 +225,13 @@ class SessionProvider(ABC):
         provider name; the default is that every message goes through.
         """
         return None
+
+    def background_commands(
+        self, account: Account, session: Session
+    ) -> tuple[BackgroundCommand, ...]:
+        """The shell commands this chat started that still run; read off the event loop. A
+        provider whose transcript does not say so has none."""
+        return ()
 
     def interactions_unknown(self, account: Account) -> bool:
         """Whether this account's live interactions cannot be read now (#3487).

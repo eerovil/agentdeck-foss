@@ -47,6 +47,7 @@ class IssueFact:
     #: issue. The first assignee's login, lowercased, ``""`` when unassigned, ``None`` unknown.
     assignee: str | None = ""
     is_issue: bool = True
+    closed_at: str = ""
 
 
 def split(ref: str) -> tuple[str, int]:
@@ -117,7 +118,8 @@ class GhGitHub:
         # GitHub always sends ``assignee`` (null when unassigned); an answer without it
         # says nothing about who has the issue, so it is unknown, never "unassigned".
         assignee = assignee_of(data) if "assignee" in data else None
-        return IssueFact(str(data["state"]).lower(), labels, assignee, "pull_request" not in data)
+        state, closed_at = str(data["state"]).lower(), str(data.get("closed_at") or "")
+        return IssueFact(state, labels, assignee, "pull_request" not in data, closed_at)
 
     async def blocked_by(self, issue: str) -> tuple[tuple[str, str], ...] | None:
         repository, number = split(issue)
@@ -343,6 +345,19 @@ def update_outcome(code: int, out: bytes, err: bytes) -> WriteOutcome:
     return WriteOutcome("unknown", {"reason": _message(data, err)})
 
 
+class Conclusion(str):
+    """A check's conclusion that knows its run: a check that fails again on the same commit
+    is a new failure to tell the agent of (#6346)."""
+
+    run: int = 0
+
+    @classmethod
+    def of(cls, text: str, run: object) -> Conclusion:
+        found = cls(text)
+        found.run = int(run or 0)
+        return found
+
+
 def conclusions(runs_pages: list, status_pages: list | dict) -> dict[str, str]:
     """Merge check-run pages and the combined-status pages into ``name -> conclusion``. The
     newest run of a name from one producer (app) is the one GitHub made last (highest id): a
@@ -362,10 +377,10 @@ def conclusions(runs_pages: list, status_pages: list | dict) -> dict[str, str]:
                 conclusion = str(run.get("conclusion") or "pending").lower()
             newest[key] = (started, conclusion)
     out: dict[str, str] = {}
-    for (name, _app), (_, conclusion) in newest.items():
+    for (name, _app), (run, conclusion) in newest.items():
         # The same name from two producers: the worse one counts.
         if name not in out or _RANK.get(conclusion, 1) > _RANK.get(out[name], 1):
-            out[name] = conclusion
+            out[name] = Conclusion.of(conclusion, run)
     pages = [status_pages] if isinstance(status_pages, dict) else status_pages
     statuses = [st for page in pages if isinstance(page, dict) for st in page.get("statuses") or []]
     for status in statuses:
@@ -374,7 +389,7 @@ def conclusions(runs_pages: list, status_pages: list | dict) -> dict[str, str]:
         state = "failure" if state == "error" else state
         if name and _RANK.get(state, 1) > _RANK.get(out.get(name, "success"), 1):
             # A check run and a status of the same name: the worse one counts.
-            out[name] = state
+            out[name] = Conclusion.of(state, status.get("id"))
         elif name and name not in out:
-            out[name] = state
+            out[name] = Conclusion.of(state, status.get("id"))
     return out

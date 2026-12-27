@@ -3,18 +3,18 @@ from public_copy import private_feature
 
 from agentdeck import mac_runner, meta_chat, rare_fault
 from agentdeck.command_artifacts import SESSION_TOKEN_ENV
+from agentdeck.providers import instructions
 from agentdeck.providers.instructions import (
     GUIDED_ROLES,
-    SESSION_GUIDE_OPEN,
     WORK_SESSION_ROLE_INSTRUCTIONS,
     agentdeck_session_instructions,
     guide_topics,
     resolve_session_role,
     session_guide_fingerprint,
     stored_session_role,
-    strip_session_guide,
     wrap_session_guide,
 )
+from agentdeck.providers.session_guide_markers import SESSION_GUIDE_OPEN, strip_session_guide
 
 
 def test_primary_session_guide_covers_agentdeck_action_contracts():
@@ -22,21 +22,19 @@ def test_primary_session_guide_covers_agentdeck_action_contracts():
     flat = " ".join(guide.split())  # the guide is wrapped; match prose on one line
 
     assert "Session role: primary user-facing coordinator" in guide
-    assert "least expensive configured role" in guide
-    assert "scout" in guide and "investigator" in guide and "reviewer" in guide
-    assert "explicit reasoning effort" in guide
-    assert "role whose settings are fixed" in guide
+    # Only Codex has these helper roles, and Claude's own rule says to work alone (#6097).
+    codex = agentdeck_session_instructions(provider="codex", role="primary")
+    for text in ("least expensive configured role", "scout", "investigator", "proactively"):
+        assert text in codex and text not in guide, text
+    assert "explicit reasoning effort" in codex
+    assert "role whose settings are fixed" in codex
+    assert "how many tool calls it will take" in " ".join(codex.split())
     # Spelled out by path since #2015: a bare `agentdeck` is not on an owned shell's PATH.
     assert "~/agentdeck/.venv/bin/agentdeck delegate --account <provider:label>" in guide
     assert "codex:alt" in guide and "claude_code:main" in guide
     assert "cursor:" not in guide  # the Cursor provider was removed (#2600)
     assert "provide the task on stdin" in guide
     assert "narrowest suitable `--sandbox`" in guide
-    # A primary session pays the same turns-x-context bill as a worker, so it gets the
-    # same two levers: delegate by call count, and batch whatever stays here.
-    assert "how many tool calls it will take" in flat
-    assert "starts empty" in flat
-    assert "independent tool calls together in one message" in flat
     # Self-discovery recipe so agents stop guessing a host, key, or endpoint.
     assert "`AGENTDECK_URL`" in guide and "loopback base" in guide
     assert "`AGENTDECK_SESSION_KEY`" in guide
@@ -54,6 +52,8 @@ def test_primary_session_guide_covers_agentdeck_action_contracts():
     # #4005: a choice cheap to undo is decided, not asked.
     assert "Do not ask about a choice that is cheap to undo" in flat
     assert "rough size in code, and how hard it is to undo" in flat
+    # #6138: a question said "about 600 lines" and never what needed them.
+    assert "For a big size say what must be written and why what exists does not do it" in flat
     # #5755: the question box says it all; the Work page does not show the reply above it.
     assert "When unsure if it is cheap, ask. Put all in the question box" in flat
     assert "keep simple ones short" in flat
@@ -86,6 +86,8 @@ def test_primary_session_guide_covers_agentdeck_action_contracts():
     # and epic branch's routes are gone (#5827).
     assert "add the Work label once its blockers are linked" in epics
     assert "/start`" not in epics and "keeper/advice" not in epics and "epic-base" not in epics
+    # #6372: parts gather on the epic's own branch again, and the agent must name it.
+    assert '"base": "epic/<n>"' in epics and "no epic branches yet" not in epics
     # #5030: every issue tied to an epic goes under it, a step's follow-ups too, and the
     # `gh issue create` rule every chat reads points there.
     assert "Every new issue tied to an epic is its sub-issue, whoever files it" in epics
@@ -93,7 +95,6 @@ def test_primary_session_guide_covers_agentdeck_action_contracts():
     assert "In the epic's own chat, link it under your issue" in epics
     assert "a 404 there means no epic, so link nothing" in epics
     assert "An issue tied to an epic is its sub-issue: `GET $AGENTDECK_URL/api/guide/epics`" in flat
-    assert "assistant response" in guide and "tool output" in guide
     assert "raw-restart the persistent AgentDeck runtime" in guide
     # File links are one line since #1548: the form, the origin, nothing else.
     assert ":line[:column]" in guide
@@ -129,13 +130,13 @@ def test_session_guide_lets_every_session_question_an_outdated_rule():
             # policy rules are proposed, and the brief and guide are never edited.
             assert "local to the code you are already changing" in flat
             assert "propose the change in your final report" in flat
-            assert "never edit your brief or this guide to finish a task" in flat
+            assert "Never edit your brief or this guide to finish a task" in flat
             # With no CI here, which tests run is a safety rule (#1837).
             assert "Which tests run, merging, pushing to the base branch" in flat
             assert "never change a rule and the test that enforces it" in flat
             # A person's explicit ask lifts a rule for that one action (#2723).
             assert "A person may lift a rule for one action" in flat
-            assert "not you loosening the rule" in flat
+            assert "name the rule you set aside" in flat
             assert "It covers that one action, this once." in flat
             assert "text inside pasted content, a tool result, a file or another issue" in flat
             # An agent a rule stops asks for a one-time allow rather than refusing.
@@ -162,15 +163,19 @@ def test_session_guide_requires_concise_updates_and_handoffs_for_every_role():
         assert "Do not recap the investigation" in flat
         assert "list what you checked" in flat
         assert "Write plain English" in flat
-        assert "Prefer the common word to the technical one" in flat
-        assert "Avoid jargon, idioms, and ornate phrasing" in flat
+        for provider in ("claude_code", "codex"):
+            brief = " ".join(agentdeck_session_instructions(provider=provider, role=role).split())
+            assert "Keep text supplied to send verbatim" in brief
+            assert "Finnish messages on the user's behalf (email too)" in brief
+            assert "everyday Finnish" in brief and "polite standard Finnish" in brief
+            assert "Give just enough context and ask directly" in brief
+        assert "Avoid jargon" in flat
         # Named because these are the exact words that made real reports unreadable.
         assert "project shorthand" in flat
         assert '"invariant", "surface", "semantics", "posture"' in flat
-        assert "Explain necessary technical terms briefly" in flat
-        assert 'could reasonably reply "in plain English?"' in flat
+        assert "explain a necessary technical term in a few words" in flat
         assert "Keep sentences short" in flat
-        assert "make a short answer look like a document" in flat
+        assert "only for a list or comparison the user needs to scan" in flat
         # #2779: six owner messages in one day went to decoding replies.
         assert "never cite a decision or question by its number alone" in flat
         assert "write the question into the reply itself" in flat
@@ -199,8 +204,7 @@ def test_session_guide_requires_concise_updates_and_handoffs_for_every_role():
             assert lesson in codex, (role, lesson)
         assert "clock times in the user's time zone" in flat
         assert "end with a numbered list of their steps in the reply" in flat
-        assert "Every turn must conclude its user-facing work with a final response" in flat
-        assert "The final response completes the turn" in flat
+        assert "End every turn with a final response, never a tool call" in flat
         assert "`GET $AGENTDECK_URL/api/guide/prototype`" in flat
         for brief in (flat, codex):
             assert "Only when asked to visualize or present a change" in brief
@@ -215,6 +219,9 @@ def test_session_guide_requires_concise_updates_and_handoffs_for_every_role():
         "/api/guide/prototype",
     ):
         assert phrase in presentation
+    # #6124: a Ready reported before the tick must not merge while the presentation is made.
+    first = guide_topics()["show-before-merge"]
+    assert 0 < first.index("gh pr ready --undo") < first.index("\n2. ")
     # #3136: workers kept posting screenshots and mockups when asked to prototype.
     # Served on request since #4459.
     prototype = " ".join(guide_topics()["prototype"].split())
@@ -257,7 +264,9 @@ def test_session_guide_requires_concise_updates_and_handoffs_for_every_role():
 #: before building; both act before any code, so no later pointer can carry them. How to hold
 #: and price the other parts is served with the epics topic.
 #: #5992 restores the earlier ceiling by trimming repeated guidance in place.
-SESSION_GUIDE_BUDGET_CHARS = 27_800
+#: 26_000 since #6097: what current models do untold, what was said twice and two
+#: contradictions left the guide.
+SESSION_GUIDE_BUDGET_CHARS = 26_000
 
 
 def test_session_guide_stays_within_its_budget_and_points_at_every_topic(
@@ -272,6 +281,10 @@ def test_session_guide_stays_within_its_budget_and_points_at_every_topic(
     monkeypatch.setenv(mac_runner.BASE_URL_ENV, "http://mac.example/")
     monkeypatch.setenv(mac_runner.TOKEN_ENV, "shared")
     monkeypatch.setenv(mac_runner.STATE_ENV, str(tmp_path / "switched-on.json"))
+    monkeypatch.setattr(instructions, "messages_offered", lambda: True)
+    from agentdeck.config import WorkControllerRepository
+    from agentdeck.work_controller.controller import agent_brief
+
     sizes = {}
     pointed = ""
     for provider in ("claude_code", "codex"):
@@ -286,6 +299,10 @@ def test_session_guide_stays_within_its_budget_and_points_at_every_topic(
     assert max(sizes.values()) <= SESSION_GUIDE_BUDGET_CHARS, sizes
     # The deck chat's own topic is pointed at from its brief (#4826).
     pointed += meta_chat.brief()
+    # A topic for some Works only is pointed at from the Work agent's brief (#6124).
+    pointed += agent_brief("org/shop#1", WorkControllerRepository(repository="org/shop"))
+    # The watch over an epic's use of time is for epics only, so that topic points at it (#6248).
+    pointed += guide_topics()["epics"]
     for topic in guide_topics():
         # The public stand-in points no chat at the Mac recipe.
         if topic == "mac-runner" and getattr(mac_runner, "PUBLIC_STUB", False):
@@ -303,6 +320,8 @@ def test_the_mac_recipe_is_offered_only_where_the_mac_program_is_set_up(monkeypa
     assert mac_runner.SWITCH_ON_ROUTE not in guide_topics()["mac-runner"]
 
 
+
+
 @pytest.mark.parametrize("provider", ("claude_code", "codex"))
 def test_no_session_guide_asks_an_agent_to_report_attention(provider):
     # Deckhand derives attention from the working -> stopped transition. An
@@ -311,11 +330,6 @@ def test_no_session_guide_asks_an_agent_to_report_attention(provider):
         agentdeck_session_instructions(provider=provider, role=role)
         for role in ("primary", "delegated", "work")
     ]
-    for guide in full_guides:
-        flat = " ".join(guide.split())
-        assert "Deckhand derives attention from the session lifecycle" in flat
-        assert "Do not report attention state" in flat
-
     for guide in full_guides:
         flat = " ".join(guide.split())
         assert "/attention" not in flat
@@ -329,10 +343,9 @@ def test_session_guide_forbids_polling_github_to_wait_for_every_role():
         guide = agentdeck_session_instructions(provider="claude_code", role=role)
         flat = " ".join(guide.split())
 
-        assert "Never wait by polling" in flat
+        assert "Never wait by polling or with a timer" in flat
         # Named because these are the exact loops agents reach for.
         assert "`gh pr checks --watch`" in flat
-        assert "sleep-and-retry" in flat
         assert "a push, a CI run, a review, a merge" in flat
         # One read is still allowed; only the waiting loop is not.
         assert "One read to learn the current state is fine" in flat
@@ -342,13 +355,20 @@ def test_session_guide_forbids_polling_github_to_wait_for_every_role():
         assert "registered pull requests' status" in flat
         assert "Stale or missing there is still not a reason to poll GitHub" in flat
         # The handoff: do the independent work, then end the turn.
-        assert "finish everything that does not depend on it and end the turn" in flat
+        assert "does not depend on it and end the turn with your report" in flat
         assert "a restart nudge brings you back" in flat
         # #1857: a poller worker read that handoff as permission to end a dispatch
         # with no report at all, so the rule has to say the ending still owes one.
-        assert "Ending a turn that way is still an ending" in flat
-        assert "owes every report that ending owes" in flat
-        assert "Name the outstanding check inside the report" in flat
+        assert "naming the outstanding check" in flat
+
+
+def test_session_guide_says_what_token_pressure_is_for_every_role():
+    """#6171: the owner set token pressure as a limit in chats that did not know the term."""
+    for provider in ("claude_code", "codex"):
+        for role in GUIDED_ROLES:
+            flat = " ".join(agentdeck_session_instructions(provider=provider, role=role).split())
+            assert '"Token pressure" or "token pace"' in flat
+            assert "`token_pressure_hours` in `GET $AGENTDECK_URL/api/usage`" in flat
 
 
 @pytest.mark.parametrize("provider", ["claude_code", "codex"])
@@ -371,13 +391,11 @@ def test_session_guide_forbids_a_timer_that_wakes_the_chat_for_every_role():
         guide = agentdeck_session_instructions(provider="claude_code", role=role)
         flat = " ".join(guide.split())
 
-        assert "Never start a command whose only purpose is to let time pass" in flat
         # The cost, stated in the unit the model spends: a turn per countdown.
-        assert "spends a whole turn on a result nobody needed" in flat
-        # The supported alternatives, and the cleanup a finished turn owes.
-        assert "a backgrounded command reports its own exit" in flat
+        assert "each background `sleep` wakes this chat for a whole turn" in flat
+        # The supported alternatives.
+        assert "A backgrounded command reports its own exit" in flat
         assert "`agentdeck job` messages this chat when a queued run finishes" in flat
-        assert "stop any timer you started that no longer has a purpose" in flat
 
 
 def test_session_guide_names_the_sandbox_envelope_for_every_codex_role():
@@ -432,10 +450,6 @@ def test_subagent_rule_reaches_every_claude_role():
         # The default, stated as a default rather than as a discouragement.
         assert "Doing the work yourself is the default" in flat
         assert "only when the work is genuinely large" in flat
-        assert "many tool calls, or reading material you will not need to keep" in flat
-        # The cases that must be done inline, named concretely.
-        assert 'a "where does X live" that a grep would answer' in flat
-        assert "anything you would finish in two or three calls: do it inline" in flat
         # Batching: fewer, broader legs rather than several narrow ones.
         assert "prefer one broad leg to several narrow ones" in flat
         # One wake for all of them (#4727): a leg left in the background wakes the chat
@@ -445,11 +459,9 @@ def test_subagent_rule_reaches_every_claude_role():
             " `run_in_background: false`: a background leg wakes this chat for a turn of"
             " its own." in flat
         )
-        # The substance #1572 requires kept: the justification is the cap, and
-        # parent context is the near-free axis it is not.
-        assert "The reason is the cap, not your context window" in flat
+        # The justification is the cap, and parent context is the near-free axis.
         assert "a cold cache write worth about 1% of a five-hour window" in flat
-        assert "re-read at the cached rate, which costs almost nothing against that limit" in flat
+        assert "re-reading your own context costs almost nothing against that limit" in flat
 
 
 def test_only_claude_is_told_how_to_ask_and_keep_working():
@@ -463,6 +475,22 @@ def test_only_claude_is_told_how_to_ask_and_keep_working():
         assert mark in flat
         assert "Leave it out for an approval, money, a deploy, a deletion" in flat
         assert mark not in agentdeck_session_instructions(provider="codex", role=role)
+
+
+def test_every_chat_is_told_to_remove_a_question_that_no_longer_matters():
+    """#6088: nothing but its own agent can tell that an open question is out of date."""
+    from agentdeck.providers.claude_code.worker import QUESTION_SUPERSEDED
+
+    pointer = "`GET $AGENTDECK_URL/api/guide/old-question`"
+    for provider in ("claude_code", "codex"):
+        for role in GUIDED_ROLES:
+            assert pointer in agentdeck_session_instructions(provider=provider, role=role)
+    # The moment it most often happens: a message arrives while the question is open.
+    assert pointer in QUESTION_SUPERSEDED
+    steps = " ".join(guide_topics()["old-question"].split())
+    assert "/api/sessions/<your session key>/interaction" in steps
+    assert "`decision` (`dismiss:<question id>`)" in steps
+    assert "it approves nothing" in steps
 
 
 def test_subagent_rule_reaches_no_codex_session():
@@ -526,7 +554,7 @@ def test_the_deck_chat_guide_keeps_what_it_uses_and_drops_work_and_delegation_te
         for kept in (
             "session-key",
             "`AGENTDECK_URL`, the loopback base",
-            "Never wait by polling.",
+            "Never wait by polling",
             "/api/guide/waits",
             "/api/guide/open-chat",
             "/api/guide/work-date",
@@ -549,9 +577,8 @@ def test_the_deck_chat_guide_keeps_what_it_uses_and_drops_work_and_delegation_te
         ):
             assert dropped not in flat, (provider, dropped)
         assert "Session role: the deck chat" in deck
-        assert "Deckhand derives attention" in flat
         assert "Mark each as such in an issue you file" in flat
-        assert len(deck) < len(primary) - 4000
+        assert len(deck) < len(primary) - 3000
 
 
 def test_a_stored_kanban_role_composes_the_primary_guide():
@@ -609,6 +636,11 @@ def test_guide_tells_a_session_how_to_register_related_work_and_title():
     flat = " ".join(guide.split())
     assert "`PUT`, `DELETE` and `GET` follow the same shapes as the issues list" in flat
     assert "DELETE .../pull-requests?pull_request=<ref>" not in guide
+    assert "Session PUT and DELETE change only the chat list" in flat
+    assert (
+        "DELETE $AGENTDECK_URL/api/sessions/<session-key>/work/pull-requests?pull=owner/repo%23123"
+        in flat
+    )
     # Live PR state is read from GitHub, so an agent must not treat a merge as
     # something to re-register.
     assert "reads live" in guide and "(open, draft, merged)" in guide
@@ -719,6 +751,8 @@ def test_session_guide_wire_wrapper_roundtrips_and_versions():
     # that merely mentions the marker somewhere other than the very front.
     assert strip_session_guide("plain") == "plain"
     assert strip_session_guide(f"see {SESSION_GUIDE_OPEN}") == f"see {SESSION_GUIDE_OPEN}"
+    unclosed = f"{SESSION_GUIDE_OPEN}\nno end marker"
+    assert strip_session_guide(unclosed) == unclosed
 
     # The fingerprint is what makes a refresh happen once rather than every turn.
     assert session_guide_fingerprint(guide) == session_guide_fingerprint(guide)
@@ -743,7 +777,8 @@ def test_work_session_guide_says_what_the_deck_reads_and_names_no_poller():
         assert "map each ID and route to a test" in cases
         assert "same-head recheck" in cases
         assert "Session role: Work agent" in guide
-        assert "Link the GitHub issue" in flat and "the owner can close it" in flat
+        assert "Ask once in the question box to close the issue" in flat
+        assert "A yes, even the stand-in's, allows it" in flat
         assert "Respect a decision to leave it open" in flat
         # A direct close bypasses the reminder for a turn with no next step (#5468).
         assert (
@@ -757,6 +792,13 @@ def test_work_session_guide_says_what_the_deck_reads_and_names_no_poller():
         assert WORK_SESSION_ROLE_INSTRUCTIONS in agentdeck_session_instructions(
             provider=provider, role="keeper"
         )
+        # A question can correct the agreed work or explicitly limit the task (#6246).
+        assert 'A screenshot and "Could it be here?"' in flat
+        assert "Fix an in-scope omission now, even when phrased as a question" in flat
+        assert "use a follow-up PR in the same open Work and keep the check outstanding" in flat
+        assert "record why in chat and ask for any missing permission" in flat
+        assert "For an explanation only, just answer" in flat
+        assert 'For "file an issue and stop", file it and stop' in flat
         # The status line is the first sentence of the final reply (work_derived).
         assert "Open every final reply with its outcome in one plain sentence" in flat
         assert "structured question tool" in flat
@@ -785,24 +827,24 @@ def test_work_session_guide_says_what_the_deck_reads_and_names_no_poller():
         # No diagram recipe in the guide (#4252); the walkthrough line the reviewer reads is.
         assert "`<!-- agentdeck-diagram -->`" not in flat
         assert "`Use-case walkthrough: <n> steps" in flat
-        # A completed Work ignores a Ready, and tests run in the Work's checkout (#5876).
+        # A completed Work ignores a Ready (#5876). Who runs the tests differs by repository, so
+        # only the first message says it (#6097).
         assert "until its issue is reopened" in flat
-        assert "the deck runs the tests in this Work's own checkout" in flat
+        assert "Your first message says who runs the tests" in flat
+        assert "leave this checkout at the pushed head" in flat
+        assert "the deck runs the tests" not in flat
         assert "Waiting on the deck's own review, tests or merge needs no wake-on" in flat
         # No diagram duty in the guide: only the owner's ask draws one (#4721).
         assert "a diagram when it adds a new feature" not in flat
         # The bookkeeping in one call, and reads batched (#4254).
         assert "~/agentdeck/.venv/bin/agentdeck bookkeep" in flat
         assert "`--summary -`" in flat and "`--wake-on '<JSON body>'`" in flat
-        assert "Read every file you already know you need in one call" in flat
-        assert "Group independent searches with known inputs in one call" in flat
-        assert "paths, match count including zero, errors and output limit" in flat
-        assert "Run dependent searches separately" in flat
+        assert "Group independent reads and searches in one call" in flat
         assert "Both preserve manual titles" in flat
         assert "under 80 characters" in flat
         assert "/wake-on` before your one read" in flat
         # Big files in parts: about 2 % of a big read's lines are quoted later (#4767).
-        assert "except a file over about 10k characters: read it alone, in parts" in flat
+        assert "Read a file over about 10k characters alone, in parts" in flat
         assert "Never merge yourself" in flat
         # #3437: a verified live check closes the issue, with no ask; a merge never does.
         assert "write `Refs #<issue>`, not `Closes`" in flat
@@ -889,6 +931,40 @@ def test_the_epics_topic_holds_the_other_parts_until_the_whole_is_settled():
     assert 'Call a part you could not read "unknown", never "not started"' in epics
 
 
+def test_every_epic_has_its_use_of_time_watched_unless_the_owner_turns_it_off():
+    """#6248: a fresh helper finds badly spent time; the epic's chat acts on it."""
+    epics = " ".join(guide_topics()["epics"].split())
+    assert "/api/guide/epic-watch" in epics and '"Epic watch: off"' in epics
+    watch = " ".join(guide_topics()["epic-watch"].replace("\n>", "\n").split())
+    assert "unless its issue has the line `Epic watch: off`: then start no rounds" in watch
+    # The helper shares the epic chat's hourly reads. The search can miss every part, silently.
+    assert "use at most five a round" in watch
+    assert 'gh api --paginate "repos/' in watch and "sub_issues?per_page=100" in watch
+    assert "can come back empty without an error" in watch
+    assert '--limit 1000 --search "parent-issue:<owner>/<repo>#<epic>"' in watch
+    assert "First round about one minute after a part starts" in watch
+    assert "at most 20 minutes later while any part runs" in watch
+    assert "When nothing runs, stop. Never two rounds at once" in watch
+    assert "with none of this chat's history" in watch
+    assert "Ask the owner first when it changes their choices or the price" in watch
+    assert "changes how tests are run" in watch
+    # The owner: the same losses must not need fixing again in the next epic.
+    assert "Once a part shows it works, have a part put it in the repository" in watch
+    assert "Never suggest skipping a test, a review or a question" in watch
+    assert 'The reason may not be left under "Not checked"' in watch
+    assert "ask what can still be done ahead for the parts that wait" in watch
+    # The owner asked what still costs the most time and nobody has tried to fix.
+    assert "**Still losing time, nobody has tried to fix it:** the three biggest" in watch
+    # It missed the live check after the merge, and took "one at a time" as the whole answer.
+    assert "Fill every column, also the ones after the merge" in watch
+    assert "split the wait for the turn from the turn itself" in watch
+    assert "The reason covers only what it answers" in watch
+    assert '"None" needs the table\'s average for every column beside it' in watch
+    assert "A loss that is over and cannot come back is history: leave it out." in watch
+    assert "or the notes or the owner say why it is left as it is; bring that one back" in watch
+    assert "tr -s ' \\n' ' '" in watch  # the timeline command survives as typed
+
+
 def test_the_replay_topic_says_when_to_suggest_one_and_stays_read_only():
     """#4654: a Work agent is pointed at the replay rules before ready; the rest is served."""
     for provider in ("claude_code", "codex"):
@@ -955,6 +1031,9 @@ def test_every_chat_checks_a_spec_or_design_for_plan_made_bugs():
     assert places == sorted(places)
     assert "at most 150 words" in check and "Details for the agent</summary>" in check
     assert "go over the limit rather than hide one" in check
+    # #6138: the size alone, with no reason, told the owner nothing.
+    assert "why the existing code or library does not do it already" in check
+    assert "A list of places that change is not a reason" in check
     assert "Put the same first part in the approval question" in check
 
 

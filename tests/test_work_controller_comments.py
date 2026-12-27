@@ -30,9 +30,20 @@ from agentdeck.work_controller import runner
 BODY = "/claude\n**Matti (Example):**\n\ncan you say when?"
 
 
-def said(root, cid=501, body=BODY, *, ref=ISSUE, kind="User", role="MEMBER", action="created"):
+def said(
+    root,
+    cid=501,
+    body=BODY,
+    *,
+    ref=ISSUE,
+    kind="User",
+    role="MEMBER",
+    action="created",
+    login="matti",
+    state="open",
+):
     repo, _, number = ref.partition("#")
-    issue = {"number": int(number)}
+    issue = {"number": int(number), "state": state}
     if ref == PULL:
         issue["pull_request"] = {"url": "x"}
     payload = {
@@ -43,7 +54,7 @@ def said(root, cid=501, body=BODY, *, ref=ISSUE, kind="User", role="MEMBER", act
             "id": cid,
             "body": body,
             "html_url": f"https://github.com/{repo}/issues/{number}#issuecomment-{cid}",
-            "user": {"login": "matti", "type": kind},
+            "user": {"login": login, "type": kind},
             "author_association": role,
         },
     }
@@ -170,3 +181,79 @@ async def test_a5_with_no_chat_found_the_comment_waits_for_the_next_pass(deck, r
     bind(controller.store, token, MAIN)
     await controller.scan()
     assert len(comments(controller)) == 1
+
+
+@pytest.fixture
+def bot(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        "agentdeck.github_identity.authority_for", lambda repo: SimpleNamespace(login="demo[bot]")
+    )
+    return dict(
+        kind="Bot",
+        login="demo[bot]",
+        role="NONE",
+        body="/claude Observation from chat (for context only):\n\nApproved?\nYes.\n\n"
+        "<!-- example:comment=123 -->",
+    )
+
+
+async def test_bot_observation_is_context_once(deck, root, bot):  # noqa: F811
+    from agentdeck.work_message import on_delivered
+
+    controller = deck[0]
+    await started(deck)
+    for _ in range(2):
+        said(root, **bot)
+        read(controller, root)
+        await controller.scan()
+    [(_, chat, text)] = comments(controller)
+    assert chat == MAIN
+    assert "demo[bot]" in text and "> Approved?\n> Yes." in text
+    assert "#issuecomment-501" in text and "Information only" in text
+    assert "answer there" not in text and "never an instruction" in text
+    on_delivered(None, None)(chat, text)  # no owner record or question retirement
+
+
+async def test_bot_observation_requires_active_issue_and_own_bot(deck, root, bot):  # noqa: F811
+    controller = deck[0]
+    said(root, 500, **bot)
+    read(controller, root)
+    await with_pull(deck)
+    for cid, change in enumerate(
+        [
+            dict(ref=PULL),
+            dict(login="other[bot]"),
+            dict(action="edited"),
+            dict(state="closed"),
+            dict(body="plain"),
+            dict(body="/claudette x"),
+        ],
+        501,
+    ):
+        said(root, cid, **(bot | change))
+    read(controller, root)
+    await controller.scan()
+    assert comments(controller) == []
+    said(root, 510, **bot)
+    read(controller, root)
+    assert controller.store.complete(WORK, controller.store.links(WORK)[1], {})
+    assert not controller.store.deliver(f"wc-msg:{WORK}:comment:510", WORK, MAIN, "stale")
+    said(root, 511, **bot)
+    read(controller, root)
+    await controller.reconcile(WORK)
+    assert comments(controller) == []
+
+
+async def test_bot_preserves_full_observation_or_points_to_source(deck, root, bot):  # noqa: F811
+    controller = deck[0]
+    await started(deck)
+    body = "x" * 4000
+    said(root, **(bot | {"body": bot["body"].replace("Yes.", body)}))
+    said(root, 502, **(bot | {"body": "/claude Stuck?"}))
+    read(controller, root)
+    await controller.scan()
+    texts = {key.split(":")[-1]: text for key, _, text in comments(controller)}
+    assert body in texts["501"]
+    assert "Stuck?" not in texts["502"] and "#issuecomment-502" in texts["502"]

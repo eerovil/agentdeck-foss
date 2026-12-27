@@ -45,6 +45,7 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -182,7 +183,6 @@ class SlotLeases:
             fd = try_take_slot(self._slots()) if memory_ok else None
             self.short_of_memory = not memory_ok
             if fd is not None:
-                self._memory.admit()
                 now = self._clock()
                 lease = Lease(
                     id=uuid.uuid4().hex[:12],
@@ -193,6 +193,7 @@ class SlotLeases:
                 )
                 self._leases[lease.id] = lease
                 self._fds[lease.id] = fd
+                self._memory.admit(partial(self._leases.__contains__, lease.id))
                 log.info("slot lease %s taken (%s)", lease.id, lease.label or "unlabelled")
                 return lease
             if self._clock() >= deadline:

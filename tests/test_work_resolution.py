@@ -256,20 +256,21 @@ async def test_renaming_shows_on_the_work_page_and_the_front_page_and_clearing_r
     app = deck
     client = TestClient(app)
     page = client.get(work_href(WORK_ID)).text
-    assert "From GitHub" in page and "data-work-rename-open" in page and "data-work-rename" in page
+    assert "From GitHub" in page and "data-work-rename" in page
+    assert 'popovertarget="work-more"' in page
 
     response = _rename(client, title="  My   Work ", action="save")
 
     assert response.status_code == 200 and 'data-wd-receipt="sent"' in response.text
     assert app.state.control_db.work_titles() == {WORK_ID: "My Work"}
     page = client.get(work_href(WORK_ID)).text
-    assert '<h1 class="wd-title">My Work<button' in page and 'value="My Work"' in page
+    assert '<h1 class="wd-title">My Work</h1>' in page and 'value="My Work"' in page
     assert "<title>eerovil/agentdeck#2147 · My Work" in page
     assert "My Work" in _front_titles(app.state.work_overview.overview)  # the press rebuilt it
 
     assert _rename(client, title="ignored", action="clear").status_code == 200
     assert app.state.control_db.work_titles() == {}
-    assert '<h1 class="wd-title">From GitHub<button' in client.get(work_href(WORK_ID)).text
+    assert '<h1 class="wd-title">From GitHub</h1>' in client.get(work_href(WORK_ID)).text
     assert "From GitHub" in _front_titles(app.state.work_overview.overview)
     assert _NoGh.calls == 0
 
@@ -332,9 +333,9 @@ async def test_the_work_page_shows_the_issues_text_and_folds_a_long_one(deck):
 
 
 @pytest.mark.asyncio
-async def test_the_draft_only_tick_follows_the_issues_text(deck):
-    """#6035: ticked from the issue's line; no tick on a finished Work or one the Controller
-    does not run."""
+async def test_the_ticks_follow_the_issues_text(deck):
+    """#6035, #6124: each ticked from the issue's line; none on a finished Work or one the
+    Controller does not run."""
     from agentdeck import new_work
     from agentdeck.web.work_view import load_work_detail, render_work_sections
     from agentdeck.work_controller.view import ControllerView
@@ -349,11 +350,15 @@ async def test_the_draft_only_tick_follows_the_issues_text(deck):
         shown = dataclasses.replace(detail, card=card, issue_text=held["body"])
         return dict(render_work_sections(deck.state.templates, shown, names=("issue",)))["issue"]
 
-    assert "data-draft-only" in tick() and " checked>" not in tick()
-    held["body"] = f"Do it.\n\n{new_work.DRAFT_ONLY}"
-    assert " checked>" in tick() and new_work.DRAFT_ONLY in tick()
-    assert "data-draft-only" not in tick(controller=None)
-    assert "data-draft-only" not in tick(work_state="done")
+    names = ("draft-only", "show-first")
+    assert all(f'data-issue-tick="{name}"' in tick() for name in names)
+    assert " checked>" not in tick()
+    for name, line in zip(names, (new_work.DRAFT_ONLY, new_work.SHOW_FIRST), strict=True):
+        held["body"] = f"Do it.\n\n{line}"
+        (ticked,) = [form for form in tick().split("<form") if " checked>" in form]
+        assert f'data-issue-tick="{name}"' in ticked
+    assert "data-issue-tick" not in tick(controller=None)
+    assert "data-issue-tick" not in tick(work_state="done")
 
 
 def test_a_pull_requests_own_text_starts_open_only_while_it_waits():
@@ -675,11 +680,17 @@ async def test_the_worker_records_its_live_check_apart_from_the_resolution(tmp_p
     assert put.status_code == 200, "#3220: merged but not running yet"
     assert app.state.control_db.work_live_check(WORK_ID).line == "not live yet: VPS connector"
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as client:
-        bare = await client.put(url, json={"result": "needs_person"})
-        put = await client.put(url, json={"result": "needs_person", "note": "open the cart"})
-    assert bare.status_code == 422 and "needs a note" in bare.json()["detail"], "#4210"
-    assert put.status_code == 200
-    assert app.state.control_db.work_live_check(WORK_ID).line == "open the cart"
+        for result in ("waiting", "needs_action"):
+            assert (await client.put(url, json={"result": result, "note": " "})).status_code == 422
+            put = await client.put(url, json={"result": result, "note": "sign in"})
+            assert put.status_code == 200
+            assert (await client.get(url)).json()["live_check"]["result"] == result
+            assert app.state.control_db.work_live_check(WORK_ID).line.endswith(": sign in")
+        gone = await client.put(url, json={"result": "needs_person", "note": "open the cart"})
+    # #6257: refused with what to do instead, and the earlier result stays.
+    assert gone.status_code == 422
+    assert "record verified and say in the note" in gone.json()["detail"]
+    assert app.state.control_db.work_live_check(WORK_ID).result == "needs_action"
 
 
 @pytest.mark.asyncio
@@ -884,7 +895,7 @@ async def test_a_chat_that_only_mentions_an_issue_cannot_write_its_resolution(tm
 
 @pytest.mark.browser
 @pytest.mark.asyncio
-async def test_the_draft_only_tick_messages_the_agent_and_goes_back_when_refused(
+async def test_an_issue_tick_messages_the_agent_and_goes_back_when_refused(
     tmp_path, monkeypatch
 ):
     """#6035: each tick sends its own message; a refused one leaves the tick as it was."""
@@ -896,12 +907,19 @@ async def test_the_draft_only_tick_messages_the_agent_and_goes_back_when_refused
 
     from agentdeck import new_work
     from agentdeck.web.work_view import WorkDetail
+    from agentdeck.work_controller.view import ControllerView
 
+    replace = dataclasses.replace
     app = _deck(tmp_path, monkeypatch)
     app.state.issues.held_issue_body = lambda *ref: ("Do it.", True)
     await app.state.work_overview.refresh()
-    shown = property(lambda self: new_work.is_draft_only(self.issue_text))
-    monkeypatch.setattr(WorkDetail, "draft_only", shown)
+    # The fixture's Work has no Controller, which offers no tick.
+    real = WorkDetail.issue_ticks.fget
+    running = {"controller": ControllerView(known=True), "work_state": "open"}
+    shown = property(
+        lambda self: real(replace(self, card=replace(self.card, **running)))
+    )
+    monkeypatch.setattr(WorkDetail, "issue_ticks", shown)
     sent, status = [], [202]
 
     async def answer(route):
@@ -917,20 +935,20 @@ async def test_the_draft_only_tick_messages_the_agent_and_goes_back_when_refused
             viewport={"width": 390, "height": 844}, service_workers="block"
         )
         await page.route("**/message", answer)
-        await page.goto(base + work_href(WORK_ID))
-        box = page.locator("[data-draft-only] input[type=checkbox]")
+        await page.goto(base + work_href(WORK_ID) + "#work")
+        box = page.locator("[data-issue-tick=show-first] input[type=checkbox]")
         await box.wait_for()
         await _no_overflow(page, 390)
         if shots := os.environ.get("AGENTDECK_SCREENSHOT_DIR"):
-            await page.screenshot(path=os.path.join(shots, "draft-only-work.png"))
-        result = page.locator("#work-action-result")
+            await page.screenshot(path=os.path.join(shots, "issue-ticks-work.png"))
+        result = page.locator("#work-answer")
         for number, ticked, code in ((1, True, 202), (2, False, 202), (3, False, 409)):
             status[0] = code
             await box.click()
             await result.get_by_text(f"answer {number}").wait_for()
             assert await box.is_checked() is ticked, number
         await browser.close()
-    on, off = new_work.DRAFT_ONLY_ON, new_work.DRAFT_ONLY_OFF
+    on, off = new_work.SHOW_FIRST_ON, new_work.SHOW_FIRST_OFF
     assert [message for message, _ in sent] == [on, off, on]
     assert len({action for _, action in sent}) == 3
 
@@ -959,7 +977,7 @@ async def test_an_edited_issue_swaps_in_formatted_and_stays_open_on_a_phone(tmp_
         await page.add_init_script(
             "document.addEventListener('htmx:sseOpen', () => { window.__sseOpen = true; }, true)"
         )
-        await page.goto(base + work_href(WORK_ID))
+        await page.goto(base + work_href(WORK_ID) + "#work")
         await page.wait_for_function("() => window.__sseOpen === true")
         issue = page.locator("#work-issue")
         link = issue.locator(".wd-issue-preview a")
@@ -1029,7 +1047,7 @@ async def test_rename_a_work_on_a_phone_and_back(tmp_path, monkeypatch):
         await page.add_init_script(
             "document.addEventListener('htmx:sseOpen', () => { window.__sseOpen = true; }, true)"
         )
-        await page.goto(base + work_href(WORK_ID))
+        await page.goto(base + work_href(WORK_ID) + "#work")
         await page.wait_for_load_state("load")  # htmx has wired the form
         # The new name comes back by the page's stream, so it must be connected first.
         title = page.locator("#work-sec-status h1.wd-title")
@@ -1051,18 +1069,18 @@ async def test_rename_a_work_on_a_phone_and_back(tmp_path, monkeypatch):
         await _no_overflow(page, 320)
         await issue.locator("summary").click()
 
-        await page.locator("[data-work-rename-open]").click()
+        await page.locator(".wd-more-open").click()
         box = form.locator('input[name="title"]')
         await box.wait_for()
         await box.fill("Renamed on a phone")
         await form.locator('button[value="save"]').click()
         await page.locator('#work-rename-result [data-wd-receipt="sent"]').wait_for()
-        assert await form.is_hidden()
         # The new name rides back with the receipt (#2864: the page has no stream), not a reload.
         await page.wait_for_function(
             "() => document.querySelector('#work-sec-status h1.wd-title')"
             ".textContent.includes('Renamed on a phone')"
         )
+        assert await box.is_visible()  # the live update left the ⋯ panel open (#6070)
         # Measured until it settles: the swap that brings the name in can still be laying out.
         await page.wait_for_function(
             """(height) => {
@@ -1078,9 +1096,9 @@ async def test_rename_a_work_on_a_phone_and_back(tmp_path, monkeypatch):
         await row.wait_for()
         assert "Renamed on a phone" in await row.text_content()
 
-        await page.goto(base + work_href(WORK_ID))
+        await page.goto(base + work_href(WORK_ID) + "#work")
         await page.wait_for_load_state("load")
-        await page.locator("[data-work-rename-open]").click()
+        await page.locator(".wd-more-open").click()
         await form.locator('button[value="clear"]').click()
         await page.wait_for_function(
             "() => document.querySelector('#work-sec-status h1.wd-title')"

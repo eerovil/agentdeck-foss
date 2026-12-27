@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 import conftest
 import pytest
-from worker_harness import FakeProcess, FakeStdin, FakeStdout  # noqa: F401
+from worker_harness import FakeProcess, FakeStdin, FakeStdout, leave_command_running  # noqa: F401
 from worker_harness import claude_host as _host
 from worker_harness import settle as _settle
 
@@ -936,6 +936,8 @@ async def test_spawn_injects_agentdeck_url_but_not_session_key_when_fresh(tmp_pa
     assert env["AGENTDECK_URL"] == "http://127.0.0.1:8756"
     assert "AGENTDECK_SESSION_KEY" not in env
     assert env["AGENTDECK_GH_CONSUMER"] == "claude_code:test:issue-1"
+    # A test run cut by its own `timeout` keeps its results (#6370).
+    assert "/timeout-shim:" in env["PATH"]
     await host.stop()
 
 
@@ -978,11 +980,13 @@ async def test_spawn_does_not_inherit_another_sessions_identity(tmp_path, monkey
     name *that* session. A fresh worker inheriting them would post and pin as
     its parent — the wrong-identity injection the resume branch avoids."""
     monkeypatch.setenv("AGENTDECK_URL", "http://127.0.0.1:9999")
+    monkeypatch.setenv("AGENTDECK_PUBLIC_URL", "https://live.example")
     monkeypatch.setenv("AGENTDECK_SESSION_KEY", "claude_code:other:sid-parent")
 
     host, spawned = _host(tmp_path, base_url="http://127.0.0.1:8756")
     await host.deliver("issue-1", "work it", cwd=str(tmp_path), delegated=False)
     env = spawned[0]["kwargs"]["env"]
+    assert "AGENTDECK_PUBLIC_URL" not in env
     assert env["AGENTDECK_URL"] == "http://127.0.0.1:8756"  # ours, not the ambient one
     assert "AGENTDECK_SESSION_KEY" not in env
     await host.stop()
@@ -1409,6 +1413,30 @@ async def test_an_idle_worker_is_reclaimed_before_a_stalled_one(tmp_path):
     snap = host.snapshot()
     assert snap["workers"]["idle"]["live"] is False
     assert snap["workers"]["stalled"]["live"] is True
+    await host.stop()
+
+
+@pytest.mark.parametrize("running", ["command", "agent"])
+async def test_a_chat_with_nothing_running_is_reclaimed_before_one_with_work(tmp_path, running):
+    # #6359: the longest-quiet chat lost a test run while another had nothing to lose.
+    host, spawned = _host(tmp_path, max_workers=2)
+    for number, key in enumerate(("working", "free")):
+        await host.deliver(key, "start", cwd=str(tmp_path), delegated=False)
+        await _go_idle(spawned, number)
+        _age_delivery(host, key)
+    host._live["working"].last_event_at -= 500
+    if running == "command":
+        leave_command_running(tmp_path, "sid-auto-1")
+    else:
+        host._live["working"].background_agents["agent-1"] = time.time()
+
+    admitted = await host.deliver("new", "start", cwd=str(tmp_path), delegated=False)
+
+    assert admitted.accepted
+    workers = host.snapshot()["workers"]
+    assert workers["working"]["live"] is True
+    assert workers["free"]["live"] is False
+    assert host.owed_lost_background() == []
     await host.stop()
 
 
@@ -2145,7 +2173,8 @@ async def test_a_keep_working_release_is_claimed_before_it_is_written(tmp_path, 
     await host.stop()
 
 
-async def test_open_questions_stack_and_are_answered_one_at_a_time(tmp_path):
+@pytest.mark.parametrize("standin", [False, True])
+async def test_open_questions_stack_and_are_answered_one_at_a_time(tmp_path, standin):
     # Several questions stay open at once, and any one of them can be answered or
     # dismissed on its own (#3451).
     host, spawned = _host(tmp_path)
@@ -2184,9 +2213,22 @@ async def test_open_questions_stack_and_are_answered_one_at_a_time(tmp_path):
         "issue-1", before["id"], answers={"r1.0": ["a"]}, decision="answer-all"
     )
     assert not result.accepted and view() == before
+    from agentdeck.models import PendingInteraction
+    from agentdeck.standin import digest
+
+    snapshot = PendingInteraction.from_dict(before)
+    stale = await host.answer(
+        "issue-1", before["id"], answers={"r1.0": ["a"]}, decision="standin:stale"
+    )
+    assert not stale.accepted and view() == before
     # Only the older question answered while the turn waits inside the newer one: the
     # whole submit goes back as the newer one's tool answer, naming what stays open.
-    await host.answer("issue-1", view()["id"], answers={"r1.0": ["a"]}, decision="accept")
+    await host.answer(
+        "issue-1",
+        view()["id"],
+        answers={"r1.0": ["a"]},
+        decision="standin:" + digest(snapshot) if standin else "accept",
+    )
     written = proc.stdin.lines[-1]
     assert written["response"]["request_id"] == "r2"
     assert written["response"]["response"] == {
@@ -3039,6 +3081,14 @@ def test_tool_approval_fails_closed_without_an_explicit_accept():
     voiced = ClaudeWorkerHost._build_tool_decision(asked, {}, "voice")
     assert voiced == {"behavior": "deny", "message": VOICE_QUESTION_DENIED}
     assert "spoken 🔊 paragraph" in VOICE_QUESTION_DENIED
+    # #6354: the deck chat asks one plain question, with no numbered options.
+    assert "in the deck chat ask one plain question instead, with no numbers" in (
+        VOICE_QUESTION_DENIED
+    )
+    # #6342: one refusal is no standing rule; the next question is a box again.
+    assert "right now, so this one question box was turned down" in VOICE_QUESTION_DENIED
+    assert "This covers this question only" in VOICE_QUESTION_DENIED
+    assert "ask that in a question box again" in VOICE_QUESTION_DENIED
 
 
 def _emit_gate(proc, request_id: str) -> None:

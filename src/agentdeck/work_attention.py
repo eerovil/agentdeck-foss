@@ -20,15 +20,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
+from .work_controller.policy import LIVE_ACTION
 from .work_overview import WorkCard
 from .work_story import (
+    AGENT_STOPPED,
     CHAT_ACTION,
     CHAT_QUESTION,
-    CHAT_STOPPED,
     CONTROLLER_OWNER,
     DONE,
-    MERGE_BLOCKED,
     NOT_STARTED,
+    PERSON_STEPS,
+    YOUR_TURN,
     WorkStatus,
     _needs_you,
     close_offered,
@@ -47,10 +49,6 @@ WORK_ERROR = "work_error"
 ISSUE_CLOSED = "issue_closed"
 # An open issue no agent works on (#3558): a person starts one, or handles it themselves.
 UNSTARTED = "unstarted"
-# The Work Controller waits for the owner to try the merged change live (#5826).
-TRY_LIVE = "try_live"
-# ``work_actions.TRIED_OK``, which imports this module: the press that says it works.
-TRIED_OK = "tried_ok"
 
 LABELS = {
     READY_FOR_MERGE: "Ready for merge",
@@ -61,7 +59,6 @@ LABELS = {
     WORK_ERROR: "Work error",
     ISSUE_CLOSED: "Issue closed — finish it?",
     UNSTARTED: "Not started",
-    TRY_LIVE: "Try it live",
 }
 
 # Action ids. The link ones only open a page; the rest write, and none of them is performed
@@ -90,7 +87,6 @@ LINKS = {ANSWER: "Answer", OPEN: "Open", INSPECT: "Inspect", REVIEW: "Review"}
 FRONT_ORDER = (
     NEEDS_ANSWER,
     READY_FOR_MERGE,
-    TRY_LIVE,
     NEEDS_REVIEW,
     RELEASE_BLOCKED,
     NEEDS_RETRY,
@@ -108,7 +104,6 @@ FRONT_PLACES = {
     NEEDS_REVIEW: "release",
     RELEASE_BLOCKED: "release",
     READY_FOR_MERGE: "release",
-    TRY_LIVE: "release",
     ISSUE_CLOSED: "cleanup",
     UNSTARTED: "cleanup",
 }
@@ -140,20 +135,12 @@ GLYPHS = {
     WORK_ERROR: "!",
     ISSUE_CLOSED: "☐",
     UNSTARTED: "○",
-    TRY_LIVE: "◇",
 }
 # A short line beside a group's header, where the label alone does not say why a Work is there.
 NOTES = {
     NEEDS_RETRY: "stopped; nothing restarts it on its own",
     UNSTARTED: "no agent label; start one or handle it yourself",
 }
-
-# Why a Work in Needs retry is there because AgentDeck broke, not because the work did (#2888).
-# A failed test run, a conflict and asked-for changes are ordinary outcomes and carry none.
-BUG_CHAT_STOPPED = "chat_stopped"
-# The Deckhand causes that mean a chat's turn died or failed, rather than ended quietly.
-_CHAT_ERRORS = frozenset({"died_mid_turn", "turn_failed"})
-
 
 @dataclass(frozen=True)
 class OperatorAttention:
@@ -173,10 +160,11 @@ class OperatorAttention:
     # Set only when the Work waits here because AgentDeck broke (#2888): the cause it is
     # reported under, one of the ``BUG_*`` names, a refused start's carrying the refusal.
     bug: str = ""
+    name: str = ""  # its own label within the category (#6346)
 
     @property
     def label(self) -> str:
-        return LABELS[self.category]
+        return self.name or LABELS[self.category]
 
 
 def _open_outputs(card: WorkCard) -> list:
@@ -226,13 +214,8 @@ def _attention(card: WorkCard, story: WorkStatus) -> OperatorAttention | None:
         return made(UNSTARTED, row_reason, START, OPEN, CLOSE)
     if getattr(card, "controller", None) is not None and story.kind == CONTROLLER_OWNER:
         return _controller(card, row_reason, made)
-    if (
-        story.tone == DONE
-        and card.awaiting_finish
-        and not any(output.is_open for output in card.outputs)
-    ):
-        # Its issue closed; only a person's Finish lets it go (#2510). With a pull request
-        # still open, that pull request's state reads first (#3187).
+    if story.tone == DONE and card.awaiting_finish:
+        # Its issue closed; only a person's Finish lets it go (#2510).
         return made(ISSUE_CLOSED, "Merged" if _merged_any(card) else "", FINISH, ANSWER)
 
     waiting = waiting_attention(card)
@@ -242,6 +225,12 @@ def _attention(card: WorkCard, story: WorkStatus) -> OperatorAttention | None:
         first = next(item for item in waiting if item.asks)
         answer = ANSWER if first.answered_by_message else OPEN
         return made(NEEDS_ANSWER, row_reason, *controlled, answer)
+    if story.kind == YOUR_TURN:
+        return replace(made(NEEDS_ANSWER, row_reason, OPEN), name=AGENT_STOPPED)
+    if story.kind == PERSON_STEPS:
+        # On a finished Work, Finish drops the list without starting its agent (#6393).
+        done = (FINISH,) if card.work_state == "done" else ()
+        return made(NEEDS_ANSWER, row_reason, OPEN, *done)
     if story.kind == CHAT_ACTION and controlled:
         return made(NEEDS_ANSWER, row_reason, *controlled, OPEN)
     if story.kind == CHAT_QUESTION:
@@ -249,45 +238,31 @@ def _attention(card: WorkCard, story: WorkStatus) -> OperatorAttention | None:
         return made(NEEDS_ANSWER, row_reason, ANSWER if first.answered_by_message else OPEN)
     if story.kind == CHAT_ACTION:
         return made(NEEDS_ANSWER, row_reason, OPEN)
-    if story.kind == CHAT_STOPPED:
-        failed = any(item.cause in _CHAT_ERRORS for item in waiting)
-        return _bug(made(NEEDS_RETRY, row_reason, INSPECT), BUG_CHAT_STOPPED if failed else "")
-    if story.kind == MERGE_BLOCKED:
-        # Nothing in the deck can start another team's CI; the pull request is where to look.
-        return made(RELEASE_BLOCKED, row_reason, REVIEW, INSPECT)
     return made(WORK_ERROR, story.summary.rstrip("."), INSPECT)
 
 
 def _controller_extra(card: WorkCard) -> tuple[str, ...]:
     """The owner's Controller control kept beside a chat's open question (#5826): the
-    question keeps its own path, and Merge or It works stays offered while it is asked."""
+    question keeps its own path, and Merge stays offered while it is asked."""
     view = getattr(card, "controller", None)
     if view is None:
         return ()
     if view.press_offered:
         return (MERGE,)
-    if view.try_offered:
-        return (TRIED_OK,)
     return ()
 
 
 def _controller(card: WorkCard, row_reason: str, made) -> OperatorAttention:
     """The category of a Work the Work Controller waits on the owner for (#5826). Merge only
-    for its Merge press of the Ready the page shows, Tried it only for a live try; any other
-    owner blocker opens the Work, where its blockers are listed."""
+    for its Merge press of the Ready the page shows; any other owner
+    blocker opens the Work, where its blockers are listed."""
     view = card.controller
     if view.press_offered:
         return made(READY_FOR_MERGE, row_reason, MERGE, OPEN)
-    if view.try_offered:
-        return made(TRY_LIVE, row_reason, TRIED_OK, OPEN)
+    if view.has(LIVE_ACTION):
+        # [Help] Already deployed. The agent needs a reply once access is available.
+        return made(NEEDS_ANSWER, row_reason, OPEN)
     return made(RELEASE_BLOCKED, row_reason, OPEN)
-
-
-def _bug(attention: OperatorAttention, cause: str) -> OperatorAttention:
-    """``attention`` carrying the bug it is reported under, if any (#2888)."""
-    if not cause or attention.category != NEEDS_RETRY:
-        return attention
-    return replace(attention, bug=cause)
 
 
 def _merged_any(card: WorkCard) -> bool:

@@ -18,17 +18,22 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 
 from ..config import WorkControllerRepository
+from ..epic_branch import epic_number
 
 #: The provider the deck's reviewer runs on; a Work agent runs on its project's account.
 SUPPORTED_PROVIDER = "claude_code"
 #: The owner's blockers that have their own control on the Work page (``view``, #5826).
 NEEDS_PRESS = "needs Merge press"
-TRY_LIVE = "try it live"
+#: What the agent asked of the owner before it can check the merge live (``needs_action``).
+LIVE_ACTION = "action needed before live check"
 #: Verdicts that need the agent's attention before a release.
 ACTIONABLE = frozenset({"changes-needed", "minor"})
 VERDICTS = frozenset({"pass", *ACTIONABLE})
 #: Conclusions a required check passes with; GitHub's branch protection counts the same.
 CHECK_PASSING = frozenset({"success", "neutral", "skipped"})
+#: How long after its Ready a required check may have no report at all before the agent is told
+#: (owner, 2026-12-26, #6332). The slowest first report of 618 heads came after 1.2 minutes.
+CHECK_START_S = 180.0
 
 
 def work_id_of(issue: str) -> str:
@@ -92,6 +97,10 @@ def update_intent(work_id: str, pull: str, head: str, ready_seq: int) -> str:
     """The deck's one base update of ``head`` under one Ready (#5825): its evidence counts
     only for that Ready, pull request and head, never for another release."""
     return f"wc-update:{work_id}:{pull}:{head}:r{ready_seq}"
+
+
+#: The blocker of a Work waiting for a release slot; its subject is the slot's name (#6376).
+SLOT_TAKEN = "release slot taken"
 
 
 def slot_name(pull: str, target: str) -> str:
@@ -171,13 +180,16 @@ def unsupported(repo: WorkControllerRepository) -> str:
 
 
 #: Live-check results that let the Work complete; ``work_resolution.LIVE_RESULTS`` names all.
-LIVE_PASSED = frozenset({"verified", "nothing_to_check"})
+# ``needs_person`` is a result of before #6257, no longer taken: it stopped the Work for a try.
+LIVE_PASSED = frozenset({"verified", "nothing_to_check", "needs_person"})
 #: Blockers ``_tell_agent`` never sends. The live-check ones have their own message. "needs
 #: Ready" follows the agent's own push or new pull request, which it reports Ready on anyway,
 #: or findings, told on their own: all 32 sent before #5952 were followed by that Ready, most
 #: within seconds, and drew repeat Readies. The Work page still shows it (owner, #5952).
 #: Draft may be deliberate. Show it without asking the agent to undo it (#5982).
-NO_BLOCKER_MESSAGE = frozenset({"live check pending", "live check failed", "needs Ready", "draft"})
+NO_BLOCKER_MESSAGE = frozenset(
+    {"live check pending", "live check failed", "waiting to check live", "needs Ready", "draft"}
+)
 
 
 # --- facts -------------------------------------------------------------------------------
@@ -225,6 +237,8 @@ class Ready:
     membership_seq: int
     considered: frozenset[str]
     bases: Mapping[str, str] = field(default_factory=dict)
+    #: When it was stored, on the pass's clock (#6332).
+    at: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -277,12 +291,14 @@ class Snapshot:
     attempts: Mapping[str, Attempt] = field(default_factory=dict)
     #: ``intent -> session key`` for every start or review whose token is bound.
     bound: Mapping[str, str] = field(default_factory=dict)
-    #: ``job id -> {"final", "proven", "state", "note"}`` for each test run not settled yet
+    #: ``job id -> {"final", "proven", "state", "note", "uncredited"}`` for open runs
     #: (#5824); a job absent here could not be read and is waited on.
     jobs: Mapping[str, Mapping] = field(default_factory=dict)
     #: ``(request intent, result, note)``: the agent's live check recorded after the newest
     #: live-check request was delivered; ``None`` when none is (#5825).
     live_check: tuple[str, str, str] | None = None
+    #: The issue is closed, and was closed after that request was delivered (#6109).
+    closed_since_ask: bool = False
     #: The pass's clock, for the update grace (#5825).
     now: float = 0.0
     #: ``slot name -> holding Work`` for each unexpired release slot this Work may use or
@@ -791,7 +807,7 @@ def _deliveries(s: Snapshot, answer: _Answer) -> None:
                 reopen_intent(s.work_id, completed),
                 f"{s.issue} was reopened. Read its newest comments, do the follow-up, and open a"
                 " new pull request for it; the Work completes again once that merges. If it needs"
-                " no pull request, the owner can close the issue on GitHub to finish the Work.",
+                " no pull request, ask once in the question box to close the issue.",
             )
     for result in s.results:
         if result.verdict in ACTIONABLE:
@@ -806,11 +822,16 @@ def _deliveries(s: Snapshot, answer: _Answer) -> None:
 
 
 def _comments(s: Snapshot, answer: _Answer) -> None:
-    """People's ``/claude`` comments, each once; after the Work completes too, since a person
-    who writes then waits for an answer as well (issues#2304)."""
+    """Forward each ``/claude`` comment once. People can still ask after completion
+    (issues#2304). Bot observations expire at completion, even if the Work reopens."""
     prefix = comment_intent(s.work_id, "")
     for intent, attempt in s.attempts.items():
         if intent.startswith(prefix):
+            observed = attempt.result.get("observation_at")
+            if observed is not None and (
+                s.state != "started" or s.issue_state != "open" or s.lifecycle[-1].seq != observed
+            ):
+                continue
             _send(s, answer, intent, str(attempt.result.get("text") or ""))
 
 
@@ -827,8 +848,9 @@ def _warn_merged_outside(s: Snapshot, answer: _Answer) -> None:
                 s,
                 answer,
                 delivery_intent(s.work_id, "merged-outside", link.pull),
-                f"{link.pull} was merged on GitHub outside the deck. The Work completes and its"
-                " issue closes; say on the issue if that merge was a mistake.",
+                f"{link.pull} was merged on GitHub outside the deck. "
+                + ("" if _own_epic(s, link.target) else "The Work completes and its issue closes; ")
+                + "say on the issue if that merge was a mistake.",
             )
 
 
@@ -872,11 +894,18 @@ def _tell_agent(s: Snapshot, answer: _Answer) -> None:
         heads = ",".join(f.head for f in (s.pulls.get(x) for x in pulls) if f is not None)
         if b.subject == s.work_id and s.ready.membership_seq != s.membership_seq:
             heads = f"membership {s.membership_seq}"
-        # Keep the pre-#5978 delivery ID so updated advice cannot wake an agent twice.
-        step = "open one with the create command" if b.cause == "no pull request" else b.next_step
+        # Keep the original delivery IDs so updated advice cannot wake an agent twice.
+        step = {
+            "no pull request": "open one with the create command",
+            "closed unmerged": "reopen it or remove it from the Work",
+        }.get(b.cause, b.next_step)
         key = f"{step}|{heads}|{s.ready.seq}"
+        pull, _, check = b.subject.partition(":")
+        if run := getattr((s.checks.get(pull) or {}).get(check), "run", 0):
+            key += f"|{run}"  # failed again on the same commit (#6346)
         why = hashlib.sha256(key.encode()).hexdigest()[:12]
-        text = f"The Work cannot merge yet: {b.cause} ({b.subject}). {b.next_step}."
+        state = "stays open" if b.cause == EPIC_GOES_ON else "cannot merge yet"
+        text = f"The Work {state}: {b.cause} ({b.subject}). {b.next_step}."
         _send(
             s, answer, delivery_intent(s.work_id, "blocker", f"{b.cause}:{b.subject}:{why}"), text
         )
@@ -884,18 +913,29 @@ def _tell_agent(s: Snapshot, answer: _Answer) -> None:
 
 NO_PULL_STEP = (
     "Open a PR if changes need merging. If the work is done without a PR, "
-    "the owner can close the issue on GitHub to finish the Work. Otherwise leave it open"
+    "ask once in the question box to close the issue. Otherwise leave it open"
 )
 
 
 def _reopened_without_pull(s: Snapshot) -> bool:
-    """The Work was reopened and its pull requests have not changed since."""
+    """The Work was reopened and its pull requests have not changed since: none joined or
+    left, and none that had closed unmerged is open again, or merged since (#6109)."""
     last = s.lifecycle[-1] if s.lifecycle else None
+    done = [e for e in s.lifecycle if e.event == "completed"]
+    counted = {pull for e in done for pull in e.detail.get("merges") or {}}
     return (
         last is not None
         and last.event == "reopened"
         and s.membership_seq == int(last.detail.get("membership_seq") or 0)
+        and _none_open(s)
+        and not any(s.pulls[k.pull].state == "MERGED" and k.pull not in counted for k in s.links)
     )
+
+
+def _none_open(s: Snapshot) -> bool:
+    """Every pull request of the Work was read, and each is merged or closed."""
+    facts = [s.pulls.get(link.pull) for link in s.links]
+    return all(fact is not None and fact.state != "OPEN" for fact in facts)
 
 
 def _release(s: Snapshot, answer: _Answer) -> str:
@@ -918,6 +958,9 @@ def _release(s: Snapshot, answer: _Answer) -> str:
     outstanding: list[tuple[Link, PullFact]] = []
     #: Coverage is unknown, not wrong: a pull request unread or an update not proven yet.
     unknown: set[str] = set()
+    # [Help] The issue is closed and nothing is open: a pull request closed unmerged was given
+    # up with it, so it holds nothing (#6109). What did merge still gets its live check.
+    given_up = s.issue_state == "closed" and _none_open(s)
     for link in s.links:
         fact = s.pulls.get(link.pull)
         if fact is None:
@@ -947,12 +990,23 @@ def _release(s: Snapshot, answer: _Answer) -> str:
             # Never sent again, whatever its head or target became (owner, 2026-12-18).
             why = "the merge was sent and no answer came; check it on GitHub by hand"
             gate.append(Blocker("merge outcome unknown", link.pull, "owner", why))
+        elif fact.state == "CLOSED" and given_up:
+            continue
         elif fact.state == "CLOSED":
-            why = "reopen it or remove it from the Work"
+            why = (
+                "reopen it or remove it from the Work using its main chat "
+                "(DELETE $AGENTDECK_URL/api/sessions/<session-key>/work/pull-requests"
+                f"?pull={link.pull.replace('#', '%23')}). Session DELETE only clears the chat list"
+            )
             gate.append(Blocker("closed unmerged", link.pull, "agent", why))
         elif fact.base != link.target:
             # Retargeted on GitHub after it joined: never merged into another branch.
-            why = f"it joined the Work for {link.target}; retarget it back"
+            why = (
+                f"it joined the Work for {link.target}; retarget it back. If {fact.base} is the"
+                " branch of the issue's epic, remove it from the Work (DELETE $AGENTDECK_URL/api/"
+                "sessions/<session-key>/work/pull-requests"
+                f"?pull={link.pull.replace('#', '%23')}), attach it again and report Ready"
+            )
             gate.append(Blocker("target changed", link.pull, "agent", why))
         else:
             if fact.draft:
@@ -998,7 +1052,15 @@ def _release(s: Snapshot, answer: _Answer) -> str:
             continue
         for name in repo.required_checks:
             conclusion = checks.get(name)
-            if conclusion not in CHECK_PASSING:
+            if conclusion is None and _never_started(s, link.pull, fact.head):
+                # Helps the agent: its CI lost the commit, and only a new push or run brings it.
+                why = (
+                    "it never started on this commit. If the pull request conflicts with its"
+                    " base, merge the base in; otherwise re-run its CI, or push an empty commit"
+                    " and report Ready again"
+                )
+                gate.append(Blocker("check never started", f"{link.pull}:{name}", "agent", why))
+            elif conclusion not in CHECK_PASSING:
                 waiting = conclusion in (None, "", "pending")
                 gate.append(
                     Blocker(
@@ -1012,7 +1074,28 @@ def _release(s: Snapshot, answer: _Answer) -> str:
         if found is not None and found.outcome == "failed":
             why = f"GitHub refused it: {found.reason}; fix it if needed and report Ready again"
             gate.append(Blocker("merge refused", link.pull, "agent", why))
-    if outstanding and _needs_press(s, outstanding):
+    # A reply may change every pull. Only a Ready after its delivery can be released.
+    replies = [
+        a for i, a in s.attempts.items() if i.startswith("wc-standin:") and a.outcome != "failed"
+    ]
+    if s.repo and not s.repo.standin_hold:
+        replies = []
+    if outstanding and replies:
+        if any(a.outcome is None for a in replies):
+            gate.append(
+                Blocker(
+                    "stand-in delivery uncertain", s.work_id, "owner", "check delivery in Stand-in"
+                )
+            )
+        elif any(ready_seq <= a.result["ready_floor"] for a in replies):
+            gate.append(
+                Blocker(
+                    "stand-in reply", s.work_id, "agent", "check the answer and report Ready again"
+                )
+            )
+    # The owner releases a big stand-in choice, and two options built for them to compare.
+    big = any(a.result.get("big") for a in replies)
+    if outstanding and (big or _needs_press(s, outstanding)):
         found = s.attempts.get(press_intent(s.work_id, ready_seq))
         if found is None or found.outcome != "done":
             # Stops wrong code: on a project that needs it, only the owner's press approves.
@@ -1024,7 +1107,8 @@ def _release(s: Snapshot, answer: _Answer) -> str:
             # turning pending checks into an owner blocker (#6008).
             open_pulls = {link.pull for link, _ in outstanding}
             answer.early_merge = (
-                not unknown
+                not replies
+                and not unknown
                 and len(outstanding) == len(_outstanding(s))
                 and all(s.repo_of(link.pull) for link, _ in outstanding)
                 and (ok or _ready_heads(s)[0])
@@ -1067,10 +1151,21 @@ def _release(s: Snapshot, answer: _Answer) -> str:
         if found is None or found.outcome is None:
             answer.actions.append(MergePR(intent, link.pull, fact.head, fact.base, slot))
         return "merging"  # a confirmed one: GitHub's merged state arrives on the next read
-    if not merges:
+    if not merges and not given_up:
         return "working"
-    if _live_check(s, answer, merges):
+    # [Help] A part merged into its epic's branch is live nowhere yet: nothing to check (#6372).
+    targets = {link.pull: link.target for link in s.links}
+    live = {
+        pull: sha
+        for pull, sha in merges.items()
+        if (r := s.repo_of(pull)) is None or not _into_epic(r, targets[pull])
+    }
+    if live and _live_check(s, answer, live):
         return "checking live"
+    if not live and s.issue_state != "closed" and any(_own_epic(s, targets[p]) for p in merges):
+        # Stops an early close: the epic goes on until its branch reaches the base (#6372).
+        answer.block(EPIC_GOES_ON, s.work_id, "agent", EPIC_GOES_ON_STEP)
+        return "working"
     answer.actions.append(Complete(s.membership_seq, merges))
     return "completing"
 
@@ -1113,7 +1208,7 @@ def _slots(s: Snapshot, answer: _Answer, selected: str | None, take: bool = Fals
         return False
     if holder:
         why = f"another Work ({issue_of(holder)}) releases into this target first"
-        answer.block("release slot taken", selected, "deck", why)
+        answer.block(SLOT_TAKEN, selected, "deck", why)
         return False
     # Taking it is a pass of its own: the compare is read again with the slot held, so the
     # update-or-merge choice never rests on a target read before another Work merged.
@@ -1240,6 +1335,14 @@ def _tests(
             # Helps the agent: told once (``_tell_agent``) with the job to read.
             last = failed[-1]
             job = str(last.result.get("job") or "")
+            if reason := last.result.get("uncredited"):
+                why = (
+                    f"Job {job} passed, but {reason}. "
+                    "Send Ready again for the latest pushed commit and keep the checkout "
+                    "clean and unchanged until the rerun finishes"
+                )
+                gate.append(Blocker("test result unverified", subject, "agent", why))
+                continue
             said = str(last.result.get("note") or last.reason or last.result.get("state") or "")
             read = f"read it with `~/agentdeck/.venv/bin/agentdeck job logs {job}`; " if job else ""
             why = f"{said[:300]}; {read}fix it and push, or send Ready again to rerun it"
@@ -1248,12 +1351,42 @@ def _tests(
             gate.append(Blocker("tests not started", subject, "deck", "start after the next Ready"))
 
 
+def _never_started(s: Snapshot, pull: str, head: str) -> bool:
+    """A check with no report on ``head`` is lost, not slow: the Ready naming that very head
+    is ``CHECK_START_S`` old. A head pushed after the Ready has no clock yet (#6332)."""
+    named = s.ready.pulls.get(pull) if s.ready is not None else None
+    return named is not None and named[0] == head and s.now - s.ready.at >= CHECK_START_S
+
+
 def _needs_press(s: Snapshot, outstanding: list[tuple[Link, PullFact]]) -> bool:
     """A press is per Work: one pull request whose project needs it holds the others too."""
     return any(
-        (r := s.repo_of(link.pull)) is not None and (r.merge_press or r.review_only)
+        (r := s.repo_of(link.pull)) is not None and needs_press(r, link.target)
         for link, _ in outstanding
     )
+
+
+def needs_press(repo: WorkControllerRepository, target: str) -> bool:
+    """[Help] A part of an epic merges into its epic's branch without the owner's press, which
+    comes at the epic's release (owner, #6372). A review-only project keeps it: its proof."""
+    return repo.review_only or (repo.merge_press and not _into_epic(repo, target))
+
+
+def _into_epic(repo: WorkControllerRepository, target: str) -> bool:
+    return target != repo.base and epic_number(target) is not None
+
+
+def _own_epic(s: Snapshot, target: str) -> bool:
+    """``target`` is the branch of the epic this Work itself is, not of its parent."""
+    return str(epic_number(target)) == s.issue.partition("#")[2]
+
+
+EPIC_GOES_ON = "epic not released"
+EPIC_GOES_ON_STEP = (
+    "Its own pull requests are merged into its epic branch and the Work stays open. Go on with"
+    " the epic; at the end attach the pull request from the epic branch to the default branch."
+    " If the epic ends without one, ask once in the question box to close the issue"
+)
 
 
 LIVE_CHECK_TEXT = (
@@ -1261,10 +1394,23 @@ LIVE_CHECK_TEXT = (
     " version contains {shas} (for this deck, a `deck_deploy` wake-on on the merge commit;"
     " elsewhere the repository guide's deploy check), then make the changed path run once."
     " Record the result with `PUT $AGENTDECK_URL/api/sessions/<your session key>/live-check`"
-    ' and `{{"result": "<verified|failed|not_live|nothing_to_check|needs_person>",'
+    ' and `{{"result": "<verified|failed|not_live|nothing_to_check|'
+    'waiting|needs_action>",'
     ' "note": "<what you saw>"}}`. Record `verified` only for that version; if it is not'
     " deployed when your wait ends, record `not_live`. The Work completes on `verified` or"
-    " `nothing_to_check`."
+    " `nothing_to_check`. For external approval, reuse or set a wake-on naming the dependency."
+    " Confirm it before recording `waiting` with that"
+    " reason. On wake, read the current Work and live check before acting. A wake is not"
+    " approval. Keep secrets and private content out of reports and wake commands."
+    " If the owner must act first (e.g. sign in), record"
+    " `needs_action` with the exact step and ask them to reply here. Then recheck the deployed"
+    " version and test it yourself. A fallback alone is not success. If only a person can"
+    " judge part of it, check the rest, record `verified` and say in the note what you could"
+    " not check: the Work does not wait for a try."
+    " The Work closes then, and a question, an offer (\"shall I file an issue?\") or a step you"
+    " leave the person only in your reply is lost. Once the check is recorded, ask it in your"
+    " question box, or list it with `PUT $AGENTDECK_URL/api/sessions/<your session key>/"
+    'person-steps` and `{{"questions": ["<one question>"]}}`: both stay until answered or removed.'
 )
 
 
@@ -1280,6 +1426,10 @@ def _live_check(s: Snapshot, answer: _Answer, merges: Mapping[str, str]) -> bool
     _send(s, answer, intent, LIVE_CHECK_TEXT.format(merged=merged, shas=", ".join(merges.values())))
     if found is None or found.outcome != "done":
         return True
+    if s.closed_since_ask:
+        # [Help] Closed while the check was awaited: a person's word that the Work is over
+        # (#6109). A close by the merge itself comes before the ask and skips no check.
+        return False
     if s.live_check is None or s.live_check[0] != intent:
         why = "the agent checks the merged version live and records the result"
         answer.block("live check pending", s.work_id, "agent", why)
@@ -1287,8 +1437,12 @@ def _live_check(s: Snapshot, answer: _Answer, merges: Mapping[str, str]) -> bool
     _, result, note = s.live_check
     if result in LIVE_PASSED:
         return False
-    if result == "needs_person":
-        answer.block(TRY_LIVE, s.work_id, "owner", note or "try it in the app")
+    # [Help] Keep the test with the agent.
+    if result == "waiting":
+        answer.block("waiting to check live", s.work_id, "agent", note)
+        return True
+    if result == "needs_action":
+        answer.block(LIVE_ACTION, s.work_id, "owner", note)
         return True
     # Helps the agent: it recorded the failure, and hears once what the deck does next.
     _send(
@@ -1333,7 +1487,8 @@ def _tell_epic(s: Snapshot, answer: _Answer) -> None:
         epic_intent(s.work_id, done.seq),
         f"Part {s.issue} of your epic {epic} finished: its Work completed ({how}). Read its"
         f" closing comments on {s.issue} for the result, then measure against the epic's goal"
-        " and file or start the next part if one is needed.",
+        " and file or start the next part if one is needed. While any part runs, follow"
+        " `GET $AGENTDECK_URL/api/guide/epic-watch`.",
         to_work=work_id_of(epic),
     )
 
@@ -1343,8 +1498,9 @@ def _completed(s: Snapshot, answer: _Answer) -> Decision:
     _tell_epic(s, answer)
     intent = close_intent(s.work_id, s.lifecycle[-1].seq)
     found = s.attempts.get(intent)
-    #: Completed because its issue closed with no pull request: the deck owes no close.
-    closed_first = not s.lifecycle[-1].detail.get("merges")
+    #: Its issue was closed already when it completed: the deck owes no close.
+    detail = s.lifecycle[-1].detail
+    closed_first = not detail.get("merges") or bool(detail.get("issue_closed"))
     if s.issue_state == "closed":
         if found is not None and found.outcome is None:
             answer.actions.append(Settle(intent, "done", {"seen": "closed"}))

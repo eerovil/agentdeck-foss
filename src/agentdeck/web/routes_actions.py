@@ -1031,6 +1031,9 @@ async def inject_message(request: Request, session_key: str) -> HTMLResponse:
     client_action_id = bind_action(
         request, session_key=session.key, provider=account.provider_id
     )
+    correction = getattr(request.state, "standin_delivery", None)
+    if correction:
+        client_action_id = correction[0]
     _person_message_arrived(request, session.key)
     config = get_config(request).inject
     injector = get_injector(request)
@@ -1040,7 +1043,7 @@ async def inject_message(request: Request, session_key: str) -> HTMLResponse:
     ):
         # The deck's own chat whose runtime is restarting keeps the message and sends
         # it once the runtime is back (#2847); nothing else is fixed by waiting.
-        hold = config.enabled and provider.runtime_unreachable(account, session)
+        hold = not correction and config.enabled and provider.runtime_unreachable(account, session)
         if not hold:
             # A chat the deck does not run loses its send path with its directory; say
             # that rather than a bare "unavailable" (#2524).
@@ -1103,7 +1106,7 @@ async def inject_message(request: Request, session_key: str) -> HTMLResponse:
     if nowhere_to_run is not None:
         cleanup_uploaded_files(uploads.paths)
         raise nowhere_to_run
-    if secret_command is None and post_target is None:
+    if not correction and secret_command is None and post_target is None:
         fresh = await _deck_chat_fresh_leg(
             request, account, session, provider, message, images, files, effort,
             client_action_id,
@@ -1125,6 +1128,7 @@ async def inject_message(request: Request, session_key: str) -> HTMLResponse:
                 effort=effort,
                 client_action_id=client_action_id,
                 allow_over_budget=True,
+                **({"delivery_notice": correction[1]} if correction else {}),
             )
     except BaseException:
         cleanup_uploaded_files(uploads.paths)
@@ -1525,6 +1529,7 @@ async def answer_interaction(request: Request, session_key: str) -> HTMLResponse
         ],
         voice_line=answer_line(form.get("voice_answer")),
         spoken_free=free,
+        owner_form=True,
         epic=epic,
         box_content=form.get("box_content"),
         displayed={k[5:]: v for k, v in form.items() if k.startswith("key__")},
@@ -1862,6 +1867,7 @@ async def _answer_interaction(
     submitted=None,
     exact_box=None,
     board_id="",
+    owner_form=False,
 ):
     """Answer the chat's pending interaction; (its session, the questions still open,
     whether the answer is held for a runtime that is restarting).
@@ -1873,7 +1879,9 @@ async def _answer_interaction(
     account, session, provider = resolve_current_leg(request, session_key)
     session_key = session.key
     bind_action(request, session_key=session.key, provider=account.provider_id)
-    get_state(request).withdraw_person_words(session.key)
+    standin = board_id.startswith("wc-standin:")
+    if not standin:
+        get_state(request).withdraw_person_words(session.key)
     restarting = provider.runtime_unreachable(account, session)
     if Capability.INTERACT not in session.capabilities and not restarting:
         raise HTTPException(status_code=403, detail="interaction unavailable")
@@ -2041,20 +2049,35 @@ async def _answer_interaction(
                 ),
             )
         if exact_box is not None and (
-            len(gate.written) != len(exact_box.questions)
+            len(gate.written) != (len(answers) if standin else len(exact_box.questions))
             or resolve_current_leg(request, session.key)[1].key != session.key
             or any(
                 item.state != "failed"
                 and (held_answer := item.interaction_answer)
-                and held_answer.session_key == session.key
-                and held_answer.still_open_in(exact_box)
+                and (standin or held_answer.session_key == session.key)
+                and (
+                    held_answer.still_open_in(exact_box)
+                    or (standin and bool(held_answer.closes & closed))
+                )
                 for item in _held_rows(request, session.key)
             )
             or provider.pending_interaction(account, session) != exact_box
         ):
             gate.release()
             raise HTTPException(409, "Question changed or answered")
-        if board_id and interaction.dismissible:
+        if standin:
+            from ..standin import digest
+
+            if (
+                provider.interactions_unknown(account)
+                or provider.runtime_unreachable(account, session)
+                or provider.live_interaction(account, session) != exact_box
+                or exact_box.id not in (provider.pending_ids(account, session) or ())
+            ):
+                gate.release()
+                raise HTTPException(409, "The live question changed.")
+            given_decision = "standin:" + digest(exact_box)
+        elif board_id and interaction.dismissible:
             given_decision = "answer-all"
         held = restarting
         if not restarting:
@@ -2102,13 +2125,30 @@ async def _answer_interaction(
                 epic=epic,
             )
         elif closed and result.accepted and not result.write_uncertain:
+            # Only mark this submission's new claims. A matching retry must
+            # never turn an earlier agent relay into an owner preference.
+            if owner_form and gate.written and dismissed is None:
+                gate.db._write_many(
+                    "UPDATE question_answer_claims SET source='owner_form'"
+                    " WHERE chat_id=? AND question_key=? AND answer_digest=? AND question!=''",
+                    [(claimed_by, k, claim.digest) for k, claim in gate.written.items()],
+                )
+            if standin:
+                from ..standin import Journal
+
+                Journal(get_control_db(request)).settle(
+                    board_id,
+                    "Queued"
+                    if account.provider_id == "codex" and interaction.dismissible
+                    else "Accepted",
+                )
             if request.app.state.scheduled_messages.clear_answer_notices(
                 claimed_by, session.key, interaction, closed
             ):
                 get_state(request).sessions_changed((claimed_by,))
     finally:
         gate.done()
-    if answer_text:
+    if answer_text and not board_id.startswith("wc-standin:auto:"):
         _note_boss_turn(request, session.key, {}, answer_text)
     remaining = None
     if interaction.dismissible:

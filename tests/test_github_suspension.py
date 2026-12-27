@@ -43,7 +43,6 @@ def test_githubs_suspension_words_mark_the_authority_and_a_success_clears_it():
         100.0,
     )
     assert item.detail == "gh: Sorry. Your account was suspended. (HTTP 403)"
-    assert github_suspension.for_owner("EeroVil") == item
 
     github_suspension.observe(AGENT, ok=True)
     assert github_suspension.suspensions() == ()
@@ -67,7 +66,7 @@ def test_a_later_failure_keeps_when_it_was_first_seen():
 def test_an_owner_moved_to_another_authority_is_no_longer_shown(tmp_path, monkeypatch):
     """Moving the owner is the fix; it should not wait for a web restart to show."""
     github_suspension.observe(AGENT, ok=False, text=USER_SUSPENDED)
-    assert github_suspension.for_owner("eerovil") is not None
+    assert github_suspension.suspensions()
 
     accounts = tmp_path / "github-authority.toml"
     accounts.write_text(
@@ -79,14 +78,13 @@ def test_an_owner_moved_to_another_authority_is_no_longer_shown(tmp_path, monkey
     monkeypatch.setenv("AGENTDECK_GITHUB_AUTHORITY_FILE", str(accounts))
 
     assert github_suspension.suspensions() == ()
-    assert github_suspension.for_owner("eerovil") is None
 
 
 async def test_a_gh_read_that_github_refuses_as_suspended_is_recorded(monkeypatch):
     _spawner(monkeypatch, [(1, USER_SUSPENDED), (0, b"")])
 
     assert await gh_cli.run(["gh", "pr", "list", "--repo", "eerovil/r"], timeout=5.0) == (1, b"")
-    assert github_suspension.for_owner("eerovil").login == "eerovil-agent"
+    assert github_suspension.suspensions()[0].login == "eerovil-agent"
 
     await gh_cli.run(["gh", "pr", "list", "--repo", "eerovil/r"], timeout=5.0)
     assert github_suspension.suspensions() == ()
@@ -101,7 +99,7 @@ async def test_a_write_refused_as_suspended_is_recorded_too(monkeypatch):
         stdin=b"hi",
     )
     assert (code, err) == (1, USER_SUSPENDED)
-    assert github_suspension.for_owner("eerovil") is not None
+    assert github_suspension.suspensions()
 
 
 async def test_git_is_never_attributed_to_an_authority(monkeypatch):

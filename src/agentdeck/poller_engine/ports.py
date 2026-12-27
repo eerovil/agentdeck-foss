@@ -85,7 +85,7 @@ class EnginePort(Protocol):
     def live_queries_halt(self, *, stale_reading_ok: bool = False) -> str | None:
         """Why GitHub forbids live reads, optionally followed by ``: <reading source>``.
 
-        ``stale_reading_ok`` says this wake is webhook-quiet, so an older budget reading may
+        ``stale_reading_ok`` says this wake is a quiet one, so an older budget reading may
         answer rather than a fresh probe being bought for it (#2082).
         """
 

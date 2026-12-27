@@ -22,7 +22,7 @@ from typing import Any
 from . import wayfinder_map, work_timeline
 from .models import IssueRef
 from .work import WorkRef
-from .work_story import FINISHED, IN_PROGRESS, NEEDS_YOU, QUIET, FrontRow
+from .work_story import FINISHED, IN_PROGRESS, NEEDS_YOU, QUIET, YOUR_TURN, FrontRow
 
 # GitHub nests sub-issues at most eight levels deep; a walk stops there, and at a cycle.
 MAX_DEPTH = 8
@@ -106,9 +106,9 @@ def root_of(
 
 def working_now(row: FrontRow) -> bool:
     """A row whose Work is working now (#5247): in progress and waiting on nothing, neither a
-    job, a park, a live check nor a person's try or test."""
+    job, a park, a live check nor a person's test."""
     return (
-        row.section == IN_PROGRESS and _place(row) == "active" and not (row.trying or row.testing)
+        row.section == IN_PROGRESS and _place(row) == "active" and not row.testing
     )
 
 
@@ -123,17 +123,43 @@ def finish_only(row: FrontRow) -> bool:
     )
 
 
+def waiting_parts(needs_you: Sequence[FrontRow], work_id: str) -> tuple[FrontRow, ...]:
+    """The Works that wait for the person on ``work_id``'s Needs you row (#6113), which are what
+    its Later puts off: a plain row's own Work, a parent's own ask and each sub-issue its
+    progress line counts as waiting. A folded sub-issue has no row, so it answers none."""
+    row = next((item for item in needs_you if item.card.work_id == work_id), None)
+    if row is None:
+        return ()
+    if row.own is None:
+        return (row,)
+    asking = [
+        child
+        for child in row.children
+        if child.section == NEEDS_YOU
+        and child.card.work_id not in row.held
+        and not finish_only(child)
+    ]
+    return (*((row.own,) if row.own.section == NEEDS_YOU else ()), *asking)
+
+
+def _issues_closed(counts: tuple[int, int] | None) -> str:
+    if counts is None:
+        return ""
+    closed, total = counts
+    return f"{closed}/{total} {'issue' if total == 1 else 'issues'} closed"
+
+
 def progress(counts: tuple[int, int] | None, children: Sequence[FrontRow]) -> str:
-    """The parent row's progress line: "3/7 done · 1 waits for you · 2 working".
+    """The parent row's progress line: "3/7 issues closed · 1 waits for you · 2 working".
 
     How many are done is GitHub's own count of the direct sub-issues, so a child the deck no
     longer lists still counts; the rest counts the children the row shows."""
     parts = []
     if counts is not None:
-        parts.append(f"{counts[0]}/{counts[1]} done")
+        parts.append(_issues_closed(counts))
     waits = sum(1 for child in children if child.section == NEEDS_YOU)
     working = sum(1 for child in children if working_now(child))
-    # In progress but waiting on something, a job or a person's try (#5247): not working.
+    # In progress but waiting on something, a job or a person's test (#5247): not working.
     waiting = sum(1 for child in children if child.section == IN_PROGRESS) - working
     if waits:
         parts.append(f"{waits} {'waits' if waits == 1 else 'wait'} for you")
@@ -286,6 +312,12 @@ def _folded(
     ]
     waiting = [row for row in (own, *standing) if row.section == NEEDS_YOU]
     if waiting:
+        from .work_attention import READY_FOR_MERGE
+
+        # A stopped agent still counts, but its last sentence must not hide a Merge
+        # press. Real questions and approval requests keep their usual priority.
+        if any(row.attention and row.attention.category == READY_FOR_MERGE for row in waiting):
+            waiting = [row for row in waiting if row.status.kind != YOUR_TURN]
         # ``min`` keeps the first of equals, so the parent's own question leads a tie.
         lead = min(waiting, key=_needs_order)
     else:
@@ -333,6 +365,7 @@ def _folded(
         own=own,
         lead=None if lead is own else lead,
         progress=found.line if found is not None else progress(counts, standing),
+        counts=counts,
         map=found,
         held=held,
     )
@@ -404,7 +437,7 @@ def fold(
             own = _demoted(row, tree_only=False, open_work=_open_work(count, ()))
             plan = map_progress(own, (), count)
             line = plan.line if plan is not None else progress(count, ())
-            found.append(replace(own, progress=line, map=plan))
+            found.append(replace(own, progress=line, counts=count, map=plan))
             continue
         found.append(
             _folded(
@@ -444,6 +477,29 @@ class TreeLine:
     last: datetime | None = None
     size: tuple[int, int, int] | None = None
     pulls: int = 0
+    # Its Work's chat, as its front-page row names it, for opening both in place (#6187).
+    chat_href: str = ""
+
+
+@dataclass(frozen=True)
+class EpicLine:
+    """The line on top of an epic's Work and of each of its parts' (#6187): the epic, and its
+    parts in GitHub's order, so the list never moves under a finger. ``epic`` is None on the
+    epic's own page; ``parts`` is empty while its list is not known."""
+
+    epic: TreeLine | None
+    parts: tuple[TreeLine, ...]
+    counts: tuple[int, int] | None
+
+    @property
+    def done(self) -> str:
+        return _issues_closed(self.counts)
+
+    @property
+    def asks(self) -> str:
+        """How many parts need the owner, in words; "" for none."""
+        count = sum(part.needs_you for part in self.parts)
+        return f"{count} need{'s' if count == 1 else ''} you" if count else ""
 
 
 @dataclass(frozen=True)
@@ -460,6 +516,17 @@ class WorkTree:
     diagram: Any = None
     # The parts' starts, merges and completions, for the epic's timeline (#5958).
     events: tuple[work_timeline.Event, ...] = ()
+    # The parent's parts, this one among them, and its count, on a page with no parts itself.
+    siblings: tuple[TreeLine, ...] = ()
+    parent_counts: tuple[int, int] | None = None
+
+    @property
+    def line(self) -> EpicLine | None:
+        if self.children:
+            return EpicLine(None, self.children, self.counts)
+        if self.parent is None or self.counts:
+            return None
+        return EpicLine(self.parent, self.siblings, self.parent_counts)
 
     @property
     def epic(self) -> bool:
@@ -468,7 +535,7 @@ class WorkTree:
 
     @property
     def done(self) -> str:
-        return f"{self.counts[0]}/{self.counts[1]} done" if self.counts else ""
+        return _issues_closed(self.counts)
 
     @property
     def parts(self) -> tuple[TreeLine, ...]:
@@ -564,6 +631,7 @@ def tree_line(
         last=last,
         size=size,
         pulls=pulls,
+        chat_href=row.card.chat_href if row is not None else "",
     )
 
 

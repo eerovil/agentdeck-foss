@@ -1,9 +1,8 @@
-"""A Work whose auto-merge waits on a required check that never ran needs a person (#2275).
+"""What the deck reads about a pull request's required checks and GitHub's merge answer.
 
 The live shape is Northwind/store#3369: `/merge` armed auto-merge, `master` requires
-``continuous-integration/drone/pr``, only ``continuous-integration/drone/push`` ever reported,
-and the front page listed the Work under Working now for the fifty minutes until the Poller
-gave up on the merge.
+``continuous-integration/drone/pr``, and only ``continuous-integration/drone/push`` ever
+reported (#2275).
 """
 
 from __future__ import annotations
@@ -17,10 +16,8 @@ import pytest
 from agentdeck import merge_checks
 from agentdeck.webhook_status_cache import WebhookStatusCacheService
 from agentdeck.work import WorkRef
-from agentdeck.work_attention import RELEASE_BLOCKED, operator_attention
 from agentdeck.work_facts import work_facts
 from agentdeck.work_overview import build_work_card
-from agentdeck.work_story import IN_PROGRESS, NEEDS_YOU, front_row, work_status
 
 ORG = "eerovil"
 WORK = WorkRef(f"{ORG}/agentdeck", 5)
@@ -126,43 +123,6 @@ def test_an_unreadable_answer_is_no_row():
         assert merge_checks.parse(value, checked_at=ENABLED) is None
 
 
-# --- the decision ------------------------------------------------------------------------------
-
-
-def test_only_past_the_grace_does_a_missing_check_count_as_never_run():
-    row = _row(**ARMED)
-    just = merge_checks.GRACE - timedelta(seconds=1)
-    assert merge_checks.never_ran(row, _checked(after=just)) == ()
-    assert merge_checks.never_ran(row, _checked(after=merge_checks.GRACE)) == (REQUIRED,)
-
-
-def test_a_new_head_a_disarmed_row_or_a_settled_pull_request_is_not_blocked():
-    checks = _checked()
-    assert merge_checks.never_ran(_row(**ARMED), checks) == (REQUIRED,)
-    # A push restarts CI: the read was about the old head.
-    assert merge_checks.never_ran(_row(head="f" * 40, **ARMED), checks) == ()
-    # The webhook said auto-merge was turned off after the read.
-    assert merge_checks.never_ran(_row(autoMergeRequest=None), checks) == ()
-    assert merge_checks.never_ran(_row(), checks) == ()
-    assert merge_checks.never_ran(_row(**ARMED), _checked(state="MERGED")) == ()
-    assert merge_checks.never_ran(_row(**ARMED), None) == ()
-
-
-def test_auto_merge_turned_off_and_on_again_on_the_same_head_gets_its_own_grace():
-    # The read was made thirty minutes into the first arming; auto-merge was then turned off
-    # and on again, and the webhook rewrote the row before the read's cache entry aged out.
-    checks = _checked()
-    rearmed = {"autoMergeRequest": {"enabledAt": "2026-09-26T19:49:00Z"}}
-    assert merge_checks.never_ran(_row(**rearmed), checks) == ()
-    # The same arming spelled the other way round still matches.
-    same = {"autoMergeRequest": {"enabledAt": "2026-09-26T19:19:33+00:00"}}
-    assert merge_checks.never_ran(_row(**same), checks) == (REQUIRED,)
-    # A webhook row that carries no time falls back to the read's own.
-    assert merge_checks.never_ran(_row(autoMergeRequest={"enabledAt": None}), checks) == (
-        REQUIRED,
-    )
-
-
 # --- the Work ----------------------------------------------------------------------------------
 
 
@@ -174,27 +134,6 @@ def _work(tmp_path, *, row: dict, checks: dict | None):
         checks={PR.lower(): checks} if checks is not None else None,
     )
     return build_work_card(WORK, issue=None, title="Work", facts=facts)
-
-
-def test_the_store_3368_shape_leaves_working_now_for_release_blocked(tmp_path):
-    work = _work(tmp_path, row=_row(**ARMED), checks=_checked())
-    story = work_status(work)
-
-    assert story.headline == "Merge blocked"
-    assert REQUIRED in story.summary and "never ran" in story.summary
-    row = front_row(work, current=True)
-    assert row.section == NEEDS_YOU
-    attention = operator_attention(work, story)
-    assert attention.category == RELEASE_BLOCKED
-    assert attention.actions == ("review", "inspect")
-    assert attention.review_url == PR
-
-
-def test_an_armed_work_whose_checks_all_reported_stays_in_progress(tmp_path):
-    for checks in (None, _checked(reported=(RAN, REQUIRED)), _checked(after=timedelta(0))):
-        work = _work(tmp_path, row=_row(**ARMED), checks=checks)
-        assert front_row(work, current=True).section == IN_PROGRESS
-        assert work.outputs[0].auto_merge
 
 
 # --- keeping it current ------------------------------------------------------------------------

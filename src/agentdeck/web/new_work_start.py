@@ -24,6 +24,7 @@ import uuid
 from typing import Any
 
 from .. import new_work
+from ..checkout_refresh import refresh_for_start
 from ..pending_events import refused_before_write
 from ..work_controller.controller import agent_brief, prepare_worktree
 
@@ -116,6 +117,7 @@ async def start_agent(request: Any, repo: Any, into: Any, press: str, body: str)
     if result is None:
         return {"early": "uncertain", "reason": "the runtime gave no answer"}
     if result.accepted:
+        refresh_for_start(request.app.state.config, repo.repository)
         return {"early": "started"}
     if not refused_before_write(result):
         return {"early": "uncertain", "reason": str(result.reason or "")}

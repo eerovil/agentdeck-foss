@@ -6,8 +6,8 @@
 > starting, shipping, workspaces and `worker-control`) went in #3741.
 
 This directory is the canonical example a fresh operator copies (#183). It contains the two files
-a Poller Project is made of, and nothing else — the engine, the launcher, the installer, the
-systemd units and the extension programs all live in AgentDeck and are never copied into a
+a Poller Project is made of, and nothing else — the engine, the loop that runs it and the
+extension programs all live in AgentDeck and are never copied into a
 project. (Extensions only became true of that sentence in #377: before it, they were findable
 only under a project's own checkout, so every project but this one had to vendor a copy. Point
 `overlay.paths.extensions` at this repo's `poller/extensions` folder.)
@@ -19,41 +19,34 @@ only under a project's own checkout, so every project but this one had to vendor
 
 ## Bringing it up
 
-```sh
-# 1. install the host layout and the templated units (enables nothing)
-python3 scripts/install_poller_host.py --instance agentdeck
+For one repository, `uv run agentdeck-init` does all of this for you. By hand:
 
-# 2. fill in the overlay (the engine is this checkout's scripts/poller_engine.py; nothing to build)
+```sh
+# 1. make the project's folder and fill in this machine's half
+mkdir -p ~/.local/share/agentdeck/poller/instances/agentdeck
 cp poller/reference/overlay.example.toml \
    ~/.local/share/agentdeck/poller/instances/agentdeck/overlay.toml
 $EDITOR ~/.local/share/agentdeck/poller/instances/agentdeck/overlay.toml
 
-# 3. check it offline — no network, no credentials, every problem at once
+# 2. check both files offline: no network, no credentials, every problem at once
 scripts/poller_engine.py inspect \
   --manifest poller/reference/poller.toml \
   --overlay ~/.local/share/agentdeck/poller/instances/agentdeck/overlay.toml
 
-# 4. optional dry run: discovery, the plan, and a shadow cycle — writes nothing
-scripts/poller_engine.py activate --instance agentdeck \
+# 3. check the deck's GitHub login for the owner, and add the labels the project needs
+scripts/poller_engine.py set-up \
   --manifest poller/reference/poller.toml \
-  --overlay ~/.../overlay.toml --binding ~/.../binding.json
+  --overlay ~/.local/share/agentdeck/poller/instances/agentdeck/overlay.toml
 
-# 5. a Release Controller applies the current config — this is the approval
-scripts/poller_engine.py activate --instance agentdeck \
-  --manifest … --overlay … --binding … \
-  --apply <github-login>
-
-# 6. only then does anything wake on its own
-systemctl --user daemon-reload
-systemctl --user enable --now agentdeck-poller@agentdeck.timer
+# 4. turn it on: link the settings file into the folder
+ln -s "$PWD/poller/reference/poller.toml" \
+  ~/.local/share/agentdeck/poller/instances/agentdeck/poller.toml
 ```
 
-Steps 1–4 are read-only with respect to GitHub. Step 5 is the single human gate (#2157): it
-checks the login's Release authority, re-resolves the config as it is at that moment, adds any
-missing labels and directories, and only then installs `--manifest` as the instance's
-`poller.toml` together with `binding.json`, as one pair. Nothing carries over from
-the dry run, so it can never be stale; if a provisioning step fails nothing is published and
-running step 5 again simply retries it.
+Step 4 is the switch: the services process (`agentdeck-services`) visits every folder that has both
+files, and starts with this one within about two minutes. From then on the project files real issues
+for whatever its extensions and timed tasks find. Step 3 only ever adds what is missing, so running
+it again is harmless.
 
 ## How work starts
 
@@ -64,87 +57,57 @@ plays no part in either: see the Work-first dashboard in
 an extension's proposal, a scheduled task's run, a bug report — it opens already labelled, so the
 deck starts those Works the same way.
 
-## An engine change needs no re-activation
+## Changing the settings
 
-The engine deploys with AgentDeck (#2153), and an activation approves this project's
-configuration, not one engine build: its fingerprint covers the contract, the Manifest and the
-resolved binding only. A binding activated while the engine still shipped as its own artifact is
-migrated on its next wake, keeping the old record beside the new one so a rollback still loads
-it. A changed Manifest or binding still reads as drift and needs step 5 again.
+Edit the settings file the link points at. The next visit uses it; there is no copy to update and
+nothing to approve (#6096). Settings that do not load stop that one project, and the Pollers page
+says what is wrong. Run step 2 first to see it before that, and step 3 after adding a label or an
+issue repository.
 
 ## What lives in the instance directory
 
 Everything a running instance owns is under `~/.local/share/agentdeck/poller/instances/<id>/`,
-created by step 1 and never shared with another instance:
+made in step 1 and never shared with another instance:
 
-- `poller.toml` — this instance's copy of the Manifest, the one a wake actually reads.
+- `poller.toml` — a link to the settings file the project is written in.
 - `overlay.toml` — the machine-local Host Overlay: credentials, the agent account, and paths.
-- `binding.json` — the GitHub node ids resolved at activation; engine-written, never
-  hand-edited. It records nothing about extension code: what an extension may do is its Manifest
-  `hooks` list (#2158).
 - `state.json` — the durable engine state, with its last-valid `.bak` and its transaction `.lock`
   beside it.
-- `activation.json` — the audit record of the last apply: who applied it, when, and which config
-  and binding fingerprints. Audit only; the wake reads `binding.json`.
-- `poller.toml`, `binding.json`, `activation.json` — once applied, links through `current` into
-  `generations/<id>/`. An apply writes a whole new generation and switches `current` in one
-  rename (#2157). Change the Manifest by applying it, not by editing the link's target.
-- `dispatch-acks/`, `dispatch-deferrals/` — the card era's delivery receipts. Nothing writes them
-  since #3732 and activation no longer creates them (#3741).
-- `turn-watch/`, `turn-ends/` — gone (#2200). How a Run ended, and whether a stop was carried
-  out, is read from the Runtime's `GET /executions/outcome`; nothing reads these directories, and
-  an old instance's can be deleted.
+- Leftovers nothing reads any more, safe to delete: `binding.json`, `activation.json`, `current` and
+  `generations/` (the approved copies, gone in #6096; make sure `poller.toml` does not still point
+  into them), `dispatch-acks/`, `dispatch-deferrals/`, `turn-watch/`, `turn-ends/`.
 - `canary-evidence.json` — written by `scripts/poller_canary.py` and the acceptance artifact for
   #115: it records what each capability was judged on, and a step with no positive evidence is
   recorded as `unknown` rather than as a pass.
 
-## Two prerequisites this host does not have yet
+## A board, or none
 
-1. **A Project board, and its number in `poller.toml`.** `project_number = 0` is a deliberate
-   placeholder: the offline check refuses it rather than letting a poller point at a board nobody
-   chose. Creating the board and completing its Status column is one command:
+`project_number = 0` is a deliberate placeholder: the offline check refuses it. Either:
 
-   ```sh
-   python3 scripts/create_poller_board.py --owner eerovil --title "AgentDeck Poller"
-   ```
+- **Leave `[board]` out** and put its `org` and label settings at the top level. That is how a
+  manifest says it has no board. A deck speaking as the GitHub App needs this for a personal
+  account, whose boards an App cannot reach.
+- **Use an organization board**, with its number from the URL. This makes one with the right columns,
+  keeps the columns an existing one has, and prints the number:
 
-   It is idempotent — an existing board is reused, existing columns are preserved exactly as they
-   are spelled, and only genuinely missing ones are added — and it prints the number to paste in.
-2. **A credential that can *create* a board.** Reading one is already covered: the PAT in this
-   repository's `.env` reads Projects fine, and the discovery query has been verified against a
-   real board with it. Creating a user-owned board is the gap — GitHub allows `createProjectV2`
-   only for a **classic** PAT with the `project` scope, so both PATs on this host are refused
-   (`Resource not accessible by personal access token`). Any one of these closes it:
+  ```sh
+  python3 scripts/create_poller_board.py --owner <organization> --title "My Poller"
+  ```
 
-   - `gh auth refresh -s project,read:project` on the host login, then run the script; or
-   - a classic PAT with `project`, exported as `GH_TOKEN` for the one command; or
-   - click **New project** at `github.com/eerovil?tab=projects` and let the script fill in the
-     columns afterwards (it only adds what is missing).
+  Creating a board needs a login with the `project` scope (`gh auth refresh -s
+  project,read:project`).
 
-Until a board exists, steps 1–3 work and step 4 stops at discovery with a problem naming the
-board — which is the fail-closed behavior working, not a bug.
+## Watching it run
 
-## Running one wake by hand
-
-Two commands, and the difference between them is whether anything happens:
+Do not run the engine's `cycle` by hand to try things: it files real issues. The loop's lines are
+in the services journal, each opening with the project's name:
 
 ```sh
-# the engine only — it logs what it did to stderr
-scripts/poller_engine.py cycle \
-  --manifest poller/reference/poller.toml \
-  --overlay ~/.local/share/agentdeck/poller/instances/agentdeck/overlay.toml \
-  --binding ~/.local/share/agentdeck/poller/instances/agentdeck/binding.json
-
-# the full wake, exactly what the systemd timer runs
-python3 scripts/poller_wake.py --instance agentdeck
+journalctl --user -u agentdeck-services -f
 ```
 
-The second adds what only the host knows: the webhook-quiet hint (#1631).
-
-- Each wake appends the engine's own log to `instances/<id>/cycle.log`. That log is for diagnosis only: every wake also writes a structured
-  health record to durable state, and that record — not the log — is the observable surface (#107).
-- The timer is deliberately not persistent, so a wake missed while the host was down is never
-  replayed. Recovery is the next ordinary wake's job.
+Every wake also writes a health record to the project's state, and that record is what the Pollers
+page shows (#107). A visit missed while the host was down is not replayed; the next one carries on.
 
 ## Why the Reference Project runs the full preset
 

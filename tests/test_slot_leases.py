@@ -69,6 +69,23 @@ async def test_a_lease_waits_while_the_host_is_short_of_memory(tmp_path, clock):
     assert pool.short_of_memory is False
 
 
+async def test_a_lease_that_ends_gives_its_memory_share_back_at_once(tmp_path, clock):
+    """#6296: released or expired, it uses no memory, so the next start need not wait for it."""
+    gate = MemoryGate(available=lambda: 7, floor=lambda: 6, clock=lambda: 0.0)
+    pool = SlotLeases(
+        slot_paths=slot_paths("heavy-test", 2, tmp_path), clock=clock, memory_gate=gate, ttl_s=100
+    )
+
+    first = await pool.acquire()
+    assert first is not None
+    assert await pool.acquire() is None
+    assert pool.short_of_memory is True, "a slot is free, but its holder's share is not"
+    pool.release(first.id)
+    assert await pool.acquire() is not None
+    clock.advance(101)
+    assert await pool.acquire() is not None, "the expired lease's share came back"
+
+
 async def test_releasing_frees_the_slot_for_the_next_caller(tmp_path, clock):
     pool = make_pool(tmp_path, clock)
     first = await pool.acquire()

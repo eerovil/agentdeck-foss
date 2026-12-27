@@ -68,6 +68,13 @@ def facts_mark(card: Any) -> str:
     # Only while it has a date (#5766), so a date that passes is a new stop, dated then.
     if (date := getattr(card, "date", None)) is not None:
         parts = (*parts, date.written_at)
+    # Likewise the ``parked`` label coming off, and a stop its agent could not explain in
+    # time (#6346). Not the steps listed for the person: their agent's last message dates them,
+    # and a restart that reads them late must not make an old list new.
+    if getattr(card, "parked_label", False):
+        parts = (*parts, "parked")
+    if getattr(card, "resumes_until", None) is not None:
+        parts = (*parts, "resumes")
     return hashlib.sha1("|".join(parts).encode(), usedforsecurity=False).hexdigest()[:16]
 
 

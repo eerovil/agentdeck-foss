@@ -16,21 +16,13 @@ from agentdeck.quota_retry import message_for
 from agentdeck.web.work_view import _attention
 from agentdeck.work import WorkRef
 from agentdeck.work_overview import WorkAttention, build_work_card
-from agentdeck.work_story import CHAT_STOPPED, NEEDS_YOU, front_row, work_status
+from agentdeck.work_story import NEEDS_YOU, front_row
 
 WORK = WorkRef("eerovil/agentdeck", 5)
 
 
 def _work(*, attention=()):
     return build_work_card(WORK, issue=None, title="Work", attention=attention)
-
-
-def test_a_chat_that_stopped_needs_a_look():
-    manual = WorkAttention("claude_code:main:manual", "Manual", "stalled", "/chats/m")
-    work = _work(attention=(manual,))
-
-    assert work_status(work).kind == CHAT_STOPPED
-    assert front_row(work, current=True).section == NEEDS_YOU
 
 
 def test_a_side_chat_waiting_for_its_quota_reset_is_not_needs_you():
@@ -40,7 +32,6 @@ def test_a_side_chat_waiting_for_its_quota_reset_is_not_needs_you():
     )
     work = _work(attention=(item,))
 
-    assert work_status(work).kind != CHAT_STOPPED
     assert front_row(work, current=True).section != NEEDS_YOU
 
 

@@ -19,6 +19,7 @@ from typing import Any
 import httpx
 
 from .. import agent_review
+from ..epic_branch import part_checker
 from ..providers.codex.runtime_client import runtime_socket_path
 from .accounts import AccountChooser, review_provider
 from .controller import WEB_UNREACHABLE, Controller, Unreachable
@@ -260,6 +261,9 @@ def build(
 ) -> tuple[Controller, HttpWeb]:
     settings = settings or Settings(config, None)
     store = WorkStore(config.history.db_path)
+    # Before any call or scan is served; the services lock keeps a second process out.
+    if dead := store.drop_dead_passes():
+        log.info("work controller: freed %d Works whose pass a restart cut off", dead)
     web = web or HttpWeb(web_base_url(config), write_caller_key(caller_key_path(config)))
     from ..work_claims import make_deck_claims
 
@@ -274,6 +278,7 @@ def build(
         jobs=QueueJobs(runtime_socket_path()),
         dispatch=config.work_controller.dispatch,
         chooser=_chooser(settings, store),
+        epic_part=part_checker(config.poller.root),
     )
     # The reviewer reads the Controller's current repositories and the last applied config,
     # so a saved change reaches its account and checkouts too (#5918).
@@ -384,7 +389,6 @@ def _reviewer(
         checkout_of=checkout_of,
         digest=review_refs.target_digest,
         read_issue=agent_review.read_issue,
-        chats=True,
     )
 
 
@@ -430,6 +434,7 @@ async def run(
             await asyncio.to_thread(_comments, controller, inbox)
 
     async def pending_deliveries() -> None:
+        controller.wake_refused()  # [Help] a start refused only for now (#6368)
         # One batch per turn so a busy stream still lets the scan advance.
         if wake is not None and wake.is_set() and not stop.is_set():
             # A saved policy takes precedence. Leave the wake set for the reload above
@@ -440,17 +445,25 @@ async def run(
             await _guarded(intake_comments())
             await _guarded(_deliveries(controller, tailer))
 
+    # The screens may have asked while no process answered: they read the kept statuses now.
+    controller.show()
     try:
         await _guarded(intake_comments())
         await _guarded(controller.scan(pending_deliveries))
         # A steady stream of hints must not postpone recovery of missed ones.
         due = monotonic() + interval
         while not stop.is_set():
-            waits = [asyncio.ensure_future(stop.wait()), asyncio.ensure_future(changed.wait())]
+            controller.retry_added.clear()
+            retry = controller.next_retry_in()
+            until = due - monotonic()
+            events = (stop, changed, controller.retry_added)
+            waits = [asyncio.ensure_future(event.wait()) for event in events]
             if wake is not None:
                 waits.append(asyncio.ensure_future(wake.wait()))
             _, pending = await asyncio.wait(
-                waits, timeout=max(0, due - monotonic()), return_when=asyncio.FIRST_COMPLETED
+                waits,
+                timeout=max(0, until if retry is None else min(until, retry)),
+                return_when=asyncio.FIRST_COMPLETED,
             )
             for task in pending:
                 task.cancel()
@@ -554,6 +567,13 @@ def _comments(controller, inbox):
                     "author": comment["user"]["login"],
                 },
             )
+        elif (
+            not is_pull
+            and repo in controller.repos
+            and issue.get("state") == "open"
+            and is_bot_observation(repo, comment)
+        ):
+            controller.bot_commented(f"{repo}#{issue['number']}", comment)
         elif is_person_command(comment):
             ref = f"{repo}#{issue['number']}"
             where = f"{'pull request' if is_pull else 'issue'} {ref}"
@@ -561,6 +581,24 @@ def _comments(controller, inbox):
     if inbox.reset_in_last_read:
         log.warning("Check board answer log for gaps after reset: %s", inbox.reset_in_last_read)
     inbox.commit()
+
+
+def is_bot_observation(repo: str, comment: dict) -> bool:
+    """Only the repository's configured GitHub App may forward context."""
+    from ..github_identity import Refusal, authority_for
+
+    user = comment.get("user")
+    if not (
+        isinstance(user, dict)
+        and user.get("type") == "Bot"
+        and re.match(r"\s*/claude\s+\S", str(comment.get("body") or ""), re.IGNORECASE)
+    ):
+        return False
+    try:
+        login = authority_for(repo).login
+    except Refusal:
+        return False
+    return bool(login) and str(user.get("login") or "").lower() == login.lower()
 
 
 def is_person_command(comment: dict) -> bool:
@@ -579,12 +617,22 @@ async def _deliveries(controller: Controller, tailer) -> None:
     """Reconcile what each new delivery names. A hint only: the scan stays the truth."""
     issues: set[str] = set()
     pulls: set[str] = set()
+    heads: set[tuple[str, str]] = set()
     designs: list[tuple[str, str, int]] = []
     for delivery in tailer.read():
         stream = delivery.stream.lower()
         if stream not in controller.repos:
             continue
         payload = delivery.payload
+        if delivery.event == "status":
+            sha = payload.get("sha")
+            if (
+                isinstance(sha, str)
+                and sha
+                and payload.get("state") in ("success", "failure", "error")
+            ):
+                heads.add((stream, sha))
+            continue
         if isinstance(payload.get("issue"), dict) and "pull_request" not in payload["issue"]:
             issue = f"{stream}#{payload['issue'].get('number')}"
             issues.add(issue)
@@ -600,6 +648,8 @@ async def _deliveries(controller: Controller, tailer) -> None:
         for suite in ("check_suite", "check_run"):
             for pull in (payload.get(suite) or {}).get("pull_requests") or ():
                 pulls.add(f"{stream}#{pull.get('number')}")
+    if heads:
+        pulls.update(controller.pulls_at_heads(heads))
     await tailer.commit_off_loop()
     for issue, url, comment_id in designs:
         if url and isinstance(comment_id, int):

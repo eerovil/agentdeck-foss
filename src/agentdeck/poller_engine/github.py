@@ -4,8 +4,8 @@ It lives in the engine package, because a wake that cannot read GitHub cannot ru
 over subprocess, nothing else. Merging it with the deck's own `gh_cli` and `github_cache` is a
 later step (#2597). The engine holds no cards since #3732, so what is left is what a housekeeping
 wake needs — the budget gate, permission and issue-state reads, opening and finding issues, the
-scheduled-task sweep, comments and their tidying — plus activation's board discovery, the host
-worktree removal the reaper and Work claims share, and the deck's review-diff digest.
+scheduled-task sweep, comments and their tidying — plus the host worktree
+removal the reaper and Work claims share, and the deck's review-diff digest.
 
 The engine core proper stays deterministic and I/O-free; this module is the one place in the
 package that talks to the outside, and it makes no decisions of its own.
@@ -47,9 +47,6 @@ from . import (
 from .config import (
     DEFAULT_CORE_RESERVE,
     DEFAULT_GRAPHQL_RESERVE,
-    Reachability,
-    RepoCheck,
-    boardless_snapshot,
 )
 from .ports import (
     CommentBody,
@@ -307,7 +304,7 @@ class Gh:
     ) -> dict[str, rate_limits.Reading]:
         """Return readings for the reserve gate, probing only when there are none that fresh.
 
-        A webhook-quiet wake asks for `GATE_MAX_AGE_S` instead of the default freshness (#2082).
+        A quiet wake asks for `GATE_MAX_AGE_S` instead of the default freshness (#2082).
         The only thing the gate asks of the answer is whether the reserve has been reached, and a
         five-minute-old reading answers that conservatively and for free. At 30s the probe below
         fired on nearly every wake on this host, because a quiet wake makes no other call that
@@ -377,76 +374,6 @@ def _is_review_comment(node: dict) -> bool:
 # API's own refusals arrive as `gh: <message> (HTTP <status>)`; a transport failure arrives in
 # Go's wording. Both are matched as lowercased text because neither is a documented interface,
 # so an unrecognized failure is treated as unanswered rather than as a permissions problem.
-_TRANSIENT_FAILURES = (
-    "rate limit",
-    "abuse detection",
-    "http 429",
-    "http 500",
-    "http 502",
-    "http 503",
-    "http 504",
-    "internal server error",
-    "bad gateway",
-    "service unavailable",
-    "timed out",
-    "timeout",
-    "connection refused",
-    "connection reset",
-    "network is unreachable",
-    "no such host",
-    "temporary failure in name resolution",
-    "error connecting",
-    "dial tcp",
-    "unexpected eof",
-)
-
-# A failure's own words travel into the activation report, which the promotion gate prints one
-# line of into `deploy.log`. Long enough to name the failure, short enough to leave the report's
-# own wording room on that line.
-_DETAIL_CHARS = 120
-
-# How `gh` words a repository these credentials genuinely may not see. A 404 is deliberately not
-# here: GitHub hides a private repository behind one, which the absent branch already says.
-_DENIED_FAILURES = (
-    "http 401",
-    "http 403",
-    "bad credentials",
-    "requires authentication",
-    "resource not accessible",
-    "must have admin rights",
-    "saml enforcement",
-)
-
-
-def _classify_repo_failure(code: int, blob: str) -> Reachability:
-    """Which kind of "no" a failed repository read was (#707).
-
-    A rate-limited read and a token that may not see the repository are both non-zero exits
-    carrying HTTP 403, so the quota wording is what separates them and is tested first.
-    """
-    text = (blob or "").lower()
-    if "not found" in text or "404" in text:
-        return Reachability.ABSENT
-    if any(marker in text for marker in _TRANSIENT_FAILURES):
-        return Reachability.UNAVAILABLE
-    if any(marker in text for marker in _DENIED_FAILURES):
-        return Reachability.DENIED
-    log.debug("unrecognized gh repository failure (exit %s): %s", code, blob)
-    return Reachability.UNAVAILABLE
-
-
-def _failure_detail(err: str, out: str) -> str:
-    """The adapter's own words for a failure, in one short line fit for an activation report."""
-    for blob in (err, out):
-        for line in (blob or "").splitlines():
-            stripped = line.strip().removeprefix("gh: ").strip()
-            if stripped:
-                if len(stripped) <= _DETAIL_CHARS:
-                    return stripped
-                return stripped[: _DETAIL_CHARS - 1] + "…"
-    return ""
-
-
 def _scheduled_task(repo: str, node: object) -> schedules.TaskIssue | None:
     """One sweep node as a task, or None when it is not a readable issue."""
     if not isinstance(node, dict):
@@ -762,7 +689,6 @@ class GitHubAdapter:
 
     org: str
     issue_repos: tuple[str, ...]
-    project_number: int
     api: Gh = field(default_factory=Gh)  # the instance's one authority (#2289)
     # Kept as a second name for the same path so existing call sites read unchanged; left
     # unset it *is* ``api``. There is no separate host login any more.
@@ -794,7 +720,7 @@ class GitHubAdapter:
     def live_queries_halt(self, *, stale_reading_ok: bool = False) -> str | None:
         """Keep all live phases behind the shared REST core and GraphQL reserves.
 
-        ``stale_reading_ok`` is the cycle saying this wake is webhook-quiet, so nothing on it can
+        ``stale_reading_ok`` is the cycle saying this wake is a quiet one, so nothing on it can
         spend core quota without recording it and an older reading may answer the gate for free
         (#2082). The default is the careful one: a wake that did not say so gets a fresh probe.
         """
@@ -814,11 +740,6 @@ class GitHubAdapter:
 
     def _moment(self) -> datetime:
         return self.now or datetime.now(UTC)
-
-    @property
-    def boardless(self) -> bool:
-        """No GitHub Project behind this project: status is a `status:*` label (#1481)."""
-        return self.project_number == 0
 
     # --- authorization input (#110: the engine decides what this means) ---
 
@@ -909,69 +830,6 @@ class GitHubAdapter:
             if state:
                 states[ref] = state
         return states
-
-    # --- activation-time discovery (#177 stage 2) ---
-
-    def board(self, org: str, project_number: int):
-        """The board's node ids and its actual columns, or None when it could not be read."""
-        from .config import BoardSnapshot
-
-        if self.boardless:
-            # There is no Project to read, and nothing here spends a GraphQL point finding
-            # that out: the status backend is the issue's own labels (#1481).
-            return boardless_snapshot()
-        query = (
-            "query($org:String!,$number:Int!){organization(login:$org){"
-            'projectV2(number:$number){id field(name:"Status"){'
-            "... on ProjectV2SingleSelectField{id options{id name}}}}}}"
-        )
-        value = self.api.json(
-            "api",
-            "graphql",
-            "-f",
-            f"query={query}",
-            "-f",
-            f"org={org}",
-            "-F",
-            f"number={project_number}",
-        )
-        project = None
-        if isinstance(value, dict):
-            project = ((value.get("data") or {}).get("organization") or {}).get("projectV2")
-        if not isinstance(project, dict) or not project.get("id"):
-            # A user-owned board answers under `user`, not `organization`.
-            query = query.replace("organization(login:$org)", "user(login:$org)")
-            value = self.api.json(
-                "api",
-                "graphql",
-                "-f",
-                f"query={query}",
-                "-f",
-                f"org={org}",
-                "-F",
-                f"number={project_number}",
-            )
-            if isinstance(value, dict):
-                project = ((value.get("data") or {}).get("user") or {}).get("projectV2")
-        if not isinstance(project, dict) or not project.get("id"):
-            return None
-        field_value = project.get("field") or {}
-        return BoardSnapshot(
-            project_id=str(project.get("id")),
-            status_field_id=str(field_value.get("id") or ""),
-            status_options={
-                str(option.get("name")): str(option.get("id"))
-                for option in field_value.get("options") or []
-                if isinstance(option, dict) and option.get("name") and option.get("id")
-            },
-        )
-
-    def repo_check(self, org: str, repo_id: str) -> RepoCheck:
-        """Whether a repository is there — and when it is not, which kind of "not" (#707)."""
-        code, out, err = self.api.run("api", f"repos/{org}/{repo_id}", "--jq", ".name")
-        if code == 0:
-            return RepoCheck(Reachability.REACHABLE)
-        return RepoCheck(_classify_repo_failure(code, err or out), _failure_detail(err, out))
 
     # --- opening an issue (#393) ---
 

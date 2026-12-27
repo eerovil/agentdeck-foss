@@ -359,8 +359,7 @@
         body,
         // randomUUID exists only on https; the deck is also opened over plain http.
         headers: {
-          // A person's message from a deck page, as HTMX marks its own (#4562): it ends a
-          // Work's "Waiting for a try" once the agent goes back to work.
+          // A person's message from a deck page, as HTMX marks its own (#4562).
           "HX-Request": "true",
           "X-Agentdeck-Action-Id": crypto.randomUUID
             ? crypto.randomUUID()

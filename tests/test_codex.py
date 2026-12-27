@@ -3034,6 +3034,42 @@ async def test_restart_full_scan_reads_same_mtime_append_without_watcher_refresh
     assert rescanned[0].last_text == "Same-tick reply."
 
 
+@pytest.mark.parametrize(
+    ("edited", "rebuilds"),
+    [("instructions.py", False), ("session_guide_markers.py", True)],
+)
+def test_only_code_that_reads_history_starts_new_history_caches(
+    tmp_path, monkeypatch, edited, rebuilds
+):
+    """A new wording of the agents' guide made every deploy re-read all history (#6282)."""
+    monkeypatch.setattr(filecache_mod, "_shared_cache_dir", lambda: tmp_path)
+
+    def folders():
+        provider = CodexProvider()
+        return [
+            cache._cache_dir
+            for cache in (
+                provider._meta_cache,
+                provider._corpus_cache,
+                provider._transcript_cache,
+                provider._delegation_cache,
+            )
+        ]
+
+    before = folders()
+    source = Path(filecache_mod.__file__).with_name(edited)
+    assert source.is_file()
+    read_bytes = Path.read_bytes
+    monkeypatch.setattr(
+        Path,
+        "read_bytes",
+        lambda path: read_bytes(path) + (b"# edited" if path == source else b""),
+    )
+    after = folders()
+
+    assert [old != new for old, new in zip(before, after, strict=True)] == [rebuilds] * 4
+
+
 async def test_a_coalesced_codex_batch_refreshes_every_known_rollout(
     tmp_path, monkeypatch
 ):

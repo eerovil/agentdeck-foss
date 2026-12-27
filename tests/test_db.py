@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from review_rows import add_review_event
 
 from agentdeck.chat_identity import ChatLinkConflict
 from agentdeck.context_delivery import ContextDelivery
@@ -627,6 +628,53 @@ def test_another_process_committing_elsewhere_keeps_the_chat_index(tmp_path):
     fresh = db.chat_snapshot()
     assert fresh is not snapshot
     assert fresh.chat_for_session("claude_code:alt:target") == linked
+    runtime_db.close()
+    db.close()
+
+
+def test_legs_added_elsewhere_are_taken_in_without_reading_the_rest(tmp_path):
+    """#6358: each new chat reloaded every leg the deck ever had. Rows only added are taken
+    in alone; a merge of two chats still reloads, and every way ends at what the file says."""
+    db, runtime_db = Db(tmp_path / "control.db"), Db(tmp_path / "control.db")
+    db.ensure_session_chats(f"codex:main:s{n}" for n in range(5))
+    db.chat_snapshot()
+    loads: list[int] = []
+    load = db._load_chat_index_conn
+    db._load_chat_index_conn = lambda: loads.append(1) or load()
+
+    def matches_the_file():
+        held, read = db.chat_snapshot(), Db(tmp_path / "control.db")
+        fresh = read.chat_snapshot()
+        read.close()
+        assert held.legs_by_chat == fresh.legs_by_chat
+        assert held.chat_by_session == fresh.chat_by_session
+        assert held.aliases == fresh.aliases
+        return held
+
+    # The first chat of a source, its next leg, and another chat, all from the runtime.
+    before = db.chat_snapshot()
+    linked = runtime_db.append_chat_leg("codex:main:s1", "claude_code:alt:next")
+    runtime_db.ensure_session_chats(("codex:main:new",))
+    after = matches_the_file()
+    assert after is not before and after.chat_for_session("claude_code:alt:next") == linked
+    assert before.chat_for_session("claude_code:alt:next") is None  # the old view stands
+    # This process's own chat is held already: the same object after a foreign commit.
+    db.ensure_session_chats(("codex:main:own",))
+    runtime_db.record_session_opened("codex:main:s1", datetime(2026, 12, 26, tzinfo=UTC))
+    assert matches_the_file() is after
+    assert loads == []
+
+    # A merge: the newest leg is deleted and written again, on the same rowid.
+    alone = runtime_db.ensure_session_chats(("codex:main:last",))[0].chat_id
+    merged = runtime_db.append_chat_leg("codex:main:new", "codex:main:last")
+    assert matches_the_file().chat_by_id(alone) == merged
+    assert loads == [1]
+    # And one whose lone chat this process had already seen.
+    alone = runtime_db.ensure_session_chats(("codex:main:seen",))[0].chat_id
+    matches_the_file()
+    merged = runtime_db.append_chat_leg("codex:main:last", "codex:main:seen")
+    assert matches_the_file().chat_by_id(alone) == merged
+    assert loads == [1, 1]
     runtime_db.close()
     db.close()
 
@@ -1685,22 +1733,24 @@ def test_review_history_reads_newest_first(tmp_path):
     db.close()
 
 
-def test_the_commit_a_review_chat_is_about_is_its_chat_row_in_the_review_history(tmp_path):
-    """#2088, #2637, #3956: the chip compares this with the pull request's head, so it has to
-    survive a web restart; one chat covers a Work, so each pull request has its own commit,
-    and a chat written again at a newer head answers with that one."""
-    db = Db(tmp_path / "h.db", 30)
-    chat = {"chat": "org/review-chats#41"}
-    db.append_review_event("org/store#3309", "a" * 40, "chat", "k1", 1.0, chat)
-    db.append_review_event("Org/Lib#12", "b" * 40, "chat", "k2", 1.0, chat)
-    db.append_review_event("org/store#3309", "c" * 40, "chat", "k3", 2.0, chat)
-    db.append_review_event("org/store#3310", "d" * 40, "chat", "k4", 1.0, {"chat": "x/y#42"})
-    db.append_review_event("org/store#3310", "d" * 40, "pass", "k5", 1.0, chat)
+def test_old_review_rows_survive_a_reopened_database(tmp_path):
+    """#6096: nothing writes these rows any more, but what is stored stays."""
+    path = tmp_path / "h.db"
+    db = Db(path, 30)
+    head = "a" * 40
+    assert add_review_event(db, "Org/Store#9", head, "asked", "k1", 1.0, {"chat": "org/r#4"})
+    assert add_review_event(db, "org/store#9", head, "findings", "k2", 2.0, {"text": "one"})
+    assert not add_review_event(db, "org/store#9", head, "findings", "k2", 2.0)
+    db._conn.execute("INSERT INTO review_events_kept SELECT * FROM review_events")
+    db._conn.commit()
+    db.close()
 
-    assert db.chat_review_heads("Org/Review-Chats") == {
-        41: {("org/store", 3309): "c" * 40, ("org/lib", 12): "b" * 40}
-    }
-    assert db.chat_review_heads("org/other-chat") == {}
+    db = Db(path, 30)
+    assert [(row.kind, row.head, row.at) for row in db.review_events("Org/Store#9")] == [
+        ("asked", head, 1.0),
+        ("findings", head, 2.0),
+    ]
+    assert db._conn.execute("SELECT COUNT(*) FROM review_events_kept").fetchone()[0] == 2
     db.close()
 
 
@@ -1721,9 +1771,7 @@ def test_the_old_chat_review_heads_table_is_dropped_with_its_rows(tmp_path):
     old.commit()
     old.close()
 
-    db = Db(path, 30)
-    assert db.chat_review_heads("org/review-chats") == {}
-    db.close()
+    Db(path, 30).close()
     connection = sqlite3.connect(path)
     try:
         assert {13, 19} <= set(applied_versions(connection))

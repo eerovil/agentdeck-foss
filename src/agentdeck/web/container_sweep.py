@@ -5,7 +5,9 @@ Every ``containers.sweep_minutes`` it reads the running containers, gives each a
 (``containers.decide``): each owning chat's live state and last activity, and for the finish
 rule every Work each owning chat belongs to (all of its memberships, delegated and side-chat
 links included), its issue closed and Finish pressed for that close, with no verification
-queued or running. Anything unknown leaves the container running.
+queued or running. A container also stops without the press once those issues are closed and
+its chats were quiet ``closed_quiet_hours`` with no open wake-on (#6385). Anything unknown
+leaves the container running.
 
 The stop itself is the runtime's (``POST /containers/stop``), which checks the chats again
 under the delivery lock. The result is kept as ``state.container_report`` for the top bar's
@@ -76,6 +78,21 @@ class ScopeReport:
     stopped: tuple[str, ...] = ()  # scope units whose programs were stopped
     left: tuple[tuple[str, str], ...] = ()  # (unit, why it was left running)
     error: str = ""
+
+
+def _owners(
+    tokens: Mapping[str, str], cwds: Mapping[str, str]
+) -> tuple[dict[str, str], dict[str, list[str]]]:
+    """Each chat by its name on a container, and the chats of each worktree."""
+    by_owner = {containers.owner_id(token): key for token, key in tokens.items()}
+    # Many chats share a folder, and each lookup reads the file system.
+    roots = {cwd: containers.worktree_root(cwd) for cwd in set(cwds.values())}
+    by_worktree: dict[str, list[str]] = {}
+    for key, cwd in sorted(cwds.items()):
+        root = roots[cwd]
+        if root is not None:
+            by_worktree.setdefault(root, []).append(key)
+    return by_owner, by_worktree
 
 
 class ContainerSweep:
@@ -149,12 +166,8 @@ class ContainerSweep:
             if hasattr(state, "work_link_rows")
             else None
         )
-        by_owner = {containers.owner_id(token): key for token, key in tokens.items()}
-        by_worktree: dict[str, list[str]] = {}
-        for key, cwd in sorted(cwds.items()):
-            root = containers.worktree_root(cwd)
-            if root is not None:
-                by_worktree.setdefault(root, []).append(key)
+        # Every chat ever seen, and a file system read per folder: held the loop 850 ms (#6340).
+        by_owner, by_worktree = await asyncio.to_thread(_owners, tokens, cwds)
         inputs = _Inputs(self.deck, by_owner, by_worktree, sessions, chats, links)
         for key in sessions:
             chat_id = self._chat_id(inputs, key)
@@ -254,14 +267,21 @@ class ContainerSweep:
             lasts.append(max(session.last_activity, sent) if sent else session.last_activity)
         return containers.ChatFacts(working, max(lasts), works, known)
 
-    def _work_done(self, inputs: _Inputs, work_id: str) -> bool | None:
-        if inputs.issues is None or inputs.signoffs is None or inputs.verifying is None:
+    def _work_closed(self, inputs: _Inputs, work_id: str) -> bool | None:
+        """Its issue is closed now and no verification runs; None when that was not read."""
+        if inputs.issues is None or inputs.verifying is None:
             return None
         if work_id in inputs.verifying:
             return False
+        return work_finished_at(inputs.issues.get(work_id)) is not None
+
+    def _work_done(self, inputs: _Inputs, work_id: str) -> bool | None:
+        """Closed, and Finish pressed for that close."""
+        if inputs.issues is None or inputs.signoffs is None:
+            return None
+        if not (is_closed := self._work_closed(inputs, work_id)):
+            return is_closed
         closed = work_finished_at(inputs.issues.get(work_id))
-        if closed is None:
-            return False
         cutoff, signoffs = inputs.signoffs
         signed = {k.casefold(): v for k, v in signoffs.items()}.get(work_id.casefold())
         return not awaiting_finish(closed, signed[1] if signed else None, cutoff)
@@ -330,8 +350,11 @@ class ContainerSweep:
                 for work_id in self._chat(inputs, key).work_ids
             }
             await self._finish_facts(inputs, sorted(wanted))
+            waiting = await self._waiting_chats(inputs) if owners or scope_owners else frozenset()
             now = self._now()
-            self.scope_report = await self._sweep_scopes(inputs, scope_owners, now, scope_error)
+            self.scope_report = await self._sweep_scopes(
+                inputs, scope_owners, now, scope_error, waiting
+            )
             if podman_error:
                 return self._keep(Report(now, error=podman_error))
             verdicts = [
@@ -341,8 +364,12 @@ class ContainerSweep:
                     now=now,
                     chat=lambda key: self._chat(inputs, key),
                     work_done=lambda work_id: self._work_done(inputs, work_id),
+                    work_closed=lambda work_id: self._work_closed(inputs, work_id),
                     idle_after_s=self.settings.idle_hours * 3600,
+                    closed_quiet_s=self.settings.closed_quiet_hours * 3600,
                     min_age_s=self.settings.min_age_hours * 3600,
+                    waiting=waiting is None
+                    or any(self._chat_id(inputs, key) in waiting for key in owner.session_keys),
                 )
                 for c, owner in owners
             ]
@@ -396,10 +423,10 @@ class ContainerSweep:
         scope_owners: Sequence[tuple[dict, containers.Owner | None]],
         now: datetime,
         error: str,
+        waiting: frozenset[str] | None,
     ) -> ScopeReport:
         if error:
             return ScopeReport(now, error=error)
-        waiting = await self._waiting_chats(inputs) if scope_owners else frozenset()
         idle_after_s = self.settings.idle_hours * 3600
         stopped: list[str] = []
         left: list[tuple[str, str]] = []
@@ -531,16 +558,17 @@ class ContainerSweep:
 
     async def _ask_stop(self, verdict: containers.Verdict) -> bool:
         container = verdict.container
+        # How long the runtime's own check wants each chat quiet; a pressed Finish asks none.
+        quiet_hours = {
+            containers.STOP_IDLE: self.settings.idle_hours,
+            containers.STOP_CLOSED: self.settings.closed_quiet_hours,
+        }.get(verdict.stop)
         answer = await self._runtime(
             {
                 "container_id": container.id,
                 "session_keys": list(verdict.owner.session_keys),
                 "expect_owner": container.annotations.get(containers.OWNER_ANNOTATION, ""),
-                "idle_after_s": (
-                    self.settings.idle_hours * 3600
-                    if verdict.stop == containers.STOP_IDLE
-                    else None
-                ),
+                "idle_after_s": None if quiet_hours is None else quiet_hours * 3600,
                 "reason": verdict.stop,
                 "actor": "sweep",
             }

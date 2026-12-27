@@ -1,5 +1,6 @@
 // A phone's Back, and the ← in the top bar, go to the page shown before, whatever it was,
-// and do nothing on the front page (#6040; replaces #2878 and, on a phone, #3691).
+// and on the front page only clear its filters (#6040, #6080; replaces #2878 and, on a phone,
+// #3691).
 //
 // Each entry is numbered with how many deck pages lie beneath it in this window, so ← knows
 // whether there is one to go back to. A page of the deck opened with none beneath (a
@@ -13,8 +14,13 @@
   var FRONT = 'agentdeckFront';
   var STATE_KEY = 'agentdeckMobileLayer';
   var STORE = 'agentdeck-back-depth';
+  // The addresses beneath an entry, nearest last, so a swipe up (#6178, swipe_up.js) can step
+  // back to a page already there.
+  var TRAIL = 'agentdeckTrail';
+  var TRAIL_STORE = 'agentdeck-back-trail';
+  var TRAIL_MAX = 30;
   // Not a file's page: a chat opens it in a tab of its own, which Back closes.
-  var DECK_PAGE = new RegExp('^/(sessions|chats|works|inbox|meta|chat-board|settings|' +
+  var DECK_PAGE = new RegExp('^/(sessions|chats|works|inbox|meta|settings|' +
     'accounts|pollers|processes|browser)(/|$)');
   var mobile = window.matchMedia('(max-width: 999px)');
   var framed = window.top !== window;
@@ -25,10 +31,36 @@
     return typeof known === 'number' ? Math.min(known, history.length - 1) : 0;
   }
 
-  // The number of the page shown, for the next page this window loads.
+  // The number of the page shown and its trail, for the next page this window loads.
   function note(number) {
     if (framed) return;
-    try { sessionStorage.setItem(STORE, String(number)); } catch (_) { /* unknown: 0 */ }
+    try {
+      sessionStorage.setItem(STORE, String(number));
+      sessionStorage.setItem(TRAIL_STORE, JSON.stringify(number < 0 ? [] : trailWithHere()));
+    } catch (_) { /* unknown: 0 */ }
+  }
+
+  function trailWithHere() {
+    var trail = (history.state && history.state[TRAIL]) || [];
+    return trail.concat(location.pathname).slice(-TRAIL_MAX);
+  }
+
+  function notedTrail() {
+    try {
+      var trail = JSON.parse(sessionStorage.getItem(TRAIL_STORE));
+      return Array.isArray(trail) ? trail : [];
+    } catch (_) { return []; }
+  }
+
+  // Up to `path`: back to it when it lies beneath in this window, else a page of its own.
+  function up(path, hash) {
+    var trail = (history.state && history.state[TRAIL]) || [];
+    var steps = trail.length - trail.lastIndexOf(path);
+    if (trail.indexOf(path) !== -1 && steps <= depth()) {
+      // A front page passed on the way is two entries, `base` and `hold`.
+      var fronts = trail.slice(trail.length - steps + 1).filter(function (p) { return p === '/'; });
+      history.go(-steps - fronts.length);
+    } else location.assign(path + (hash || ''));
   }
 
   function noted() {
@@ -38,9 +70,10 @@
     } catch (_) { return null; }
   }
 
-  function stamp(state, number, front) {
+  function stamp(state, number, front, trail) {
     var next = Object.assign({}, state || {});
     next[DEPTH] = number;
+    if (trail) next[TRAIL] = trail;
     if (front) next[FRONT] = front;
     else delete next[FRONT];
     return next;
@@ -55,7 +88,8 @@
   // A page opened in place, one deeper than the one shown.
   function push(state, path) {
     var number = depth() + 1;
-    history.pushState(stamp(state, number), '', path);
+    state = stamp(state, number, null, trailWithHere());
+    history.pushState(state, '', path);
     if (mobile.matches && !framed && new URL(path, location.href).pathname === '/') {
       holdFront(state, number, path);
     }
@@ -79,11 +113,13 @@
     if (front === 'base') {
       event.stopImmediatePropagation();
       leaveBase();
+      // Back pressed on the front page itself, which has nowhere to go: its filters go (#6080).
+      if (bouncing && window.AgentDeckFront) window.AgentDeckFront.clear();
       return;
     }
     // A jump within the page (`#part`) makes an entry of its own, with no state.
     if (!event.state && mobile.matches && !framed) {
-      history.replaceState(stamp(null, (noted() || 0) + 1), '', location.href);
+      history.replaceState(stamp(null, (noted() || 0) + 1, null, notedTrail()), '', location.href);
     }
     note(depth());
     if (bounced && front === 'hold') event.stopImmediatePropagation();
@@ -103,8 +139,29 @@
     }
   }, true);
 
+  // A phone shows a Work and its chat as one page (#6187): the Work's address goes on to that
+  // page, in place of its own entry, with the chat over the whole screen (#6337). `#work` asks
+  // for the Work in view above it, as the link from a chat that came without its Work does, and
+  // `#page` for the Work on its own, as that link does the second time (#6242).
+  function goToChat() {
+    var work = document.querySelector('body.work-page .work-main[data-open-chat]');
+    if (!work || location.hash === '#page') return false;
+    var state = history.state;
+    // The entry keeps its place among the numbered ones.
+    if (state && typeof state[DEPTH] === 'number') {
+      try {
+        sessionStorage.setItem(STORE, String(state[DEPTH] - 1));
+        sessionStorage.setItem(TRAIL_STORE, JSON.stringify(state[TRAIL] || []));
+      } catch (_) { /* unknown: 0 */ }
+    }
+    location.replace(work.dataset.openChat + (location.hash === '#work' ? '#work' : ''));
+    return true;
+  }
+
   function start() {
     if (!mobile.matches || framed) return;
+    // Loaded over the same Work and chat (#6231): the page beneath shows them.
+    if ((window.AgentDeckWorkDock && AgentDeckWorkDock.stepsBack()) || goToChat()) return;
     var here = location.pathname + location.search + location.hash;
     var state = history.state || {};
     if (state[FRONT] === 'base') { leaveBase(); return; }
@@ -118,9 +175,9 @@
         list[STATE_KEY] = 'list';
         list.agentdeckPath = '/';
         holdFront(list, 0, '/');
-        history.pushState(stamp(null, 1), '', here);
+        history.pushState(stamp(null, 1, null, ['/']), '', here);
       } else {
-        history.replaceState(stamp(state, number), '', here);
+        history.replaceState(stamp(state, number, null, number ? notedTrail() : []), '', here);
       }
     }
     if (location.pathname === '/' && history.state[FRONT] !== 'hold') {
@@ -129,7 +186,7 @@
     note(depth());
   }
 
-  window.AgentDeckPhoneBack = {push: push, depth: depth};
+  window.AgentDeckPhoneBack = {push: push, depth: depth, up: up};
   start();
 })();
 
@@ -155,6 +212,30 @@
     return list.pathname === here.pathname && list.search === here.search;
   }
 
+  // The one place that puts the list or the chat on top. The layer beneath is `inert`: it takes
+  // no taps. Every way to the list comes through here, or the list shows and answers nothing
+  // (#6199).
+  function showLayer(layer) {
+    var showList = layer === 'list';
+    var sidebar = document.querySelector('.session-layout > .session-sidebar');
+    var detail = document.querySelector('.session-layout > .session-detail');
+    var back = document.querySelector('a.back');
+    document.body.classList.toggle('mobile-list-open', showList);
+    detail.inert = showList;
+    detail.setAttribute('aria-hidden', showList ? 'true' : 'false');
+    sidebar.inert = !showList;
+    AgentDeckWorkDock.sync();
+    sidebar.setAttribute('aria-hidden', showList ? 'false' : 'true');
+    // A Work's own arrow stays on its page when the chat over it closes (#2281).
+    if (back) {
+      back.setAttribute('aria-hidden',
+        getComputedStyle(back).visibility === 'hidden' ? 'true' : 'false');
+    }
+    // A box left open would cover the list and take every tap. The screenshot viewer sits on the
+    // page itself, not in the chat; closing the New work form keeps its draft.
+    if (showList) document.querySelectorAll('dialog[open]').forEach(function (box) { box.close(); });
+  }
+
   function init() {
     var mobile = window.matchMedia('(max-width: 999px)');
     var body = document.body;
@@ -172,24 +253,6 @@
 
   var initialized = false;
 
-  function setAccessibleLayer(showList) {
-    detail.inert = showList;
-    detail.setAttribute('aria-hidden', showList ? 'true' : 'false');
-    sidebar.inert = !showList;
-    sidebar.setAttribute('aria-hidden', showList ? 'false' : 'true');
-    // A Work's own arrow stays on its page when the chat over it closes (#2281).
-    back.setAttribute('aria-hidden',
-      getComputedStyle(back).visibility === 'hidden' ? 'true' : 'false');
-  }
-
-  function showLayer(layer) {
-    var showList = layer === 'list';
-    body.classList.toggle('mobile-list-open', showList);
-    body.classList.remove('mobile-stack-dragging');
-    detail.style.removeProperty('--mobile-chat-x');
-    setAccessibleLayer(showList);
-  }
-
   function initialize() {
     if (initialized || !mobile.matches) return;
     initialized = true;
@@ -204,11 +267,6 @@
     showLayer('chat');
   }
 
-  function openList() {
-    if (!initialized || !mobile.matches || body.classList.contains('mobile-list-open')) return;
-    history.back();
-  }
-
   window.addEventListener('popstate', function (event) {
     var layer = event.state && event.state[STATE_KEY];
     // A Work's entry is a list too: session_navigation.js loads it when it is not here.
@@ -216,69 +274,9 @@
     if (layer && mobile.matches) showLayer(layer === 'chat' ? 'chat' : 'list');
   }, {signal: signal});
 
-  // A deliberate swipe starting at the left edge drags the chat layer with the
-  // finger. Vertical transcript scrolling wins unless horizontal movement is
-  // clearly dominant, so ordinary reading never accidentally changes views.
-  var drag = null;
-  var EDGE_PX = 28;
-  var COMMIT_RATIO = 0.28;
-  var DIRECTION_LOCK_PX = 8;
-  var VERTICAL_CANCEL_RATIO = 1.5;
-
-  function resetDrag() {
-    if (drag) {
-      try { detail.releasePointerCapture(drag.id); } catch (_) {}
-    }
-    drag = null;
-    body.classList.remove('mobile-stack-dragging');
-    detail.style.removeProperty('--mobile-chat-x');
-  }
-
-  detail.addEventListener('pointerdown', function (event) {
-    if (!initialized || !mobile.matches || body.classList.contains('mobile-list-open') ||
-        !event.isPrimary || event.clientX > EDGE_PX ||
-        event.target.closest('input, textarea, select, button, a, [contenteditable]')) return;
-    drag = {
-      id: event.pointerId,
-      startX: event.clientX,
-      startY: event.clientY,
-      horizontal: false,
-    };
-    // Keep receiving the gesture even when a fast move leaves its initial
-    // target. This does not block vertical scrolling; touch-action still lets
-    // the browser cancel a native pan-y gesture.
-    try { detail.setPointerCapture(event.pointerId); } catch (_) {}
-  }, {signal: signal});
-
-  detail.addEventListener('pointermove', function (event) {
-    if (!drag || event.pointerId !== drag.id) return;
-    var dx = Math.max(0, event.clientX - drag.startX);
-    var dy = Math.abs(event.clientY - drag.startY);
-    if (!drag.horizontal) {
-      if (dy > 10 && dy > dx * VERTICAL_CANCEL_RATIO) { resetDrag(); return; }
-      if (dx < DIRECTION_LOCK_PX || dx <= dy) return;
-      drag.horizontal = true;
-      body.classList.add('mobile-stack-dragging');
-    }
-    event.preventDefault();
-    detail.style.setProperty('--mobile-chat-x', Math.min(dx, detail.clientWidth) + 'px');
-  }, {passive: false, signal: signal});
-
-  function finishDrag(event) {
-    if (!drag || event.pointerId !== drag.id) return;
-    var dx = Math.max(0, event.clientX - drag.startX);
-    var dy = Math.abs(event.clientY - drag.startY);
-    var horizontal = drag.horizontal || (dx >= DIRECTION_LOCK_PX && dx > dy);
-    var shouldOpen = horizontal && dx >= detail.clientWidth * COMMIT_RATIO;
-    if (shouldOpen) {
-      drag = null;
-      openList();
-      return;
-    }
-    resetDrag();
-  }
-  detail.addEventListener('pointerup', finishDrag, {signal: signal});
-  detail.addEventListener('pointercancel', resetDrag, {signal: signal});
+  // The ⋯ panel is drawn over the chat but sits inside it, so a swipe on the panel
+  // must not scroll the chat behind it (#6054).
+  function panelOpen() { return detail.querySelector(':popover-open') !== null; }
 
   // A quick swipe toward earlier messages should not require repeating the
   // gesture through a long transcript. The finger moves down while the
@@ -292,7 +290,7 @@
 
   detail.addEventListener('touchstart', function (event) {
     if (!initialized || !mobile.matches || event.touches.length !== 1 ||
-        body.classList.contains('mobile-list-open') ||
+        body.classList.contains('mobile-list-open') || panelOpen() ||
         event.target.closest('input, textarea, select, button, a, [contenteditable]')) {
       topSwipe = null;
       return;
@@ -372,6 +370,9 @@
     if (height > tallest) tallest = height;
     var box = document.getElementById('inject-message');
     var focused = !!(box && document.activeElement === box);
+    // Typing in the docked chat's Work (#6187): the chat steps aside for as long.
+    layout.classList.toggle('work-typing', mobile.matches && height < tallest - KEYBOARD_PX &&
+      !!(document.activeElement && document.activeElement.closest('.phone-work')));
     var up = !!(mobile.matches && focused && height < tallest - KEYBOARD_PX);
     if (up === detail.classList.contains('keyboard-up')) return;
     detail.classList.toggle('keyboard-up', up);
@@ -399,6 +400,7 @@
 
   window.AgentDeckMobileSessionStack = {
     init: init,
+    showLayer: showLayer,
     listIsHere: listIsHere
   };
   document.addEventListener('agentdeck:session-navigation', init);

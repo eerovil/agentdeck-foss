@@ -50,8 +50,7 @@ NOTES_KEPT = 3
 def due(state: dict, now: datetime) -> bool:
     """Is a run due, so this wake must be a full one?
 
-    A schedule is local news no webhook announces. Without this a run could wait out the whole
-    webhook-quiet ceiling past its time.
+    Without this a run could wait out the whole gap between GitHub reads past its time.
     """
     for rec in (state.get(TASKS) or {}).values():
         if not isinstance(rec, dict) or not rec.get("active"):

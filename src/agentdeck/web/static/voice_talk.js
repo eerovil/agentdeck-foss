@@ -3,10 +3,11 @@
 // what it hears to `/api/voice/talk` and plays the sentences it gets back. When to talk,
 // when to stop and what to pass on to the deck chat is the server's (`voice_talk.py`).
 //
-// The 🎤 menu's "Conversation" switches back to voice mode (voice_mode.js), kept on the
-// device. The two never run together: whichever starts stops the other, and when the
-// conversation cannot go on (the speech service or the talker stays away), or another chat
-// opens in the deck chat's place, voice mode carries on. While it runs the page carries
+// It is the deck chat's only voice mode (#6348): voice mode (voice_mode.js) never starts
+// there and hands every start over (`only`). The two never run together. Another chat opened
+// in the deck chat's place, or its side chat, goes on in voice mode, and the way back in the conversation. When
+// the server gives one up a new one starts, once a minute at most; one that cannot come back
+// ends with three low beeps and says so until the next tap. While it runs the page carries
 // voice mode's own marks (`voice-on`, 🎧's and 🎤's states, the status bubble), so pocket
 // mode, "Stay on deck chat" and the stream kept open on a hidden page work as with it.
 //
@@ -18,7 +19,6 @@
 (function () {
   'use strict';
 
-  var OFF_KEY = 'agentdeck:voice-talk-off';
   var OVER_KEY = 'agentdeck:voice-talk-no-interrupt';
   // This tab's conversation, for the page loaded next.
   var KEPT_KEY = 'agentdeck.voiceTalk';
@@ -77,6 +77,14 @@
     try { if (yes) localStorage.setItem(key, '1'); else localStorage.removeItem(key); } catch (e) { /* this page only */ }
   }
   function detail() { return document.querySelector('.session-detail[data-deck-chat], .session-detail[data-family-talk]'); }
+  // Whether `form` is the deck chat's own, where the conversation is the only voice mode. The
+  // side chat's words are voice mode's.
+  function only(form) {
+    var chat = detail();
+    var side = window.agentdeckSidePanel;
+    return !!(form && chat && chat.contains(form) && chat.hasAttribute('data-deck-chat') &&
+      !(side && side.mode() === 'side'));
+  }
   function family() { return detail() && detail().dataset.familyTalk; }
   function night() { return family() && window.agentdeckVoiceMode.quietNight(); }
   function checkNight() {
@@ -102,7 +110,7 @@
     return !!(shared && Context && window.AudioWorkletNode && window.WebSocket &&
       part('.voice-control[data-host-speech] [data-voice-button]') &&
       (family() ? !night() : !document.querySelector('[data-kiosk]')) && !(hold && hold.heldAbove()) &&
-      !(side && side.mode() === 'side') && (family() || !stored(OFF_KEY)));
+      !(side && side.mode() === 'side'));
   }
 
   // ---- what the page shows --------------------------------------------------
@@ -126,14 +134,14 @@
       button.setAttribute('aria-pressed', on ? 'true' : 'false');
       if (on) button.setAttribute('data-voice-state', mode);
       else button.removeAttribute('data-voice-state');
-      button.title = family() ? 'Puhetila' : on ? 'Talking with the deck chat · tap to stop' : 'Read replies aloud';
+      button.title = family() ? 'Puhetila' : on ? 'Talking with the deck chat · tap to stop' : 'Talk with the deck chat';
     }
     if (mic) {
       mic.toggleAttribute('data-voice-hears', hears);
       if (hears && mode === 'waiting') mic.setAttribute('data-voice-state', 'waiting');
       else if (hears && mode === 'listening') mic.setAttribute('data-voice-state', 'listening');
       else mic.removeAttribute('data-voice-state');
-      mic.title = hears && talk.rests ? 'Tap to talk, or say “Hey Jarvis” · hold for the menu' : on ? 'Tap to turn the microphone off or on · hold for the menu' : 'Tap to talk · hold for After replies or Off';
+      mic.title = hears && talk.rests ? 'Tap to talk, or say “Hey Jarvis” · hold for the menu' : on ? 'Tap to turn the microphone off or on · hold for the menu' : 'Tap to talk · hold for the menu';
     }
     document.documentElement.classList.toggle('voice-on', on);
     document.dispatchEvent(new CustomEvent('agentdeck:voice-state', { detail: { mode: mode } }));
@@ -147,17 +155,17 @@
     show(talk.playing.length ? 'speaking' : 'listening', talk.muted ? 'Microphone off · tap 🎤' : talk.family ? 'Kuuntelen' : 'Listening');
   }
 
-  function beep(mine, freq) {
+  function beep(mine, freq, after) {
     try {
       var tone = mine.audio.createOscillator();
       var gain = mine.audio.createGain();
-      var now = mine.audio.currentTime;
+      var now = mine.audio.currentTime + (after || 0);
       tone.frequency.value = freq;
       gain.gain.setValueAtTime(0.0001, now);
       gain.gain.exponentialRampToValueAtTime(0.6, now + 0.02);
       gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.18);
       tone.connect(gain).connect(mine.audio.destination);
-      tone.start();
+      tone.start(now);
       tone.stop(now + 0.2);
     } catch (e) { /* no sound here */ }
   }
@@ -165,8 +173,9 @@
   // ---- on and off -----------------------------------------------------------
 
   // Runs inside the tap, which is what lets a phone play and record. `resume` is the id
-  // of the conversation the page before this one had.
-  function start(resume) {
+  // of the conversation the page before this one had. `muted`: 🎤 was off there, or in the
+  // voice mode this takes over from, and only a tap opens it (#6348).
+  function start(resume, muted) {
     if (talk) return true;
     if (!here()) return false;
     var audio;
@@ -175,7 +184,7 @@
     if (mode && mode.off) mode.off();
     var mine = talk = {
       family: family(), id: resume || '', key: detail().dataset.sessionKey, audio: audio, gain: audio.createGain(),
-      playing: [], nextAt: 0, era: 0, chain: Promise.resolve(), hears: false, muted: false,
+      playing: [], nextAt: 0, era: 0, chain: Promise.resolve(), hears: false, muted: !!muted, mic: 'off',
       lostAt: 0, deadline: 0, saidAt: 0, micAsk: 0, ends: [],
       rests: false, held: [], after: 0
     };
@@ -236,24 +245,31 @@
     closeMic(mine);
     try { sessionStorage.removeItem(KEPT_KEY); } catch (e) { /* not stored */ }
     if (mine.lock) mine.lock.release().catch(function () { /* gone */ });
-    // The last beep is heard out.
+    // The last beep is heard out. Three when it ended by itself, whose reason stays shown.
     beep(mine, 330);
-    setTimeout(function () { mine.audio.close().catch(function () { /* closed */ }); }, 400);
+    if (why) { beep(mine, 330, 0.3); beep(mine, 330, 0.6); }
+    setTimeout(function () { mine.audio.close().catch(function () { /* closed */ }); }, why ? 1000 : 400);
     if (mine.jump) setTimeout(mine.jump, 0);
     show('off', why || '');
-    if (why) setTimeout(function () { if (!document.documentElement.classList.contains('voice-on')) status(''); }, 4000);
+    if (why) tellUntilTap();
   }
 
-  // Voice mode in its place, 🎧 and 🎤 both on: `carryOn` in voice_mode.js starts it.
-  function voiceMode(why) {
+  function tellUntilTap() {
+    document.addEventListener('pointerdown', function () {
+      if (!document.documentElement.classList.contains('voice-on')) status('');
+    }, { once: true, capture: true });
+  }
+
+  // The family's, and the side chat's: voice mode in its place, 🎧 and 🎤 both on (`carryOn` in voice_mode.js).
+  function voiceMode(why, muted) {
     stop(why);
     var mode = window.agentdeckVoiceMode;
-    if (mode && mode.start) mode.start();
+    if (mode && mode.start) mode.start(muted);
   }
 
   function keep() {
     if (!talk || talk.family) return;
-    try { sessionStorage.setItem(KEPT_KEY, JSON.stringify({ id: talk.id, at: Date.now() })); } catch (e) { /* this page only */ }
+    try { sessionStorage.setItem(KEPT_KEY, JSON.stringify({ id: talk.id, muted: talk.muted, at: Date.now() })); } catch (e) { /* this page only */ }
   }
 
   function wake() {
@@ -324,7 +340,7 @@
 
   // 🎤 off closes the microphone, and the server is told: it must not take the missing
   // sound for silence and send what it was about to.
-  function mute(mine) {
+  function mute(mine, pressed) {
     mine.muted = !mine.muted;
     if (mine.muted) {
       tell(mine, { type: 'mic_off' });
@@ -336,7 +352,8 @@
     status('Starting…');
     openMic(mine).then(function (opened) {
       if (!opened) return;
-      tell(mine, { type: 'listen' });
+      if (pressed) tellPress(mine);
+      else tell(mine, { type: 'listen' });
       resting();
     }, function () {
       if (talk === mine) stop('Microphone blocked');
@@ -346,11 +363,17 @@
   function hear(mine, sound) {
     if (!mine.hears || !mine.line) return;
     if (mine.family && Date.now() >= mine.nightAt) { checkNight(); return; }
-    if (mine.line.bufferedAmount > MAX_WAITING) { lost(mine); return; }
+    if (mine.line.bufferedAmount > MAX_WAITING) { lost(mine, 'sound stuck'); return; }
     if (mine.rests) {
       mine.held.push(sound);
       if (loud(mine, sound)) mine.after = AFTER;
-      else if (mine.after) mine.after -= 1;
+      else {
+        if (mine.after) mine.after -= 1;
+        var line = mine.gate.line();
+        if (!mine.quiet || mine.gate.last / line > mine.quiet.level / mine.quiet.line) {
+          mine.quiet = { type: 'kept_back', level: mine.gate.last, line: line };
+        }
+      }
       if (!mine.after) {
         if (mine.held.length > BEFORE) mine.held.shift();
         return;
@@ -365,7 +388,8 @@
   // noise would otherwise be one long phrase, and all of it sent.
   function loud(mine, sound) {
     var samples = Float32Array.from(new Int16Array(sound), function (one) { return one / 32768; });
-    return mine.gate.loud(mine.rumble.level(samples), false);
+    mine.gate.last = mine.rumble.level(samples);
+    return mine.gate.loud(mine.gate.last, false);
   }
 
   function sendHeld(mine) {
@@ -379,6 +403,8 @@
       mine.rumble = new shared.Rumble(16000);
       mine.after = AFTER;  // what is being said now goes on
     }
+    if (!on && mine.quiet) tell(mine, mine.quiet);  // for the voice log
+    mine.quiet = null;
     mine.rests = on;
     mine.held = [];  // the room, from before it was spoken to
   }
@@ -411,6 +437,10 @@
       else if (talk === mine) stop('Connection lost · voice is off');
     }, LOST_MS);
     var query = new URLSearchParams({ session: mine.key, resume: mine.id, mic: mine.mic });
+    if (mine.lostAt) {
+      query.set('lost', mine.lostWhy);
+      query.set('away', Date.now() - mine.lostAt);
+    }
     var line = mine.line = new WebSocket(location.origin.replace(/^http/, 'ws') + (mine.family || '/api/voice/talk') + '?' + query);
     line.onopen = function () {
       tell(mine, { type: 'interrupts', on: !stored(OVER_KEY) });
@@ -418,7 +448,7 @@
       if (mine.muted) tell(mine, { type: 'mic_off' });
     };
     line.onmessage = function (event) { if (mine.line === line) take(mine, JSON.parse(event.data)); };
-    line.onclose = function () { if (mine.line === line) lost(mine); };
+    line.onclose = function (event) { if (mine.line === line) lost(mine, event.code); };
   }
 
   function onLine(mine) {
@@ -426,11 +456,12 @@
     mine.deadline = 0;
   }
 
-  function lost(mine) {
+  function lost(mine, why) {
     if (talk !== mine || mine.leaving) return;
     closeLine(mine);
     if (!mine.lostAt) {
       mine.lostAt = Date.now();
+      mine.lostWhy = why;
       if (!mine.rests) beep(mine, 330);
     }
     show('starting', 'Connection lost · trying again…');
@@ -456,6 +487,8 @@
       onLine(mine);
       mine.gain.gain.value = 1;
       rest(mine, false);  // `resting` follows when it rests
+      if (mine.pressed && !mine.muted && allowed) tellPress(mine);
+      mine.pressed = false;
       resting();
     }
     else if (kind === 'resting' || kind === 'awake') {
@@ -490,14 +523,36 @@
     closeMic(mine);
   }
 
-  // Its last words are heard before voice mode takes over, or shown for a while when there
-  // is no sound of them: they may say that a request was not sent.
+  // The server gave the conversation up. Its last words are heard first, or shown for a while
+  // when there is no sound of them: they may say that a request was not sent. Then a new one
+  // starts (the family's goes on in voice mode). One given up before it could listen is asked
+  // for again until `connect`'s minute is out; one that listened, once a minute.
   function fallBack(mine, message) {
+    var again = mine.fellAt && Date.now() - mine.fellAt < LOST_MS;
+    var end = message.reason === 'not the deck chat' ? 'This is no longer the deck chat · voice is off' :
+      mine.hears && again ? ['Conversation stopped · voice is off', message.text].filter(Boolean).join(' · ') : '';
+    if (mine.hears) mine.fellAt = Date.now();
+    if (!mine.family && !mine.hears && !end && (!message.text || message.text === mine.lastWords)) {
+      mine.id = '';
+      lost(mine, 'fallback');
+      return;
+    }
+    mine.lastWords = message.text;
     leave(mine);
     silence(mine);
+    var gone = false;
     function go() {
-      if (talk !== mine) return;
-      voiceMode('');
+      if (talk !== mine || gone) return;
+      gone = true;
+      if (mine.family) { voiceMode(''); return; }
+      if (end) { stop(end); return; }
+      mine.leaving = false;
+      mine.id = '';
+      closeLine(mine);
+      mine.lostAt = Date.now();
+      mine.lostWhy = 'fallback';
+      show('starting', 'Conversation stopped · starting again…');
+      goOn(mine);
     }
     function shown() {
       beep(mine, 330);
@@ -571,33 +626,22 @@
   // ---- the buttons ----------------------------------------------------------
 
   function marks() {
-    document.querySelectorAll('[data-voice-talk]').forEach(function (item) {
-      item.setAttribute('aria-checked', stored(OFF_KEY) ? 'false' : 'true');
-    });
     document.querySelectorAll('[data-voice-talk-over]').forEach(function (item) {
       item.setAttribute('aria-checked', stored(OVER_KEY) ? 'false' : 'true');
     });
   }
 
-  // The menu's two items. 🎧 and 🎤 are voice_mode.js's to hear, which asks `tap` first.
+  // The menu's item. 🎧 and 🎤 are voice_mode.js's to hear, which asks `tap` first.
   document.addEventListener('click', function (event) {
-    var target = event.target.closest && event.target.closest('[data-voice-talk], [data-voice-talk-over]');
+    var target = event.target.closest && event.target.closest('[data-voice-talk-over]');
     if (!target) return;
     event.preventDefault();
     event.stopPropagation();
     var menu = target.closest('[data-voice-mic-menu]');
     if (menu) menu.hidden = true;
-    if (target.hasAttribute('data-voice-talk-over')) {
-      store(OVER_KEY, !stored(OVER_KEY));
-      marks();
-      if (talk) tell(talk, { type: 'interrupts', on: !stored(OVER_KEY) });
-      return;
-    }
-    var was = document.documentElement.classList.contains('voice-on');
-    store(OFF_KEY, !stored(OFF_KEY));
+    store(OVER_KEY, !stored(OVER_KEY));
     marks();
-    if (talk) voiceMode('');
-    else if (was) start();
+    if (talk) tell(talk, { type: 'interrupts', on: !stored(OVER_KEY) });
   }, true);
 
   // A tap on 🎧 (`button`) or 🎤 (`mic`): true when the conversation took it. Another
@@ -607,7 +651,7 @@
     var chat = detail();
     if (!chat || !chat.contains(tapped)) return false;
     if (!mine) {
-      return which === 'button' && !document.documentElement.classList.contains('voice-on') && start();
+      return (which === 'button' || !family()) && !document.documentElement.classList.contains('voice-on') && start();
     }
     if (mine.audio.state !== 'running') { mine.audio.resume(); return true; }
     if (which === 'button' && !mine.family) stop('');
@@ -615,6 +659,29 @@
     else if (mine.hears && mine.rests && !mine.muted) tell(mine, { type: 'listen' });
     else if (mine.hears && !mine.family) mute(mine);
     return true;
+  }
+
+  // One made while the line is lost is told once it is back (#6103).
+  function tellPress(mine) {
+    if (mine.hears) tell(mine, { type: 'press' });
+    else mine.pressed = true;
+  }
+
+  // A headset press in the Android app (#5003) always opens the listening, also over a
+  // reading and with 🎤 off; `call` is a drop of the headset's call link, a press only on
+  // the microphone open here. The answer is for the log.
+  function press(call) {
+    var mine = talk;
+    if (call && !mine.track) return 'ignored: call link with the microphone closed';
+    if (!allowed) return 'ignored: voice paused in the background';
+    if (mine.audio.state !== 'running') mine.audio.resume();
+    if (mine.paused) { goOn(mine); return 'conversation: went on after a pause'; }
+    if (mine.muted) { mute(mine, true); return 'conversation: microphone opened'; }
+    if (!mine.hears) { tellPress(mine); return 'conversation: told once connected'; }
+    if (!mine.rests) beep(mine, 880);  // `awake` beeps otherwise
+    var was = mine.rests ? 'resting' : mine.playing.length ? 'speaking' : 'listening';
+    tellPress(mine);
+    return 'conversation: listening (was ' + was + ')';
   }
 
   // ---- the page -------------------------------------------------------------
@@ -634,18 +701,26 @@
   });
 
   // Another chat in the deck chat's place ends it; voice mode goes on there, as it does
-  // from a chat left (`carryOn`, which runs after this on the same event).
+  // from a chat left (`carryOn`, which runs after this on the same event), and gives the
+  // deck chat back to a conversation when it is opened again.
   document.addEventListener('agentdeck:session-navigation', function () {
     marks();
     if (!talk) return;
     if (detail()) { resting(); return; }
+    var muted = talk.muted;
     stop('');
-    carry();
+    carry(muted);
   });
 
-  function carry() {
+  // The side chat opened under a running conversation: its words are voice mode's, and so
+  // are 🎧 and 🎤 there (#6348). voice_mode.js gives the way back to a conversation.
+  document.addEventListener('agentdeck:side-mode', function (event) {
+    if (talk && !talk.family && event.detail && event.detail.mode === 'side') voiceMode('', talk.muted);
+  });
+
+  function carry(muted) {
     var mode = window.agentdeckVoiceMode;
-    if (mode && mode.carry) mode.carry();
+    if (mode && mode.carry) mode.carry(muted);
   }
 
   window.addEventListener('pagehide', keep);
@@ -653,8 +728,16 @@
   window.AgentDeckVoiceTalk = {
     on: function () { return !!talk; },
     start: function () { return start(); },
+    only: only,
+    // Voice mode was about to start in the deck chat: the conversation, or why there is none.
+    startOnly: function (muted) {
+      if (start('', muted)) return;
+      show('off', 'The conversation can’t run in this browser');
+      tellUntilTap();
+    },
     stop: function () { stop(''); },
     tap: tap,
+    press: press,
     // The conversation a page load left, taken up again here, or voice mode where this
     // page is another chat. True when it took over from voice mode's own start.
     takeUp: function () {
@@ -663,8 +746,8 @@
       try { kept = JSON.parse(sessionStorage.getItem(KEPT_KEY) || 'null'); } catch (e) { kept = null; }
       try { sessionStorage.removeItem(KEPT_KEY); } catch (e) { /* not stored */ }
       if (!kept || !(Date.now() - kept.at < LOST_MS)) return false;
-      if (here()) return start(kept.id);
-      carry();
+      if (here()) return start(kept.id, kept.muted);
+      carry(kept.muted);
       return false;
     },
     // A jump to another chat waits until the deck chat's reply has been read.

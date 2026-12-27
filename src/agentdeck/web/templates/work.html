@@ -14,44 +14,5 @@
 {% block topbar_nav %}{% if parent %}<a class="back" href="{{ parent.href }}" aria-label="back to {{ parent.label }}">←</a>{% else %}<a class="back" href="/" aria-label="back to the dashboard">←</a>{% endif %}{% endblock %}
 
 {% block content %}
-{#- A desktop opens the Work's chat beside it (#2345); session_navigation.js reads these. #}
-{%- set open_chat = detail.open_chat %}
-<main class="work-main" data-work-id="{{ detail.card.work_id }}"
-  {%- if parent %} data-parent-work="{{ parent.href }}"{% endif %}
-  {%- if open_chat %} data-open-chat-key="{{ open_chat[0] }}" data-open-chat="{{ open_chat[1] }}"{% endif %}>
-  {#- The fresh build's choice of chat, sent once to a page drawn from the last pass (#5785). #}
-  <div id="work-chat-choice" sse-swap="work-chat" hx-swap="innerHTML" hidden></div>
-  {%- for name, html in sections %}
-  <div class="work-sec" id="work-sec-{{ name }}" sse-swap="work-{{ name }}" hx-swap="innerHTML" data-hold-in-use>{{ html | safe }}</div>
-  {%- if name == "status" %}
-  {#- What a Work action press did (#2237): outside the swapped section, so it stays put. #}
-  <div class="work-action-result" id="work-action-result" aria-live="polite"></div>
-  {#- Rename (#2328): shut until the title's ✎ opens it, and outside every swapped section so
-      a live update never touches the name being typed. An empty name, or the automatic-title
-      button, clears the custom name. The GitHub issue is never renamed. #}
-  <form class="wd-rename" id="work-rename" hidden hx-post="{{ rename_url }}"
-        hx-target="#work-rename-result" hx-swap="innerHTML" data-work-rename>
-    <input name="title" type="text" autocomplete="off" maxlength="{{ title_max }}"
-           value="{{ detail.custom_title }}" placeholder="Automatic title" aria-label="Work title">
-    <button type="submit" name="action" value="save">Save</button>
-    <button type="submit" class="secondary" name="action" value="clear">Use the automatic title</button>
-    <button type="button" class="secondary" data-work-rename-cancel>Cancel</button>
-  </form>
-  <div class="wd-rename-result" id="work-rename-result" aria-live="polite"></div>
-  {%- elif name == "resolution" %}
-  {#- The Work's diff (#2379), without going through a chat. Shut by default, and read each
-      time it is opened, never on the stream, because reading it runs git in the checkouts.
-      Outside every swapped section, so a live update never throws away a diff being read. #}
-  <details class="wd-section wd-fold wd-diff" id="work-diff" data-work-diff
-           hx-get="{{ diff_url }}" hx-trigger="toggle[this.open]"
-           hx-target="find .session-diff-body" hx-swap="innerHTML">
-    <summary>Diff</summary>
-    <div class="session-diff-body">
-      <p class="diff-loading" role="status">
-        <span class="diff-spinner" aria-hidden="true"></span>Reading this Work's checkouts…</p>
-    </div>
-  </details>
-  {%- endif %}
-  {%- endfor %}
-</main>
+{% include "partials/work_body.html" %}
 {% endblock %}

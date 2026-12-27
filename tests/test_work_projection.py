@@ -787,8 +787,12 @@ def test_app_state_rebuilds_the_projection_when_any_input_moves(state, tmp_path)
 
 
 def test_saved_bindings_are_the_same_rows_until_one_moves(tmp_path):
-    """#4639: the rows are read after every commit and compared each pass."""
+    """#4639, #6358: the rows are compared each pass, and read again only when a table they
+    come from was written, by any process."""
+    import sqlite3
+
     from agentdeck.db import Db
+    from agentdeck.work_controller.store import WorkStore
 
     db = Db(tmp_path / "control.db")
 
@@ -812,3 +816,31 @@ def test_saved_bindings_are_the_same_rows_until_one_moves(tmp_path):
     assert [row.evidence for row in db.session_work_bindings()] == ["backfilled", "run"]
     db._write("DELETE FROM session_work_bindings")
     assert db.session_work_bindings() == []
+
+    # Another process: a write elsewhere reads nothing again; a Run or a start is seen.
+    other = Db(tmp_path / "control.db")
+    held = db._work_links()
+    other._write("INSERT INTO work_backfills(name, ran_at, summary) VALUES ('x', '', '')")
+    assert db._work_links() is held
+    other.bind_session_run("codex:t:run", WORK_A.work_id, "run-1")
+    assert db.session_run_work_ids() == [("codex:t:run", WORK_A.work_id)]
+    WorkStore(tmp_path / "control.db").record_started(WORK_A.work_id, "a1", "codex:t:main", "c1")
+    assert db.controller_start(WORK_A.repository, WORK_A.number) == ("c1", "codex:t:main")
+    assert ("codex:t:main", WORK_A.work_id) in db.session_run_work_ids()
+    other._write("UPDATE work_lifecycle SET detail = '{\"chat_id\": \"c2\"}'")
+    assert db.controller_starts() == {WORK_A.work_id: ("c2", "")}
+
+    # A failed read answers the last rows and is not kept as an answer.
+    held = db._work_links()
+    other.bind_session_run("codex:t:late", WORK_A.work_id, "run-2")
+    read = db._query_or_raise
+
+    def broken(sql, params=()):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    db._query_or_raise = broken
+    assert db._work_links() is held
+    db._query_or_raise = read
+    assert ("codex:t:late", WORK_A.work_id) in db.session_run_work_ids()
+    other.close()
+    db.close()

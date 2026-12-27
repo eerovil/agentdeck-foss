@@ -2,7 +2,7 @@
 
 Every case is a Work shape the front page can put in Needs you, and the one operator category
 and action list it gets, or no category at all: a chat's own wait, the Work Controller's owner
-blocker, an issue that closed and a merge that waits on a check that never ran.
+blocker, and an issue that closed.
 """
 
 from __future__ import annotations
@@ -21,10 +21,8 @@ from agentdeck.work_attention import (
     ISSUE_CLOSED,
     LABELS,
     NEEDS_ANSWER,
-    NEEDS_RETRY,
     READY_FOR_MERGE,
     RELEASE_BLOCKED,
-    WORK_ERROR,
     operator_attention,
 )
 from agentdeck.work_controller import view as cv
@@ -41,7 +39,6 @@ from agentdeck.work_facts import (
 )
 from agentdeck.work_overview import OtherDeckWork, WorkAttention, WorkChat, build_work_card
 from agentdeck.work_story import NEEDS_YOU, front_row, work_status
-from agentdeck.work_workspace import RunVerification
 
 ORG = "eerovil"
 WORK = WorkRef(f"{ORG}/agentdeck", 5)
@@ -116,8 +113,6 @@ def _ask(interaction: str = "", *, asks: bool = True) -> WorkAttention:
     )
 
 
-STOPPED_CHAT = WorkAttention("claude_code:main:m", "Manual", "stalled", "/chats/m")
-
 # (id, work kwargs, category, actions).
 CASES = [
     # Needs answer: a question in the chat's text, a form, an approval, a browser step.
@@ -125,7 +120,6 @@ CASES = [
     ("question-form", {"attention": (_ask("mcp_form"),)}, NEEDS_ANSWER, ("open",)),
     ("approval", {"attention": (_ask("permission", asks=False),)}, NEEDS_ANSWER, ("open",)),
     ("browser-step", {"attention": (_ask("mcp_url", asks=False),)}, NEEDS_ANSWER, ("open",)),
-    ("chat-stopped", {"attention": (STOPPED_CHAT,)}, NEEDS_RETRY, ("inspect",)),
 ]
 
 
@@ -141,17 +135,8 @@ def test_every_needs_you_shape_gets_exactly_one_operator_category(extra, categor
 
     assert row.section == NEEDS_YOU
     assert row.attention == detail  # the front page and the Work page read the same one
-    assert (detail.category, detail.actions) == (category, _offered(actions))
+    assert (detail.category, detail.actions) == (category, actions)
     assert detail.label == LABELS[category]
-
-
-def _offered(actions: tuple[str, ...]) -> tuple[str, ...]:
-    """The expected actions, less the two review buttons where no reviewer exists (#3623)."""
-    from agentdeck import review_refs
-
-    if review_refs.reviewer_available():
-        return actions
-    return tuple(action for action in actions if action not in ("agent_review", "chatgpt_review"))
 
 
 def test_a_closed_issue_waits_for_its_finish():
@@ -285,17 +270,6 @@ def test_a_parent_issue_is_known_from_its_cached_record():
     assert not _work(record={"state": "OPEN"}).has_sub_issues
 
 
-def test_a_merge_waiting_on_a_check_that_never_ran_is_blocked():
-    """Auto-merge waits on a required check that never reported (#2275)."""
-    work = _work()
-    work = replace(work, outputs=(replace(work.outputs[0], never_ran=("ci / tests",)),))
-
-    found = operator_attention(work, work_status(work))
-
-    assert (found.category, found.actions) == (RELEASE_BLOCKED, ("review", "inspect"))
-    assert work_status(work).summary == "Waits for ci / tests, which never ran."
-
-
 def test_a_work_with_nothing_waiting_on_a_person_gets_no_category():
     quota = WorkAttention(
         "claude_code:main:side",
@@ -310,95 +284,12 @@ def test_a_work_with_nothing_waiting_on_a_person_gets_no_category():
         assert front_row(work, current=True).section != NEEDS_YOU
 
 
-@pytest.mark.parametrize(
-    ("attention", "bug"),
-    [
-        # A chat whose turn died is a bug; one that only went quiet is not.
-        (
-            WorkAttention(
-                "claude_code:main:m", "Manual", "waiting", "/chats/m", cause="died_mid_turn"
-            ),
-            "chat_stopped",
-        ),
-        (
-            WorkAttention(
-                "claude_code:main:m", "Manual", "waiting", "/chats/m", cause="reported_state"
-            ),
-            "",
-        ),
-        # #3354: an expired sign-in is the account's, not AgentDeck's.
-        (
-            WorkAttention(
-                "claude_code:alt:m", "Manual", "waiting", "/chats/m", cause="login_expired"
-            ),
-            "",
-        ),
-        # #5358: a model the account cannot use is the person's pick, not AgentDeck's.
-        (
-            WorkAttention(
-                "codex:codex:m", "Manual", "waiting", "/chats/m", cause="model_refused"
-            ),
-            "",
-        ),
-    ],
-    ids=["chat-died", "chat-quiet", "login-expired", "model-refused"],
-)
-def test_a_dead_chat_is_a_bug_only_when_agentdeck_broke(attention, bug):
-    work = _work(attention=(attention,))
-    found = operator_attention(work, work_status(work))
-
-    assert (found.category, found.bug) == (NEEDS_RETRY, bug)
-
-
-def test_a_shape_nothing_explains_is_a_work_error():
-    work = _work()
-    story = replace(work_status(work), tone="attention", summary="Something odd.")
-
-    found = operator_attention(work, story)
-
-    assert (found.category, found.reason, found.actions) == (
-        WORK_ERROR,
-        "Something odd",
-        ("inspect",),
-    )
-
-
-def test_with_no_reviewer_only_a_persons_review_is_offered(monkeypatch):
-    """The public copy has no reviewer (#3623): its two review buttons would only refuse."""
-    from agentdeck import chat_review, review_refs
-
-    monkeypatch.setattr(chat_review, "PUBLIC_STUB", False, raising=False)  # the real module
-    assert review_refs.reviewer_available()
-    monkeypatch.setattr(chat_review, "PUBLIC_STUB", True, raising=False)  # the stand-in's mark
-    assert not review_refs.reviewer_available()
-
-
 SIDE_CHAT = ("Side chat", "/chats/side")
 
 
 def _mid_turn(work, *chats):
     """``work`` while the given chats are mid-turn (#2481)."""
     return replace(work, working_count=len(chats), working_chats=tuple(chats))
-
-
-def test_a_stopped_work_is_working_while_a_turn_on_it_runs():
-    """#2487: a turn on the Work proves it has not stopped, so it reads Working, says what it
-    will say when the turn ends (#2590), and asks nobody anything until then."""
-    work = _work(rows={}, attention=(STOPPED_CHAT,))
-    idle = work_status(work)
-    assert idle.headline == "Chat needs a look"
-
-    busy = _mid_turn(work, SIDE_CHAT)
-    story = work_status(busy)
-    steps = {step.key: (step.state, step.note) for step in story.milestones}
-
-    assert (story.tone, story.headline, story.kind) == ("active", "Working", "")
-    assert (story.summary, story.where, story.where_href) == ("Side chat is working.", *SIDE_CHAT)
-    assert story.detail.startswith(f"When it finishes: {idle.headline}: ")
-    assert steps["implement"] == ("active", "Working")
-    assert "attention" not in {step.state for step in story.milestones}
-    assert operator_attention(busy, story) is None
-    assert front_row(busy, current=True).section != NEEDS_YOU
 
 
 @pytest.mark.parametrize(
@@ -416,31 +307,14 @@ def test_a_working_work_names_who_is_working(chats, summary):
 
 
 @pytest.mark.parametrize("interaction", ["", "permission"])
-def test_a_chat_waiting_on_a_person_waits_while_another_runs(interaction):
-    """#2590 (reversing #2572's exception): a question or an approval in one chat while
-    another chat on the Work is mid-turn is Working too, with the question in the detail.
-    It asks for a person again when the turn ends."""
+def test_a_chat_waiting_on_a_person_shows_while_another_runs(interaction):
+    """#6164: as on a Controller Work, a turn elsewhere never hides a question or an approval."""
     work = _work(rows={}, attention=(_ask(interaction, asks=not interaction),))
     busy = _mid_turn(work, SIDE_CHAT)
-    story, idle = work_status(busy), work_status(work)
 
-    assert idle.kind in {"chat_question", "chat_action"}
-    assert front_row(work, current=True).section == NEEDS_YOU
-    assert (story.tone, story.headline, story.kind) == ("active", "Working", "")
-    assert story.detail.startswith(f"When it finishes: {idle.headline}: ")
-    assert operator_attention(busy, story) is None
-    assert front_row(busy, current=True).section != NEEDS_YOU
-
-
-@pytest.mark.parametrize("state", ["running", "queued"])
-def test_a_calm_reading_is_working_too_while_a_chat_runs(state):
-    """#2590: no exceptions: a verification in progress is said in the detail as well."""
-    work = _work(verifications=(RunVerification("job-1", "run-1", state, False, ()),))
-    assert work_status(work).headline == "Verifying"
-
-    story = work_status(_mid_turn(work, SIDE_CHAT))
-    assert (story.headline, story.next) == ("Working", "")
-    assert story.detail.startswith("When it finishes: Verifying: ")
+    assert work_status(busy) == work_status(work)
+    assert work_status(busy).kind in {"chat_question", "chat_action"}
+    assert front_row(busy, current=True).section == NEEDS_YOU
 
 
 def test_a_merge_is_refused_while_a_chat_on_the_work_is_working():
@@ -455,26 +329,26 @@ def test_needs_you_is_grouped_by_category_in_the_front_pages_order():
 
     ready = _work(blockers=(PRESS,), ready=3)
     answer = _work(attention=(_ask(),))
-    retry = _work(attention=(STOPPED_CHAT,))
+    held = _work(blockers=(HELD,))
     closed = replace(
         _work(rows={PR.lower(): _row("merged")}), work_state="done", awaiting_finish=True
     )
 
-    works = (closed, answer, retry, ready)
+    works = (closed, answer, held, ready)
     front = front_sections([front_row(work, current=True) for work in works])
 
     # Most needing the owner first (#3818), each at its place in the page's flow.
     assert [group.category for group in front.groups] == [
         NEEDS_ANSWER,
         READY_FOR_MERGE,
-        NEEDS_RETRY,
+        RELEASE_BLOCKED,
         ISSUE_CLOSED,
     ]
-    assert [group.glyph for group in front.groups] == ["?", "↑", "↻", "☐"]
+    assert [group.glyph for group in front.groups] == ["?", "↑", "⊘", "☐"]
     assert [
         [group.category for group in front.groups_in(place)]
         for place in ("start", "release", "stuck", "cleanup")
-    ] == [[NEEDS_ANSWER], [READY_FOR_MERGE], [NEEDS_RETRY], [ISSUE_CLOSED]]
+    ] == [[NEEDS_ANSWER], [READY_FOR_MERGE, RELEASE_BLOCKED], [], [ISSUE_CLOSED]]
     assert dict((key, count) for key, count, _ in front.summary) == {
         "merge": 1,
         "stuck": 1,
@@ -512,7 +386,7 @@ def test_each_needs_you_category_lists_its_most_recent_work_first():
     from agentdeck.work_story import front_sections
 
     now = datetime(2026, 9, 26, 12, tzinfo=UTC)
-    stopped = _work(attention=(STOPPED_CHAT,))
+    held = _work(blockers=(HELD,))
     answer = _work(attention=(_ask(),))
 
     def at(work, number, hours):
@@ -520,10 +394,10 @@ def test_each_needs_you_category_lists_its_most_recent_work_first():
         return replace(work, work_id=f"github_issue:owner/repo#{number}", last_activity=when)
 
     works = (
-        at(stopped, 1, 30),
-        at(stopped, 2, None),
-        at(stopped, 3, 1),
-        at(stopped, 4, 5),
+        at(held, 1, 30),
+        at(held, 2, None),
+        at(held, 3, 1),
+        at(held, 4, 5),
         at(answer, 5, 48),
         at(answer, 6, 2),
     )
@@ -532,7 +406,7 @@ def test_each_needs_you_category_lists_its_most_recent_work_first():
     assert [
         (group.category, [row.card.work_id.rpartition("#")[2] for row in group.rows])
         for group in front.groups
-    ] == [(NEEDS_ANSWER, ["6", "5"]), (NEEDS_RETRY, ["3", "4", "1", "2"])]
+    ] == [(NEEDS_ANSWER, ["6", "5"]), (RELEASE_BLOCKED, ["3", "4", "1", "2"])]
 
 
 # --- the pull requests' size -----------------------------------------------------------------

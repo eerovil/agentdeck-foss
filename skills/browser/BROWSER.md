@@ -3,10 +3,11 @@
 One Chromium on this host, with one profile that the owner has signed in to (their Google
 account and any site they log in to there). Use it to look at a website as the owner would:
 a dashboard, an account's settings, a page behind a login. `browser.py` beside this file
-drives it; run it with the host's `python3 -P`, which has Playwright.
+drives it. Use AgentDeck’s Python because the system Python may lack Playwright.
+If the interpreter or Playwright is missing, report that prerequisite and stop.
 
 ```
-B="python3 -P <this skill folder>/browser.py --owner <your session key>"
+B="$HOME/agentdeck/.venv/bin/python -P <this skill folder>/browser.py --owner <your session key>"
 $B goto https://dashboard.example.com/   # opens the page and prints a snapshot
 $B snapshot                  # page text, a screenshot path, and controls [s1a2.7] ...
 $B click s1a2.7              # every action prints a fresh snapshot

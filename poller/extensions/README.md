@@ -92,9 +92,8 @@ extension may do. At load:
 - the program is asked which hooks it implements, only to confirm it still implements every
   allowed one;
 - a hook it declares beyond the list is **ignored** — shown as `ignored_hooks` in its health
-  record and in the activation dry run, never called — until the Manifest allows it and the
-  project is applied;
-- an allowed hook it no longer implements is a clear error: activation refuses, and a wake loads
+  record, never called — until the Manifest allows it;
+- an allowed hook it no longer implements is a clear error: the offline check refuses, and a wake loads
   the extension **refused**.
 
 Nothing records the program's bytes. Fixing a shared extension reaches every project that enables
@@ -105,9 +104,6 @@ bounded by the engine's fixed request kinds and core authorization, whatever bui
 An extension that is missing, will not say what it implements, or lacks an allowed hook is not a
 silent hole. The wake carries on, the extension answers no hook, and its instance reads
 *degraded* on the deck.
-
-An instance applied before #2158 has a Manifest with no `hooks` lists; until its next apply, the
-hook sets recorded in its binding stand in for them, and the code hash beside them is ignored.
 
 ## Settings
 
@@ -126,9 +122,7 @@ The Overlay may override a value the Manifest set, but it may **not** enable an 
 Manifest never listed: enabling is the project's decision, and the Manifest is where a reader
 looks to see what runs. A host block for an unlisted extension is refused by the offline check.
 
-This is why the manifests under `poller/manifests/` contain no `~/` paths at all. It also means a
-token path can be corrected without changing the Manifest's hash — so rotating a credential is not
-a re-activation, which it would be if the path lived in the fingerprinted Manifest.
+This is why the manifests under `poller/manifests/` contain no `~/` paths at all.
 
 The Manifest half, then:
 

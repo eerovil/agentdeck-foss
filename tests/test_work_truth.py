@@ -149,7 +149,6 @@ def test_a_finished_row_says_merged_and_the_work_page_names_the_pull_request():
     assert front_row(work, current=False).reason == "Merged"
     story = work_status(work)
     assert story.detail == "Merged eerovil/agentdeck#2225."
-    assert [step.note for step in story.milestones if step.key == "merge"] == ["Merged"]
 
 
 def test_a_closed_issue_whose_close_time_is_unknown_is_finished_never_quiet():

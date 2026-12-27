@@ -35,7 +35,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from .issue_context import issue_number_from_branch
-from .merge_checks import armed, head_committed_at, merge_answer, never_ran
+from .merge_checks import armed, head_committed_at, merge_answer
 from .work import WorkRef
 from .work_date import WorkDate
 from .worktree_diff import KIND_SOURCE, classify_path
@@ -115,8 +115,6 @@ class OutputFact:
     draft: bool = False
     # GitHub auto-merge is on for it, per the cached row (#2275).
     auto_merge: bool = False
-    # Required checks its auto-merge has waited on too long with no report (#2275), sorted.
-    never_ran: tuple[str, ...] = ()
     # GitHub's merge answer for exactly this head (``merge_checks``, #2332): ``mergeable``
     # (``MERGEABLE``/``CONFLICTING``/``UNKNOWN``) and ``merge_state`` (``CLEAN``, ``DIRTY``,
     # ``BEHIND``…), "" when the deck holds none for this head.
@@ -364,13 +362,10 @@ class WorkFacts:
     starred: bool = False
     # Its date (``work_date``, #5766), while that is ahead: it does not wait for the person yet.
     date: WorkDate | None = None
-    # Its open issue's live check asks a person to try it (``needs_person``, #5325), recorded
-    # in this round: the front page builds it however long ago its chats moved, as Waiting
-    # for a try until somebody tries it or the deck closes it (#5789).
-    try_wait: bool = False
     # What its agent left for a person (#5039), as "2 steps, 1 question"; "" for none.
     for_person: str = ""
     for_person_count: int = 0
+    person_items: tuple[str, ...] = ()  # the steps and questions themselves (#6346)
     # The box its own chat left open while it works (#6045): session key, question ids.
     working_box: tuple[str, tuple[str, ...]] | None = None
     # Its front-page emoji (#4969, ``work_emoji``), "" before one is given.
@@ -384,6 +379,8 @@ class WorkFacts:
     # The Work Controller's last decision (``work_controller.view``, #5826) for a Work of a
     # repository it runs; None for every other Work.
     controller: Any = None
+    # The wake-on its chat waits for (``web.work_view.work_waits``, #6076): the soonest.
+    wait: Any = None
 
 
 def _stamp(value: Any) -> datetime | None:
@@ -569,7 +566,6 @@ def output_from_row(
         new_files=new_files,
         draft=bool(row.get("isDraft")),
         auto_merge=state not in _SETTLED and armed(row),
-        never_ran=(never_ran(row, checks.get(url.lower())) if state not in _SETTLED else ()),
         mergeable=mergeable,
         merge_state=merge_state,
         file_list=_complete_file_list(row),

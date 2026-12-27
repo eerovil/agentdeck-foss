@@ -11,8 +11,7 @@ Three facts shape the whole module:
   ``fallback_accounts`` live in ``instances/<id>/overlay.toml`` and nowhere else, so a settings
   table in the deck's own database would be a setting the poller never reads. The edit has to
   land in that file.
-* **An Overlay edit needs no re-activation.** ``config.fingerprint_of`` deliberately excludes the
-  Overlay, so the next wake simply loads the new value. Nothing here has to re-approve anything.
+* **An Overlay edit needs nothing more.** The next wake simply loads the new value.
 * **The file is hand-written, and its comments are the operator's log.** The live instance's
   Overlay explains, in prose, why the account was switched away from ``main`` and back again, and
   why ``codex:codex`` must not be listed. Re-serializing the file would erase that history. So

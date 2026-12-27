@@ -108,8 +108,8 @@
         if (select) select.value = '';
       });
     syncProvider(form);
-    var draft = form.querySelector('input[name="draft_only"]');
-    if (draft) draft.checked = false;
+    form.querySelectorAll('input[name="draft_only"], input[name="show_first"]')
+      .forEach(function (box) { box.checked = false; });
   }
 
   // Leaves only the options ``wanted`` keeps. They are taken out, not hidden: mobile Safari
@@ -151,9 +151,9 @@
   var WARM_AGAIN_MS = 5 * 60 * 1000;
 
   function warm(form) {
-    var details = form.closest('details');
+    var box = form.closest('.new-work');
     var select = form.querySelector('[data-new-work-repository]');
-    if ((details && !details.open) || !select || !select.value) return;
+    if ((box && !box.open) || !select || !select.value) return;
     var now = Date.now();
     if (form._warmed === select.value && now - (form._warmedAt || 0) < WARM_AGAIN_MS) return;
     form._warmed = select.value;
@@ -164,14 +164,16 @@
       .catch(function () {});
   }
 
-  // The default is chosen once, when the control is first opened, and never over a choice the
-  // person already made: a chat's own repository, else the one last filed to on this device.
+  // The default is chosen when the control is first opened and again after each filing, never
+  // over a choice the person already made: a chat's own repository, else the deck's (#6082),
+  // else, where this deck has no such repository, the one last filed to on this device.
   function applyDefault(form) {
     if (form._newWorkDefaulted) return;
     form._newWorkDefaulted = true;
     var select = form.querySelector('[data-new-work-repository]');
     if (!select) return;
-    var wanted = form.getAttribute('data-new-work-default') || lastRepository();
+    var wanted = form.getAttribute('data-new-work-default')
+      || form.getAttribute('data-new-work-home') || lastRepository();
     if (wanted && everyOption(select).some(function (o) { return o.value === wanted; })) {
       pick(select, wanted);
       form._newWorkChosen = true;
@@ -366,10 +368,12 @@
     if (xhr && xhr.getResponseHeader('X-AgentDeck-New-Work') === 'filed') {
       var select = form.querySelector('[data-new-work-repository]');
       if (select) remember(select.value);
-      // The next Work starts fresh: on the default account, model and effort, and its
-      // project may be guessed again.
+      // The next Work starts fresh: on the default repository, account, model and effort,
+      // and its project may be guessed again.
       resetAdvanced(form);
       form._newWorkPicked = false;
+      form._newWorkDefaulted = false;
+      applyDefault(form);
       form._guessAsked = '';
       form._guessAsks = 0;
       var guessed = form.querySelector('[data-new-work-guessed]');
@@ -414,6 +418,38 @@
     var result = form.parentElement && form.parentElement.querySelector('[data-new-work-result]');
     if (result) result.textContent = 'Filing…';
   });
+
+  // The form every page holds (#6069), opened over it from the top bar or the front page.
+  // Closing keeps the draft; it only stops a dictation nobody would see running.
+  function openDialog() {
+    var dialog = document.getElementById('new-work');
+    if (!dialog || dialog.open) return;
+    dialog.showModal();
+    init(dialog);
+    followFilters();
+    var form = dialog.querySelector('form[data-new-work]');
+    warm(form);
+    form.querySelector('textarea[name="message"]').focus();
+  }
+
+  function closeDialog() {
+    var dialog = document.getElementById('new-work');
+    if (dialog && dialog.open) dialog.close();
+  }
+
+  document.addEventListener('click', function (event) {
+    var target = event.target;
+    if (!target.closest) return;
+    if (target.closest('[data-new-work-open]')) openDialog();
+    // The dialog itself is the target only for a tap on the page behind its content.
+    else if (target.closest('[data-new-work-close]') || target.id === 'new-work') closeDialog();
+  });
+  document.addEventListener('close', function (event) {
+    if (event.target.id !== 'new-work') return;
+    var mic = event.target.querySelector('[data-speech-button][aria-pressed="true"]');
+    if (mic) mic.click();
+  }, true);
+  document.addEventListener('agentdeck:session-navigation', closeDialog);
 
   init(document);
   document.addEventListener('toggle', function (event) {

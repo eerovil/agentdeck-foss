@@ -406,6 +406,9 @@ def build(
                 "android_commit": android_commit,
                 "built_at": now_utc().isoformat(),
                 "deck_url": url,
+                # The app tells the page its version code (#6184), so an app that
+                # tells none is older than this build.
+                "tells_version": True,
             },
         )
         for leftover in ("failed.json", "waiting.json", "started.json"):

@@ -1392,6 +1392,12 @@ async def test_a_question_asked_while_voice_mode_is_on_is_turned_down(monkeypatc
         await settle()
     answers = [call for call in fake.calls if call[0] == "answer"]
     assert [call[2] for call in answers] == ["req-maybe", "req-0", "req-1", "req-2"]
+    # #6342: voice mode turned off after a refusal, so the same chat's next question stays.
+    fake.calls.clear()
+    voice_on.clear()
+    fake.asked = {"sid-1": "req-later", "sid-2": "req-quiet"}
+    await settle()
+    assert not [call for call in fake.calls if call[0] == "answer"]
 
 
 def test_runtime_availability_change_reprojects_cached_capabilities():

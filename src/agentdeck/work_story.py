@@ -1,11 +1,13 @@
-"""The Work page's story: one status, four milestones, and where a message goes (#2218).
+"""The Work page's story: one status, and where a message goes (#2218).
 
 The Work page leads with a few lines an operator reads at a glance — what is happening, what
 happens next, whether they have to do anything — and a way to send the Work an instruction
 without first picking a chat. Everything here is a *reading* of facts the Work card already
-carries (`work_overview.WorkCard`: the Controller's view of a Work it runs, verification
-from explicit jobs, workspace from claims or the inspected checkouts). Nothing is stored and
-nothing schedules on it: it is presentation, not a second lifecycle.
+carries (`work_overview.WorkCard`). Nothing is stored and nothing schedules on it: it is
+presentation, not a second lifecycle.
+
+The Work Controller's decision is the status (#6164). A chat's open question comes before it,
+a closed Work it never ran reads Done, and an open Work it does not run has no status.
 
 The tones are deliberately few. Healthy automation — a turn working, a job running — is
 ``active`` and calm. ``attention`` is reserved for a genuine human dependency (a chat asking
@@ -16,7 +18,6 @@ Attention keeps its kind (#2224). Only a chat that really asks — a question-st
 interaction or an unanswered open question — reads as **Needs your answer**, and only a
 question in the chat's text, which a message answers, turns the message box into **Answer
 question**; an interaction form, an approval or a browser step is settled on the chat's page.
-A chat that merely stopped is a chat to look at, not a question.
 """
 
 from __future__ import annotations
@@ -30,15 +31,14 @@ from typing import Any
 
 from . import wayfinder_map, work_date
 from .models import question_parts
+from .wake_on import KIND_TIME
 from .work_hidden import asked_now
 from .work_overview import (
     HANDOFF_STATES,
-    RECENT_WORK,
     WorkAttention,
     WorkCard,
     WorkChat,
     continued_at,
-    job_label,
 )
 
 ACTIVE = "active"
@@ -47,42 +47,26 @@ PROBLEM = "problem"
 DONE = "done"
 IDLE = "idle"
 
-# Milestone states. ``waiting`` is "not yet, and nothing is wrong".
-STEP_DONE = "done"
-STEP_ACTIVE = "active"
-STEP_WAITING = "waiting"
-STEP_PROBLEM = "problem"
-STEP_ATTENTION = "attention"
-STEP_IDLE = "idle"
-
-# A text mark for every state, so no state is told by colour alone.
-MARKS = {
-    STEP_DONE: "✓",
-    STEP_ACTIVE: "●",
-    STEP_WAITING: "○",
-    STEP_PROBLEM: "!",
-    STEP_ATTENTION: "!",
-    STEP_IDLE: "–",
-}
-
 # What kind of human attention the status is about (``WorkStatus.kind``), so the page never
 # has to guess a question from "needs a person".
 CHAT_QUESTION = "chat_question"
-CHAT_STOPPED = "chat_stopped"
 # A chat blocked on an approval or a browser step: settled on its own page, not answered.
 CHAT_ACTION = "chat_action"
-# Auto-merge waits on a required check that never reported (#2275).
-MERGE_BLOCKED = "merge_blocked"
-# What an automatic wait is on (#2573). Nothing needs a person, but the front page lists these
-# Works under Waiting rather than Working now: a job a chat queued, or the deck's own wait.
-WAITING_JOB = "waiting_job"
 #: A Work a person parked until they write (#4305): it waits, but on them, so the front page
 #: lists it under Parked, not Waiting. Its row's status says so, which a folded parent keeps.
 PARKED_WAIT = "parked_wait"
-_WAITS = frozenset({WAITING_JOB, PARKED_WAIT})
-#: A Controller Work whose next step is its agent's while no chat on it runs a turn (#5877):
-#: idle, and listed under Waiting rather than Working now; its row keeps the ``Next:`` line.
+_WAITS = frozenset({PARKED_WAIT})
+#: A Controller Work whose next step is its agent's while no chat on it runs a turn (#5877)
+#: and something will wake it: listed under Waiting; its row keeps the ``Next:`` line.
 AGENT_IDLE = "agent_idle"
+#: The same, and nothing will wake that agent (#6106), nor did the deck's one ask help
+#: (#6346, ``work_view._settled``): it could not go on, so it needs the person.
+YOUR_TURN = "your_turn"
+AGENT_STOPPED = "Agent stopped"
+STOPPED_LINE = "The agent could not go on and needs your help"
+#: Its agent listed steps or questions for the person (``person-steps``, #6346).
+PERSON_STEPS = "person_steps"
+YOUR_TURN_YOU = "Write in the chat, close the issue, or label it parked"
 #: A Controller Work with no decision to show and no chat running a turn (#5883): waiting,
 #: never Working.
 CONTROLLER_UNKNOWN = "controller_unknown"
@@ -91,34 +75,15 @@ CONTROLLER_UNKNOWN = "controller_unknown"
 LIVE_CHECKING = "live_checking"
 _LIVE = frozenset({LIVE_CHECKING})
 _IDLE_KINDS = _WAITS | {AGENT_IDLE, CONTROLLER_UNKNOWN}
-# Live, and only a person can see whether it works (#4210): its own front-page group, outside
-# Needs you, whose rows carry Works, close.
-AWAITING_TRY = "awaiting_try"
 # Ready for merge and handed to a person to test (#5109): its own front-page group (#5225),
 # outside Needs you, whose rows carry Merge.
 IN_TESTING = "in_testing"
 # An open issue no agent works on (#3558): a person starts one or handles it themselves.
 NOT_STARTED = "not_started"
-# The readings that say only that nothing is going (#2590): a Work Working over one has
-# nothing more to say about it.
-_TURN_ONLY = frozenset({"Idle"})
-
 # How much of a question the status repeats; the chat has the rest.
 _QUESTION_SHOWN = 140
 
 NOTHING_NEEDED = "Nothing needed"
-
-
-@dataclass(frozen=True)
-class Milestone:
-    key: str  # implement | review | verify | merge
-    label: str
-    state: str
-    note: str
-
-    @property
-    def mark(self) -> str:
-        return MARKS.get(self.state, "")
 
 
 @dataclass(frozen=True)
@@ -131,7 +96,6 @@ class WorkStatus:
     detail: str
     next: str  # what the deck waits for, or ""
     you: str  # what the operator has to do
-    milestones: tuple[Milestone, ...]
     # The kind of human attention, or of automatic wait (``_WAITS``); "" for neither.
     kind: str = ""
     where: str = ""  # where the operator acts: a chat, a pull request or the issue
@@ -165,71 +129,6 @@ def all_landed(card: WorkCard) -> bool:
     return _merged(card) and all(output.settled for output in card.outputs)
 
 
-def _milestones(card: WorkCard) -> tuple[Milestone, ...]:
-    verification = card.verification
-    done = card.work_state == "done"
-
-    # Implement: settled once verification exists.
-    if done:
-        implement = (STEP_DONE, "Done")
-    elif verification is not None and verification.status != "earlier":
-        implement = (STEP_DONE, "Done")
-    elif _busy(card):
-        # A turn on the Work is running (#2487).
-        implement = (STEP_ACTIVE, "Working")
-    else:
-        implement = (STEP_IDLE, "Not started")
-
-    # Verify: only the explicit verification jobs speak here (#2148). The final suite runs on
-    # the head a review passed (#2253), so a run that no longer covers the checkout is simply
-    # not due yet rather than a problem.
-    status = verification.status if verification is not None else ""
-    if status == "verified" and verification.superseded and verification.tested_at:
-        # Green, on a commit GitHub has since moved the pull request past (#2327).
-        verify = (STEP_DONE, f"Passed at {verification.tested_at}")
-    elif status == "verified":
-        verify = (STEP_DONE, "Passed")
-    elif status in {"running", "queued"}:
-        verify = (STEP_ACTIVE, status.capitalize())
-    elif status == "failed" and not verification.superseded:
-        # A red run on a head the pull request has moved past falls through to what its
-        # current head is waiting on (#2460).
-        verify = (STEP_PROBLEM, "Failed")
-    elif status == "stale" and not done:
-        verify = (STEP_WAITING, "After review")
-    elif status in {"stale", "unproven"}:
-        verify = (STEP_PROBLEM, status.capitalize())
-    elif status == "earlier":
-        verify = (STEP_WAITING, "Earlier Run")
-    elif status == "failed":
-        # Only a red run the pull request has moved past reaches here (#2460).
-        at = verification.tested_at
-        verify = (STEP_WAITING, f"Failed at {at}" if at else "Failed earlier")
-    elif status:
-        verify = (STEP_WAITING, status.capitalize())
-    else:
-        verify = (STEP_IDLE, "Not run")
-
-    if card.chatgpt_reviewed:
-        # A review chat on the chat board covered the result (#2411). Its verdict is in the
-        # chat, not here, so this says a review ran, never that it passed.
-        check = (STEP_DONE, "ChatGPT reviewed")
-    else:
-        check = (STEP_IDLE, "None") if done else (STEP_IDLE, "Not yet")
-
-    if done or all_landed(card):
-        merge = (STEP_DONE, "Merged" if _merged(card) else "Done")
-    else:
-        merge = (STEP_WAITING, "Waiting")
-
-    return (
-        Milestone("implement", "Implement", *implement),
-        Milestone("review", "Review", *check),
-        Milestone("verify", "Verify", *verify),
-        Milestone("merge", "Merge", *merge),
-    )
-
-
 def _short(text: str) -> str:
     # The first paragraph, as the question box shows it in bold: the rest is context (#5755).
     text = " ".join(question_parts(text)[0].split())
@@ -239,13 +138,8 @@ def _short(text: str) -> str:
 def work_status(card: WorkCard) -> WorkStatus:
     """What the Work is doing, in the order an operator asks: now, next, and me?
 
-    While a chat on the Work is mid-turn, it is Working, whatever else is true (#2590): a
-    question or a stopped chat elsewhere on it included. What it
-    would otherwise say is in the detail and shows again when the turn ends. Only a finished
-    Work is not Working.
-
-    A Work the Work Controller runs reads its view instead (``controller_story``, #5826):
-    the page's status box, its category, its buttons and the front page all read this one.
+    The page's status box, its category, its buttons and the front page all read this one:
+    the Work Controller's decision (``controller_story``, #5826), after a chat's question.
 
     A Work with a date ahead (#5766) waits until then instead of for the person, unless
     something on it moves by itself or it asks something new.
@@ -262,7 +156,6 @@ def work_status(card: WorkCard) -> WorkStatus:
         detail="",
         next="",
         you=NOTHING_NEEDED,
-        milestones=story.milestones,
         kind=PARKED_WAIT,
         where=story.where,
         where_href=story.where_href,
@@ -272,7 +165,7 @@ def work_status(card: WorkCard) -> WorkStatus:
         return waiting
     # A chat whose question is still open is not busy: this is another one, at work (#2590).
     detail = f"When it finishes: {waiting.summary}."
-    return replace(_working(card, waiting), detail=detail, asks_held=True)
+    return replace(_working(card, detail), asks_held=True)
 
 
 def held_by_date(card: WorkCard) -> bool:
@@ -284,7 +177,7 @@ def _moves_by_itself(card: WorkCard, story: WorkStatus) -> bool:
     if story.tone != ACTIVE:
         return False
     # A turn only its own notification opened leaves the wait under it (#2760).
-    return not card.woke_itself or _read_status(card).tone == ACTIVE
+    return not card.woke_itself or _job_moves(card)
 
 
 def _status_today(card: WorkCard) -> WorkStatus:
@@ -293,20 +186,15 @@ def _status_today(card: WorkCard) -> WorkStatus:
         return _not_started(card)
     if card.controller is not None:
         return controller_story(card)
-    story = _read_status(card)
-    if story.tone == DONE or not _busy(card):
-        return story
-    return _working(card, story)
+    if card.work_state == "done":
+        return _closed(card)
+    return _chat_wait(card) or _no_status(card)
 
 
 # The Controller's statuses (``work_controller.policy.decide``) that end a Work.
 CONTROLLER_DONE = frozenset({"completed"})
 # A Controller Work waiting for the owner (#5826): any blocker of its names the owner.
 CONTROLLER_OWNER = "controller_owner"
-# The Controller's blocker asking the owner to try the change live (``policy.TRY_LIVE``).
-TRY_LIVE_CAUSE = "try it live"
-# What the owner does on a live try: the page's two buttons (#5899).
-TRY_LIVE_YOU = "Try it, then press It works or Doesn't work"
 # A first sentence longer than this is cut at a word, the rest folded with the others (#5899).
 _FIRST_SENTENCE_MAX = 160
 _SENTENCE_END = re.compile(r"(?<!\be\.g)(?<!\bi\.e)[.!?](?=\s)")
@@ -337,6 +225,25 @@ def blocker_line(blocker: Any) -> str:
     return f"{blocker.cause}{subject}{step}"
 
 
+def wait_text(wait: Any) -> str:
+    """A chat's wake-on in words: until when and what for, or the event it waits for."""
+    if wait.kind != KIND_TIME:
+        return f"Waiting for {wait.target}."
+    until = work_date.waiting_text(datetime.fromtimestamp(wait.deadline, UTC), datetime.now(UTC))
+    return f"{until}: {wait.target.rstrip('.')}."
+
+
+def _other_wait(card: WorkCard, blockers: Sequence[Any]) -> str:
+    """What a Work with steps for the person also waits for, in one line; "" for nothing."""
+    if card.wait is not None:
+        return wait_text(card.wait)
+    if (deck := next((b for b in blockers if b.party == "deck"), None)) is not None:
+        return f"{blocker_line(deck).rstrip('.')}."
+    if card.job_pending:
+        return "Waiting for its queued job."
+    return "Waiting for its open sub-issues." if card.open_parts else ""
+
+
 def controller_story(card: WorkCard) -> WorkStatus:
     """A Work the Work Controller runs (#5826): its last decision is the status.
 
@@ -345,12 +252,12 @@ def controller_story(card: WorkCard) -> WorkStatus:
     """
     view = card.controller
     status = (view.status or "unknown") if view.known else "status unknown"
-    if not view.known or view.status not in CONTROLLER_DONE:
-        # Answering a chat does not wait on the Controller, so its question stays while the
-        # Controller's own decision is unknown too.
-        asked = _read_status(replace(card, work_state=""))
-        if asked.kind in {CHAT_QUESTION, CHAT_ACTION}:
-            return replace(asked, milestones=(), detail=f"Work Controller: {status}.")
+    # Answering a chat does not wait on the Controller, so its question stays while the
+    # Controller's own decision is unknown, and after it completed the Work: an agent often
+    # asks in the reply right after the live check that completed it (#6078).
+    asked = _chat_wait(card)
+    if asked is not None:
+        return replace(asked, detail=f"Work Controller: {status}.")
     if not view.known:
         # Unknown is never Working by itself (#5883): only a chat running a turn moves it, so
         # without one the Work waits and leaves the Working list.
@@ -362,7 +269,6 @@ def controller_story(card: WorkCard) -> WorkStatus:
             detail="",
             next="",
             you=NOTHING_NEEDED,
-            milestones=(),
             kind="" if busy else CONTROLLER_UNKNOWN,
         )
     owner = view.owner_blockers
@@ -375,18 +281,20 @@ def controller_story(card: WorkCard) -> WorkStatus:
     else:
         tone, you, kind = ACTIVE, NOTHING_NEEDED, ""
     lead = view.lead
-    summary = f"{blocker_line(lead)}." if lead is not None else f"{status.capitalize()}."
+    summary = blocker_line(lead) if lead is not None else status.capitalize()
+    if not summary.endswith((".", "!", "?")):
+        summary += "."
     waiting = others[0] if others and view.status not in CONTROLLER_DONE else None
     headline = status.capitalize()
     more = ""
-    if owner and owner[0].cause == TRY_LIVE_CAUSE:
-        # The owner's turn to try it (#5899): the headline says so, not the Controller's
-        # status, and the agent's note shows once, its first sentence with the rest folded.
-        note = owner[0].next_step.strip() or "Try it in the app."
-        if note[-1] not in ".!?":
-            note = f"{note}."
-        headline, you = "Try it live", TRY_LIVE_YOU
-        summary, more = first_sentence(note)
+    if view.press_held and not owner:
+        # The owner asked for more after the Ready (#6126): Merge is back once the agent stops.
+        headline = "Working"
+        summary = "The agent is working. Merge is offered again when it stops."
+    if view.action_held and not owner:
+        # The owner answered, or the agent went on by itself (#6257).
+        headline = "Working"
+        summary = "The agent is working. Its request to you returns if it is still open then."
     if not owner and waiting and view.has("pull request unreadable", "deck"):
         # A failed read is a deck wait even when another pull has work in progress.
         tone, kind, headline = IDLE, CONTROLLER_UNKNOWN, "Deck can’t read a pull request"
@@ -395,14 +303,55 @@ def controller_story(card: WorkCard) -> WorkStatus:
         # The agent's move, and no chat on the Work runs a turn: nothing moves it by itself
         # (#5877), so it is not Working.
         tone, kind, headline = IDLE, AGENT_IDLE, "Waiting for the agent"
+        live_report = waiting.cause in {"waiting to check live", "live check failed"}
+        if card.wait is not None:
+            # It set itself a wake-up (#6076): what for says more than its next step.
+            headline = "Waiting"
+            # [Help] A scheduled reminder may say less than the actual live-check report.
+            reminder = wait_text(card.wait)
+            if live_report and waiting.next_step not in reminder:
+                more = reminder
+            else:
+                summary, more = first_sentence(reminder)
+            waiting = None
+        elif not (
+            card.job_pending
+            or card.open_parts
+            or card.parked_label
+            or card.scheduled
+            or card.resumes_until is not None
+            # The deck starts it again by itself, as after a usage limit.
+            or any(item.recovering for item in card.attention)
+        ):
+            tone, kind, headline, you = ATTENTION, YOUR_TURN, AGENT_STOPPED, YOUR_TURN_YOU
+            waiting = None
+            report = f"{summary} No check is scheduled." if live_report else ""
+            summary = f"{STOPPED_LINE}."
+            more = " ".join(part for part in (report, card.said, card.said_more) if part)
+    elif not owner and waiting is not None and waiting.party == "agent" and status == "blocked":
+        headline = "Working"  # the agent is on it: nothing blocks the Work (#6070)
+    detail = ""
+    if (
+        card.person_items
+        and not owner
+        and not (_busy(card) or card.parked_label or view.press_held or view.action_held)
+    ):
+        # What its agent listed for the person comes before anything else it waits for (#6346),
+        # and stays once the Work completed (#6393).
+        first, *rest = card.person_items
+        tone, kind, headline, waiting = ATTENTION, PERSON_STEPS, "Needs answer", None
+        summary = f"{first.rstrip('.')} (+{len(rest)} more)" if rest else first
+        you, more = "Do it, then write in the chat", " · ".join(rest)
+        if card.work_state == "done":
+            you = "Answer in the chat, or press Finish to drop it"
+        detail = _other_wait(card, others)
     return WorkStatus(
         tone=tone,
         headline=headline,
         summary=summary,
-        detail="",
+        detail=detail,
         next=f"{waiting.party}: {waiting.next_step}" if waiting and waiting.next_step else "",
         you=you,
-        milestones=(),
         kind=kind,
         summary_more=more,
     )
@@ -418,7 +367,6 @@ def _not_started(card: WorkCard) -> WorkStatus:
         detail=f"It has no {card.start_label} label, so no agent starts on it.",
         next="",
         you="Start an agent, or handle it yourself",
-        milestones=(),
         kind=NOT_STARTED,
         where="the issue",
         where_href=card.source_url,
@@ -457,24 +405,9 @@ def close_offered(card: WorkCard) -> bool:
     )
 
 
-def _working(card: WorkCard, story: WorkStatus) -> WorkStatus:
-    """``story`` with a turn running on the Work: Working, and ``story`` in the detail."""
-    if story.headline in _TURN_ONLY:
-        detail = story.detail
-    else:
-        said = story.summary.rstrip(" .")
-        detail = f"When it finishes: {story.headline}" + (f": {said}" if said else "")
-        detail += "" if detail.endswith("…") else "."
-        if story.detail:
-            detail = f"{detail} {story.detail}"
+def _working(card: WorkCard, detail: str) -> WorkStatus:
+    """A turn is running on the Work: Working, and ``detail`` says what follows it."""
     summary, where, where_href = _working_chats(card)
-    # Nothing asks for a person while the turn runs, the step strip included.
-    steps = tuple(
-        replace(step, state=STEP_WAITING, note="Waiting")
-        if step.state == STEP_ATTENTION
-        else step
-        for step in story.milestones
-    )
     return WorkStatus(
         tone=ACTIVE,
         headline="Working",
@@ -483,27 +416,9 @@ def _working(card: WorkCard, story: WorkStatus) -> WorkStatus:
         # No next step, so the front page's row names who is working.
         next="",
         you=NOTHING_NEEDED,
-        milestones=steps,
         where=where,
         where_href=where_href,
     )
-
-
-def _job_line(job: Any, now: datetime | None = None) -> str:
-    """A job in a few words (#2573): its label, else its command, cut short, and how long it
-    has queued or run, e.g. ``pytest -q · running 6 min``."""
-    label = job_label(job.label, None)
-    if job.since is None:
-        return label
-    minutes = max(0, int(((now or datetime.now(UTC)) - job.since).total_seconds() // 60))
-    hours, rest = divmod(minutes, 60)
-    took = (
-        "under a minute" if not minutes
-        else f"{minutes} min" if not hours
-        else f"{hours} h {rest} min" if rest
-        else f"{hours} h"
-    )
-    return f"{label} · {job.state} {took}"
 
 
 def _busy(card: WorkCard) -> bool:
@@ -527,78 +442,81 @@ def _working_chats(card: WorkCard) -> tuple[str, str, str]:
     return summary, title, where_href
 
 
-def _read_status(card: WorkCard) -> WorkStatus:
+def _job_moves(card: WorkCard) -> bool:
+    """A queued or running job moves the Work with no chat at work (#2573)."""
     verification = card.verification
-    steps = _milestones(card)
+    return bool(card.jobs) or (
+        verification is not None and verification.status in {"running", "queued"}
+    )
 
-    def status(tone: str, headline: str, summary: str, detail: str = "", **fields: str):
-        return WorkStatus(
-            tone=tone,
-            headline=headline,
-            summary=summary,
-            detail=detail,
-            next=fields.get("next", ""),
-            you=fields.get("you", NOTHING_NEEDED),
-            milestones=steps,
-            kind=fields.get("kind", ""),
-            where=fields.get("where", ""),
-            where_href=fields.get("where_href", ""),
-        )
 
-    if card.work_state == "done":
-        if card.awaiting_finish and any(output.is_open for output in card.outputs):
-            # Another chat closed the issue with a pull request still open (#3187): that pull
-            # request's state reads, and the issue's closing is said after it.
-            story = _read_status(replace(card, work_state=""))
-            return replace(story, summary=story.summary.rstrip(".") + " · issue closed.")
-        pulls = ", ".join(
-            output.label for output in card.outputs if output.state == "merged"
-        )
-        detail = f"Merged {pulls}." if pulls else ""
-        if card.awaiting_finish:
-            # The issue closed; the Work is over only when a person says so (#2510).
-            summary = "The issue closed. Finish the Work when you are done with it."
-            return status(DONE, "Issue closed", summary, detail, next="", you="Finish it")
-        return status(DONE, "Done", "This Work is finished.", detail, next="")
-    # Each kind of chat attention is counted on its own and keeps its own action (#2225): a
-    # question never stands for an approval or a stopped chat, and the ones that are not the
-    # headline still show in the detail line as their own follow-up.
+def _closed(card: WorkCard) -> WorkStatus:
+    """A closed Work the Controller has no say on: over, or waiting for a person's Finish."""
+    pulls = ", ".join(output.label for output in card.outputs if output.state == "merged")
+    done = WorkStatus(
+        tone=DONE,
+        headline="Done",
+        summary="This Work is finished.",
+        detail=f"Merged {pulls}." if pulls else "",
+        next="",
+        you=NOTHING_NEEDED,
+    )
+    if not card.awaiting_finish:
+        return done
+    # The issue closed; the Work is over only when a person says so (#2510).
+    return replace(
+        done,
+        headline="Issue closed",
+        summary="The issue closed. Finish the Work when you are done with it.",
+        you="Finish it",
+    )
+
+
+def _no_status(card: WorkCard) -> WorkStatus:
+    """An open Work the Work Controller does not run (#6164): only a turn on it is known."""
+    if _busy(card):
+        return _working(card, "")
+    return WorkStatus(
+        tone=IDLE,
+        headline="No status",
+        summary="The Work Controller is off for this Work.",
+        detail="",
+        next="",
+        you=NOTHING_NEEDED,
+    )
+
+
+def _chat_wait(card: WorkCard) -> WorkStatus | None:
+    """What a chat on the Work asks a person, or None: a question first, then an approval.
+
+    A question never stands for an approval (#2225): each keeps its own action, and an
+    approval beside a question still shows in the detail line.
+    """
     waiting = waiting_attention(card)
     asking = [item for item in waiting if item.asks]
     acting = [item for item in waiting if item.interaction and not item.asks]
-    # A chat that restarts by itself is not a chat for a person to look at.
-    stopped = [
-        item for item in waiting if not (item.asks or item.interaction or item.recovering)
-    ]
 
-    def also(*, acting_from: int = 0, stopped_from: int = 0) -> str:
-        """What else waits on a person, each in its own words."""
-        parts = []
-        if acting[acting_from:]:
-            names = ", ".join(item.chat_title for item in acting[acting_from:])
-            parts.append(f"Also waiting on its own page: {names}.")
-        if stopped[stopped_from:]:
-            names = ", ".join(item.chat_title for item in stopped[stopped_from:])
-            parts.append(f"Also stopped: {names}.")
-        return " ".join(parts)
+    def also(items: Sequence[WorkAttention]) -> str:
+        names = ", ".join(item.chat_title for item in items)
+        return f"Also waiting on its own page: {names}." if names else ""
 
     if asking:
-        # A real question comes first. A question asked through an interaction form is
-        # answered on the chat's page; only a question in the chat's text by a message.
+        # A question asked through an interaction form is answered on the chat's page; only a
+        # question in the chat's text by a message.
         first = asking[0]
         more = len(asking) - 1
         who = first.chat_title + (
             f" (and {more} more {'question' if more == 1 else 'questions'})" if more else ""
         )
-        return status(
-            ATTENTION,
-            "Needs your answer",
-            (
+        return WorkStatus(
+            tone=ATTENTION,
+            headline="Needs your answer",
+            summary=(
                 f"{who} asked: {_short(first.question)}"
                 if first.question
                 else f"{who} is waiting for your answer."
             ),
-            also(),
+            detail=also(acting),
             next="your answer",
             you=(
                 "Answer the question"
@@ -613,11 +531,11 @@ def _read_status(card: WorkCard) -> WorkStatus:
         # An approval or a browser step: a decision the chat's own page takes, not an answer.
         first = acting[0]
         what = _short(first.question) if first.question else "a pending request"
-        return status(
-            ATTENTION,
-            "Chat is waiting on you",
-            f"{first.chat_title} is waiting on: {what}",
-            also(acting_from=1),
+        return WorkStatus(
+            tone=ATTENTION,
+            headline="Chat is waiting on you",
+            summary=f"{first.chat_title} is waiting on: {what}",
+            detail=also(acting[1:]),
             next="your approval",
             you=(
                 "Continue in the browser from the chat's page"
@@ -628,52 +546,7 @@ def _read_status(card: WorkCard) -> WorkStatus:
             where=first.chat_title,
             where_href=first.href,
         )
-    if stopped:
-        first = stopped[0]
-        what = first.state.replace("_", " ")
-        return status(
-            ATTENTION,
-            "Chat needs a look",
-            f"{first.chat_title} stopped; it has not asked you anything.",
-            " ".join(filter(None, (f"Deckhand says: {what}.", also(stopped_from=1)))),
-            you="Look at the chat",
-            kind=CHAT_STOPPED,
-            where=first.chat_title,
-            where_href=first.href,
-        )
-    blocked = [output for output in card.outputs if output.never_ran]
-    if blocked:
-        # Auto-merge is on and waits on a required check that never started (#2275): nothing
-        # is working, and nothing will until a person starts that check or merges by hand.
-        first = blocked[0]
-        names = ", ".join(first.never_ran)
-        # Its summary names no pull request (#3720); ``where`` links the first.
-        return status(
-            ATTENTION,
-            "Merge blocked",
-            f"Waits for {names}, which never ran.",
-            "GitHub merges it by itself once that check passes.",
-            next="a required check",
-            you="Start the missing check, or merge by hand",
-            kind=MERGE_BLOCKED,
-            where=first.label,
-            where_href=first.url,
-        )
-    if verification is not None and verification.status in {"running", "queued"}:
-        return status(ACTIVE, "Verifying", verification.label + ".")
-    if card.jobs:
-        # A chat queued a job and ended its turn (#2573): the job is what moves next.
-        job = card.jobs[0]
-        more = f" (+{len(card.jobs) - 1} more)" if len(card.jobs) > 1 else ""
-        return status(
-            ACTIVE,
-            "Job running" if job.state == "running" else "Job queued",
-            f"{_job_line(job)}{more}.",
-            next="the job to finish",
-            kind=WAITING_JOB,
-        )
-    # Below, nothing but the turn itself (``_TURN_ONLY``): a chat mid-turn says Working (#2590).
-    return status(IDLE, "Idle", "Nothing is running.")
+    return None
 
 
 # --- the front page (#2219) ----------------------------------------------------------------------
@@ -685,8 +558,9 @@ IN_PROGRESS = "active"
 FINISHED = "finished"
 QUIET = "idle"  # recent, nothing current and not finished: counted, not listed
 
-# How many finished Works the front page lists; the rest are on /works.
-MAX_FINISHED = 5
+# How long a finished Work stays on the front page, however many there are; after that it is
+# under Show older (#6268, the owner's pick).
+FINISHED_SHOWN = timedelta(hours=24)
 # How many Works Recently stopped lists (#2283): a shortcut to where they landed, not a list.
 MAX_STOPPED = 5
 # How many rows Recently opened lists (#4962).
@@ -712,11 +586,13 @@ class FrontRow:
     unseen: bool = False
     # A parent issue's row with its sub-issues' Works folded in (#3622, ``work_tree.fold``):
     # the children shown under it, its own row as built, the child whose state the row shows
-    # when that is not its own, and the progress line ("3/7 done · 1 waits for you").
+    # when that is not its own, and the progress line ("3/7 issues closed · 1 waits for you").
     children: tuple[FrontRow, ...] = ()
     own: FrontRow | None = None
     lead: FrontRow | None = None
     progress: str = ""
+    # GitHub's (done, total) of the sub-issues, when known: the front page's bar (#6122).
+    counts: tuple[int, int] | None = None
     # A wayfinder map's row (#3696, ``wayfinder_map.Progress``): its title, counts and the
     # questions its tickets wait on. None for every other row.
     map: Any = None
@@ -742,9 +618,9 @@ class FrontRow:
         if not self.children and not self.progress:
             return base
         # A parent row redraws when any child it shows, or its sub-issue count, changes (#3622),
-        # and when another child leads it: its words and the chat it opens are that one's (#5793).
+        # and when another child leads it: its words are that one's (#5793).
         kids = "|".join(child.revision for child in self.children)
-        shown = f"{kids}|{self.progress}|{self.actor.work_id}|{self.opens.chat_href}"
+        shown = f"{kids}|{self.progress}|{self.actor.work_id}"
         tree = hashlib.sha1(shown.encode(), usedforsecurity=False)
         return f"{base}:{tree.hexdigest()[:12]}"
 
@@ -754,25 +630,56 @@ class FrontRow:
         return self.lead.card if self.lead is not None else self.card
 
     @property
-    def opens(self) -> WorkCard:
-        """The Work whose chat a tap on the row opens (#5793): the sub-issue that needs the
-        person and whose words the row shows, when it has a chat; else the row's own Work."""
-        return self.actor if self.section == NEEDS_YOU and self.actor.chat_href else self.card
+    def headline(self) -> str:
+        """A part can put the epic in Needs you without becoming its headline (#6238).
+        Keep the collective Working summary when nobody asks (#5247)."""
+        row = self.own if self.lead and self.own and self.section == NEEDS_YOU else self
+        return row.attention.label if row.attention else row.status.headline
+
+    @property
+    def lead_ref(self) -> str:
+        if not self.lead:
+            return ""
+        home = self.card.source_label.rpartition("#")[0].casefold()
+        same = self.lead.card.source_label.rpartition("#")[0].casefold() == home
+        return self.lead.number if same else self.lead.source
+
+    def _named_buttons(self, controls: tuple) -> tuple:
+        from .work_actions import MERGE
+
+        if not self.lead:
+            return controls
+        return tuple(
+            replace(
+                button,
+                label=f"{button.label} {self.lead_ref}",
+                confirm=f"{self.actor.source_label} · {button.confirm}",
+            )
+            if button.action == MERGE
+            else button
+            for button in controls
+        )
 
     @property
     def asked(self) -> Any:
-        """The question a map's row says (#3696): its leading Work's, the one a tap opens, so
-        the words and the chat are never two tickets' (#5793). None when that one asks none."""
+        """The question a map's row says (#3696): its leading Work's, whose category and
+        controls the row shows too. None when that one asks none."""
         if self.map is None or self.section != NEEDS_YOU:
             return None
         return next((q for q in self.map.questions if q.work_id == self.actor.work_id), None)
+
+    @property
+    def display_line(self) -> str:
+        if asked := self.asked:
+            return f"{self.lead_ref}: {asked.line}" if self.lead else asked.line
+        return self.line
 
     @property
     def buttons(self) -> tuple:
         """Needs you only: the controls for the operator's current actions (#2237)."""
         from .work_actions import buttons
 
-        return buttons(self.actor, self.attention, self.status.where_href)
+        return self._named_buttons(buttons(self.actor, self.attention, self.status.where_href))
 
     @property
     def continued(self) -> datetime | None:
@@ -828,11 +735,11 @@ class FrontRow:
 
         if self.lead is not None:
             lead = self.lead
-            same = lead.card.source_label.rpartition("#")[0].casefold() == (
-                self.card.source_label.rpartition("#")[0].casefold()
-            )
-            said = lead.line or lead.status.headline
-            return f"{lead.number if same else lead.source}: {said}"
+            from .work_attention import READY_FOR_MERGE
+
+            if self.attention and self.attention.category == READY_FOR_MERGE:
+                return f"{self.lead_ref} is ready to merge"
+            return f"{self.lead_ref}: {lead.line or lead.headline}"
         if self.attention is not None:
             from .work_attention import NEEDS_REVIEW
 
@@ -856,7 +763,7 @@ class FrontRow:
 
     @property
     def waits(self) -> bool:
-        """Waits on something: an automatic wait such as a job (#2573), a Controller Work's idle
+        """Waits on something: a Controller Work's idle
         agent (#5877) or unknown decision with no chat running (#5883), or a parked Work. The
         maps count it as not working; ``front_sections`` lists a parked one under Parked
         (#4305)."""
@@ -868,11 +775,6 @@ class FrontRow:
         so it waits on nothing automatic and is kept out of Waiting. Read from the row's
         status, not its card: a folded parent shows its leading child's status on its own card."""
         return self.section == IN_PROGRESS and self.status.kind == PARKED_WAIT
-
-    @property
-    def trying(self) -> bool:
-        """Listed under Waiting for a try: only a person can see it works (#4210)."""
-        return self.section == IN_PROGRESS and self.status.kind == AWAITING_TRY
 
     @property
     def testing(self) -> bool:
@@ -888,14 +790,7 @@ class FrontRow:
             return ()
         from .work_actions import controller_buttons
 
-        return controller_buttons(self.actor)
-
-    @property
-    def tried(self) -> tuple:
-        """A Controller Work's Doesn't work while it waits for a try (#4210, #5826)."""
-        from .work_actions import tried_buttons
-
-        return tried_buttons(self.actor)
+        return self._named_buttons(controller_buttons(self.actor))
 
 
 @dataclass(frozen=True)
@@ -923,6 +818,11 @@ def _needs_you(card: WorkCard, story: WorkStatus) -> tuple[str, str, int]:
     """
     if story.kind == NOT_STARTED:
         return "No agent works on this issue", "Open", 3
+    if story.kind == YOUR_TURN:
+        said = f": {card.said.rstrip('.')}" if card.said else ""
+        return f"{STOPPED_LINE}{said}", "Open", 0
+    if story.kind == PERSON_STEPS:
+        return story.summary.rstrip("."), "Open", 0
     if card.controller is not None and story.kind not in {CHAT_QUESTION, CHAT_ACTION}:
         # The Controller's owner blockers are the only other wait on a person (#5826); a date
         # the owner set holds them until then, as on any Work (#5766).
@@ -943,37 +843,10 @@ def _needs_you(card: WorkCard, story: WorkStatus) -> tuple[str, str, int]:
         # the chat's own page (#2235).
         action = "Answer" if asking[0].answered_by_message else "Open"
         return " · ".join(part for part in (what, more) if part), action, 0
-    if story.kind in {CHAT_ACTION, CHAT_STOPPED}:
+    if story.kind == CHAT_ACTION:
         # A chat waits on a person, but not for an answer (#2224); the row never names it.
-        reason = "Waiting on a chat's own page" if story.kind == CHAT_ACTION else "A chat stopped"
-        return reason, "Open", 0
-    if story.tone == ATTENTION:
-        return story.summary.rstrip("."), "Open", 1
-    if story.tone == PROBLEM:
-        reason = story.summary.rstrip(".")
-        return (f"{reason}: {story.detail}" if story.detail else reason), "Open", 2
+        return "Waiting on a chat's own page", "Open", 0
     return "", "", -1
-
-
-def waiting_story(card: WorkCard, story: WorkStatus | None = None) -> WorkStatus:
-    """The story a Work's Needs you is judged on: ``work_status(card)``, except while only a
-    background notification woke its chats (#2760).
-
-    Then the headline still says Working (#2590), but nobody answered, so the wait under it
-    stands: the front page keeps the Work in Needs you rather than dropping it for a few
-    seconds, and the Work's own page offers the same actions its row does.
-    """
-    story = story if story is not None else work_status(card)
-    if held_by_date(card):
-        return story
-    if card.controller is not None:
-        return story  # one status: a woken chat's wait is in it already (#5826)
-    if not card.woke_itself or story.tone == DONE:
-        return story
-    if _needs_you(card, story)[2] >= 0:
-        return story
-    waiting = _read_status(card)
-    return waiting if _needs_you(card, waiting)[2] >= 0 else story
 
 
 def front_row(card: WorkCard, *, current: bool) -> FrontRow:
@@ -991,17 +864,16 @@ def front_row(card: WorkCard, *, current: bool) -> FrontRow:
         merged = any(output.state == "merged" for output in card.outputs)
         reason = "Merged" if merged else ""
         return FrontRow(card, story, FINISHED, reason)
-    waiting = waiting_story(card, story)
-    reason, action, rank = _needs_you(card, waiting)
+    reason, action, rank = _needs_you(card, story)
     if rank >= 0:
         from .work_attention import operator_attention
 
-        attention = operator_attention(card, waiting)
+        attention = operator_attention(card, story)
         return FrontRow(card, story, NEEDS_YOU, reason, action, rank, attention)
     if story.kind == CONTROLLER_UNKNOWN and controller and controller.known:
         line = "Will retry on the next scan"
     elif story.kind in _WAITS:
-        # What it waits on says more than its next step (#2573): the blockers, the job, the merge.
+        # What it waits on says more than its next step (#2573).
         line = story.summary.rstrip(".")
     else:
         line = f"Next: {story.next}" if story.next else story.summary.rstrip(".")
@@ -1069,7 +941,7 @@ class FrontSections:
     active: tuple[FrontRow, ...] = ()
     finished: tuple[FrontRow, ...] = ()
     active_more: int = 0  # Active Works past the section's display limit
-    finished_more: int = 0  # finished Works past ``MAX_FINISHED``
+    finished_more: int = 0  # finished Works whose finish time is not known yet
     quiet: int = 0  # recent Works with nothing current and nothing finished
     # Every listed Work is in one repository, so a row can say ``#n`` alone.
     one_repository: bool = True
@@ -1085,8 +957,6 @@ class FrontSections:
     idle: tuple[FrontRow, ...] = ()
     # Current Works a person parked until they write (#4305), kept out of ``waiting``.
     parked: tuple[FrontRow, ...] = ()
-    # Current Works only a person can check live (#4210), kept out of Needs you and Working.
-    trying: tuple[FrontRow, ...] = ()
     # Current Works In testing (#5225): ready, with a person testing them; out of Needs you.
     testing: tuple[FrontRow, ...] = ()
     # The ``finished`` rows listed only for their star (#4121): finished too long ago, or with
@@ -1097,7 +967,7 @@ class FrontSections:
     def rows(self) -> tuple[FrontRow, ...]:
         """Every row the sections hold, each once; Recently stopped only repeats Needs you."""
         return (
-            *self.needs_you, *self.active, *self.waiting, *self.live, *self.trying,
+            *self.needs_you, *self.active, *self.waiting, *self.live,
             *self.testing, *self.idle, *self.finished, *self.parked,
         )
 
@@ -1114,7 +984,7 @@ class FrontSections:
         return tuple(
             item if item is row else replace(item, stopped_at=None)
             for section in (
-                self.needs_you, self.active, self.waiting, self.live, self.trying, self.testing,
+                self.needs_you, self.active, self.waiting, self.live, self.testing,
                 self.idle, self.finished, self.parked,
             )
             for row in section
@@ -1128,10 +998,10 @@ class FrontSections:
 
         Only a display, like Starred: each row stays in its own group too. A Work folded
         under a parent's row shows as its own row; one the page does not list (quiet, or
-        finished over a week ago) is left out rather than built here."""
+        finished over a day ago) is left out rather than built here."""
         by: dict[str, FrontRow] = {}
         for row in (
-            *self.needs_you, *self.active, *self.waiting, *self.live, *self.trying, *self.testing,
+            *self.needs_you, *self.active, *self.waiting, *self.live, *self.testing,
             *self.idle, *self.recent, *self.parked,
         ):
             for item in (row, *row.children):
@@ -1285,16 +1155,16 @@ def front_sections(
     category, and each category keeps that order (#2267). Active: the most recent Work
     activity, the first ``max_active`` listed and the rest counted. Live checking (#3578): the
     in-progress Works merged and checked live, never cut.
-    Finished: the newest ``MAX_FINISHED`` by when the Work finished (its issue's
-    ``closed_at``), within ``RECENT_WORK`` of ``now``; one that finished before that is not
-    called recent and is only counted as quiet. A done Work whose chat carried on well after
-    it finished goes by that chat's activity instead, for both (#2357). A done Work whose
-    finish time is not known yet is counted among the finished ones past the list, never as
-    quiet (#2226).
+    Finished: every one, newest first by when the Work finished (its issue's
+    ``closed_at``), within ``FINISHED_SHOWN`` of ``now`` and never cut (#6268); one that
+    finished before that is not called recent and is only counted as quiet. A done Work whose
+    chat carried on well after it finished goes by that chat's activity instead, for both
+    (#2357). A done Work whose finish time is not known yet is counted in ``finished_more``,
+    never as quiet (#2226).
     The Work id breaks every tie, so a refresh with nothing new renders the same order.
     A starred Work is never cut (#4121): the page lists it in Starred
     (``FrontSections.starred``) as well as in its own group (#4745), and it takes no place
-    from the bounds on Active and Finished. A finished one stays however long ago it
+    from the bound on Active. A finished one stays however long ago it
     finished, or with no known finish time, and an open one that went quiet is listed in
     ``idle`` rather than counted; Starred alone lists those (``kept``, ``idle``), since no
     other group would.
@@ -1329,7 +1199,7 @@ def front_sections(
         section = row.section
         ended = row.finished_order
         if section == FINISHED:
-            old = ended is not None and now is not None and now - ended > RECENT_WORK
+            old = ended is not None and now is not None and now - ended > FINISHED_SHOWN
             if row.starred:
                 if ended is None or old:
                     kept.add(row.card.work_id)
@@ -1347,15 +1217,13 @@ def front_sections(
     active = sorted(by[IN_PROGRESS], key=order)
     live = [row for row in active if row.live]
     active = [row for row in active if not row.live]
-    trying = [row for row in active if row.trying]
-    active = [row for row in active if not row.trying]
     testing = [row for row in active if row.testing]
     active = [row for row in active if not row.testing]
     parked = [row for row in active if row.parked]
     active = [row for row in active if not row.parked]
     waiting = [row for row in active if row.waits]
     active = [row for row in active if not row.waits]
-    # A star is never cut from Active or Finished: their bounds count only the unstarred rows.
+    # A star is never cut from Active: its bound counts only the unstarred rows.
     active_limit = max_active + sum(1 for row in active if row.starred)
     def finished_rank(row: FrontRow) -> tuple[bool, float, str]:
         # Only a starred row can have no finish time here: it goes after those that have one.
@@ -1363,7 +1231,6 @@ def front_sections(
         return not row.starred, -ended.timestamp() if ended else 0.0, row.card.work_id
 
     finished = sorted(by[FINISHED], key=finished_rank)
-    finished_limit = MAX_FINISHED + sum(1 for row in finished if row.starred)
     idle = sorted((row for row in by[QUIET] if row.starred), key=order)
     from .work_attention import ISSUE_CLOSED, UNSTARTED
 
@@ -1378,21 +1245,20 @@ def front_sections(
         key=lambda row: (-row.stopped_at.timestamp(), row.card.work_id),
     )[:MAX_STOPPED]
     shown = (
-        *needs, *active[:active_limit], *waiting, *live, *trying, *testing,
-        *idle, *finished[:finished_limit], *parked,
+        *needs, *active[:active_limit], *waiting, *live, *testing,
+        *idle, *finished, *parked,
     )
     repositories = {row.card.source_label.rpartition("#")[0].casefold() for row in shown}
     return FrontSections(
         needs_you=tuple(needs),
         active=tuple(active[:active_limit]),
-        finished=tuple(finished[:finished_limit]),
+        finished=tuple(finished),
         active_more=max(0, len(active) - active_limit),
-        finished_more=max(0, len(finished) - finished_limit) + unknown,
+        finished_more=unknown,
         quiet=len(by[QUIET]) - len(idle),
         one_repository=len(repositories) <= 1,
         waiting=tuple(waiting),
         live=tuple(live),
-        trying=tuple(trying),
         testing=tuple(testing),
         idle=tuple(idle),
         stopped=tuple(stopped),

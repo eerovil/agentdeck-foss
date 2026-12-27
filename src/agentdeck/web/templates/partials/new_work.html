@@ -1,5 +1,7 @@
-{# File a new Work's issue at once (#2415): on the front page, and from a chat. Closed by
-   default, so neither page is any taller until it is opened.
+{# File a new Work's issue at once (#2415). One form per page opens over it (#6069), from the
+   top bar's ＋ and the front page's buttons (`data-new-work-open`), so there is one draft and
+   nothing to file twice. A chat's own "New work from this chat" is a box in its controls,
+   closed by default, so the page is no taller until it is opened.
 
    The form is the composer's shape on purpose — a `message` textarea beside an `images` file
    input inside `data-clear-on-send` — so the deck's existing draft keeping, file chips and
@@ -10,14 +12,23 @@
    shape is why the composer's 🎤 dictation (#2464) works here with no code of its own. #}
 {% if new_work %}
 {% set nw_id = "session-new-work" if new_work.session_key else "new-work" %}
+{% if new_work.session_key %}
 <details class="new-chat new-work" id="{{ nw_id }}">
-  <summary>{% if new_work.session_key %}New work from this chat{% else %}＋ New work{% endif %}</summary>
+  <summary>New work from this chat</summary>
+{% else %}
+<dialog class="new-chat new-work new-work-dialog" id="{{ nw_id }}" aria-labelledby="{{ nw_id }}-title">
+  <div class="new-work-head">
+    <h2 id="{{ nw_id }}-title">New work</h2>
+    <button type="button" data-new-work-close aria-label="Close New work" title="Close">&times;</button>
+  </div>
+{% endif %}
   <form hx-post="/works/new{% if new_work.session_key %}?from={{ new_work.session_key | urlencode }}{% endif %}"
         hx-target="next [data-new-work-result]" hx-swap="innerHTML"
         hx-disabled-elt="find button[type=submit]" hx-encoding="multipart/form-data"
         data-clear-on-send data-async-outcome data-new-work
         data-agentdeck-action="new_work"
         {% if new_work.default %}data-new-work-default="{{ new_work.default }}"{% endif %}
+        {% if new_work.home %}data-new-work-home="{{ new_work.home }}"{% endif %}
         {% if new_work.guess_project %}data-guess-project{% endif %}>
     <label for="{{ nw_id }}-message">What should happen?</label>
     <textarea id="{{ nw_id }}-message" name="message" rows="3" required
@@ -83,6 +94,9 @@
     <label class="new-work-check">
       <input type="checkbox" name="draft_only" value="1"> Draft only — build it, then wait for my go-ahead
     </label>
+    <label class="new-work-check">
+      <input type="checkbox" name="show_first" value="1"> Show me the changes before merge
+    </label>
     <div class="new-work-attach">
       <label class="image-picker" for="{{ nw_id }}-images">＋ Attach file <span class="paste-hint">or paste screenshot</span></label>
       {% include "partials/clipboard_image_button.html" %}
@@ -96,5 +110,5 @@
     </div>
   </form>
   <div class="inject-result new-work-result" data-new-work-result aria-live="polite"></div>
-</details>
+{% if new_work.session_key %}</details>{% else %}</dialog>{% endif %}
 {% endif %}

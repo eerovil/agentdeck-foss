@@ -1,0 +1,26 @@
+  {#- Later (#5341): a date (#5766) at a time the phone works out on its own clock (`inbox_rows.js`),
+      bound to the questions shown and the date seen, so an older view refuses. The times show
+      only after a tap on Later (`shown`: at once, where the card's own Later opened them); a
+      refusal or a lost reply says so here. `later` is each Work the press puts off: an epic's
+      are every part that waits (#6113). The fieldset is what a press disables: htmx's `find`
+      takes one element, so `find button` held only the first time and a tap on another queued
+      a second press (#5592). #}
+  <form class="fr-later" id="fr-later"{% if not shown %} hidden{% endif %} hx-post="{{ href }}/visibility"
+        hx-target="find .fr-later-result" hx-swap="innerHTML" hx-disabled-elt="find fieldset"
+        data-fr-later data-agentdeck-action="later">
+    <input type="hidden" name="action" value="later">
+    {%- for part in later %}
+    <input type="hidden" name="work" value="{{ part.work }}">
+    <input type="hidden" name="asked" value="{{ part.asked }}">
+    <input type="hidden" name="seen" value="{{ part.seen }}">
+    {%- endfor %}
+    {%- if not shown and later | length > 1 %}
+    <p class="fr-panel-note">Puts off all {{ later | length }} that wait for you here.</p>
+    {%- endif %}
+    <fieldset class="fr-later-picks" aria-label="Put off until">
+    {%- for pick, label in (("hours", "In 3 hours"), ("tomorrow", "Tomorrow"), ("monday", "Monday")) %}
+    <button type="submit" name="pick" value="{{ pick }}" class="fr-later-pick">{{ label }} <span class="fr-later-at" data-fr-later-at></span></button>
+    {%- endfor %}
+    </fieldset>
+    <div class="fr-later-result" tabindex="-1" aria-live="polite"></div>
+  </form>

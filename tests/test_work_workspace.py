@@ -661,6 +661,8 @@ def test_the_workspace_is_served_only_inside_the_work_page(tmp_path):
         "/api/works/envelope/seen",
         # The Work search (#4828) reads titles, summaries and held issue bodies.
         "/api/works/search",
+        # ...and a model's pick from the same reads (#6179).
+        "/works/find",
         # One Work's status (#4827) reads the same overview and this deck's records; no workspace.
         "/api/works/{owner}/{repo}/{number:int}",
         # The day a Work waits for (#5766): this deck's own row; no workspace.
@@ -668,6 +670,7 @@ def test_the_workspace_is_served_only_inside_the_work_page(tmp_path):
         # The status log (#2751) reads this deck's own record of status changes; no workspace.
         "/api/works/status-log",
         "/api/works/status-log/flaps",
+        "/partials/works/{work_id:path}/background",  # background commands only (#6137)
         # The Diff fold (#2379) serves the checkouts' diff, never the workspace itself.
         "/partials/works/{work_id:path}/diff",
         # The Work page's own stream (#3228) sends the page's sections, the workspace's among
@@ -675,6 +678,8 @@ def test_the_workspace_is_served_only_inside_the_work_page(tmp_path):
         "/events/works/{work_id:path}",
         # A Needs-you row's panel (#5341): its summary and question, never the workspace.
         "/works/{work_id:path}/inbox",
+        # An epic card's Later (#6113): which parts wait and until when, never the workspace.
+        "/works/{work_id:path}/later",
         # The Work page's open question boxes (#5400), as the row draws them; no workspace.
         "/works/{work_id:path}/questions",
     }

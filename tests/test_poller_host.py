@@ -1,171 +1,54 @@
-"""Slice 2 of #178: the templated units and the installer."""
+"""Where a host keeps its projects, and the engine it runs them with (#178, #6096)."""
 
 from __future__ import annotations
 
 import os
+import subprocess
 from pathlib import Path
 
-from agentdeck.poller_host import (
-    REPO_PLACEHOLDER,
-    ROOT_PLACEHOLDER,
-    UNIT_NAMES,
-    install,
-    instance_dir,
-    render_unit,
-    timer_unit,
-    unit_source_dir,
-)
+from agentdeck import poller_host
 
 REPO = Path(__file__).resolve().parent.parent
 
 
-# --- the reviewed unit templates ---
-
-def _unit(name: str) -> str:
-    return (unit_source_dir() / name).read_text()
-
-
-def test_both_unit_templates_are_shipped_in_the_repo():
-    for name in UNIT_NAMES:
-        assert (unit_source_dir() / name).exists(), name
-    assert unit_source_dir() == REPO / "systemd"
-
-
-def test_the_service_runs_one_cycle_from_the_deployed_checkout():
-    service = _unit("agentdeck-poller@.service")
-    assert "Type=oneshot" in service
-    # The wake comes from the checkout, and the wake runs the engine from that same checkout
-    # (#2153): one deploy selects both, and there is no release pointer left to name.
-    assert f"{ROOT_PLACEHOLDER}/instances/%i" in service
-    assert f"{REPO_PLACEHOLDER}/scripts/poller_wake.py" in service
-    assert "poller-engine.pyz" not in service
-    assert "current/" not in service
-    assert f"--root {ROOT_PLACEHOLDER} --instance %i" in service
-    # The three config paths are the wake's to derive from the root and the instance id, so
-    # the unit names them once (as %i) instead of three times.
-    assert "--manifest" not in service
-    # Per-instance working directory, so two projects never share state.
-    assert f"WorkingDirectory={ROOT_PLACEHOLDER}/instances/%i" in service
-
-
-def _directives(name: str) -> list[str]:
-    """The unit's actual directives, ignoring its explanatory comments."""
-    return [
-        line.strip()
-        for line in _unit(name).splitlines()
-        if line.strip() and not line.strip().startswith("#")
-    ]
-
-
-def test_a_poller_instance_does_not_depend_on_the_dashboard_or_the_runtime():
-    directives = _directives("agentdeck-poller@.service")
-    for line in directives:
-        assert "agentdeck.service" not in line
-        assert "agentdeck-codex.service" not in line
-        assert not line.startswith(("Requires=", "BindsTo=", "PartOf=", "Wants="))
-
-
-def test_the_timer_wakes_every_two_minutes_and_never_replays_a_missed_tick():
-    timer = _unit("agentdeck-poller@.timer")
-    assert "OnUnitInactiveSec=120" in timer
-    # The /pollers page judges freshness in wakes, so it must follow the timer or every
-    # instance reads late.
+def test_the_page_judges_freshness_by_how_often_the_loop_visits():
     from agentdeck import poller_ops
     from agentdeck.config import PollerConfig
     from agentdeck.poller_engine import health
 
-    assert health.WAKE_INTERVAL_S == 120
-    assert health.DEFAULT_INTERVAL_S == poller_ops.DEFAULT_INTERVAL_S == 120
-    assert PollerConfig().interval_s == 120
-    # Replaying a backlog of wakes after downtime would spawn against a stale world.
-    assert "Persistent=false" in timer
-    assert "Unit=agentdeck-poller@%i.service" in timer
-    assert "WantedBy=timers.target" in timer
+    assert health.WAKE_INTERVAL_S == health.DEFAULT_INTERVAL_S == 120
+    assert poller_ops.DEFAULT_INTERVAL_S == PollerConfig().interval_s == 120
 
 
-def test_rendering_substitutes_the_root_but_leaves_systemds_own_specifiers():
-    rendered = render_unit(_unit("agentdeck-poller@.service"), Path("/srv/poller"))
-    assert ROOT_PLACEHOLDER not in rendered
-    assert "/srv/poller/instances/%i" in rendered
-    assert "--root /srv/poller" in rendered
-    # %i is systemd's, not ours: it must survive rendering untouched.
-    assert "/srv/poller/instances/%i" in rendered
+def test_a_project_reads_the_file_its_settings_are_written_in(tmp_path):
+    """The link replaces an older one, also one an interrupted run left half made."""
+    written = tmp_path / "manifests" / "poller.toml"
+    written.parent.mkdir()
+    written.write_text("contract = 1\n")
+    instance = tmp_path / "instances" / "store"
+    instance.mkdir(parents=True)
+    (instance / "poller.toml").symlink_to("current/poller.toml")
+    (instance / "poller.toml.new").write_text("left over")
+
+    poller_host.link_manifest(instance, written)
+
+    assert (instance / "poller.toml").readlink() == written
+    assert sorted(path.name for path in instance.iterdir()) == ["poller.toml"]
 
 
-def test_unit_names_follow_the_instance_template():
-    assert timer_unit("agentdeck") == "agentdeck-poller@agentdeck.timer"
+def test_the_old_timer_is_switched_off_where_one_can_be(monkeypatch):
+    """Best effort: a host without systemd has no such timer either."""
+    asked = []
+    monkeypatch.setattr(poller_host.sys, "platform", "linux")
+    monkeypatch.setattr(poller_host.subprocess, "run", lambda command, **_: asked.append(command))
+    poller_host.stop_old_timer("store")
+    assert asked == [["systemctl", "--user", "disable", "--now", "agentdeck-poller@store.timer"]]
 
+    def missing(*_args, **_kwargs):
+        raise FileNotFoundError("systemctl")
 
-# --- the installer ---
-
-def test_installing_creates_the_instances_and_the_units_and_no_engine_slots(tmp_path):
-    root = tmp_path / "poller"
-    units = tmp_path / "systemd"
-    written = install(root, units, instances=["agentdeck", "trailhead"])
-
-    assert instance_dir(root, "agentdeck").is_dir()
-    assert instance_dir(root, "trailhead").is_dir()
-    # Nothing to release into: the engine deploys with the checkout (#2153).
-    assert sorted(path.name for path in root.iterdir()) == ["instances"]
-    assert [path.name for path in written] == list(UNIT_NAMES)
-    assert str(root) in (units / "agentdeck-poller@.service").read_text()
-
-
-def test_installing_twice_changes_nothing(tmp_path):
-    root, units = tmp_path / "poller", tmp_path / "systemd"
-    install(root, units, instances=["agentdeck"])
-    before = {
-        path.name: (path.read_text(), path.stat().st_mtime_ns)
-        for path in units.iterdir()
-    }
-    install(root, units, instances=["agentdeck"])
-    after = {
-        path.name: (path.read_text(), path.stat().st_mtime_ns)
-        for path in units.iterdir()
-    }
-    assert after == before
-
-
-def test_installing_rewrites_a_unit_whose_root_changed(tmp_path):
-    units = tmp_path / "systemd"
-    install(tmp_path / "one", units)
-    install(tmp_path / "two", units)
-    service = (units / "agentdeck-poller@.service").read_text()
-    assert str(tmp_path / "two") in service
-    assert str(tmp_path / "one") not in service
-
-
-def test_installing_writes_nothing_outside_the_directories_it_was_given(tmp_path):
-    root, units = tmp_path / "poller", tmp_path / "systemd"
-    other = tmp_path / "existing-poller"
-    other.mkdir()
-    (other / "state.json").write_text("{}")
-    install(root, units, instances=["agentdeck"])
-    # A pre-existing installation on the same host is untouched.
-    assert (other / "state.json").read_text() == "{}"
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["existing-poller", "poller", "systemd"]
-
-
-# --- the scripts themselves ---
-
-def test_the_installer_script_works_end_to_end(tmp_path):
-    """Run the real scripts, not just the modules they call."""
-    import subprocess
-    import sys
-
-    root = tmp_path / "poller"
-    units = tmp_path / "systemd"
-    installed = subprocess.run(
-        [sys.executable, str(REPO / "scripts" / "install_poller_host.py"),
-         "--root", str(root), "--unit-dir", str(units), "--instance", "agentdeck"],
-        capture_output=True, text=True, check=True, cwd=REPO,
-    )
-    assert "installed" in installed.stdout
-    assert "systemctl --user enable --now agentdeck-poller@agentdeck.timer" in installed.stdout
-
-    service = (units / "agentdeck-poller@.service").read_text()
-    assert f"--root {root}" in service
-    assert f"{REPO}/scripts/poller_wake.py" in service
+    monkeypatch.setattr(poller_host.subprocess, "run", missing)
+    poller_host.stop_old_timer("store")
 
 
 # --- the engine is the checkout's own (#2153) ---
@@ -206,7 +89,6 @@ def test_the_engine_launcher_runs_the_engine_of_the_checkout_it_sits_in(tmp_path
     Two checkouts on one host, each launched with the same interpreter — whose installed
     `agentdeck` is neither of them — and each runs its own engine.
     """
-    import subprocess
     import sys
 
     for marker in ("release-one", "release-two"):

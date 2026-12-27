@@ -21,6 +21,7 @@ from .install import (
     worker_path,
     worker_pythonpath,
 )
+from .timeout import timeout_path
 
 __all__ = [
     "ensure_python_guard",
@@ -28,6 +29,7 @@ __all__ = [
     "is_heavy",
     "real_program",
     "shim_dir",
+    "timeout_path",
     "worker_path",
     "worker_pythonpath",
 ]

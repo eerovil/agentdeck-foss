@@ -37,25 +37,10 @@ will not start wakes the chat with the reason. Most day-later live checks woke a
 to read "nothing yet" (#4244), so the deck reads it instead. The deck never records a live
 check or closes an issue from a check: a woken chat reads the result and does that.
 
-A review wait (``review``, #3183) waits on the reviewer's verdict on a pull request. The
-deck already hands that verdict to the Work's chat as a message of its own, so the verdict
-ends the wait without a second one (``answer_reviews``); only its timeout sends a message. A
-review chat whose reviewer stops — labelled ``blocked`` or ``needs-more-info``, or closing
-with a ``Reviewed … at <sha>:`` line — moves that timeout up to ``STOP_SETTLE_S`` away and
-words it with the reviewer's own note (#3316). A verdict that does reach the chat in that
-time still ends the wait quietly; one that never comes (the reviewer could not post it, or a
-repeat review found its findings already sent) no longer leaves the agent waiting for hours
-on nothing. A merge wait (``pull_request``) on the same pull request is moved up the same
-way (#3611), keeping its own deadline in ``cut_from``: a verdict told in that time gives the
-deadline back, so a clean review still lets it wait for the merge in silence; a verdict told
-before the stop (``WakeOnRegistry.answered``) keeps that review chat from cutting it at all,
-even for a merge wait registered after it. A wait the agent registered with its own request
-for a review (``review-request``, #3453) is not cut short by a review chat opened before
-that request: the review it asked for is still to come, and an older chat closing on its own
-summary said nothing about it. A review wait times out after ``REVIEW_TIMEOUT_MINUTES`` (20)
-unless the chat asks for longer, and its message sends the worker to check the reviewer is
-moving — the pull request's head, an open review chat at that head, recent activity there —
-and to tell the person when it is not, rather than only to wait again (#3389).
+A review wait (``review``, #3183) waits on the reviewer's verdict on a pull request. The Work
+Controller hands that verdict to the Work's chat as a message of its own, so only the timeout
+sends one from here. It times out after ``REVIEW_TIMEOUT_MINUTES`` (20) unless the chat asks
+for longer, and its message sends the worker to check the review once (#3389).
 
 A commit wait on a pull request's head goes stale once that head is replaced (#3271): CI
 reports on the new head, so the wait would only time out and wake a chat for nothing. When a
@@ -79,13 +64,16 @@ is marked told without a message: nobody reads it, and the deck already lists th
 A Work a message told of that later leaves Needs you, in a complete pass, leaves the chat a
 pending note (#4358): it wakes nothing and rides on the chat's next message, saying the Work
 no longer needs the person and where it is now, so the chat stops telling them it waits.
+A message still waiting in the store then (the deck chat's wait for its running turn, #5228)
+is taken back instead, with no note (#6355): the chat never heard of it. A question replaced
+by another while its Work stays in Needs answer keeps its first message; none of 99 recorded
+waits showed that.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import fcntl
 import hashlib
 import json
 import logging
@@ -95,12 +83,13 @@ import secrets
 import signal
 import subprocess
 import time
+from collections import Counter
 from collections.abc import Awaitable, Callable, Collection, Iterable
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from . import chat_board, chat_review, deck_notices, review_refs, watch_retry
+from . import deck_notices, watch_retry
 from .github_webhook_log import raw_body
 from .models import IssueRef, PullRequestRef
 from .review_history import deck_check_delivery
@@ -112,6 +101,10 @@ log = logging.getLogger(__name__)
 
 CONSUMER = "wake-on"
 REGISTRY_FILENAME = "wake-on.json"
+#: The time waits that ended lately, beside the registry, for the Background list (#6137).
+ENDED_FILENAME = "wake-on-ended.json"
+ENDED_KEEP_S = 7 * 24 * 3600.0
+ENDED_PER_CHAT = 5
 
 KIND_PULL_REQUEST = "pull_request"
 KIND_COMMIT = "commit"
@@ -150,23 +143,8 @@ DEPLOY_TAIL_BYTES = 4 * 1024 * 1024
 #: the deck's own SQLite, so a failure is rare and usually brief.
 PENDING_RETRY_S = 10.0
 
-#: How long after a review chat's reviewer stops a review wait on its pull requests is woken,
-#: unless the verdict reaches the chat first (#3316). The verdict and the chat's closing note
-#: land on two streams in either order, and the deck reads the pull request before it tells
-#: the chat, so this is minutes rather than seconds.
-STOP_SETTLE_S = 300.0
-#: How long a verdict that reached a chat is remembered (``WakeOnRegistry.answered``): a day,
-#: the longest a wait may run.
-ANSWERED_KEEP_S = 24 * 3600.0
-#: The labels a reviewer puts on a review chat it stopped on (its repository's protocol).
-STOP_LABELS = frozenset({"blocked", "needs-more-info"})
-#: How much of a reviewer's note a stopped review's wake quotes.
-MAX_STOP_NOTE = 1500
-#: GitHub stamps a chat's opening to the second, and its clock is not this host's: a chat opened
-#: this close to a review request may be the one it asked for (#3453).
-ASK_SLACK_S = 10.0
-#: Review chats whose newest reviewer comment is kept for a label that comes after it.
-MAX_NOTED_CHATS = 50
+#: How much of what a chat asks a needs-you wake quotes.
+MAX_QUOTE = 1500
 DEFAULT_TIMEOUT_MINUTES = 120
 #: A review wait's default (#3389). A reviewer that stalled or never started — a stale head
 #: on the deck once started no review at all — went unnoticed for the full two hours, so
@@ -184,6 +162,10 @@ CHECK_NOT_YET = 3
 #: How often a check runs, in minutes: the default, and the bounds a chat may ask for.
 CHECK_EVERY_DEFAULT = 60
 CHECK_EVERY_MIN = 5
+#: A wait this short may check every minute (#6308): it is for something about to finish, such
+#: as another chat's job, and it runs at most 120 checks where a day at 5 minutes runs 288.
+CHECK_SHORT_WAIT_MINUTES = 120
+CHECK_EVERY_MIN_SHORT = 1
 CHECK_EVERY_MAX = 24 * 60
 #: How long one run of a check may take before it is stopped and the chat woken.
 CHECK_TIMEOUT_S = 300.0
@@ -206,13 +188,6 @@ LIVE_READ_AGAIN_S = 30 * 60.0
 LIVE_READ_CAP_S = 24 * 3600.0
 #: The waits that read: a deploy has no cheap read, so it keeps the timeout message.
 LIVE_READ_KINDS = frozenset({KIND_PULL_REQUEST, KIND_COMMIT})
-#: How long a review wait's timeout waits for a verdict read-back the services process took
-#: but did not answer, before reading again once (#4478).
-RECOVER_RETRY_S = 120.0
-RECOVER_UNCERTAIN_NOTE = (
-    " The deck's check for a verdict already posted on GitHub did not answer in time; if a"
-    " verdict reaches this chat after this message, that verdict stands."
-)
 #: A merge wait ends with no message when the release's own merge notice reached the same chat
 #: this recently (#4253): the chat already heard of the merge.
 MERGE_TOLD_S = 30 * 60.0
@@ -232,9 +207,6 @@ RELEASE_NOTICE_PREFIX = "work-release:"
 LIVE_CHECK_KEY = ":live-check:"
 #: Outcomes the chat hears as a routine notice (``deck_notices.routine``); failures never are.
 SUCCESS_STATES = frozenset({"success", "merged"})
-#: The words of a review stop that closed on a comment (``review_stop``): the stop the deck
-#: answers by asking for a fresh review itself (#4253); a label stop still wakes the chat.
-CLOSED_REVIEW = "closed its review"
 
 #: A deployment wait on a commit whose own check failed (#4445) tells its chat this long after
 #: the failure, unless a deploy containing the commit came first: a newer merge often replaces
@@ -274,8 +246,6 @@ _NO_RESULT = frozenset({"skipped", "neutral"})
 _DEPLOY_RUN_ENDINGS = {"success": "success", "failure": "failure", "timed_out": "failure"}
 
 _REPOSITORY_RE = re.compile(r"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
-#: An ``owner/repo#n`` or ``repo#n`` in a reviewer's closing line.
-_REF_RE = re.compile(r"(?:([A-Za-z0-9_.-]+)/)?([A-Za-z0-9_.-]+)#(\d+)")
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _CLOCK_RE = re.compile(r"^([01]?\d|2[0-3])[:.]([0-5]\d)$")
 
@@ -304,15 +274,6 @@ class WakeRequest:
     #: The message this wait already owes but could not save yet. Kept so a store
     #: failure retries the same text instead of losing the wake (#2775 review).
     pending_text: str = ""
-    #: A review wait whose review chat stopped (#3316): what the reviewer said, which its
-    #: shortened timeout passes on.
-    stopped: str = ""
-    #: A merge wait a stopped review brought forward (#3611): the deadline it had before, which
-    #: a verdict told in the meantime gives back; 0 when nothing brought it forward.
-    cut_from: float = 0.0
-    #: When the agent asked for the review this wait is on (``review-request``, #3453); 0 when
-    #: it only waits. A review chat opened before then was not asked for by it.
-    asked_at: float = 0.0
     renewed_at: float = 0.0
     #: A needs-you wait's category filter, a key of ``NEEDS_YOU_CATEGORIES``; "" for both.
     only: str = ""
@@ -354,8 +315,11 @@ class WakeRequest:
     #: Which registration of this wait the check belongs to: registering it again bumps it,
     #: so a run started before that is ignored when it ends (it ran the old command).
     check_gen: int = 0
-    recovery_extended: bool = False
-    reask_started: bool = False
+    #: When the check's run now going started, 0 between runs and while it waits for a free
+    #: slot (#6137). A process that died mid-run leaves it set: read ``check_running``.
+    check_started_at: float = 0.0
+    #: How the wait ended, a key of ``ENDINGS``, kept with the message it owes.
+    outcome: str = ""
     #: A watch (#4466): its check's failed runs in a row; whether its check found the problem
     #: back and the Work's issue is still to reopen, with that run's output and time; the
     #: reopen claim, its failed tries, and when it was due to run again.
@@ -366,6 +330,10 @@ class WakeRequest:
     reopen_claimed_at: float = 0.0
     reopen_tries: int = 0
     reopen_retry_at: float = 0.0
+
+    def check_running(self, now: float) -> bool:
+        """Whether a run of the check is going: a run cannot last past its own time limit."""
+        return 0 <= now - self.check_started_at <= CHECK_TIMEOUT_S + 60
 
     @property
     def target(self) -> str:
@@ -443,6 +411,29 @@ class WakeRequest:
 
 
 _FIELDS = frozenset(field.name for field in fields(WakeRequest))
+
+
+#: How a time wait ended (#6137), and the words the Background list says it in.
+ENDINGS = {
+    "finished": "Finished",
+    "failed": "Failed",
+    "expired": "Expired",
+    "came": "Time came",
+    "cancelled": "Cancelled",
+}
+
+
+@dataclass(frozen=True)
+class EndedWait:
+    """What is kept of a time wait once it is gone: never its command or its output."""
+
+    id: str
+    chat_id: str
+    note: str
+    outcome: str
+    ended_at: float
+    work_id: str = ""
+    every_s: float = 0.0
 
 
 class WakeRequestError(ValueError):
@@ -682,9 +673,12 @@ def _check_fields(check: object, wait_s: float) -> dict:
     every = CHECK_EVERY_DEFAULT if every is None else every
     if isinstance(every, bool) or not isinstance(every, int):
         raise WakeRequestError("check.every_minutes must be a whole number of minutes")
-    if not CHECK_EVERY_MIN <= every <= CHECK_EVERY_MAX:
+    short = wait_s <= CHECK_SHORT_WAIT_MINUTES * 60.0
+    if not (CHECK_EVERY_MIN_SHORT if short else CHECK_EVERY_MIN) <= every <= CHECK_EVERY_MAX:
         raise WakeRequestError(
-            f"check.every_minutes must be between {CHECK_EVERY_MIN} and {CHECK_EVERY_MAX}"
+            f"check.every_minutes must be between {CHECK_EVERY_MIN} and {CHECK_EVERY_MAX}, or"
+            f" from {CHECK_EVERY_MIN_SHORT} when the whole wait is at most"
+            f" {CHECK_SHORT_WAIT_MINUTES} minutes"
         )
     if every * 60.0 >= wait_s:
         raise WakeRequestError(
@@ -938,208 +932,6 @@ def replaced_heads(delivery: Delivery) -> tuple[tuple[str, int], tuple[str, ...]
     if not heads:
         return None
     return (delivery.stream.lower(), number), heads, reason
-
-
-@dataclass(frozen=True)
-class ReviewStop:
-    """A review chat whose reviewer stopped, and the pull requests it was about (#3316)."""
-
-    chat: int
-    pulls: tuple[str, ...]  # lowercased owner/repo#n
-    note: str
-    opened_at: float | None = None  # when the chat was opened, if the payload says
-    #: The chat was closed (#4253), which says nothing new to a wait an earlier stop of the
-    #: same chat already cut: its closing comment is the better note.
-    closed: bool = False
-
-
-def _quote(body: str) -> str:
-    body = body.strip()
-    return body if len(body) <= MAX_STOP_NOTE else body[:MAX_STOP_NOTE].rstrip() + " …"
-
-
-def closed_note(url: str) -> str:
-    """How the note of a wait cut by review chat ``url`` closing opens (#4253)."""
-    return f"the review chat {url} {CLOSED_REVIEW}: it was closed"
-
-
-def review_replaced(delivery: Delivery, chat_repository: str) -> str | None:
-    """The url of a review chat this delivery says the deck retired for a new one, or
-    ``None`` (#5026): the comment ``gh issue close --comment`` posts. Webhooks do not arrive
-    in order, so the chat's close may have come first and cut waits this comment reopens."""
-    if not chat_repository or delivery.stream.lower() != chat_repository.lower():
-        return None
-    payload = delivery.payload
-    issue = payload.get("issue")
-    if delivery.event != "issue_comment" or payload.get("action") != "created":
-        return None
-    if not isinstance(issue, dict) or isinstance(issue.get("pull_request"), dict):
-        return None
-    number, title = issue.get("number"), _text(issue.get("title"))
-    if not isinstance(number, int) or review_refs.review_target(title) is None:
-        return None
-    comment = payload.get("comment")
-    body = _text(comment.get("body")) if isinstance(comment, dict) else ""
-    if not chat_board.is_superseded(body):
-        return None
-    return _text(issue.get("html_url")) or f"{chat_repository}#{number}"
-
-
-def review_stop(
-    delivery: Delivery, chat_repository: str, noted: dict[int, str] | None = None
-) -> ReviewStop | None:
-    """The stop this delivery reports on a review chat in ``chat_repository``, or ``None``.
-
-    A comment carrying a verdict line is the reviewer's closing note: its verdict should be
-    on the pull request by now. A ``blocked`` or ``needs-more-info`` label on an open chat is a
-    reviewer that stopped short, and its reason is the newest comment, which ``noted`` keeps
-    per chat from the comments this reader saw before the label.
-    """
-    if not chat_repository or delivery.stream.lower() != chat_repository.lower():
-        return None
-    payload = delivery.payload
-    issue = payload.get("issue")
-    if not isinstance(issue, dict) or isinstance(issue.get("pull_request"), dict):
-        return None
-    number, title = issue.get("number"), _text(issue.get("title"))
-    if not isinstance(number, int) or review_refs.review_target(title) is None:
-        return None
-    action = payload.get("action")
-    url = _text(issue.get("html_url")) or f"{chat_repository}#{number}"
-    if delivery.event == "issue_comment" and action == "created":
-        comment = payload.get("comment")
-        body = _text(comment.get("body")) if isinstance(comment, dict) else ""
-        if not body.strip():
-            return None
-        if noted is not None:
-            noted.pop(number, None)
-            noted[number] = body
-            while len(noted) > MAX_NOTED_CHATS:
-                noted.pop(next(iter(noted)))
-        lines = chat_board.verdict_lines(body)
-        if not lines:
-            return None
-        note = f"the review chat {url} {CLOSED_REVIEW}, saying:\n\n{_quote(body)}"
-    elif delivery.event == "issues" and action == "labeled":
-        label = payload.get("label")
-        name = _text(label.get("name")).strip().lower() if isinstance(label, dict) else ""
-        if name not in STOP_LABELS or _text(issue.get("state")) != "open":
-            return None
-        said = (noted or {}).get(number, "")
-        note = f"the review chat {url} was labelled `{name}`: its reviewer stopped"
-        note += f", saying:\n\n{_quote(said)}" if said else "; its newest comment says why."
-        lines = []
-    elif delivery.event == "issues" and action == "closed":
-        # A review chat closed with no verdict line (#4253): the deck asks for a fresh
-        # review itself once the settle window passes with no verdict reaching the chat.
-        said = (noted or {}).get(number, "")
-        if chat_board.is_superseded(said):
-            # The deck retired it for a new review chat (#5026): the review goes on there, so
-            # no wait is cut and no fresh review is asked for. Asked for, it retired that new
-            # chat in turn, and in a Work with several pull requests each one's re-ask ended
-            # the other's review until both re-asks were spent with no reviewer ever done.
-            return None
-        note = closed_note(url)
-        note += f", its newest comment saying:\n\n{_quote(said)}" if said else " with no comment."
-        lines = []
-    else:
-        return None
-    body = _text(issue.get("body"))
-    pinned = sorted(
-        (repository.lower(), pull)
-        for repository, pull in chat_review.pinned_heads(body, title)
-    )
-    if lines:
-        # A closing line is about the pull requests it names: in a chat covering several, the
-        # others may still be under review (#3316 review). A one-pull-request chat whose line
-        # names only the card is about that one pull request.
-        named = {
-            (owner.lower(), name.lower(), int(pull))
-            for line in lines
-            for owner, name, pull in _REF_RE.findall(line)
-        }
-        covered = [
-            (repository, pull)
-            for repository, pull in pinned
-            if any(
-                (owner or repository.partition("/")[0], name, n)
-                == (*repository.partition("/")[::2], pull)
-                for owner, name, n in named
-            )
-        ]
-        pinned = covered or (pinned if len(pinned) == 1 else [])
-    # A pull request the chat lists only as already passed background gets no verdict from
-    # it, so its stop says nothing about that pull request's review or merge (#4599). Dropped
-    # after the closing line is matched, so a line naming only one cuts nobody's wait.
-    background = chat_review.background_pulls(body)
-    pinned = [item for item in pinned if item not in background]
-    pulls = tuple(f"{repository}#{pull}" for repository, pull in pinned)
-    try:
-        opened_at = datetime.fromisoformat(_text(issue.get("created_at"))).timestamp()
-    except ValueError:
-        opened_at = None
-    closed = delivery.event == "issues" and action == "closed"
-    return ReviewStop(number, pulls, note, opened_at, closed) if pulls else None
-
-
-def stopped_message(request: WakeRequest) -> str:
-    return (
-        f"AgentDeck wake-on: {request.stopped}\n\nNo verdict reached this chat for"
-        f" {request.target} in the {round(STOP_SETTLE_S / 60)} minutes after that. Read the"
-        " review chat once. Act on findings it names, and answer a question it asks. If it"
-        " ended with no verdict for your head, ask for the review again yourself, without"
-        " asking the person: `POST $AGENTDECK_URL/api/sessions/<session-key>/review-request`"
-        f' with `{{"pull_request": "{request.repository}#{request.number}", "no_verdict": true,'
-        ' "note": "<what the last review chat said instead of a verdict>"}`. An answer with'
-        ' `"outcome": "already asked"` means a review is still to come: end the turn on the'
-        " wait it kept, and when its `held` names why the review has not started, tell the"
-        " person that blocker. Ask the person in the question box only if the request is refused"
-        " (409). Never post the reviewer's verdict for it." + _merge_wait_note(request)
-    )
-
-
-def _merge_wait_note(request: WakeRequest) -> str:
-    return (
-        " Your wait on its merge ended early because its review stopped: once you have"
-        " acted, register the merge wait again."
-        if request.kind == KIND_PULL_REQUEST
-        else ""
-    )
-
-
-def recovered_message(request: WakeRequest, url: str) -> str:
-    """A review wait the deck answered by reading back a verdict its webhook dropped (#4478)."""
-    return (
-        f"AgentDeck wake-on: the review verdict for {request.target} was posted at {url} and"
-        " missed by the webhook; the deck has taken it in now and sent it to this chat. Act on"
-        " it; do not ask for a fresh review."
-    )
-
-
-def reask_refused_message(request: WakeRequest, refusal: str = "", down: str = "") -> str:
-    """A stopped review the deck could not answer by asking again itself (#4253): what it tried."""
-    head = (
-        f"AgentDeck wake-on: {request.stopped}\n\nNo verdict reached this chat for"
-        f" {request.target} in the {round(STOP_SETTLE_S / 60)} minutes after that."
-    )
-    if down:
-        return (
-            f"{head} The deck did not ask for a fresh review itself, because the reviewer is not"
-            f" running: {down}. Do not ask for one either; it would only open another chat"
-            " nobody reads. Tell the person in the question box that reviews are down and why,"
-            " and wait for them." + _merge_wait_note(request)
-        )
-    if refusal.startswith(("outcome unknown", "the request failed")):
-        notice = f"{head} Review uncertain ({refusal}). Do not ask again. Check the Work once."
-        return notice + _merge_wait_note(request)
-    return (
-        f"{head} The deck already asked for a fresh review of"
-        f" {request.repository}#{request.number} itself (the same request as `review-request`"
-        f" with `no_verdict`), and it was refused: {refusal}. Do not ask again. Read the review"
-        " chat once: act on findings it names and answer a question it asks. If it needs a"
-        " person's decision, ask in the question box. Never post the reviewer's verdict for it."
-        + _merge_wait_note(request)
-    )
 
 
 def fired_message(request: WakeRequest, outcome: Outcome, *, read: bool = False) -> str:
@@ -1775,6 +1567,11 @@ def _wants(request: WakeRequest, stop: NeedsYouStop) -> bool:
     return request.chat_id not in stop.chats
 
 
+def _quote(body: str) -> str:
+    body = body.strip()
+    return body if len(body) <= MAX_QUOTE else body[:MAX_QUOTE].rstrip() + " …"
+
+
 def needs_you_message(request: WakeRequest, stop: NeedsYouStop) -> str:
     said = f'\n\nIt says: "{_quote(stop.reason)}"' if stop.reason else ""
     return (
@@ -1850,56 +1647,23 @@ def _git_contains(repo: Path, sha: str, revision: str) -> bool | None:
 _DECK_REPO = Path(__file__).resolve().parent.parent.parent
 
 
-def review_timeout_message(
-    request: WakeRequest, minutes: int, review_chats: str = "", reviewer_down: str = ""
-) -> str:
-    """Send the worker to check the reviewer is moving, not just to wait again (#3389).
-
-    ``reviewer_down`` says why no reviewer is starting at all, when the deck knows (#4064):
-    a fresh review would then only open another chat nobody reads, so the worker tells the
-    person instead.
-    """
-    if reviewer_down:
-        return (
-            f"AgentDeck wake-on: no verdict reached this chat for {request.target} within"
-            f" {minutes} minutes, and the reviewer is not running: {reviewer_down}. Do not"
-            " ask for a fresh review; it would only open another chat nobody reads. Tell the"
-            " person in the question box that reviews are down and why, and wait for them."
-        )
-    where = (
-        f"an issue titled `Review <owner/repo>#<your issue number>` in `{review_chats}`"
-        if review_chats
-        else "the review chat the Work page links"
-    )
-    pull = f"{request.repository}#{request.number}"
+def review_timeout_message(request: WakeRequest, minutes: int) -> str:
+    """Send the worker to check the review once, not just to wait again (#3389)."""
     return (
         f"AgentDeck wake-on: no verdict reached this chat for {request.target} within"
-        f" {minutes} minutes. Check once that the reviewer is making progress:\n\n"
-        f"1. Is the pull request's head on GitHub the commit you pushed (`gh pr view"
+        f" {minutes} minutes. The deck starts the review itself after your Ready and sends the"
+        " verdict here. Check two things once:\n\n"
+        f"1. Is the pull request's head on GitHub the commit you reported Ready (`gh pr view"
         f" {request.number} --repo {request.repository} --json headRefOid,isDraft`)? If not,"
-        " push it, and mark the pull request ready if it is a draft.\n"
-        f"2. Is a review chat open for that head? It is {where}, and its body names {pull}"
-        " at the commit it reviews. If none is open, or it names an older commit, ask for a"
-        " fresh review: `POST $AGENTDECK_URL/api/sessions/<session-key>/review-request` with"
-        f' `{{"pull_request": "{pull}", "no_verdict": true, "note": "no review chat started'
-        ' for this head"}`. Say in the note what you found, and do not ask the person first.'
-        ' An answer with `"outcome": "already asked"` means the deck has the request.'
-        " A queued review may have no open chat yet. End the turn on the wait it kept.\n"
-        "3. Has the reviewer written anything there recently (a comment, or an `in-progress`"
-        " label)? If so it is working: register this review wait again and end the turn. A"
-        " `Claimed:` comment with nothing after it is a claim, not progress: when it goes"
-        " silent the deck starts its own reviewer on that chat by itself and tells this chat"
-        " (#4189), so register the wait again for that too.\n\n"
-        "If the chat is open at your head but nothing moved in it since your last wait, or"
-        " this is your second timeout on the same head with no review queued, or a fresh"
-        " review is refused (409), stop waiting and tell the person in the question box what"
-        " you found."
+        " push it, mark the pull request ready if it is a draft, and report Ready again.\n"
+        "2. Does the Work's page show a review queued or running for that head? If so, end the"
+        " turn: the verdict comes as a message of its own.\n\n"
+        "If no review is queued or running, or this is your second timeout on the same head,"
+        " stop waiting and tell the person in the question box what you found."
     )
 
 
-def timeout_message(request: WakeRequest, review_chats: str = "", reviewer_down: str = "") -> str:
-    if request.stopped:
-        return stopped_message(request)
+def timeout_message(request: WakeRequest) -> str:
     if request.kind == KIND_TIME and request.check_command:
         said = (
             f" Your check said not yet {request.check_runs} time(s); the last run, at"
@@ -1921,7 +1685,7 @@ def timeout_message(request: WakeRequest, review_chats: str = "", reviewer_down:
         )
     minutes = round((request.deadline - request.registered_at) / 60)
     if request.kind == KIND_REVIEW:
-        return review_timeout_message(request, minutes, review_chats, reviewer_down)
+        return review_timeout_message(request, minutes)
     text = (
         f"AgentDeck wake-on: nothing arrived for {request.target} within {minutes}"
         " minutes. A webhook can be dropped, so check its state once yourself, then carry"
@@ -2065,18 +1829,12 @@ class WakeOnRegistry:
     def __init__(self, path: Path | str) -> None:
         self.path = Path(path).expanduser()
         self._file = SharedFile(self.path, prefix=".wake-on.", on_foreign_write=self.all)
-        #: What ``answer_reviews`` stamps a merge wait with; the service sets its own clock.
-        self.clock: Callable[[], float] = time.time
+        self._ended = SharedFile(self.path.with_name(ENDED_FILENAME), prefix=".wake-on-ended.")
         self._requests: list[WakeRequest] = []
         #: Fields a newer deck wrote that this code does not know, by wait id, written back
         #: as they were (#3560). A deploy runs old and new code side by side for a minute or
         #: two, and the old one used to drop every wait carrying a new field as malformed.
         self._unknown: dict[str, dict] = {}
-        #: When a verdict last reached a chat, by ``chat|owner/repo#n`` (``|*`` for a verdict
-        #: on the whole Work), kept apart from the waits (#3611): the reviewer's closing line
-        #: usually lands after its verdict, and a merge wait registered in between must not
-        #: read that line as a stop either.
-        self._answered: dict[str, float] = {}
         #: Called after every write, so whoever sleeps until the next deadline re-plans.
         self.on_change: Callable[[], None] | None = None
 
@@ -2089,6 +1847,15 @@ class WakeOnRegistry:
                 self.on_change()
         return tuple(self._requests)
 
+    def read_strict(self) -> tuple[WakeRequest, ...]:
+        """The file as it is now, raising OSError or ValueError when it cannot be read, where
+        `all` answers no waits: a page must not show an unread list as an empty one (#6137)."""
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return ()
+        return tuple(self._parse(raw)[0])
+
     def read_fresh(self) -> tuple | None:
         """The file as it is now when another process wrote it, for a reader in a worker
         thread (#4845); ``None`` when this process already holds its version. Changes
@@ -2099,7 +1866,7 @@ class WakeOnRegistry:
         token, now, raw, error = peeked
         if error is not None:  # unreadable is no waits, as `_load` makes it
             log.warning("wake-on: ignoring unreadable registry at %s", self.path)
-            return token, now, ([], self._unknown, self._answered)
+            return token, now, ([], self._unknown)
         return token, now, self._parse(raw)
 
     def open_chat_ids(self) -> frozenset[str]:
@@ -2115,7 +1882,7 @@ class WakeOnRegistry:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             raw = None
-        requests, _unknown, _answered = self._parse(raw)
+        requests, _unknown = self._parse(raw)
         return tuple(requests)
 
     def adopt(self, fresh: tuple | None) -> tuple[WakeRequest, ...]:
@@ -2123,10 +1890,10 @@ class WakeOnRegistry:
         `all` without its file read, for the event loop (#4845). Calls ``on_change`` here, on
         the loop, when the waits moved, as `all` does."""
         if fresh is not None:
-            token, now, (requests, unknown, answered) = fresh
+            token, now, (requests, unknown) = fresh
             if self._file.adopt(token, now):
                 before = self._requests
-                self._requests, self._unknown, self._answered = requests, unknown, answered
+                self._requests, self._unknown = requests, unknown
                 if before != self._requests and self.on_change is not None:
                     self.on_change()
         return tuple(self._requests)
@@ -2150,10 +1917,6 @@ class WakeOnRegistry:
                         session_key=request.session_key,
                         # A held merged wake keeps its own short deadline (#4753).
                         deadline=held.deadline if held.held_text else request.deadline,
-                        # Registered again after its review chat stopped: a fresh wait.
-                        stopped="",
-                        cut_from=0.0,
-                        asked_at=max(held.asked_at, request.asked_at),
                         renewed_at=request.registered_at,
                         extra_s=request.extra_s,
                         # The deck's live-check request rides on whichever wait it lands on
@@ -2170,8 +1933,7 @@ class WakeOnRegistry:
                         # A reopen owed stays owed (#4466): its issue may already be reopened,
                         # and the chat must still hear of it.
                         check_gen=held.check_gen + 1,
-                        recovery_extended=False,
-                        reask_started=False,
+                        check_started_at=0.0,
                     )
                     current[index] = renewed
                     self._save(current)
@@ -2197,61 +1959,6 @@ class WakeOnRegistry:
                     return True
         return False
 
-    def answer_reviews(
-        self, chat_id: str, pulls: Iterable[str] | None = None, *, request_ids=None, answer_at=None
-    ) -> int:
-        """End this chat's review waits without a message: the deck just sent it a verdict.
-
-        ``pulls`` are the ``owner/repo#n`` the verdict is about, matched case-blind, and only
-        their waits end. ``None`` is a verdict about the whole Work: posted on its issue and
-        naming none of its pull requests, it answers the chat's one review wait. With several
-        it ends none, as nothing says which one it answers: findings about store#3849 ended
-        quarry#77's wait too, and nothing then told the chat no verdict had come for it (#4089).
-
-        The verdict is recorded (``answered``, #3611): the reviewer's closing line usually
-        lands after it, and must not then cut short a merge wait held now or registered later.
-        A merge wait a stop already brought forward (``cut_from``) gets its own deadline back:
-        the verdict told the chat what the stop would have.
-        """
-        wanted = None if pulls is None else {str(pull).casefold() for pull in pulls}
-
-        def about(item: WakeRequest) -> bool:
-            return wanted is None or f"{item.repository}#{item.number}".casefold() in wanted
-
-        with self._file.locked():
-            current = list(self.all())
-            active = [
-                item
-                for item in current
-                if item.kind == KIND_REVIEW
-                and (request_ids is None or item.id in request_ids)
-                and (
-                    answer_at is None
-                    or max(item.registered_at, item.asked_at, item.renewed_at) <= answer_at
-                )
-                and item.chat_id == chat_id
-                and not item.pending_text
-                and about(item)
-            ]
-            if request_ids is not None or answer_at is not None:
-                wanted = {f"{item.repository}#{item.number}".casefold() for item in active}
-            if wanted is None and len(active) > 1:
-                return 0
-            now = self.clock()
-            for pull in ["*"] if wanted is None else sorted(wanted):
-                self._answered[f"{chat_id}|{pull}"] = now
-            for index, held in enumerate(current):
-                if (
-                    held.kind == KIND_PULL_REQUEST
-                    and held.cut_from
-                    and held.chat_id == chat_id
-                    and not held.pending_text
-                    and about(held)
-                ):
-                    current[index] = replace(held, deadline=held.cut_from, stopped="", cut_from=0.0)
-            self._save([item for item in current if item not in active])
-            return len(active)
-
     def claim_check(self, request_id: str, now: float) -> WakeRequest | None:
         """Take a time wait's due check run, moving its next run on; None when it is not due.
 
@@ -2272,6 +1979,15 @@ class WakeOnRegistry:
                     return current[index]
         return None
 
+    def start_check(self, request_id: str, gen: int, now: float) -> None:
+        """Note that a claimed run got its slot and is going, for the Background list."""
+        with self._file.locked():
+            current = list(self.all())
+            for index, held in enumerate(current):
+                if held.id == request_id and held.check_gen == gen and not held.pending_text:
+                    current[index] = replace(held, check_started_at=now)
+                    self._save(current)
+
     def settle_check(
         self,
         request_id: str,
@@ -2280,13 +1996,15 @@ class WakeOnRegistry:
         *,
         last: str = "",
         wake: Callable[[WakeRequest], str] | None = None,
+        outcome: str = "",
         change: Callable[[WakeRequest], WakeRequest] | None = None,
     ) -> WakeRequest | None:
         """End one check run on the wait as it is held now, in one locked step.
 
         Only while the run still belongs to it: same registration (``check_gen``), not
         owing a message or a reopen, before its deadline. ``wake`` gives the message
-        it then owes, stored as ``pending_text`` and returned for sending; ``change`` gives the wait
+        it then owes, stored as ``pending_text`` with its ``outcome`` and returned for
+        sending; ``change`` gives the wait
         as it is to be held (a watch's run, #4466); without either the run said not yet and
         is counted (``last``). None when the run no longer belongs to the wait.
         """
@@ -2308,7 +2026,8 @@ class WakeOnRegistry:
                         held, check_runs=held.check_runs + 1, check_last=last, check_errors=0
                     )
                 else:
-                    settled = replace(held, pending_text=wake(held))
+                    settled = replace(held, pending_text=wake(held), outcome=outcome)
+                settled = replace(settled, check_started_at=0.0)
                 current[index] = settled
                 self._save(current)
                 return settled
@@ -2404,15 +2123,6 @@ class WakeOnRegistry:
                     self._save(current)
                 return
 
-    def answered(self, chat_id: str, pull: str) -> float:
-        """When a verdict on ``pull`` (or on the chat's whole Work) last reached ``chat_id``;
-        0 when none is recorded."""
-        self.all()  # reload when another process wrote
-        return max(
-            self._answered.get(f"{chat_id}|{pull.casefold()}", 0.0),
-            self._answered.get(f"{chat_id}|*", 0.0),
-        )
-
     def claim_held(self, request_id: str) -> WakeRequest | None:
         """Take a held merged wake to send it (#4753): its text becomes the message the wait
         owes. One locked step on the wait as it is held now, so the release ending the wait
@@ -2451,14 +2161,62 @@ class WakeOnRegistry:
                 self._save(kept)
             return len(current) - len(kept)
 
-    def remove(self, ids: Iterable[str]) -> int:
+    def remove(self, ids: Iterable[str], *, outcome: str = "", now: float | None = None) -> int:
+        """Forget these waits; ``outcome`` says how they ended, for the Background list. One
+        that already settled keeps its own outcome."""
         doomed = set(ids)
         with self._file.locked():
             current = list(self.all())
-            kept = [item for item in current if item.id not in doomed]
-            if len(kept) != len(current):
-                self._save(kept)
-            return len(current) - len(kept)
+            gone = [item for item in current if item.id in doomed]
+            if gone:
+                self._save([item for item in current if item.id not in doomed])
+        if outcome:
+            # After the wait is gone, and outside its lock: a lost line of history must never
+            # keep a wait, or send its message twice.
+            self._note_ended(gone, outcome, time.time() if now is None else now)
+        return len(gone)
+
+    def _note_ended(self, gone: list[WakeRequest], outcome: str, now: float) -> None:
+        added = [
+            EndedWait(
+                id=item.id,
+                chat_id=item.chat_id,
+                note=item.note,
+                outcome=item.outcome or outcome,
+                ended_at=now,
+                work_id=item.work_id,
+                every_s=item.check_every_s,
+            )
+            for item in gone
+            if item.kind == KIND_TIME
+        ]
+        if not added:
+            return
+        try:
+            with self._ended.locked():
+                kept, per_chat = [], Counter()
+                recent = [e for e in (*added, *self.ended()) if e.ended_at > now - ENDED_KEEP_S]
+                for item in sorted(recent, key=lambda e: -e.ended_at):
+                    per_chat[item.chat_id] += 1
+                    if per_chat[item.chat_id] <= ENDED_PER_CHAT:
+                        kept.append(item)
+                self._ended.write({"ended": [asdict(item) for item in kept]}, indent=1)
+        except (OSError, ValueError):
+            log.warning("wake-on: could not note ended waits in %s", self._ended.path)
+
+    def ended(self) -> tuple[EndedWait, ...]:
+        """The time waits that ended lately, newest first. Raises OSError or ValueError when
+        the file cannot be read, so a page can say so."""
+        raw = self._ended.read()
+        items = raw.get("ended") if isinstance(raw, dict) else None
+        names = {field.name for field in fields(EndedWait)}
+        found = []
+        for item in items if isinstance(items, list) else []:
+            try:
+                found.append(EndedWait(**{k: v for k, v in item.items() if k in names}))
+            except (TypeError, AttributeError):
+                log.warning("wake-on: skipping a malformed ended wait")
+        return tuple(found)
 
     def _load(self) -> list[WakeRequest]:
         try:
@@ -2466,12 +2224,12 @@ class WakeOnRegistry:
         except (OSError, ValueError):
             log.warning("wake-on: ignoring unreadable registry at %s", self.path)
             return []
-        loaded, self._unknown, self._answered = self._parse(raw)
+        loaded, self._unknown = self._parse(raw)
         return loaded
 
     @staticmethod
-    def _parse(raw: object) -> tuple[list[WakeRequest], dict[str, dict], dict[str, float]]:
-        """The file's waits, unknown fields and answered verdicts; reads and changes nothing."""
+    def _parse(raw: object) -> tuple[list[WakeRequest], dict[str, dict]]:
+        """The file's waits and their unknown fields; reads and changes nothing."""
         items = raw.get("requests") if isinstance(raw, dict) else None
         loaded: list[WakeRequest] = []
         unknown: dict[str, dict] = {}
@@ -2491,27 +2249,14 @@ class WakeOnRegistry:
                 continue
             if len(known) < len(item):
                 unknown[request.id] = {k: v for k, v in item.items() if k not in _FIELDS}
-        answered = raw.get("answered") if isinstance(raw, dict) else None
-        return (
-            loaded,
-            unknown,
-            {
-                str(key): float(value)
-                for key, value in (answered.items() if isinstance(answered, dict) else ())
-                if isinstance(value, (int, float))
-            },
-        )
+        return loaded, unknown
 
     def _save(self, requests: list[WakeRequest]) -> None:
-        # A verdict older than the longest wait can no longer meet a stop worth skipping.
-        oldest = self.clock() - ANSWERED_KEEP_S
-        self._answered = {key: at for key, at in self._answered.items() if at >= oldest}
         self._file.write(
             {
                 "requests": [
                     {**self._unknown.get(item.id, {}), **asdict(item)} for item in requests
                 ],
-                "answered": self._answered,
             },
             indent=1,
         )
@@ -2526,7 +2271,6 @@ def register(
     chat_id: str,
     *,
     timeout_s: float,
-    asked: bool = False,
     clock: Callable[[], float] = time.time,
     **fields,
 ) -> WakeRequest:
@@ -2539,7 +2283,6 @@ def register(
         chat_id=chat_id,
         registered_at=now,
         deadline=now + timeout_s,
-        asked_at=now if asked else 0.0,
         extra_s=timeout_s if fields.get("kind") in PATIENT_KINDS else 0.0,
         # A check first runs one interval on: the chat has just looked for itself.
         check_at=now + fields["check_every_s"] if fields.get("check_command") else 0.0,
@@ -2617,19 +2360,16 @@ class WakeOnService:
         contains: Callable[[str, str], bool | None] | None = None,
         watcher: WebhookWatcher | None = None,
         pull_requests: Callable[[str], Iterable[PullRequestRef]] = lambda session_key: (),
-        review_chats: str = "",
         present: Callable[[WakeRequest], bool] = lambda request: True,
         skills_sha: Callable[[], str | None] = lambda: None,
-        reviewer_down: Callable[[], str] = lambda: "",
-        review_progress: Callable[[WakeRequest], Awaitable[str | None]] | None = None,
         live_read: Callable[[WakeRequest], Awaitable[Outcome | NothingToReport | None]]
         | None = None,
-        ask_review: Callable[[str, int, str], Awaitable[str]] | None = None,
-        recover_review: Callable[[str, int], Awaitable[str]] | None = None,
         release_notices: Callable[[str, datetime], Iterable[str]] = lambda chat_id, since: (),
         owns_pull: Callable[[WakeRequest], bool] = lambda request: False,
         check_env: Callable[[str], dict[str, str]] = lambda session_key: {},
         note: Callable[[str, str, str], bool] | None = None,
+        message_state: Callable[[str], str | None] = lambda message_id: None,
+        take_back: Callable[[str, str], bool] = lambda message_id, chat_id: False,
         compare: Callable[[str, str, str], Awaitable[bool]] | None = None,
     ) -> None:
         self._enabled = bool(enabled)
@@ -2649,36 +2389,28 @@ class WakeOnService:
         # (chat id, note id, text): a pending note for the chat's next message, waking nothing
         # (#4306). The routine ends below that wake nobody leave one, so the agent still hears.
         self._note = note
+        # A stored message's state, and taking back one not sent yet: a needs-you message
+        # whose Work left before it went (#6355).
+        self._message_state = message_state
+        self._take_back_message = take_back
         # The routine wakes the deck settles itself (#4253). ``live_read`` reads a timed-out
-        # merge or CI wait from GitHub (``read_live``); ``ask_review`` asks for a fresh review
-        # of a pull request whose review chat closed with no verdict, answering "" when asked
-        # (or already asked) and the refusal in words otherwise; ``release_notices`` lists
-        # the release's message ids stored for a chat since a time.
+        # merge or CI wait from GitHub (``read_live``); ``release_notices`` lists the
+        # release's message ids stored for a chat since a time.
         # None of the reads blocks the event loop.
         self._live_read = live_read
-        self._ask_review = ask_review
-        # A timed-out review wait first reads back a verdict whose webhook never came, as the
-        # URL of the comment taken in or "" (#4478). An uncertain call gets one retry: the
-        # deadline it moved the wait to, by wait id.
-        self._recover_review = recover_review
-        self._review_progress = review_progress
         self._release_notices = release_notices
         # Whether a merge wait's chat owns the Work of its pull request, in a repository the
         # release merges (#4753): the release then tells it of the merge itself, so the wake
         # is held for that message (``MERGE_HOLD_S``).
         self._owns_pull = owns_pull
-        # Waits a read or a re-ask is settling now: ``expire_due`` and ``next_due`` leave them.
+        # Waits a read is settling now: ``expire_due`` and ``next_due`` leave them.
         self._settling: set[str] = set()
-        self._reasks: dict[str, tuple[WakeRequest, str]] = {}
         self._settle_retry: dict[str, tuple[WakeRequest, float]] = {}
         self._side_tasks: set[asyncio.Task] = set()
         # What a chat's check runs with on top of the web's environment, by session key: its
         # own Claude account's ``CLAUDE_CONFIG_DIR``, so ``agentdeck mcp-call`` reads that
         # account's MCP servers and keys, never another account's of the same name.
         self._check_env = check_env
-        # Why no reviewer is starting, in words, or "" (#4064): a review wait's timeout says
-        # so rather than sending the worker to ask for another chat nobody reads.
-        self._reviewer_down = reviewer_down
         self._streams_root = Path(streams_root).expanduser()
         # Whether the owner is in a needs-you wait's chat (#3464): only then is it woken,
         # by a Work or by its own timeout.
@@ -2689,13 +2421,7 @@ class WakeOnService:
         # The pull requests a chat registered, by session key: only their old heads are
         # dropped from that chat's commit waits (#3271).
         self._pull_requests = pull_requests
-        # The repository review chats live in (``chat_board.repository``), whose stops cut
-        # review waits short (#3316), and each chat's newest comment there, for a label that
-        # follows it.
-        self._review_chats = review_chats
-        self._noted: dict[int, str] = {}
         self.registry = registry or WakeOnRegistry(registry_path(streams_root))
-        self.registry.clock = clock
         self._schedule = schedule
         self._message_exists = message_exists
         self._clock = clock
@@ -2778,15 +2504,14 @@ class WakeOnService:
         return None
 
     def register(
-        self, session_key: str, chat_id: str, *, timeout_s: float, asked: bool = False, **fields
+        self, session_key: str, chat_id: str, *, timeout_s: float, **fields
     ) -> WakeRequest:
-        """Store one wait; ``asked`` is a review wait the chat asked for the review of now."""
+        """Store one wait."""
         return register(
             self.registry,
             session_key,
             chat_id,
             timeout_s=timeout_s,
-            asked=asked,
             clock=self._clock,
             **fields,
         )
@@ -2840,7 +2565,7 @@ class WakeOnService:
         now = self._clock()
         for request in self._active_waits():
             if request.id in self._settling:
-                continue  # its read or re-ask re-plans when it ends
+                continue  # its read re-plans when it ends
             retry = self._settle_delay(request, now)
             if retry is not None:
                 due.append(retry)
@@ -2940,12 +2665,6 @@ class WakeOnService:
             if replaced is not None:
                 waiting = self._drop_replaced(waiting, *replaced)
             received = _received_at(delivery)
-            retired = review_replaced(delivery, self._review_chats)
-            if retired is not None:
-                waiting = self._uncut_replaced(waiting, retired, received)
-            stop = review_stop(delivery, self._review_chats, self._noted)
-            if stop is not None:
-                waiting = self._cut_short(waiting, stop, received)
             for request in waiting:
                 if request.pending_text:
                     continue  # already owes its message; expire_due retries it
@@ -2957,109 +2676,6 @@ class WakeOnService:
                 elif tracks_build(request):
                     self._follow_build(request, delivery)
         self.expire_due()
-
-    def _cut_short(
-        self, waiting: tuple[WakeRequest, ...], stop: ReviewStop, received: float | None
-    ) -> tuple[WakeRequest, ...]:
-        """Bring the review waits on ``stop``'s pull requests due ``STOP_SETTLE_S`` from it.
-
-        Merge waits too (#3611): an agent waiting for its pull request to merge is waiting on
-        this review as well. #3529's agent waited only for the merge, so a reviewer's "the same
-        finding persists" reached nobody for two hours. Such a wait keeps the deadline it had
-        (``cut_from``), which a verdict told in the meantime gives back.
-
-        Only waits registered before the stop was received: one registered after it was
-        made by an agent that already knows, and not one whose own review request came after
-        the chat opened (#3453). A verdict told in the meantime still ends the wait without a
-        message (``answer_reviews``).
-        """
-        at = received if received is not None else self._clock()
-        changed = []
-        for request in waiting:
-            if (
-                request.kind not in (KIND_REVIEW, KIND_PULL_REQUEST)
-                or request.pending_text
-                or (stop.closed and request.stopped)
-                or at < request.registered_at
-                or f"{request.repository}#{request.number}" not in stop.pulls
-            ):
-                continue
-            if (
-                request.asked_at
-                and stop.opened_at is not None
-                and stop.opened_at < request.asked_at - ASK_SLACK_S
-            ):
-                # An older chat closing on its own summary: the review this chat asked for
-                # is still to start, and it is what the wait is for (#3453).
-                continue
-            answered = self.registry.answered(
-                request.chat_id, f"{request.repository}#{request.number}"
-            )
-            if answered and (stop.opened_at is None or stop.opened_at < answered):
-                # This review chat's verdict already reached the chat, before or after the
-                # wait was registered (#3611): its closing line is no news. A review chat
-                # opened after that verdict still cuts.
-                continue
-            cut = replace(
-                request,
-                deadline=min(request.deadline, at + STOP_SETTLE_S),
-                stopped=stop.note,
-                reask_started=False,
-                cut_from=(
-                    request.cut_from or request.deadline
-                    if request.kind == KIND_PULL_REQUEST
-                    else 0.0
-                ),
-            )
-            if cut != request:
-                log.info(
-                    "wake-on: review chat #%d stopped; %s's wait on %s is due by %s",
-                    stop.chat,
-                    request.session_key,
-                    request.target,
-                    datetime.fromtimestamp(cut.deadline, UTC).isoformat(timespec="seconds"),
-                )
-                if self.registry.update(cut, expected=request):
-                    changed.append(cut)
-        if not changed:
-            return waiting
-        by_id = {request.id: request for request in changed}
-        return tuple(by_id.get(request.id, request) for request in waiting)
-
-    def _uncut_replaced(
-        self, waiting: tuple[WakeRequest, ...], url: str, received: float | None
-    ) -> tuple[WakeRequest, ...]:
-        """Undo the cut review chat ``url``'s close made, now that its comment says the deck
-        retired it for a new chat (#5026): the close was delivered first, so it read as a
-        review with no verdict and would have asked again, retiring the new chat in turn.
-
-        A review wait gets a full review's time from now, as a re-ask gives it; a merge wait
-        its own deadline back. One whose message is owed, or whose re-ask already ran (its
-        stop cleared), is left as it is.
-        """
-        opening = closed_note(url)
-        at = received if received is not None else self._clock()
-        changed = []
-        for request in waiting:
-            if (
-                request.kind not in (KIND_REVIEW, KIND_PULL_REQUEST)
-                or request.pending_text
-                or request.id in self._settling
-                or not request.stopped.startswith(opening)
-            ):
-                continue
-            if request.kind == KIND_PULL_REQUEST:
-                deadline = request.cut_from or request.deadline
-            else:
-                deadline = max(request.deadline, at + REVIEW_TIMEOUT_MINUTES * 60)
-            back = replace(request, deadline=deadline, stopped="", cut_from=0.0)
-            log.info("wake-on: review chat %s was replaced; %s waits on", url, request.target)
-            if self.registry.update(back, expected=request):
-                changed.append(back)
-        if not changed:
-            return waiting
-        by_id = {request.id: request for request in changed}
-        return tuple(by_id.get(request.id, request) for request in waiting)
 
     def _drop_replaced(
         self,
@@ -3127,7 +2743,7 @@ class WakeOnService:
             elif request.kind == KIND_NEEDS_YOU:
                 continue  # only a DELETE ends it (#4820)
             elif request.deadline <= now:
-                if request.kind in PATIENT_KINDS and not request.stopped and not request.cut_from:
+                if request.kind in PATIENT_KINDS:
                     outcome = self._seen_at_timeout(request)
                     if outcome is not None:
                         self._deliver(request, outcome)
@@ -3141,43 +2757,16 @@ class WakeOnService:
                         and self._settle(request, self._read_at_timeout)
                     ):
                         continue
-                if (
-                    CLOSED_REVIEW in request.stopped
-                    and request.kind in (KIND_REVIEW, KIND_PULL_REQUEST)
-                    and request.number is not None
-                    and self._ask_review is not None
-                    and self._settle(request, self._ask_again)
-                ):
-                    continue
                 if request.kind == KIND_REVIEW:
-                    if (self._recover_review or self._review_progress) and self._settle(
-                        request, self._recover_at_timeout
-                    ):
-                        continue
-                    self._claim_review(
-                        request, timeout_message(request, self._review_chats, self._down())
-                    )
+                    self._claim_review(request, timeout_message(request))
                 else:
-                    self._fire(request, timeout_message(request, self._review_chats))
+                    self._fire(request, timeout_message(request))
 
     def _claim_review(self, request: WakeRequest, text: str) -> None:
         # Commit before scheduling. A concurrent renewal gets another ID once text is owed.
         owed = self.registry.revise(request.id, self._clock(), expected=request, pending_text=text)
         if owed:
             self._fire(owed, text)
-
-    async def _review_text(self, request: WakeRequest) -> str:
-        if not request.stopped and self._review_progress:
-            try:
-                progress = await self._review_progress(request)
-            except Exception:
-                log.warning("wake-on: review progress unavailable", exc_info=True)
-                progress = (
-                    "Review progress unknown. Check the Work once and report unresolved delivery."
-                )
-            if progress is not None:
-                return f"AgentDeck wake-on: review wait expired for {request.target}. {progress}"
-        return timeout_message(request, self._review_chats, await asyncio.to_thread(self._down))
 
     def _settle(self, request: WakeRequest, work: Callable[[WakeRequest], Awaitable[None]]) -> bool:
         """Start ``work`` on a due wait off the deadline pass, once; False with no event loop,
@@ -3193,11 +2782,8 @@ class WakeOnService:
         async def run() -> None:
             try:
                 await work(request)
-                self._reasks.pop(request.id, None)
             except Exception:  # noqa: BLE001 - the wait is told on its next pass
-                failed = self._reasks.get(request.id, (request, ""))[0]
-                failed = failed if failed == replace(request, reask_started=True) else request
-                self._settle_retry[request.id] = (failed, self._clock() + PENDING_RETRY_S)
+                self._settle_retry[request.id] = (request, self._clock() + PENDING_RETRY_S)
                 log.exception("wake-on: settling %s failed", request.id)
             finally:
                 self._settling.discard(request.id)
@@ -3207,52 +2793,6 @@ class WakeOnService:
         self._side_tasks.add(task)
         task.add_done_callback(self._side_tasks.discard)
         return True
-
-    def _down(self) -> str:
-        """Why no reviewer can start at all (#4064), or ""; a health read never blocks a wake."""
-        try:
-            return self._reviewer_down()
-        except Exception:  # noqa: BLE001 - a health read never blocks a wake
-            log.warning("wake-on: reviewer health unreadable", exc_info=True)
-            return ""
-
-    async def _recover_at_timeout(self, request: WakeRequest) -> None:
-        """#4478: before a review wait's timeout says no verdict came, read back a verdict
-        posted for it whose webhook never came, once. Taken in, the verdict reaches the chat
-        and ends the wait the usual way; a wait it left held is told so in a short message
-        rather than "no verdict". A call the services process took but did not answer may
-        still be taking one in, so the wait is moved on once (``RECOVER_RETRY_S``) and read
-        again before anything is said. Every other run ends the wait."""
-        from .services_link import ServicesUncertain
-
-        found = ""
-        uncertain = False
-        if self._recover_review:
-            try:
-                found = await self._recover_review(request.repository, int(request.number or 0))
-            except ServicesUncertain:
-                uncertain = True
-            except Exception:
-                log.warning(
-                    "wake-on: reading back %s's verdict failed", request.target, exc_info=True
-                )
-        if uncertain and not request.recovery_extended:
-            now = self._clock()
-            self.registry.revise(
-                request.id,
-                now,
-                expected=request,
-                deadline=now + RECOVER_RETRY_S,
-                recovery_extended=True,
-            )
-            return
-        if found:
-            text = recovered_message(request, found)
-        else:
-            text = await self._review_text(request)
-            if uncertain:
-                text += RECOVER_UNCERTAIN_NOTE
-        self._claim_review(request, text)
 
     async def _read_at_timeout(self, request: WakeRequest) -> None:
         """B1 of #4253: read a timed-out merge or CI wait from GitHub once. A result wakes
@@ -3310,86 +2850,6 @@ class WakeOnService:
             " a day from when you registered it; you will be woken by its result.",
         )
 
-    async def _ask_again(self, request: WakeRequest) -> None:
-        # A durable claim alone cannot distinguish a crash from an overlapping web worker.
-        # Hold a separate lock through settlement, never the registry lock across the await.
-        path = self.registry.path.with_suffix(f".reask-{request.id}.lock")
-        with path.open("ab") as owner:
-            try:
-                fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                self._settle_retry[request.id] = (request, self._clock() + PENDING_RETRY_S)
-                return
-            await self._settle_reask(request)
-
-    async def _settle_reask(self, request: WakeRequest) -> None:
-        """B2 of #4253: a review chat closed with no verdict, so ask for a fresh review the way
-        ``review-request`` with ``no_verdict`` does. Accepted, the wait keeps waiting without
-        a message; refused, or with the reviewer down, the chat hears what the deck tried."""
-        down = ""
-        try:
-            down = self._reviewer_down()
-        except Exception:  # noqa: BLE001 - a health read never blocks a wake
-            log.warning("wake-on: reviewer health unreadable", exc_info=True)
-        refusal = ""
-        if request.reask_started:
-            down = ""
-            saved = self._reasks.get(request.id)
-            refusal = saved[1] if saved and saved[0] == request else "outcome unknown after restart"
-        elif not down:
-            # Claim before the external call. If its result cannot be saved, retry only
-            # settlement. After restart the claim alone prevents a duplicate request.
-            claimed = replace(request, reask_started=True)
-            if not self.registry.update(claimed, expected=request):
-                return
-            request = claimed
-            note = (
-                "The deck asked again by itself: the last review ended with no verdict for this"
-                f" head. {request.stopped}"
-            )[:1800]
-            try:
-                refusal = await self._ask_review(  # type: ignore[misc]
-                    request.repository, int(request.number or 0), note
-                )
-            except Exception as exc:  # noqa: BLE001 - an unclear ask is told, never retried
-                log.warning("wake-on: asking again for %s failed", request.target, exc_info=True)
-                refusal = f"the request failed ({str(exc).strip()[:200] or type(exc).__name__})"
-            self._reasks[request.id] = (request, refusal)
-        now = self._clock()
-        held = next((item for item in self._active_waits() if item.id == request.id), None)
-        if held is None or held.deadline > now or held.pending_text or not held.stopped:
-            return  # a verdict, a renewal or a cancel reached it meanwhile
-        if down or refusal:
-            self._claim_review(request, reask_refused_message(request, refusal, down))
-            return
-        log.info("wake-on: asked again for %s; %s keeps waiting", request.target, held.session_key)
-        if held.kind == KIND_REVIEW:
-            deadline = now + REVIEW_TIMEOUT_MINUTES * 60
-        else:
-            deadline = max(held.cut_from, now)
-        if not self.registry.revise(
-            held.id,
-            now,
-            expected=request,
-            deadline=deadline,
-            stopped="",
-            cut_from=0.0,
-            asked_at=now,
-            recovery_extended=False,
-            reask_started=False,
-        ):
-            return
-        # Once per stop (#4306): the cut deadline names it, and a later stop is news again.
-        self._keep_note(
-            held,
-            f"wake-on:reask:{held.id}:{int(held.deadline)}",
-            (
-                f"AgentDeck: the review of {held.repository}#{held.number} ended with no verdict,"
-                " so the deck asked for a fresh review itself, and your wait on it continues."
-                f" {held.stopped}"
-            )[:1800],
-        )
-
     # A deployment wait on a commit follows the commit (#4445) ---------------------------
 
     def _held(self, request_id: str) -> WakeRequest | None:
@@ -3397,7 +2857,6 @@ class WakeOnService:
 
     def _forget(self, request_id: str) -> None:
         self._settle_retry.pop(request_id, None)
-        self._reasks.pop(request_id, None)
         self._slot.pop(request_id, None)
         self._first_done.discard(request_id)
         self._read_tries.pop(request_id, None)
@@ -3687,6 +3146,7 @@ class WakeOnService:
     async def _run_check(self, request: WakeRequest) -> None:
         try:
             async with self._check_slots:
+                self.registry.start_check(request.id, request.check_gen, self._clock())
                 code, output, why = await run_check(
                     request.check_command,
                     request.check_cwd,
@@ -3724,6 +3184,7 @@ class WakeOnService:
             request.check_gen,
             now,
             wake=lambda held: check_message(held, code, output, why, now),
+            outcome="finished" if code == 0 else "failed",
         )
         if owed is not None:
             self._fire(owed, owed.pending_text)
@@ -3761,6 +3222,7 @@ class WakeOnService:
         nothing, and rides on the chat's next message, so the chat stops telling the person
         that Work waits on them. ``where`` says where a Work is now, by Work id ("" unknown).
         A note the store could not keep stays reported, and the next pass tries it again.
+        A message not sent yet is taken back instead (``_take_back``, #6355).
         """
         waits = [request for request in self._active_waits() if request.kind == KIND_NEEDS_YOU]
         unsent = self._needs_you_retry[0] if self._needs_you_retry is not None else []
@@ -3797,8 +3259,7 @@ class WakeOnService:
                     )
                     told.add(stop.key)
                     continue
-                digest = hashlib.sha256(stop.key.encode()).hexdigest()[:12]
-                message_id = f"wake-on:{request.id}:{digest}"
+                message_id = self._needs_you_message_id(request, stop.key)
                 now = datetime.now(UTC)
                 scheduled = self._schedule(
                     ScheduledMessage(
@@ -3833,6 +3294,26 @@ class WakeOnService:
             self._changed.set()
         return saved
 
+    def _needs_you_message_id(self, request: WakeRequest, key: str) -> str:
+        """The id of this wait's message for a stop: the first one not cancelled. A Work can
+        come back under the same stop after its message was taken back (#6355), and a
+        cancelled row's id is never sent again."""
+        base = f"wake-on:{request.id}:{hashlib.sha256(key.encode()).hexdigest()[:12]}"
+        message_id, tries = base, 1
+        while self._message_state(message_id) == "cancelled":
+            tries += 1
+            message_id = f"{base}:{tries}"
+        return message_id
+
+    def _take_back(self, request: WakeRequest, key: str) -> bool:
+        """Cancel this wait's message for a stop its Work has left, if it is still unsent
+        (#6355). False when it went, is going, or cannot be told: the note then corrects it."""
+        message_id = self._needs_you_message_id(request, key)
+        if not self._take_back_message(message_id, request.chat_id):
+            return False
+        log.info("wake-on: took back %s's unsent wake: %s was left", request.session_key, key)
+        return True
+
     def _needs_you_gone(
         self,
         request: WakeRequest,
@@ -3849,14 +3330,23 @@ class WakeOnService:
         category out, so its old stops are kept without a note (#4361 review); once it
         leaves, one note goes for the Work, in the words of its newest told stop. The
         note's id comes from the wait and the stop, and the store keeps one note per id, so
-        a pass that saved it and crashed before recording that leaves no second note."""
+        a pass that saved it and crashed before recording that leaves no second note.
+
+        A left stop whose message is still unsent is taken back and needs no note (#6355). A
+        Work that still needs the person loses its old message only once this wait told its
+        new stop, or does not want that one: until then the old message is all they get."""
         current = {stop.key for stop in stops}
+        untold = {
+            stop.work_id for stop in stops if stop.key not in reported and _wants(request, stop)
+        }
         needing = {stop.work_id for stop in stops if stop.category in NEEDS_YOU_CATEGORIES.values()}
         owed: dict[str, str] = {}
         unkept = False
         gone: dict[str, list[str]] = {}
         for key, words in reported.items():
             work_id = key.rpartition("@")[0]
+            if key not in current and work_id not in untold and self._take_back(request, key):
+                continue
             if key in current or work_id in needing:
                 # Still needing the person: kept, so the note goes once it leaves.
                 owed[key] = words
@@ -3966,5 +3456,7 @@ class WakeOnService:
         # delivery first): either way the one message is stored, so never write a second.
         log.info("wake-on: waking %s for %s", request.session_key, request.target)
         self._retry_at.pop(request.id, None)
-        self.registry.remove([request.id])
+        # A wait that ends with no outcome of its own reached the time it was set for.
+        ended = request.outcome or ("expired" if request.check_command else "came")
+        self.registry.remove([request.id], outcome=ended, now=self._clock())
         self._forget(request.id)

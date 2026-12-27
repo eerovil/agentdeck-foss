@@ -16,6 +16,7 @@ now — and a finished job is not part of that answer.
 from __future__ import annotations
 
 import logging
+import os
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
@@ -214,6 +215,8 @@ def _display(raw: dict[str, Any]) -> str:
         parts = command if isinstance(command, list) else []
         label = " ".join(str(part) for part in parts).strip()
     label = label or "job"
+    if raw.get("lock") and raw.get("state") == QUEUED:
+        label = f"[needs lock {os.path.basename(str(raw['lock']))}] {label}"
     return label if len(label) <= _DISPLAY_MAX else label[: _DISPLAY_MAX - 1] + "…"
 
 

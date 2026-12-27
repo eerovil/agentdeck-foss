@@ -1,0 +1,19 @@
+{#- Later on an Inbox card (#6113, `routes_works.work_later_panel`): the times, and on an epic's
+    or a map's the parts they put off, each a link to its Work. -#}
+<div class="fr-panel-body" data-fr-panel-body>
+  {%- if rows %}
+  {%- if rows | length > 1 or rows[0].card.href != href %}
+  <p class="fr-panel-note">{% if rows | length > 1 %}Puts off all {{ rows | length }} that wait for you:{% else %}Puts off the one that waits for you:{% endif %}</p>
+  <ul class="fr-later-parts">
+    {%- for row in rows %}
+    <li><a href="{{ row.card.href }}">{{ row.card.title }}</a></li>
+    {%- endfor %}
+  </ul>
+  {%- endif %}
+  {%- with shown = true %}
+  {% include "partials/work_later_form.html" %}
+  {%- endwith %}
+  {%- else %}
+  <p class="fr-panel-note">Nothing here waits for you now.</p>
+  {%- endif %}
+</div>

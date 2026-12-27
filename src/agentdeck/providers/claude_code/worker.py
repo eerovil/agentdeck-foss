@@ -37,6 +37,7 @@ from ... import (
     containers,
     gh_shim,
     github_identity,
+    heavy_shim,
     worker_limits,
 )
 from ...chat_cwd import continued_chat_cwd, cwd_exists
@@ -70,6 +71,7 @@ from ...models import (
     ForkFrom,
     open_questions_id,
 )
+from ...public_origin import PUBLIC_URL_ENV
 from ...worker_cuts import Cut, WorkerCuts, repeated_home_guides, repository_of
 from ...worker_limits import EXIT_MEMORY_CAP
 from .. import account_health
@@ -125,6 +127,8 @@ QUESTION_SUPERSEDED = (
     "A new message arrived before the question was answered. The question stays on the"
     " person's screen and their answer will come as a later message. Do not ask it again;"
     " read the new message and carry on, or end your turn if you need the answer first."
+    " If the message settles the question or makes it pointless, remove it from the screen:"
+    " `GET $AGENTDECK_URL/api/guide/old-question`."
 )
 # An AskUserQuestion call whose ``metadata.source`` is this lets its turn go on (#6045): the
 # tool has no field for it, and the CLI hands this optional one over as the agent wrote it.
@@ -137,13 +141,19 @@ QUESTION_KEEP_WORKING = (
 )
 # What the agent reads when it opens a question box while the chat's page has voice mode on
 # (#4927): the person is listening, so the box is turned down and asked again in speech.
+# It opens and ends saying it covers one question: a chat's summary kept "voice mode is on:
+# question boxes are off" as a fact, and the agent asked later approvals in text (#6342).
 VOICE_QUESTION_DENIED = (
-    "Voice mode is on: the person is listening, not looking at the screen, so question"
-    " boxes are off. Ask this in your spoken 🔊 paragraph instead: say the question, number"
-    " the options, say which you recommend and why, then end your turn and wait for their"
-    " spoken answer. Act only on an explicit pick; if they ask what you think or the answer"
-    " is unclear, explain and ask once more, and if that answer picks nothing either, leave"
-    " it unanswered and choose nothing for them."
+    "Voice mode is on right now, so this one question box was turned down: the person is"
+    " listening, not looking at the screen. Ask this in your spoken 🔊 paragraph instead:"
+    " say the question, number the options, say which you recommend and why (in the deck chat"
+    " ask one plain question instead, with no numbers), then end your turn and wait for their"
+    " spoken answer. Act only on an explicit pick; if they ask what"
+    " you think or the answer is unclear, explain and ask once more, and if that answer"
+    " picks nothing either, leave it unanswered and choose nothing for them. This covers"
+    " this question only: voice mode may be off by your next one, so ask that in a question"
+    " box again, unless the message you are answering says voice mode. If it is still on,"
+    " you will be told so again."
 )
 
 # The owner's standing rule (#5248, measured on #5246): a question whose recommended option
@@ -207,6 +217,8 @@ BACKGROUND_AGENT_MAX_AGE_S = 2 * 3600.0
 # write, which reads as idle while the message it was just given is still in its
 # queue: a person's message was killed two seconds after it landed that way.
 IDLE_RECLAIM_GRACE_S = 60.0
+# How much of a lost background command's description its chat is told (#6359).
+LOST_WORK_WORDS = 200
 
 
 class _KeyLock(asyncio.Lock):
@@ -283,13 +295,6 @@ def _is_model_cap(evidence: str) -> bool:
     return _MODEL_CAP_MARKER.search(normalized) is not None and not _HARD_QUOTA_MARKERS.search(
         normalized
     )
-
-
-def hard_quota_refusal(event: dict[str, Any]) -> str | None:
-    """The line saying this account's own window is used up, or None; a cap on one model is
-    none, for the account's other models still answer."""
-    evidence = _hard_quota_evidence(event)
-    return None if evidence is None or _is_model_cap(evidence) else evidence
 
 
 def _plain_apostrophes(value: str) -> str:
@@ -529,6 +534,9 @@ class WorkerRecord:
     # How many older entries the bound above pushed out of ``unread_messages``
     # since the turn opened, so revival can say they were lost (#2898).
     unread_dropped: int = 0
+    # Background work that was stopped with this chat's process to make room for another
+    # chat, as ``{"at", "work"}``, until the chat has been told (#6359). None: nothing owed.
+    lost_background: dict[str, Any] | None = None
     # The questions this chat asked with AskUserQuestion that nobody has answered or
     # dismissed yet, oldest first, one entry per question (#3451). They outlive the tool
     # call, the turn and the runtime: a message reaching the chat or the turn ending no
@@ -1216,7 +1224,8 @@ class ClaudeWorkerHost:
         One start asking twice (a guide restart, then its spawn) holds one place: its own
         is never counted against it.
 
-        ``ping`` is the keep-warm ping resuming a stopped chat (#4752). It takes a free
+        ``ping`` is the keep-warm ping resuming a stopped chat (#4752), or the note telling
+        a chat its background work was stopped (#6359). It takes a free
         place, or one an idle chat with nothing running gives up, and nothing else: it
         never ends a stalled turn and never goes past the cap, whatever the chat's role.
         """
@@ -1267,7 +1276,8 @@ class ClaudeWorkerHost:
 
     def _is_quiet_idle(self, key: str, live: _LiveWorker, now: float) -> bool:
         """Idle with nothing running behind it: no helper agent and no background command.
-        The only process a keep-warm ping may stop to make room (#4752)."""
+        The only process a keep-warm ping may stop to make room (#4752), and the first
+        anything else stops (#6359)."""
         if not self._is_reclaimable_idle(key, live, now):
             return False
         if self._voice_until.get(key, 0.0) > now:
@@ -1309,9 +1319,11 @@ class ClaudeWorkerHost:
         """Reclaim one admission slot, or None when every other slot is doing
         real work. Returns the reclaimed key.
 
-        Two passes, safest first. An *idle* worker (alive, no active turn) is
-        always safe to reclaim, so a new chat is never blocked by
-        finished-but-resident sessions. Only when there is no idle worker do we
+        Three passes, safest first. An idle worker with nothing running behind it
+        loses nothing. Next comes any other *idle* worker (alive, no active turn), so
+        a new chat is never blocked by finished-but-resident sessions; background
+        work stopped with it is noted, and its chat is told (#6359). Only when there
+        is no idle worker do we
         clean up a *stalled* one: a turn that has neither received nor produced
         anything for longer than ``stall_after_s`` and is not waiting on a user
         decision. Without that second pass a few wedged turns pin the account at
@@ -1321,14 +1333,12 @@ class ClaudeWorkerHost:
         Either way the victim's durable record (incl. ``session_id``) survives,
         so its chat revives on the next delivery.
         """
-        evicted = await self._reclaim_slot(
-            self._idle_victims(admit_key, time.time()),
-            self._is_reclaimable_idle,
-            admit_key,
-            "idle",
-        )
-        if evicted is not None:
-            return evicted
+        for eligible in (self._is_quiet_idle, self._is_reclaimable_idle):
+            evicted = await self._reclaim_slot(
+                self._idle_victims(admit_key, time.time()), eligible, admit_key, "idle"
+            )
+            if evicted is not None:
+                return evicted
         return await self._reclaim_slot(
             self._stalled_victims(admit_key, time.time()),
             self._is_stalled,
@@ -1451,9 +1461,65 @@ class ClaudeWorkerHost:
                 self._quiet_for(victim_key, victim, time.time()),
                 admit_key,
             )
+            # A quiet victim was just proven to have nothing running: do not read its
+            # whole transcript again. ``!=``, as each bound method is a new object.
+            if why == "idle" and eligible != self._is_quiet_idle:
+                self._note_lost_background(victim_key, victim)
             await self._terminate(victim)
             return victim_key
         return None
+
+    def _note_lost_background(self, key: str, live: _LiveWorker) -> None:
+        """Save what is about to be stopped with ``live``, for its chat to be told (#6359).
+
+        The CLI's own notice of the kill is written as it exits and starts no turn, so
+        without this the chat waits for a result that never comes. Only commands this
+        process started count: an older launch nobody collected was lost before.
+        """
+        rec = self._records.get(key)
+        if rec is None or not rec.session_id:
+            return
+        work: list[str] = []
+        path = self._transcript_path(rec, live)
+        try:
+            running = (
+                transcripts_mod.running_commands(path, limit=path.stat().st_size)
+                if path is not None
+                else ()
+            )
+        except OSError:
+            running = ()
+        for command in running:
+            if command.started_at and command.started_at.timestamp() >= live.started_at:
+                words = " ".join((command.description or command.command).split())
+                work.append(f"background command: {words[:LOST_WORK_WORDS] or 'not named'}")
+        work += [f"helper agent {agent_id}" for agent_id in sorted(live.background_agents)]
+        if not work:
+            return
+        earlier = (rec.lost_background or {}).get("work", [])
+        rec.lost_background = {"at": time.time(), "work": [*earlier, *work]}
+        try:
+            self._save_state()
+        except OSError:
+            # The process is already out of ``_live``: it must still be ended. The note
+            # is kept in memory and goes to disk with the next save.
+            log.exception("could not save what %s:%s lost", self.account.key, key)
+        log.info("%s:%s lost %d running in the background", self.account.key, key, len(work))
+
+    def owed_lost_background(self) -> list[tuple[str, str, dict[str, Any]]]:
+        """``(key, session id, note)`` of each chat not yet told what it lost (#6359)."""
+        return [
+            (key, rec.session_id, rec.lost_background)
+            for key, rec in self._records.items()
+            if rec.lost_background and rec.session_id
+        ]
+
+    def settle_lost_background(self, key: str, note: dict[str, Any]) -> None:
+        """Forget ``note``, unless a newer loss has replaced it meanwhile."""
+        rec = self._records.get(key)
+        if rec is not None and rec.lost_background == note:
+            rec.lost_background = None
+            self._save_state()
 
     def _is_collectable(self, key: str, live: _LiveWorker, now: float) -> bool:
         """Whether this worker has been quiet past ``idle_after_s`` with nothing running.
@@ -2317,6 +2383,7 @@ class ClaudeWorkerHost:
         automated: bool = False,
         keep_warm: bool = False,
         past_cap: bool = False,
+        spare_running: bool = False,
     ) -> DeliverResult:
         """Idempotent work delivery: steer if live, revive if finished, else spawn.
 
@@ -2331,8 +2398,9 @@ class ClaudeWorkerHost:
         session's trust level, so every caller must state it. ``automated`` says no
         person sent this message, so admission holds even a primary chat to the cap.
         ``past_cap`` is a Continue (#5598) or a New work press (#6022), admitted
-        past it whatever its role. Both decide
-        admission only, so neither is part of the fingerprint.
+        past it whatever its role. ``spare_running`` takes a place only as the ping does,
+        never from a chat with work running (#6359). All three decide
+        admission only, so none is part of the fingerprint.
 
         ``delivery_id`` is optional for interactive callers, but durable dispatchers
         should always provide one. An accepted id is persisted with a fingerprint and
@@ -2490,7 +2558,12 @@ class ClaudeWorkerHost:
                 # The restarted process is a spawn and needs a slot; the running one
                 # was steered past the cap. Refused, it keeps its old guide for now.
                 and await self._admit_interactive(
-                    key, role, exclude=live, automated=automated, past_cap=past_cap
+                    key,
+                    role,
+                    exclude=live,
+                    automated=automated,
+                    ping=spare_running,
+                    past_cap=past_cap,
                 )
             ):
                 log.info("claude worker %s: guide changed; restarting idle process", key)
@@ -2615,7 +2688,7 @@ class ClaudeWorkerHost:
                     role,
                     exclude=live,
                     automated=automated,
-                    ping=keep_warm,
+                    ping=keep_warm or spare_running,
                     past_cap=past_cap,
                 ):
                     return DeliverResult(False, "rejected", reason="at_capacity")
@@ -2628,7 +2701,11 @@ class ClaudeWorkerHost:
             # so in-flight work finishes even at the cap or over budget.
             if not admission_checked:
                 if not await self._admit_interactive(
-                    key, role, automated=automated, ping=keep_warm, past_cap=past_cap
+                    key,
+                    role,
+                    automated=automated,
+                    ping=keep_warm or spare_running,
+                    past_cap=past_cap,
                 ):
                     return DeliverResult(False, "rejected", reason="at_capacity")
             source_record = rec
@@ -3136,6 +3213,26 @@ class ClaudeWorkerHost:
         """
         if interaction_id.startswith(OPEN_QUESTIONS_PREFIX):
             async with self._question_locks.setdefault(key, asyncio.Lock()):
+                if decision and decision.startswith("standin:"):
+                    from ...models import PendingInteraction
+                    from ...standin import digest
+
+                    rec = self._records.get(key)
+                    current = (
+                        PendingInteraction.from_dict(
+                            _open_questions_view(rec.open_questions, rec.session_id)
+                        )
+                        if rec and rec.open_questions
+                        else None
+                    )
+                    if (
+                        not current
+                        or current.id != interaction_id
+                        or decision != "standin:" + digest(current)
+                        or not set(answers) <= {q.id for q in current.questions}
+                    ):
+                        return DeliverResult(False, "rejected", reason="interaction_not_pending")
+                    decision = None
                 if decision == "answer-all":
                     rec = self._records.get(key)
                     box = _open_questions_view(rec.open_questions, rec.session_id) if rec else None
@@ -3150,6 +3247,27 @@ class ClaudeWorkerHost:
         live = self._live.get(key)
         if live is None or live.process.returncode is not None:
             return DeliverResult(False, "rejected", reason="not_live")
+        if decision and decision.startswith("standin:"):
+            from ...models import PendingInteraction
+            from ...standin import digest
+
+            record = self._records.get(key)
+            current = (
+                PendingInteraction.from_dict(
+                    _normalize_interaction(live.pending_interaction, record.session_id)
+                )
+                if record
+                else None
+            )
+            if (
+                not current
+                or current.kind != "question"
+                or current.id != interaction_id
+                or decision != "standin:" + digest(current)
+                or set(answers) != {q.id for q in current.questions}
+            ):
+                return DeliverResult(False, "rejected", reason="interaction_not_pending")
+            decision = None
         block = live.blocks.get(interaction_id)
         if block is not None:
             try:
@@ -3393,15 +3511,19 @@ class ClaudeWorkerHost:
         # person ended; a later death must not bring it back (#2898).
         rec.unread_messages = []
         rec.unread_dropped = 0
+        # Nor is it woken to hear what it lost before (#6359).
+        rec.lost_background = None
         self._save_state()
 
     async def stop_worker(self, key: str) -> DeliverResult:
         async with self._key_lock(key):
             live = self._live.pop(key, None)
+            rec = self._records.get(key)
             if live is None:
+                if rec is not None and rec.lost_background:
+                    self.settle_lost_background(key, rec.lost_background)
                 return DeliverResult(False, "rejected", reason="not_live")
             await self._terminate(live)
-            rec = self._records.get(key)
             self._close_turn_marker(rec)
             return DeliverResult(True, "stopped", session_id=rec.session_id if rec else None)
 
@@ -4202,6 +4324,8 @@ class ClaudeWorkerHost:
         # worker another session's identity, so drop them before deciding what
         # this spawn is entitled to.
         env.pop("AGENTDECK_URL", None)
+        # A test deck launched by this chat learns its own address (#6188).
+        env.pop(PUBLIC_URL_ENV, None)
         env.pop("AGENTDECK_SESSION_KEY", None)
         claude_env.point_at(env, self.account.root)  # macOS keeps ~/.claude unset
         point_chat_temp_files(env)
@@ -4234,6 +4358,8 @@ class ClaudeWorkerHost:
         # GitHub, so a worker cannot spend the reserve the poller holds for its
         # own wakes (#814). Writes still reach the real binary untouched.
         env["PATH"] = gh_shim.worker_path(env)
+        # A test run cut by its `timeout` still prints its summary (#6370).
+        env["PATH"] = heavy_shim.timeout_path(env)
         # Every GitHub push and fetch goes through AgentDeck's credential helper,
         # which answers per repository owner with a non-human authority and
         # refuses everything else; no inherited token survives (#2289).

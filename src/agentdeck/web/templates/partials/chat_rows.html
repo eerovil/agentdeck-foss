@@ -1,17 +1,34 @@
 {# The chats front page's rows (#5763, `work_chats.ChatRow`), built once per revision by
    `render_chat_rows`: keyed like every Work row, so a push keeps the ones it does not change.
-   `row` is a chat in the list, `star` a face in the strip above it. Start agent sits beside the link on an unstarted issue. #}
+   `row` is a chat in the list, `star` a face in the strip above it. Start agent sits beside the link on an unstarted issue.
+   An epic (#6122) is a folder: a stacked face, a bar, and its open sub-issues behind a button. #}
 {%- from "partials/work_actions.html" import control -%}
 {%- macro face(item) -%}
-{%- set badge = {"ask": "?", "stuck": "?", "try": "▶", "done": "✓", "tidy": "✓"}.get(item.state, "") -%}
+{%- set badge = {"ask": "?", "stuck": "?", "done": "✓", "tidy": "✓"}.get(item.state, "") -%}
 <span class="ch-face ch-{{ item.state }}" aria-hidden="true">{{ item.emoji or "▫️" }}{% if badge %}<span class="ch-badge">{{ badge }}</span>{% endif %}</span>
 {%- endmacro -%}
 {%- macro chat(item, older=false) -%}
 {#- The chat a phone opens (#2512); an older row opens its Work page there too (#4289). -#}
 {%- if item.chat_href and not older %} data-chat-href="{{ item.chat_href }}"{% endif %}
 {%- endmacro -%}
+{%- macro bar(item) -%}
+<span class="ch-prog" aria-hidden="true">{% for kind, count in item.tally %}<i class="is-{{ kind }}" style="flex-grow:{{ count }}"></i>{% endfor %}</span>
+{%- endmacro -%}
+{%- macro folder(item) -%}
+<details class="ch-parts" data-keep-open="epic:{{ item.work_id }}">
+  <summary class="ch-open" aria-label="{{ item.open_parts }} open {{ "part" if item.open_parts == 1 else "parts" }}">{{ item.open_parts }}<span class="ch-chev" aria-hidden="true">›</span></summary>
+  <div class="ch-plist">
+    {%- for part in item.parts %}
+    <a class="ch-part is-{{ part.kind }}" href="{{ part.href }}" data-ch-part="{{ part.work_id }}"{{ chat(part) }}><i class="ch-pdot" aria-hidden="true"></i>
+      <span class="ch-ptext"><span class="ch-ptitle">{{ part.title }}</span><span class="ch-pline">{{ part.label }}{% if part.line %} · {{ part.line }}{% endif %}</span></span></a>
+    {%- endfor %}
+    {%- if item.rest %}<span class="ch-rest">{{ item.rest }}</span>{% endif %}
+  </div>
+</details>
+{%- endmacro -%}
 {%- macro row(item, revision, older=false, open=false) -%}
-<article class="fr ch-row{% if item.unread %} ch-unread{% endif %}" data-work-id="{{ item.work_id }}" data-work-rev="{{ revision }}"
+{%- set epic = item.tally and not older -%}
+<article class="fr ch-row{% if item.unread %} ch-unread{% endif %}{% if epic %} ch-epic{% endif %}" data-work-id="{{ item.work_id }}" data-work-rev="{{ revision }}"
          data-ch-state="{{ item.state }}"{% if item.group %} data-ch-group="{{ item.group }}"{% endif %}
          {%- if item.quiet and not older %} data-ch-quiet{% endif %}
          {%- if item.unread %} data-ch-unread="{{ item.newest.isoformat() if item.newest else '' }}"{% endif %}
@@ -35,11 +52,12 @@
         {%- if item.line %} {{ item.line }}{% endif %}</span>
         {%- if item.unread %}<span class="ch-dot" role="img" aria-label="unread"></span>{% endif %}</span>
       {%- if item.foot or open %}
-      <span class="ch-foot">{{ item.foot }}{% if open %}{{ " · " if item.foot }}<span data-older-open>issue open</span>{% endif %}</span>
+      <span class="ch-foot">{% if epic %}{{ bar(item) }}{% endif %}{{ item.foot }}{% if open %}{{ " · " if item.foot }}<span data-older-open>issue open</span>{% endif %}</span>
       {%- endif %}
     </span>
   </a>
   {%- if item.start and not older %}{{ control({"href": item.start_href}, item.start) }}{% endif %}
+  {%- if epic and item.parts %}{{ folder(item) }}{% endif %}
 </article>
 {%- endmacro -%}
 {%- macro more(front) -%}

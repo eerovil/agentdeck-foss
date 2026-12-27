@@ -80,11 +80,7 @@ async def test_a_child_change_also_wakes_the_parent_it_shows_on():
     assert parent.get_nowait() is not None
 
 
-async def test_one_chat_change_builds_only_its_own_works_cards(tmp_path, monkeypatch):
-    import agentdeck.web.work_view as work_view
-
-    # The once-a-minute full check is the net under silent inputs, not part of this budget.
-    monkeypatch.setattr(work_view, "FULL_CHECK_S", 1e9)
+async def test_one_chat_change_builds_only_its_own_works_cards(tmp_path):
     app = _app(tmp_path, board=_board())
     mine = _add(app, "claude_code:test:mine", WORK)
     _add(app, "claude_code:test:theirs", OTHER)
@@ -93,32 +89,96 @@ async def test_one_chat_change_builds_only_its_own_works_cards(tmp_path, monkeyp
 
     with work_counter.counting() as idle:
         await _overview(app)
-    # Nothing moved: every card is the one already built, and no Work's inputs are even read.
+    # Nothing moved: every card is the one already built.
     assert idle[work_counter.WORK_CARD] == 0
-    assert idle[work_counter.WORK_CARD_CHECK] == 0
 
     state = app.state.app_state
     state.update_session(replace(state.sessions[mine], last_text="something new"))
     with work_counter.counting() as spent:
         overview = await _overview(app)
-    # The light card and the hydrated one of the one Work the chat is in; none of OTHER's,
-    # whose inputs are not read at all (#3228).
+    # The light card and the hydrated one of the one Work the chat is in; none of OTHER's.
     assert 1 <= spent[work_counter.WORK_CARD] <= 2
-    assert 1 <= spent[work_counter.WORK_CARD_CHECK] <= 2
-    # Any other topic a card reads moves every Work's gate: all are checked, none rebuilt.
+    # A topic that names no Work rebuilds none.
     state.bus.publish("jobs")
     with work_counter.counting() as unscoped:
         await _overview(app)
-    assert unscoped[work_counter.WORK_CARD_CHECK] >= 2 and unscoped[work_counter.WORK_CARD] == 0
+    assert unscoped[work_counter.WORK_CARD] == 0
     assert next(card for card in overview.cards if card.work_id == OTHER.work_id) is next(
         card for card in first.cards if card.work_id == OTHER.work_id
     )
 
 
-async def test_a_cost_dot_rebuilds_only_when_what_it_shows_moves(tmp_path, monkeypatch):
-    import agentdeck.web.work_view as work_view
+async def test_a_pass_reads_the_database_as_often_for_many_works_as_for_few(tmp_path, monkeypatch):
+    """#6358: each listed Work read its Controller start on its own, up to four times a pass,
+    so the read grew with the page. A pass now reads every start at once."""
+    import sqlite3
 
-    monkeypatch.setattr(work_view, "FULL_CHECK_S", 1e9)
+    import agentdeck.work_controller.view as cv
+    from agentdeck.work import WorkRef
+    from agentdeck.work_controller.store import WorkStore
+    from agentdeck.work_workspace_claims import ClaimStore
+
+    monkeypatch.setattr(cv, "managed", lambda config, repository: True)
+
+    async def no_read(_app, _ids):
+        return None
+
+    monkeypatch.setattr(cv, "read_views", no_read)
+    # Every connection, whoever opens it: a store of its own read claims once per row.
+    statements: list[str] = []
+    connect = sqlite3.connect
+
+    def traced(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", traced)
+    app = _app(tmp_path, board=_board())
+    app.state.config.history.db_path = tmp_path / "budgets.db"
+    state = app.state.app_state
+    db = state.db
+    store = WorkStore(db.path)
+    ClaimStore(db.path).close()  # the claims table: a read of a missing one is not traced
+    app.state.controller_views = {}
+
+    def start(numbers):
+        for number in numbers:
+            ref = WorkRef(WORK.repository, number)
+            key = _add(app, f"claude_code:test:chat{number}", ref, thinking=True)
+            (chat,) = db.ensure_session_chats((key,))
+            store.record_started(ref.work_id, f"a{number}", key, chat.chat_id)
+            app.state.controller_views[ref.work_id] = cv.unknown("restarting")
+
+    async def reads_after_a_change(works: int) -> list[str]:
+        await _overview(app)
+        key = "claude_code:test:chat1"
+        state.update_session(replace(state.sessions[key], last_text=f"with {works}"))
+        statements.clear()
+        overview = await _overview(app)
+        # A thread new to the pool sets its connection up first: not a read.
+        read = [sql for sql in statements if not sql.startswith("PRAGMA")]
+        mains = {card.main_chat[0] for card in overview.cards if card.main_chat}
+        assert len(mains) == works
+        return read
+
+    start(range(1, 3))
+    few = await reads_after_a_change(2)
+    start(range(3, 13))
+    many = await reads_after_a_change(12)
+    assert len(many) == len(few), many
+    # Nothing was linked or started between the two passes, so no link table is read.
+    assert any("work_link_stamp" in sql for sql in many)
+    link_reads = (
+        "SELECT session_key, work_id FROM session_run_bindings",
+        "FROM session_work_bindings ORDER BY",
+        "FROM work_lifecycle WHERE event = 'started'",
+        "FROM chat_legs ORDER BY",
+    )
+    assert [sql for sql in many if any(read in sql for read in link_reads)] == []
+
+
+async def test_a_cost_dot_rebuilds_only_when_what_it_shows_moves(tmp_path):
     app = _app(tmp_path, board=_board())
     mine = _add(app, "claude_code:test:mine", WORK)
     _add(app, "claude_code:test:theirs", OTHER)
@@ -137,7 +197,7 @@ async def test_a_cost_dot_rebuilds_only_when_what_it_shows_moves(tmp_path, monke
     state.set_chat_use(dict(middling))
     with work_counter.counting() as idle:
         await _overview(app)
-    assert idle[work_counter.WORK_CARD] == 0 and idle[work_counter.WORK_CARD_CHECK] == 0
+    assert idle[work_counter.WORK_CARD] == 0
 
     # The chat's size is no longer known: the dot goes, on its own row.
     state.set_chat_use({})

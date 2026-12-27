@@ -1,14 +1,11 @@
-"""#1673 builds #1631: the webhook-quiet skip of a timed wake's live GitHub queries.
+"""How often a wake reads GitHub (#1631, #6096).
 
-The engine owns the policy knob and the last-full-wake ceiling; the host's two proofs
-arrive collapsed into one ``webhook_quiet`` hint. Every test here holds the decision to
-its one safety property: any condition that cannot be proved runs the full wake, so the
-failure mode of the whole feature is always more polling, never less.
+The services loop wakes every project every two minutes, and each reads GitHub only when its
+last full wake is ``github_every_s`` old. Any doubt about when that was runs the full wake, so
+the failure mode is always more reading, never less.
 
-The second property, and the one #1673 stated as an acceptance condition, is that what
-the skip drops is the *live GitHub queries* and nothing else. The wake still runs and still
-reports; only discovery (since #3732, the scheduled-task sweep and bug-report filing) waits for
-the ceiling, because discovery is the only thing the webhook streams are evidence about.
+What a skipped wake leaves out is the *live GitHub queries* and nothing else: it still runs and
+still reports.
 """
 
 from __future__ import annotations
@@ -23,7 +20,6 @@ from agentdeck.poller_engine.config import (
     Report,
     parse_manifest,
 )
-from agentdeck.poller_engine.cycle import WEBHOOK_QUIET_ENV
 
 RECENT = (_NOW - timedelta(seconds=30)).isoformat()
 
@@ -43,41 +39,30 @@ def _assert_no_live_queries(port: FakePort) -> None:
 # --- the skip decision ---------------------------------------------------------------
 
 
-def test_all_three_conditions_met_skips_the_live_queries(tmp_path):
+def test_a_recent_full_wake_skips_the_live_queries(tmp_path):
     store = store_for(tmp_path, _quiet_state())
     port = _live_port()
 
-    outcome = run_wake(store, port, now=_NOW, webhook_quiet=True)
+    outcome = run_wake(store, port, now=_NOW, github_every_s=DEFAULT_WEBHOOK_SKIP_S)
 
-    assert outcome.quiet == "webhook-quiet"
+    assert outcome.quiet == "read-recently"
     # Not halted: the cycle ran. A halt is how the engine says it refused to work at all,
     # and the host reads it as a deferred wake rather than one whose directives count.
     assert outcome.halted is None
-    assert any("webhook streams quiet" in line for line in outcome.log)
     _assert_no_live_queries(port)
     state = store.read()
-    # The stamp is the ceiling on trusting webhooks, so a skipped wake never renews it:
-    # 300 seconds after the last *full* wake the skip runs out however quiet it stayed.
+    # The stamp dates the last *full* wake, so a skipped one never renews it:
+    # the skip runs out on time however many wakes come between.
     assert state["last_live_wake"] == RECENT
 
 
-def test_without_the_host_hint_the_wake_is_full(tmp_path):
+def test_zero_reads_github_on_every_wake(tmp_path):
     store = store_for(tmp_path, _quiet_state())
     port = _live_port()
 
-    outcome = run_wake(store, port, now=_NOW)  # webhook_quiet defaults to False
+    outcome = run_wake(store, port, now=_NOW)  # github_every_s defaults to 0
 
-    assert outcome.halted is None
-    assert port.scheduled_reads > 0
-
-
-def test_the_knob_at_zero_disables_skipping_entirely(tmp_path):
-    store = store_for(tmp_path, _quiet_state())
-    port = _live_port()
-
-    outcome = run_wake(store, port, now=_NOW, webhook_skip_s=0, webhook_quiet=True)
-
-    assert outcome.halted is None
+    assert not outcome.quiet
     assert port.scheduled_reads > 0
 
 
@@ -86,7 +71,7 @@ def test_a_stale_last_full_wake_forces_a_full_wake(tmp_path):
     store = store_for(tmp_path, _quiet_state(old))
     port = _live_port()
 
-    outcome = run_wake(store, port, now=_NOW, webhook_quiet=True)
+    outcome = run_wake(store, port, now=_NOW, github_every_s=DEFAULT_WEBHOOK_SKIP_S)
 
     assert outcome.halted is None
     assert port.scheduled_reads > 0
@@ -98,7 +83,7 @@ def test_no_recorded_full_wake_is_no_evidence(tmp_path):
     store = store_for(tmp_path, state)
     port = _live_port()
 
-    outcome = run_wake(store, port, now=_NOW, webhook_quiet=True)
+    outcome = run_wake(store, port, now=_NOW, github_every_s=DEFAULT_WEBHOOK_SKIP_S)
 
     assert outcome.halted is None
     assert port.scheduled_reads > 0
@@ -112,7 +97,7 @@ def test_an_unreadable_or_future_stamp_polls_rather_than_trusts(tmp_path):
         base.mkdir()
         store = store_for(base, _quiet_state(stamp))
         port = _live_port()
-        outcome = run_wake(store, port, now=_NOW, webhook_quiet=True)
+        outcome = run_wake(store, port, now=_NOW, github_every_s=DEFAULT_WEBHOOK_SKIP_S)
         assert outcome.halted is None, stamp
         assert port.scheduled_reads > 0, stamp
 
@@ -123,7 +108,7 @@ def test_a_budget_deferral_outranks_the_quiet_skip(tmp_path):
     store = store_for(tmp_path, _quiet_state())
     port = FakePort(graphql_deferred=True)
 
-    outcome = run_wake(store, port, now=_NOW, webhook_quiet=True)
+    outcome = run_wake(store, port, now=_NOW, github_every_s=DEFAULT_WEBHOOK_SKIP_S)
 
     assert outcome.halted == "graphql-budget"
     # A deferred wake ran no live queries either, so it must not renew the ceiling.
@@ -136,21 +121,21 @@ def test_a_budget_deferral_outranks_the_quiet_skip(tmp_path):
 def test_a_full_wake_stamps_itself_and_arms_the_next_skip(tmp_path):
     store = store_for(tmp_path)
 
-    first = run_wake(store, _live_port(), now=_NOW, webhook_quiet=True)
-    assert first.halted is None  # nothing recorded yet, so the hint was declined
+    first = run_wake(store, _live_port(), now=_NOW, github_every_s=DEFAULT_WEBHOOK_SKIP_S)
+    assert first.halted is None  # nothing recorded yet, so it read
     assert store.read()["last_live_wake"] == _NOW.isoformat()
 
     later = _NOW + timedelta(seconds=30)
     port = _live_port()
-    second = run_wake(store, port, now=later, webhook_quiet=True)
-    assert second.quiet == "webhook-quiet"
+    second = run_wake(store, port, now=later, github_every_s=DEFAULT_WEBHOOK_SKIP_S)
+    assert second.quiet == "read-recently"
     _assert_no_live_queries(port)
 
 
 def test_a_skipped_wake_still_publishes_health(tmp_path):
     store = store_for(tmp_path, _quiet_state())
 
-    outcome = run_wake(store, _live_port(), now=_NOW, webhook_quiet=True)
+    outcome = run_wake(store, _live_port(), now=_NOW, github_every_s=DEFAULT_WEBHOOK_SKIP_S)
 
     assert outcome.verdict is not None
     health = store.read()["health"]
@@ -167,9 +152,9 @@ def test_a_quiet_wake_is_not_reported_as_a_failed_github_read(tmp_path):
     minutes, because most wakes are quiet."""
     store = store_for(tmp_path, _quiet_state())
 
-    outcome = run_wake(store, _live_port(), now=_NOW, webhook_quiet=True)
+    outcome = run_wake(store, _live_port(), now=_NOW, github_every_s=DEFAULT_WEBHOOK_SKIP_S)
 
-    assert outcome.quiet == "webhook-quiet"
+    assert outcome.quiet == "read-recently"
     assert outcome.report.scan_failures == 0
     assert outcome.report.errors == []
 
@@ -214,12 +199,6 @@ def test_a_malformed_knob_is_reported_and_defaulted():
         assert manifest.webhook_skip_s == DEFAULT_WEBHOOK_SKIP_S, value
 
 
-def test_the_quiet_hint_rides_the_documented_environment_variable():
-    """The host script and the pinned artifact must agree on one spelling; a rename here
-    silently degrades every wake to full polling, so the name is pinned."""
-    assert WEBHOOK_QUIET_ENV == "AGENTDECK_POLLER_WEBHOOK_QUIET"
-
-
 # --- what the observe hook is told (the extension's own reads) ------------------------
 
 
@@ -238,19 +217,3 @@ def test_an_observe_hook_is_told_whether_this_wake_asked_github_anything(tmp_pat
     assert _observe_context(state, extension="sentry-autofix", quiet=False)["quiet"] is False
     # Absent means the wake was live: an older engine that never set it must not read as quiet.
     assert _observe_context(state, extension="sentry-autofix")["quiet"] is False
-
-
-def test_the_hook_is_told_the_engines_decision_not_the_hosts_hint(tmp_path):
-    """The hint says the streams look silent; the engine still forces a full wake once
-    `webhook_skip_s` has elapsed. An extension reading the raw hint would skip exactly the
-    wake that exists to bound trusting an at-most-once channel."""
-    stale = (_NOW - timedelta(seconds=DEFAULT_WEBHOOK_SKIP_S * 2)).isoformat()
-    store = store_for(tmp_path, _quiet_state(stale))
-    port = _live_port()
-
-    outcome = run_wake(store, port, now=_NOW, webhook_quiet=True)
-
-    # The host said quiet, the ceiling overrode it, and the wake was live. `quiet` is falsy
-    # rather than None on a live wake, which is exactly why the context passes `bool(...)`.
-    assert not outcome.quiet
-    assert port.scheduled_reads > 0

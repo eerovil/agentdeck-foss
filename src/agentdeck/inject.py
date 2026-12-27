@@ -277,6 +277,9 @@ class QueuedMessage:
     # Where `confirm_from_transcript` stopped, as (byte offset, seq).
     confirm_cursor: tuple[int, int] = (0, 0)
     # A callback carries its own durable dispatch across web reloads (#5482).
+    # Stand-in corrections must hold Merge until the queue actually hands them off.
+    delivery_reported: bool = field(default=False, repr=False, compare=False)
+    delivery_notice: Callable[[str], None] | None = field(default=None, repr=False, compare=False)
     dispatch: Any = field(default=None, repr=False, compare=False)
     # The text as queued, before any pending notes went in front of it (#4303), and the id
     # those notes are kept under: the action id when there is one, so a durable retry takes
@@ -351,7 +354,7 @@ def is_resendable(item: QueuedMessage) -> bool:
     Uploads are cleaned up when a send fails, so only a message without any can
     be sent again from what the deck still holds.
     """
-    return not item.images and not item.files
+    return not item.delivery_notice and not item.images and not item.files
 
 
 def unsent_messages(status: InjectionStatus | None) -> list[QueuedMessage]:
@@ -1173,6 +1176,13 @@ class InjectionService:
         self, session_key: str, item: QueuedMessage, result: InjectResult
     ) -> None:
         """Record handoff outcome without regressing an already observed item."""
+        if item.delivery_notice:
+            if item.state == "observed" or (result.accepted and not result.write_uncertain):
+                self._notify_delivery(item, "Accepted")
+            elif refused_before_write(result):
+                self._notify_delivery(item, "Refused")
+            else:
+                self._notify_delivery(item, "Uncertain")
         if item.state == "observed":
             item.reason = None
             # Already announced when the event was seen; this is the belt to that
@@ -1282,6 +1292,7 @@ class InjectionService:
         counts_as_work: bool = True,
         repeat: bool = False,
         dispatch=None,
+        delivery_notice: Callable[[str], None] | None = None,
     ) -> InjectResult:
         revival = self._revivals.get(session.key)
         if revival is not None:
@@ -1356,6 +1367,7 @@ class InjectionService:
             counts_as_work=counts_as_work,
             repeat=repeat,
             dispatch=dispatch,
+            delivery_notice=delivery_notice,
         )
         self._next_id += 1
         self._items.setdefault(session.key, []).append(item)
@@ -1546,7 +1558,7 @@ class InjectionService:
                 self._finish_delivery(session.key, item, result)
                 # No cursor means no way to read the transcript, and the resend
                 # is only ever made on transcript evidence.
-                if item.state == "accepted" and cursor is not None:
+                if item.state == "accepted" and cursor is not None and not item.delivery_notice:
                     await self._wait_for_acknowledgement(
                         account,
                         session,
@@ -2472,7 +2484,20 @@ class InjectionService:
         if not items:
             self._items.pop(session_key, None)
 
+    @staticmethod
+    def _notify_delivery(item, status):
+        if item.delivery_reported:
+            return
+        item.delivery_reported = True
+        try:
+            item.delivery_notice(status)
+        except Exception:
+            log.exception("Could not record delivery, leaving Merge held")
+
     def _snapshot(self, session_key: str, fallback: str = "complete") -> None:
+        for item in self._items.get(session_key, ()):
+            if item.delivery_notice and item.state == "failed":
+                self._notify_delivery(item, "Uncertain" if item.attempts else "Refused")
         self._prune_history(session_key, keep=self._HISTORY_ITEMS)
         items = self._items.get(session_key, [])
         active = next((item for item in items if item.state == "running"), None)

@@ -2,13 +2,131 @@ from __future__ import annotations
 
 import base64
 import io
+import socket
 import subprocess
 
 import httpx
 import pytest
+from fastapi import FastAPI
 
 import agentdeck.__main__ as cli
 from agentdeck.session_secrets import SessionSecret
+
+
+@pytest.fixture(autouse=True)
+def _no_chat_token(monkeypatch):
+    # Run from a chat's shell, `job submit` would ask the live deck for that chat's Work (#6300).
+    monkeypatch.delenv("AGENTDECK_SESSION_TOKEN", raising=False)
+
+
+@pytest.mark.parametrize("arg", ["--help", "-h", "--typo", "typo"])
+def test_top_level_arguments_never_start_web(monkeypatch, capsys, arg):
+    monkeypatch.setattr(cli.sys, "argv", ["agentdeck", arg])
+    monkeypatch.setattr(cli, "config_path", lambda: pytest.fail("entered web startup"))
+    monkeypatch.setattr(cli, "initialize_error_reporting", lambda _: pytest.fail("web reporting"))
+    with pytest.raises(SystemExit) as stopped:
+        cli.main()
+    output = capsys.readouterr()
+    if arg in ("--help", "-h"):
+        assert stopped.value.code == 0
+        assert "usage: agentdeck" in output.out and "job" in output.out
+    else:
+        assert stopped.value.code == 2
+        assert arg in output.err
+
+
+def test_job_help_reaches_job_parser(monkeypatch, capsys):
+    monkeypatch.setattr(cli.sys, "argv", ["agentdeck", "job", "--help"])
+    with pytest.raises(SystemExit) as stopped:
+        cli.main()
+    assert stopped.value.code == 0
+    assert "submit" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("outcome", ["occupied", "app fails", "startup fails", "served"])
+def test_standalone_web_owns_listener_before_app(tmp_path, monkeypatch, capsys, outcome):
+    path = tmp_path / "config.toml"
+    monkeypatch.setattr(cli.sys, "argv", ["agentdeck"])
+    monkeypatch.setattr(cli, "config_path", lambda: path)
+    monkeypatch.setattr(cli, "initialize_error_reporting", lambda _: None)
+    monkeypatch.setattr(cli, "_install_redaction_filter", lambda: None)
+    served = []
+
+    def build(config):
+        if outcome == "occupied":
+            pytest.fail("built app on an occupied port")
+        with pytest.raises(OSError), socket.create_server(address):
+            pass
+        if outcome == "app fails":
+            raise RuntimeError("construction failed")
+        return FastAPI()
+
+    def run(server, sockets):
+        (listener,) = sockets
+        assert listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+        served.append(listener.getsockname())
+        listener.close()
+        with pytest.raises(OSError), socket.create_server(address):
+            pass
+        server.started = outcome == "served"
+
+    monkeypatch.setattr(cli, "create_app", build)
+    monkeypatch.setattr(cli._WebServer, "run", run)
+    with socket.create_server(("127.0.0.1", 0)) as existing:
+        address = existing.getsockname()
+        path.write_text(f"[server]\nport = {address[1]}\n")
+        if outcome == "occupied":
+            with pytest.raises(SystemExit) as stopped:
+                cli.main()
+            assert stopped.value.code != 0
+            assert str(address[1]) in capsys.readouterr().err
+            assert existing.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+            return
+    if outcome == "app fails":
+        with pytest.raises(RuntimeError, match="construction failed"):
+            cli.main()
+    elif outcome == "startup fails":
+        with pytest.raises(SystemExit) as stopped:
+            cli.main()
+        assert stopped.value.code == cli.STARTUP_FAILURE
+    else:
+        cli.main()
+        assert served == [address]
+    with socket.create_server(address):
+        pass
+
+
+@pytest.mark.parametrize("outcome", ["partial", "none", "both"])
+def test_standalone_resolved_addresses(tmp_path, monkeypatch, outcome):
+    path = tmp_path / "config.toml"
+    path.write_text("")
+    monkeypatch.setattr(cli.sys, "argv", ["agentdeck"])
+    monkeypatch.setattr(cli, "config_path", lambda: path)
+    served = []
+
+    def serve(path, config, listeners):
+        served.extend(sock.getsockname() for sock in listeners)
+
+    monkeypatch.setattr(cli, "_serve_web", serve)
+    with socket.create_server(("127.0.0.1", 0)) as a, socket.create_server(("127.0.0.1", 0)) as b:
+        first, second = sorted([a, b], key=lambda sock: sock.getsockname())
+        endpoints = [first.getsockname(), second.getsockname()]
+        addresses = [socket.getaddrinfo(*addr, type=socket.SOCK_STREAM)[0] for addr in endpoints]
+        first.close()
+        if outcome == "none":
+            addresses.clear()
+        monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: addresses * 2)
+        if outcome == "both":
+            second.close()
+            cli.main()
+            assert served == endpoints
+        else:
+            with pytest.raises(SystemExit) as stopped:
+                cli.main()
+            assert stopped.value.code == 1
+            assert not served
+        with socket.create_server(endpoints[0]):
+            pass
 
 
 def test_artifact_slice_uses_opaque_capability_and_writes_exact_bytes(monkeypatch, capfd):

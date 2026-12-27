@@ -26,6 +26,7 @@ DECK_KINDS = frozenset(
         "wake-on",
         "work-release",
         "work-ending",
+        "work-stopped",
         "work-event",
         "work-handover",
         "keep-warm",
@@ -47,6 +48,9 @@ KEEP_WARM_TEXT = (
     " and call no tools."
 )
 
+#: How the deck's one ask to a stopped agent begins (#6346, ``work_view.ask_stopped_agents``).
+STOPPED_PREFIX = "AgentDeck: you stopped with nothing set to continue "
+
 #: What the deck's own messages begin with, when no delivery record is found.
 _PREFIX_KINDS = (
     (KEEP_WARM_PREFIX, "keep-warm"),
@@ -54,6 +58,7 @@ _PREFIX_KINDS = (
     ("AgentDeck watch: ", "wake-on"),
     ("AgentDeck event: ", "work-event"),
     ("AgentDeck: your last turn on ", "work-ending"),
+    (STOPPED_PREFIX, "work-stopped"),
     ("AgentDeck: ", "work-release"),
 )
 
@@ -194,7 +199,7 @@ def label(text: str, kind: str) -> str:
     """One short line naming what happened, e.g. ``CI passed · drone/pr``."""
     if kind == "work-start":
         return "Work started"
-    if kind == "work-ending":
+    if kind in {"work-ending", "work-stopped"}:
         return "Turn ended without a next step"
     if kind == "epic-answer":
         return "A step's question was answered"

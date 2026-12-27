@@ -19,7 +19,6 @@ from pathlib import Path
 TOP_PROCESSES = 25
 
 _PODMAN_SCOPE = re.compile(r"^libpod-([0-9a-f]{12,})\.scope$")
-_POLLER_UNIT = re.compile(r"^agentdeck-poller@(.+)\.service$")
 _REMOTE_CONTROL_UNIT = re.compile(r"^claude-rc-(.+)\.service$")
 # ``-<runtime token>-<n>`` since #3079; scopes a runtime named before that end in ``-<n>``.
 _WORKER_SCOPE = re.compile(r"^agentdeck-worker-(.+?)(?:-r[0-9a-f]{8})?-\d+\.scope$")
@@ -144,8 +143,6 @@ def unit_owner(unit: str) -> str:
         return "System"
     if unit in _FIXED_UNITS:
         return _FIXED_UNITS[unit]
-    if match := _POLLER_UNIT.match(unit):
-        return f"Poller ({match.group(1)})"
     if unit.startswith("agentdeck-nudge-"):
         return "ChatGPT nudge"
     if match := _WORKER_SCOPE.match(unit):

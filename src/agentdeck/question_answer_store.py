@@ -24,7 +24,11 @@ from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Any, NamedTuple
 
-SCHEMA = """
+from .standin import SCHEMA as STANDIN_SCHEMA
+
+SCHEMA = (
+    STANDIN_SCHEMA
+    + """
 -- The first answer the deck sent to one asking of one question (#4980).
 CREATE TABLE IF NOT EXISTS question_answer_claims (
     chat_id TEXT NOT NULL,
@@ -36,6 +40,7 @@ CREATE TABLE IF NOT EXISTS question_answer_claims (
     -- "" on a row from before #5753 and for a box with a secret, which no epic hears of.
     question TEXT NOT NULL DEFAULT '',
     question_id TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'unknown',
     PRIMARY KEY (chat_id, question_key)
 );
 -- An epic chat's pick for a step's question, shown in that question's box (#4980).
@@ -49,6 +54,7 @@ CREATE TABLE IF NOT EXISTS question_advice (
     PRIMARY KEY (chat_id, question_key)
 );
 """
+)
 
 KEEP = timedelta(days=14)
 
@@ -107,7 +113,8 @@ class QuestionAnswerStore:
             self._conn.execute("BEGIN IMMEDIATE")
             self._conn.execute(
                 "DELETE FROM question_answer_claims WHERE claimed_at < ?"
-                " AND answer_digest NOT LIKE 'board-answer:%'",
+                " AND answer_digest NOT LIKE 'board-answer:%' AND answer_digest NOT LIKE"
+                " 'wc-standin:%'",
                 ((now - KEEP).isoformat(),),
             )
             written = {}
@@ -131,15 +138,23 @@ class QuestionAnswerStore:
                 if row is None:
                     written[key] = claim
             if board_id:
+                if board_id.startswith("wc-standin:"):
+                    from .standin import check_claim
+
+                    check_claim(self._conn, board_id, chat_id, answers)
                 # The inbox and all its question claims cross the send boundary together.
                 # A local retry with identical text must not match this operation.
                 if not self._conn.execute(
                     "UPDATE work_actions SET result=json_set(result, '$.phase', 'sent')"
-                    " WHERE action_id=? AND action='board-answer' AND outcome IS NULL"
+                    " WHERE action_id=? AND action IN ('board-answer','wc_standin') AND"
+                    " outcome IS NULL"
                     " AND json_extract(result, '$.phase')='new'"
-                    " AND (SELECT event FROM work_lifecycle WHERE work_id=work_actions.work_id"
-                    " ORDER BY seq DESC LIMIT 1) IN ('started', 'reopened')",
-                    (board_id,),
+                    # check_claim above checked the stand-in's box against completion in
+                    # this same transaction. Ordinary board answers still need an active Work.
+                    " AND ((action='wc_standin' AND ?=1) OR (SELECT event FROM work_lifecycle"
+                    " WHERE work_id=work_actions.work_id"
+                    " ORDER BY seq DESC LIMIT 1) IN ('started', 'reopened'))",
+                    (board_id, board_id.startswith("wc-standin:")),
                 ).rowcount:
                     raise sqlite3.IntegrityError("board answer already claimed")
                 written = {k: c._replace(digest=board_id) for k, c in written.items()}

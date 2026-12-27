@@ -30,21 +30,23 @@ What guards a request:
   page is back it asks once whether to send it (``OFFER``), and sends it only on a plain yes
   (``plain_yes``), as a request said back anew. Anything else drops it. It was never attempted,
   so it cannot go twice; it is saved, so a deploy restart asks it too.
-* A hole in the microphone's sound, failed playback, stop, or another device
-  taking over cancels it. Sound that only comes late, because this busy process stood still or
-  the network did, is no hole: the request waits for it (``_late``). A request stands, and can be
+* An audio gap requires a fresh yes (#6209), but not in the kitchen, where a request has no
+  pause for a "no" anyway: it goes as without the gap (#6363). Failed playback, stop or
+  another device taking over cancels it. Sound that only comes late, because this busy process
+  stood still or the network did, is no hole: the request waits for it (``_late``). A request
+  stands, and can be
   cancelled, also while an earlier one is being sent; when that one's fate is still unknown
   after ``SEND_TIMEOUT_S``, it is cancelled. Sound missing while the say-back is still being
-  given keeps a request from standing at all. The attempt is written to ``Store`` before it is
+  given requires confirmation. The attempt is written to ``Store`` before it is
   made, so a crash is told as "may not have arrived" and nothing is ever sent twice. The
   message form itself turns away a send whose conversation was taken over
   (``AppState.voice_send_stands``).
 * ``HeardReply``: the deck chat's reply they had heard to its end, with nothing said after it,
   when they began to speak. A bare yes or no without one is never sent, and the deck records
   the reply a message answered only from it, and only while that reply still stands to the
-  letter (``AppState.voice_send_begins``). A bare yes or no counts only while it is the chat's
-  newest; words that say what they answer count also after the chat wrote more (#5961), and
-  the message tells the deck chat which reply they answered.
+  letter (``AppState.voice_send_begins``). It counts also after the chat wrote more (#5961), a bare
+  yes or no too (the owner's choice, #6347), and the message tells the deck chat which reply
+  they answered.
 
 Every send is one at a time.
 
@@ -60,8 +62,10 @@ import contextlib
 import io
 import json
 import logging
+import math
 import os
 import re
+import statistics
 import time
 import uuid
 import wave
@@ -76,6 +80,7 @@ from . import voice_facts
 from .state import HeardReply
 from .voice_helper import ANSWER_WORDS, MAX_ANSWER_WORDS
 from .voice_mode import (
+    ASK_VOICE_LINE_FI,
     HEY_JARVIS,
     SPOKEN_MARK,
     TALK_LINE,
@@ -99,6 +104,14 @@ SOUND_GAP_S = 1.0  # sound later than this may be missing
 LOST_TICKS = 8  # 2 s of this process running, and it is
 QUIET_S = 8.0  # the owner's choice: this long with nothing said, and it stops listening
 QUIET_FRAMES = round(QUIET_S / FRAME_S)
+BEFORE_FRAMES = 16  # half a second from before a phrase goes with it
+NAME_BEFORE_FRAMES = 41  # and 1.3 s when it may be the name, which its detector needs (#4824)
+# The family's name is looked for while they still speak: at the end of a long sentence it
+# was found ten seconds late (#6365).
+EARLY_EVERY_FRAMES = 19  # every 0.6 s
+EARLY_FRAMES = 63  # in the last 2 s
+AFTER_NAME_FRAMES = 8  # less speech than 0.25 s after the name is no message
+NEAR_CHANCE = 0.2  # sound this likely to be speech is logged when it starts no phrase
 ROOM_FRAMES = round(2 / FRAME_S)  # speech going on this long after that is judged
 PLAYBACK_SLACK_S = 10.0
 REST_TALKER_S = 600.0  # the talker's process is let go after resting this long
@@ -116,7 +129,9 @@ SILENT_TALKER_S = 10.0
 SEND_TIMEOUT_S = 30.0  # a send with no answer by then is told as unsure
 REPLACE_TALKER_S = 3.0
 KEPT_LINES = 20
-CONTEXT_CHARS = 900
+# Keep the prior conversation allowance after the longer handoff instruction (#6251).
+# Leave room inside MAX_TALK_CONTEXT for the earlier-reply note added at send time.
+CONTEXT_CHARS = 1100
 #: How much of an earlier reply's start names it to the deck chat (#5961).
 ANSWERED_OPENING = 160
 QUESTION_CHARS = 500
@@ -135,11 +150,16 @@ FOLLOW_LINE = (
     "answer them better, and change nothing. Send no note before your work and no paragraph "
     "starting with 🔊. End your reply with one paragraph starting with 💡: at most three short "
     "sentences the helper should tell them, in Finnish, no code, paths or links; or 💡 alone "
-    "when nothing would help.)"
+    "when nothing would help. Compare with what they heard from the helper or your own 🔊 "
+    "replies. You are not told when playback is cut short. If the lines above show they "
+    "missed something or ask for a repeat, give that part again. Otherwise give only a "
+    "correction, new information or a new question. For the same point or question in "
+    "different words, send just 💡.)"
 )
 
 # What the conversation itself says, in the owner's language.
 SAY_BACK = "Välitän deckin chatille: {words}"
+GAP_OFFER = "Ääni katkesi. Kuulin pyynnön: {words}. Lähetänkö sen?"
 OFFER = "Yhteys katkesi ennen kuin pyyntö lähti: {words}. Lähetänkö sen nyt?"
 NOT_SENT = "En välittänyt pyyntöä eteenpäin. Sano se uudestaan, jos haluat sen perille."
 UNCERTAIN = "En tiedä, menikö edellinen viesti perille. Tarkista se deckin chatista."
@@ -154,7 +174,15 @@ CORRECT = (
     "The facts changed after your last answer. If anything you said is no longer so, correct "
     "it in one short sentence; if not, answer with exactly three dots: ..."
 )
-FALL_BACK = "Keskustelu ei toimi juuri nyt. Vaihdan tavalliseen puhetilaan."
+#: To the talker with a yes or no that cannot be passed on, so it does not say it is (#6103).
+BARE_ANSWER = (
+    "[The words below are only a yes or a no, and answer no question of the deck chat, so they "
+    "cannot be passed on: do not say that you pass them on, and write no >> line. If they were "
+    "about something to be done or decided, ask them to say in a whole sentence what they want.]"
+)
+FALL_BACK = "Keskustelu katkesi."
+#: The family's goes on in voice mode; the deck chat's page starts a new one (#6348).
+FAMILY_FALL_BACK = "Keskustelu ei toimi juuri nyt. Vaihdan tavalliseen puhetilaan."
 
 TALKER_PROMPT = """\
 You talk with the owner of AgentDeck, a dashboard where AI agents each do one "Work" (a task \
@@ -172,6 +200,8 @@ Words in (unsure: ...) were heard badly: when they matter, ask what was meant. \
 "x (or: y)" is one short phrase heard in two ways: take the one that fits the conversation.
 
 Each message from them is one phrase, cut at a short pause.
+- Only right after a yes/no question, a phrase consisting solely of "Yo", "Ja" or "Jaa" \
+usually means "joo" (yes) and is a complete answer.
 - If the thought is plainly unfinished (ends in "että", "ja", "niin kuin", mid-sentence), or it \
 is only noise or not meant for you, answer with exactly three dots: ...
 - Otherwise answer at once. Do not wait for a full explanation: react to what you have.
@@ -189,13 +219,20 @@ The deck chat: you cannot look anything up or do anything yourself. The owner's 
 the deck, "deckin chatti", can: it looks up Works, code and the web, files issues, answers a \
 Work's question, merges. It follows this conversation: it gets what they say and what you \
 answer, and looks up by itself whatever would help.
-- What it finds comes to you as [The deck chat found ...]. Then tell them in one or two short \
-sentences, starting with what it answers, as they may be on another matter.
+- What it finds comes to you as [The deck chat found ...]. Compare its meaning with what they \
+already heard from you or the deck chat, one point at a time. Always speak corrections, new \
+information and new questions, even if the same note ends with a question you already asked. \
+Omit only the points already heard, even if worded differently. If nothing remains, answer \
+with exactly three dots: ... A finding is never a request.
+- In the conversation so far, "Deck chat, to you" is a private finding, not speech. "Deck chat" \
+is a reply read aloud. A cut or unplayed line does not count as fully heard. Give missing \
+information once when relevant, respecting interruptions. When a cut lists "Heard" and \
+"Not heard", omit the heard part entirely. Repeat when they ask or missed it.
 - When you do not know something, say so, or that it is being looked into. Never guess, and \
 never offer to check: it is checked already.
 
 To pass on a request, anything that is to be done, changed, stopped or decided, say back in one \
-short sentence what you pass on, and then write on its own last line:
+short sentence what you pass on, without another acknowledgement, then write on its own last line:
 >> what they want, in English, complete
 - When unsure whether they want something done or only to know, pass it on.
 - What the deck chat gets is the owner's own words, with your line only as a note, so pass on \
@@ -204,11 +241,13 @@ as soon as they have said what they want.
 that it was sent or done, and never ask "shall I pass it on?": saying it back is enough.
 - Say back what matters most exactly: which Work, yes or no, what is to be done.
 - Their answer to the deck chat's own question, a yes or no too, is passed on the same way.
+- A bare yes or no to a question of your own cannot be passed on. So never ask "may it be \
+done?": ask what they want done, so that their answer says it.
 - [NOT passed on ...] means the deck chat did not get it: go by what they say now, and write a \
 new line only if they still want it.
 - The same thing is passed on once. The deck chat's answers are read to the owner word for \
-word by the system, and you see them in [The deck chat said ...]. Do not repeat them; answer \
-from them when asked."""
+word by the system, and you see them in [The deck chat said ...]. Do not restate a completed \
+reading unless asked or they missed it."""
 
 
 class SpeechFailed(Exception):
@@ -282,6 +321,7 @@ class Ports(Protocol):
         self, send_id: str, text: str, mine: Callable[[], bool]
     ) -> tuple[str, str]: ...
     def record(self, line: dict) -> None: ...
+    def note(self, what: str) -> None: ...
     def dropped(self, request_id: str, words: str, why: str) -> None: ...
     def closed(self, conversation: Conversation) -> None: ...
 
@@ -295,7 +335,8 @@ class Phrase:
     sent: str  # for the deck chat: the plain words, with the doubted ones marked
     pcm: bytes
     heard: HeardReply | None
-    at: float  # when it ended
+    began: int  # first audio frame, before recognition or joining
+    alternative: str = ""
 
 
 @dataclass(eq=False)
@@ -323,7 +364,9 @@ class Request:
     #: The followed lines not yet sent when it was taken: its message carries them (#5905).
     told: list[str] = field(default_factory=list)
     plain: str = ""  # the owner's words, as said back to them
-    asked: bool = False  # an offer only: ``OFFER`` was said
+    asked: bool = False  # the phone played the question to the end
+    question: str = OFFER
+    spoiled: int = 0
 
 
 @dataclass(eq=False)
@@ -334,6 +377,8 @@ class Reading:
     reply: Reply
     paragraph: str
     said: list[str]
+    #: ``Conversation.read_to`` before it, so that it can be read again.
+    before: list
     last: int = 0
     whole: bool = False
 
@@ -464,6 +509,16 @@ def _prose(text: str) -> list[str]:
     without_code = re.sub(r"^(```|~~~).*?(^\1|\Z)", "", text, flags=re.M | re.S)
     blocks = (block.strip() for block in re.split(r"\n\s*\n", without_code))
     return [b for b in blocks if b and not re.match(r"#|>|\||[-*+]\s|\d+[.)]\s", b)]
+
+
+def decibels(level: float) -> float:
+    """A loudness of 0 to 1 in dB below the loudest possible."""
+    return round(20 * math.log10(max(level, 1e-5)), 1)
+
+
+def loudness(chunk: bytes) -> float:
+    samples = memoryview(chunk).cast("h")
+    return decibels(math.sqrt(math.sumprod(samples, samples) / len(samples)) / 32768)
 
 
 def pcm_wav(pcm: bytes) -> bytes:
@@ -652,6 +707,18 @@ class Talker:
 _sends: set[asyncio.Task] = set()
 
 
+def _heard_by(asked: list[Phrase]) -> HeardReply | None:
+    """The deck chat reply all of these phrases answer."""
+    heard = asked[0].heard
+    return heard if all(phrase.heard is heard for phrase in asked) else None
+
+
+def _answers_nothing(asked: list[Phrase]) -> bool:
+    """A bare yes or no with no deck chat reply under it: it is never passed on."""
+    words = " ".join(phrase.plain for phrase in asked)
+    return bool(asked) and bare_answer(words) and _heard_by(asked) is None
+
+
 def _after(reply: Reply, leg: str, mark: Sequence) -> bool:
     """Whether ``reply`` on ``leg`` came after ``mark`` ([leg, seq, at]): by its number on
     the same leg, else by its time."""
@@ -697,7 +764,14 @@ class Conversation:
         self.sound_s, self.sound_from = 0.0, None
         self.late_ticks = 0
         self.off_at: float | None = None  # the microphone is off since then
-        self.before: deque[bytes] = deque(maxlen=16)
+        self.before: deque[bytes] = deque(maxlen=NAME_BEFORE_FRAMES)
+        # For the voice log (#6103): the phrase's levels, those of the quiet around it, and
+        # the likeliest speech since the last one that started none (chance, level).
+        self.levels: list[float] = []
+        self.room: deque[float] = deque(maxlen=100)
+        self.likeliest = 0.0
+        self.nearing: tuple[float, float] | None = None  # of the sound going on now
+        self.near: tuple[float, float] | None = None
         self.phrase: list[bytes] = []
         self.phrase_heard: HeardReply | None = None
         self.phrase_from = 0  # the frame it began at
@@ -713,6 +787,11 @@ class Conversation:
         self.quiet_from = 0  # the frame the quiet is counted from
         self.forgotten = 0  # the frame before which nothing can be its name any more
         self.ears = asyncio.Lock()
+        # Where the phrase its name was found in began, and how much was spoken by the name's
+        # end (0: words had followed it already).
+        self.named_at = (-1, 0)
+        self.early_next = EARLY_EVERY_FRAMES
+        self.early: asyncio.Task | None = None
         self.pending: list[Phrase] = []
         # Talking: ``turn`` grows whenever what is being said or written went stale.
         self.turn = 1
@@ -734,7 +813,7 @@ class Conversation:
         self.request: Request | None = None
         self.held: Request | None = None
         self.attempts: dict[str, Request] = {}  # being sent: at most one at a time
-        self.offer: Request | None = None  # cut off by a lost connection (#5959)
+        self.offer: Request | None = None  # awaiting confirmation after missing audio
         self.reading: Reading | None = None
         # What the deck chat follows (#5905): lines not yet sent to it, whether a batch is on
         # its way, and the deck chat's newest reply when the last batch reached it ([leg, seq,
@@ -757,7 +836,8 @@ class Conversation:
         #: The newest answer: its turn, what it answers, and the facts it rests on.
         self.newest: tuple[int, list[Phrase], voice_facts.Facts] = (0, [], self.facts)
         self.correct = False  # the facts changed under it: a turn to correct it, once calm
-        self.gap_at = 0.0  # when words may last have gone unheard
+        self.gap_at = 0  # when words may last have gone unheard
+        self.cut_at = 0  # the kitchen: when a gap cut off speech, until newer words are heard
         self.unread = 0  # frames thrown away that the detector still answers for
         if kept:
             self._restore(kept)
@@ -794,9 +874,8 @@ class Conversation:
             self.notes.append("[The conversation starts. Greet in under six words, no question.]")
         if self.offer is not None:
             self.offer.asked = False
-            question = OFFER.format(words=self.offer.plain)
-            if question not in self.tell:
-                self.tell.append(question)
+            self.offer.question = OFFER
+            self.offer.last, self.offer.boundary = 0, None
         if (self.fresh and not self.family_name) or self.pending:
             self._answer()
         self.fresh = False
@@ -811,12 +890,16 @@ class Conversation:
             self.pending.clear()
         self._half_answered()
         self._drop_turn()
+        if self.reading is not None and not self.family_name:
+            # The line cut it, not they: it is read again, whole, on the next one (#6103).
+            self.read_to, self.reading = self.reading.before, None
         self._cut("The connection was lost.")
         if self.hearing and not self.speaking and not self.resting:
             self.tell.append(MISHEARD)  # words still being written: ``_heard`` drops them
         self._forget_phrase()
         if self.ear is not None:
             self.ear.close()
+        self._save()  # the page may come back to another web process (#6103)
 
     async def close(self, reason: str) -> None:
         if self.closed:
@@ -840,18 +923,22 @@ class Conversation:
         await self.talker.close()
 
     async def fall_back(self, reason: str) -> None:
-        """The conversation cannot go on: say so, and the page changes to voice mode."""
+        """The conversation cannot go on: say so. The page starts a new one, or voice mode
+        for the family."""
         if self.closed or self.falling:
             return
         log.info("voice conversation falls back: %s", reason)
         self.falling = True
+        if self.offer:
+            self.tell.append(NOT_SENT)
         self._cancel("The conversation ended.")
         self._drop_offer("The conversation ended.")
         self._cut("The conversation ended.")
         self.turn += 1
         # Nothing else reaches the page while the last words are made into sound.
         emit, self.emit, self.detached_at = self.emit, None, time.monotonic()
-        text = " ".join([FALL_BACK, *dict.fromkeys(self.tell)])
+        ends = FAMILY_FALL_BACK if self.family_name else FALL_BACK
+        text = " ".join([ends, *dict.fromkeys(self.tell)])
         self.tell = []
         wav = b""
         if emit is not None and not reason.startswith("speech"):
@@ -886,6 +973,9 @@ class Conversation:
         if self.taken:
             return False
         requests = [*self.attempts.values(), self.request or self.held or self.offer]
+        # Words with no answer yet are answered when the page comes back here; another
+        # process has not got them, so it asks for them again.
+        lost = self.pending and self.emit is None and MISHEARD not in self.tell
         data = {
             "id": self.id,
             "lines": [
@@ -905,7 +995,7 @@ class Conversation:
                 for r in requests
                 if r is not None
             ],
-            "tell": self.tell,
+            "tell": [*self.tell, MISHEARD] if lost else self.tell,
             "resting": self.resting,
         }
         try:
@@ -920,7 +1010,12 @@ class Conversation:
             self.lines.append([who, text, None])
         self.read_to = kept.get("read") or self.read_to
         self.resting = kept.get("resting") is True
-        self.tell = [str(text) for text in kept.get("tell") or []]
+        # Older versions queued the reconnect question separately from the request.
+        self.tell = [
+            str(text)
+            for text in kept.get("tell") or []
+            if not str(text).startswith(OFFER.split("{")[0])
+        ]
         if kept.get("reading"):
             self._note(f"The deck chat's message was not read to its end: {kept['reading']}")
             self.tell.append(CUT_READING)
@@ -988,11 +1083,12 @@ class Conversation:
 
     def _break_off(self, why: str) -> None:
         """Sound is missing: what is said after it is no part of what was said before."""
-        self.gap_at = time.monotonic()
+        self.ports.note(why)
         self.late_ticks, self.sound_from = 0, None
-        self._cancel(why)
+        self._audio_gap(why)
         self._forget_phrase()
         self.quiet_from = self.received
+        self._release()  # the kitchen's request waited for this sound, and no more may come
 
     # --- resting
 
@@ -1008,7 +1104,7 @@ class Conversation:
         if self.off_at is not None:
             since = max(self.off_at, self.last_played)
             if not self.hearing and time.monotonic() - since > QUIET_S:
-                self._rest()
+                self._rest("the microphone is off")
             return
         end = self.quiet_from + QUIET_FRAMES
         if self.processed < end or (self.loud and not self.speaking):
@@ -1016,7 +1112,7 @@ class Conversation:
         if any(at < end for at in self.hearing):
             return
         if not self.speaking or self.phrase_from >= end:
-            self._rest()
+            self._rest(f"{QUIET_S:.0f} s with no words")
         elif self.processed >= end + ROOM_FRAMES and self.judged != self.phrase_from:
             self.judged = self.phrase_from
             self._spawn(self._judge_room())
@@ -1030,9 +1126,11 @@ class Conversation:
             return  # heard to its end
         same = self.emit is emit and self.speaking and self.phrase_from == began
         if same and not self.resting and not heard_words(reply)[1]:
-            self._rest()
+            self._rest("sound goes on with no words in it")
 
-    def _rest(self) -> None:
+    def _rest(self, why: str) -> None:
+        self._log_near()
+        self.ports.note(f"stopped listening: {why}")
         self.resting, self.asked_for, self.rested_at = True, False, time.monotonic()
         self.nudge_at = None
         if self.offer is not None and self.offer.asked:
@@ -1047,11 +1145,12 @@ class Conversation:
         self._emit(type="resting", beep=True)
         self._save()
 
-    def _rouse(self, beep: bool, named: bool = False) -> None:
+    def _rouse(self, beep: bool, why: str, named: bool = False) -> None:
         """It listens again: they said its name (``named``) or tapped, or something is being
         said to them. But for the name, what the room was saying is not for it."""
         if not self.resting:
             return
+        self.ports.note(f"listening again: {why}")
         if not named:
             self._forget_phrase()
         self.resting, self.asked_for = False, named
@@ -1065,9 +1164,56 @@ class Conversation:
 
     def listen(self) -> None:
         """They tapped to talk."""
-        self._rouse(True)
+        self._rouse(True, "🎤 tapped")
 
-    async def _called(self, pcm: bytes, heard: HeardReply | None, began: int) -> None:
+    def press(self) -> None:
+        """A press on the headset always means "listen to me now", also over a reading."""
+        if self.resting:
+            self._rouse(True, "headset pressed")
+            return
+        self.ports.note("headset pressed while it " + ("speaks" if self.out else "listens"))
+        self._cancel("They pressed the headset's button before it was sent.")
+        if self.out:
+            self._drop_turn()
+            self._cut("They pressed the headset's button over it.")
+        self.quiet_from = self.received
+
+    def kept_back(self, level: float, line: float) -> None:
+        """While it rested: the page's loudest sound under its limit for sending any."""
+        self.ports.note(
+            f"while resting, the page kept back {decibels(level)} dB (limit {decibels(line)} dB)"
+        )
+
+    def _log_near(self) -> None:
+        if self.near is not None:
+            chance, level = self.near
+            self.near = None
+            self.ports.note(
+                f"sound that started no phrase: detector {chance:.2f}, {level} dB, "
+                f"room {self._room_level()} dB"
+            )
+
+    def _room_level(self) -> float | None:
+        return statistics.median(self.room) if self.room else None
+
+    async def _called_early(self, pcm: bytes, began: int, spoken: int) -> None:
+        """The family's name in a phrase still being said; ``spoken``: its speech so far. One
+        that fails or finds nothing leaves it to the check at the phrase's end."""
+        async with self.ears:
+            if not self.resting or began < self.forgotten:
+                return
+            try:
+                woke, after = await self.ports.called(pcm_wav(pcm))
+            except SpeechFailed as exc:
+                log.info("voice conversation could not check for its name: %s", exc)
+                return
+            if woke and self.resting and began >= self.forgotten:
+                self.named_at = (began, 0 if after else spoken)
+                self._rouse(True, "its name was said", named=True)
+
+    async def _called(
+        self, pcm: bytes, heard: HeardReply | None, began: int, spoken: int = 0
+    ) -> None:
         """A phrase heard while resting: only one with "Hey Jarvis" in it is for us, or one
         that ended before the name in the phrase before it was found."""
         named = goes_on = False
@@ -1079,8 +1225,10 @@ class Conversation:
                     woke, goes_on = await self.ports.called(pcm_wav(pcm))
                     named = woke and began >= self.forgotten
                     if named:
-                        self._rouse(True, named=True)
+                        self._rouse(True, "its name was said", named=True)
                     goes_on = goes_on and named
+                elif self.named_at[0] == began:  # found as the phrase ended
+                    named, goes_on = True, self._goes_on(spoken)
                 else:
                     goes_on = self.asked_for
         except SpeechFailed as exc:
@@ -1090,6 +1238,10 @@ class Conversation:
             await self._heard(pcm, False, heard, began, named)
         else:
             self.hearing.remove(began)
+
+    def _goes_on(self, spoken: int) -> bool:
+        """Whether a phrase with ``spoken`` frames of speech went on after its name was found."""
+        return spoken - self.named_at[1] >= AFTER_NAME_FRAMES
 
     async def _listen(self) -> None:
         """The sound through the detector, for as long as this connection lasts."""
@@ -1127,11 +1279,18 @@ class Conversation:
 
     def _lost_ear(self) -> None:
         """What was said from now on is not heard, so nothing may rest on silence."""
-        self.ear, self.gap_at = None, time.monotonic()
-        self._cancel("The microphone's sound was lost.")
+        self.ear = None
+        self.ports.note("the speech detector was lost")
+        self._audio_gap("The microphone's sound was lost.")
         self._forget_phrase()
+        self._release()
 
     def _forget_phrase(self) -> None:
+        if self.offer and self.pending:
+            # Never answer a new question with the first half of a broken confirmation.
+            if not plain_yes(" ".join(p.plain for p in self.pending)):
+                self._drop_offer("They did not say yes to sending it.")
+            self.pending.clear()
         if self.speaking and not self.resting:
             self.tell.append(MISHEARD)
         self.phrase = []
@@ -1150,14 +1309,24 @@ class Conversation:
         chunk = self.frames.popleft()
         self.processed += 1
         over = bool(self.out)
+        level = loudness(chunk)
+        if self.speaking:
+            self.levels.append(level)
+            self.likeliest = max(self.likeliest, chance)
+        elif chance > NEAR_CHANCE:
+            self.nearing = max(self.nearing or (0.0, 0.0), (chance, level))
+        else:
+            self.room.append(level)
+            if self.nearing is not None:
+                self.near = max(self.near or self.nearing, self.nearing)
+                self.nearing = None
         if over and not self.interrupts and not self.speaking:
             # It is read on, but no request outlives what was said over its say-back.
             self.before.clear()
             self.loud = self.loud + 1 if chance > 0.7 else 0
             self._voice_begins()
             if self.loud >= START_FRAMES:
-                self.gap_at = time.monotonic()
-                self._cancel("Something was said while you were speaking, and not heard.")
+                self._audio_gap("Something was said while you were speaking, and not heard.")
         elif not self.speaking:
             self.before.append(chunk)
             self.loud = self.loud + 1 if chance > (0.7 if over else 0.5) else 0
@@ -1179,8 +1348,11 @@ class Conversation:
         self.begun = time.monotonic()
         self.speech_frames = self.loud
         self.phrase_from = self.processed - self.loud
-        self.phrase = list(self.before)
+        self.early_next = EARLY_EVERY_FRAMES
+        self.phrase = list(self.before)[-(NAME_BEFORE_FRAMES if self.resting else BEFORE_FRAMES) :]
         self.before.clear()
+        self._log_near()
+        self.levels, self.likeliest, self.nearing = [], 0.0, None
         if self.resting:
             return
         if self.request is not None:
@@ -1200,33 +1372,56 @@ class Conversation:
         else:
             self.quiet += FRAME_S
         if self.quiet < PAUSE_S and len(self.phrase) * FRAME_S < MAX_PHRASE_S:
+            if (
+                self.resting
+                and self.family_name
+                and self.speech_frames >= self.early_next
+                and not self.ears.locked()
+                and (self.early is None or self.early.done())
+            ):
+                self.early_next = self.speech_frames + EARLY_EVERY_FRAMES
+                window = b"".join(self.phrase[-EARLY_FRAMES:])
+                self.early = self._spawn(
+                    self._called_early(window, self.phrase_from, self.speech_frames)
+                )
             return
         self.speaking, self.loud = False, 0
         self.ended = time.monotonic() - self.quiet
         pcm, self.phrase = b"".join(self.phrase), []
+        if self.levels:
+            self.ports.note(
+                f"phrase of {self.speech_frames * FRAME_S:.1f} s"
+                f"{' while resting' if self.resting else ''}: "
+                f"loudest {max(self.levels)} dB, room {self._room_level()} dB, "
+                f"detector {self.likeliest:.2f} (limit {0.7 if self.over else 0.5})"
+            )
         if self.resting:
             self.hearing.append(self.phrase_from)
-            self._spawn(self._called(pcm, self.phrase_heard, self.phrase_from))
+            self._spawn(self._called(pcm, self.phrase_heard, self.phrase_from, self.speech_frames))
             return
         self._emit(type="hearing", on=False, duck=False)
         blip = self.over and self.speech_frames < CUT_FRAMES
         if blip and self.held is None and self.answering is None:
             return  # a cough or an echo over the reading: the reading goes on
+        named = self.named_at[0] == self.phrase_from
+        if named and not self._goes_on(self.speech_frames):
+            return  # only its name was said
         self.hearing.append(self.phrase_from)
-        self._spawn(self._heard(pcm, blip, self.phrase_heard, self.phrase_from))
+        self._spawn(self._heard(pcm, blip, self.phrase_heard, self.phrase_from, named))
 
     async def _heard(
         self, pcm: bytes, blip: bool, heard: HeardReply | None, began: int, named: bool = False
     ) -> None:
         """The words of one phrase; ``named``: of one with "Hey Jarvis" in it, after that."""
         text = plain = sent = ""
-        failed = other = False
-        emit, at, rested = self.emit, time.monotonic(), self.rested_at
+        failed = other = unheard = False
+        emit, rested = self.emit, self.rested_at
         # Short pieces are misheard, so one that goes on from an unanswered piece is
         # recognised together with it. One at a time, so they join in the order spoken.
         async with self.ears:
             before = list(self.pending)
-            joined = [p.pcm for p in before]
+            # During confirmation keep each recognition, so a later yes cannot erase a no.
+            joined = [] if self.offer else [p.pcm for p in before]
             if not all(joined) or sum(map(len, joined)) + len(pcm) > MAX_PHRASE_S * RATE * 2:
                 joined = []
             whole = b"".join([*joined, pcm])
@@ -1240,6 +1435,9 @@ class Conversation:
                     reply = after
                 text, plain, sent = heard_words(reply)
                 other = not plain and bool(reply.get("dropped_voice"))
+                if not plain:
+                    self.ports.note("no words in it" + (": another voice" if other else ""))
+                    unheard = not other and not blip and self._asked_them()
             except SpeechFailed as exc:
                 log.info("voice conversation heard nothing: %s", exc)
                 failed = True
@@ -1252,28 +1450,38 @@ class Conversation:
         if plain and self._echo(plain, blip):
             text = plain = ""
         if plain:
+            if began >= self.cut_at:
+                self.cut_at = 0
             self._cancel("They spoke before it was sent.", tell=False)
             if joined and self.pending[: len(before)] == before:
                 if any(p.heard is not heard for p in before):
                     heard = None
                 self.pending[: len(before)] = [
-                    Phrase(text, plain, sent, whole, heard, before[0].at)
+                    Phrase(text, plain, sent, whole, heard, before[0].began)
                 ]
             else:
                 # With the name in its sound it is never recognised again with the next.
                 kept = b"" if named else whole
-                self.pending.append(Phrase(text, plain, sent, kept, heard, at))
+                alternative = str(reply.get("whisper") or "").strip()
+                self.pending.append(Phrase(text, plain, sent, kept, heard, began, alternative))
             self.quiet_from, self.nudge_at = self.received, None
             self._emit(type="you", text=" ".join(p.plain for p in self.pending))
         if other:
             self._emit(type="status", text="other_voice")
         elif not plain and not self.pending and self.answering is None:
             self._emit(type="status", text="no_words")
+            if unheard and MISHEARD not in self.tell:
+                self.tell.append(MISHEARD)
         if failed:
+            if self.offer and self.pending:
+                self._offer_gap(self.offer)
             self.tell.append(MISHEARD)
             if await self._speech_failure("hearing"):
                 return
         if self.speaking or self.hearing:
+            return
+        if self.offer and self.pending and self._answer_offer(self.offer):
+            self.pending.clear()
             return
         self._cancel("Sound was heard after the say-back, and no words in it.")
         if plain:
@@ -1282,6 +1490,11 @@ class Conversation:
             self._answer()
         elif self.pending and self.answering != self.turn:
             self._answer()
+
+    def _asked_them(self) -> bool:
+        """The last thing said aloud asked something: a sound after it with no words may be a
+        short answer, so it is asked for again (#6103), once: not after ``MISHEARD``."""
+        return any("?" in line.text and line.text != MISHEARD for line in self.spoken)
 
     def _echo(self, plain: str, blip: bool) -> bool:
         """The phone's own sound heard back: words just said aloud."""
@@ -1300,7 +1513,7 @@ class Conversation:
 
     # --- saying
 
-    async def _say(self, text: str, turn: int) -> Line | None:
+    async def _say(self, text: str, turn: int, *, own: bool = False) -> Line | None:
         """``text`` to the phone; None when it could not be said or went stale."""
         text = _speakable(text)
         if not text or turn != self.turn:
@@ -1312,13 +1525,18 @@ class Conversation:
             self.say_failed = True
             if turn == self.turn:
                 if self.family_name:
-                    self._rest()
+                    self._rest("no sound of it could be made")
                 await self._speech_failure("saying")
             return None
         self.failures = 0
         if turn != self.turn or self.emit is None:
             return None
-        self._rouse(False)
+        if self.offer and self.offer.asked:
+            if not own:
+                self._drop_offer("Another message was spoken before their answer.")
+            elif text != MISHEARD:
+                self.offer.asked, self.offer.boundary = False, None
+        self._rouse(False, "something is said to them")
         self.count += 1
         line = Line(self.count, text, _wav_seconds(wav), time.monotonic())
         self.out[line.n] = line
@@ -1328,25 +1546,22 @@ class Conversation:
         self._emit(type="say", n=line.n, text=text, wav=wav)
         return line
 
-    async def _say_own(self, text: str) -> None:
+    async def _say_own(self, text: str, offer: Request | None = None) -> None:
         async with self.busy:
             self.turn += 1
             self.spoken = []
-            line = await self._say(text, self.turn)
+            asked = self.heard_reply
+            line = await self._say(text, self.turn, own=True)
             if line is None:
-                if not self.closed:
+                if not self.closed and offer is None:
                     self.tell.insert(0, text)
                 return
+            if text == MISHEARD:  # the answer said again answers the same question
+                self.heard_reply = asked
             self.lines.append(["You", line.text, line.n])
-            if self.offer is not None and text == OFFER.format(words=self.offer.plain):
-                self.offer.asked = True
-                self._note(
-                    "The connection was lost before this request was sent, and you were just "
-                    f"heard asking whether to send it now: {self.offer.plain}. On their yes it "
-                    "is sent by itself: say back in one short sentence what goes, and write no "
-                    ">> line. Otherwise it is not sent; a new request of theirs is passed on as "
-                    "usual."
-                )
+            if offer is not None and self.offer is offer:
+                offer.last = line.n
+                self._note("You asked whether to send the saved request. A yes is handled locally.")
             self._save()
 
     def played(self, n: int) -> None:
@@ -1355,6 +1570,10 @@ class Conversation:
             return
         self.playback_failures = 0
         self.last_played, self.quiet_from = time.monotonic(), self.received
+        if self.offer and n == self.offer.last:
+            self.offer.spoiled = 0
+            self.offer.asked = True
+            self.offer.boundary = self.received + bool(self.rest)
         if self.request is not None and n == self.request.last:
             self._say_back_played(self.request)
         reading = self.reading
@@ -1367,7 +1586,7 @@ class Conversation:
         self._drop_turn()
         self._cut("It could not be played.")
         if self.family_name:
-            self._rest()
+            self._rest("it could not be played")
         self.playback_failures += 1
         if self.playback_failures >= MAX_FAILURES:
             await self.fall_back("playback")
@@ -1425,6 +1644,8 @@ class Conversation:
             parts.append(voice_facts.changes(self.facts, self.told))
         self.told = frozenset(self.facts.lines) if self.facts.lines else None
         parts += notes
+        if not self.family_name and _answers_nothing(asked):
+            parts.append(BARE_ANSWER)
         parts.append(" ".join(phrase.text for phrase in asked))
         return "\n\n".join(part for part in parts if part)
 
@@ -1475,10 +1696,7 @@ class Conversation:
                 self.nudge_at = time.monotonic() + NUDGE_S
             elif current or self.spoken:
                 self._answered(asked, whole, passed, started, fresh, request_id)
-                offered = current and asked and self.offer is not None and self.offer.asked
-                if offered and self._answer_offer(asked):
-                    pass  # their yes: the offer stands as the request now
-                elif current and passed:
+                if current and passed:
                     await self._pass_on(asked, passed, request_id)
             if asked and not current:
                 self._note("If your last answer was to pass on or ask something, it did not go.")
@@ -1543,25 +1761,29 @@ class Conversation:
         words = " ".join(phrase.plain for phrase in asked).strip()
         if not words:
             return
-        heard = asked[0].heard
-        if any(phrase.heard is not heard for phrase in asked):
-            heard = None
-        if bare_answer(words) and heard is None:
+        heard = _heard_by(asked)
+        if _answers_nothing(asked):
             self._not_passed(request_id, words, "It is not clear what it answers.")
             self.tell.append(WHOLE_ANSWER)
             return
-        missed = self.gap_at > asked[0].at  # they may have said no meanwhile
-        if self.say_failed or missed:
+        missed = self.gap_at > asked[0].began  # they may have said no meanwhile
+        if self.say_failed or self.cut_at:
             why = (
                 "Something they said may not have been heard."
-                if missed
+                if self.cut_at
                 else "Your say-back could not be spoken."
             )
             self._not_passed(request_id, words, why)
             self.tell.append(NOT_SENT)
             return
         before = [f"{who}: {text}" for who, text, _ in self.lines]
-        context = "Begin the spoken answer with what it answers: they may be on another matter."
+        context = (
+            "The helper already acknowledged this aloud. Skip the start note. "
+            "Do not recap the request. For confirmed delivery alone say just 'Viety.' "
+            "Otherwise give only the answer or what's new, including any different "
+            "interpretation, additions, uncertainty, failure or question. "
+            "If the talk has moved on, name the topic in a few words. Repeat when asked."
+        )
         context = f"The helper read it as: {voice_facts.clip(passed[PASS], 300)} {context}"
         earlier = " / ".join(before)[-(CONTEXT_CHARS - len(context)) :]
         request = Request(
@@ -1588,7 +1810,10 @@ class Conversation:
         else:
             request.said = [SAY_BACK.format(words=words)]
         self._drop_offer("They asked for something else.")
-        self._stand(request)
+        if missed:
+            self._offer_gap(request)
+        else:
+            self._stand(request)
 
     def _stand(self, request: Request) -> None:
         """A request said back, or being said back: it goes after the quiet."""
@@ -1624,6 +1849,40 @@ class Conversation:
     def _say_back_played(self, request: Request) -> None:
         request.boundary = self.received + bool(self.rest)
 
+    def _audio_gap(self, why: str) -> None:
+        self.gap_at = self.received + bool(self.rest)
+        if self.offer:
+            if self.offer.last in self.out:  # count a spoiled question once, not every frame
+                self.offer.spoiled += 1
+                if self.offer.spoiled >= MAX_FAILURES:
+                    self._drop_offer(why)
+                    self.tell.append(NOT_SENT)
+                    return
+            self._offer_gap(self.offer)
+            return
+        request = self.request or self.held
+        if self.family_name:
+            # What was heard in full goes (#6363), unless somebody began to speak after it:
+            # that may have been a no, also to words still being written (``_pass_on``).
+            if self.speaking or self.loud >= START_FRAMES:
+                self.cut_at = self.received
+            if self.held or self.cut_at:
+                self._cancel(why)
+            return
+        if request is None:
+            return
+        self.request = self.held = None
+        self._offer_gap(request)
+
+    def _offer_gap(self, request: Request) -> None:
+        """Leave the send path before asking. An outstanding history read must go stale."""
+        if self.offer is request and not request.last and request.question == GAP_OFFER:
+            return
+        request.last, request.boundary = 0, None
+        request.question, request.asked = GAP_OFFER, False
+        self.offer = request
+        self._save()
+
     def _keep_offer(self) -> None:
         """The connection is lost: a request not yet sent is asked about again, not dropped
         (#5959). One that is a bare yes or no and lost what it answered is dropped."""
@@ -1646,24 +1905,27 @@ class Conversation:
             self._not_passed(offer.id, offer.words, why)
             self._save()
 
-    def _answer_offer(self, asked: list[Phrase]) -> bool:
-        """Their words after ``OFFER``: a plain yes says it back and sends it, as a request
-        taken now (True). Anything else drops it; a new request in them goes on as usual."""
-        offer, words = self.offer, " ".join(phrase.plain for phrase in asked)
-        if offer is None:
-            return False
+    def _answer_offer(self, offer: Request) -> bool:
+        """Consume a confirmation here so the talker cannot relay it as a new order."""
+        words = " ".join(p.plain for p in self.pending)
         if not plain_yes(words):
             self._drop_offer("They did not say yes to sending it.")
-            return False
-        if self.gap_at > asked[0].at or self.say_failed:  # they may have said more, or no
-            self._drop_offer("Their yes or its say-back may not have been heard.")
-            self.tell.append(NOT_SENT)
+            return all(bare_answer(p.plain) or plain_yes(p.plain) for p in self.pending)
+        self._drop_turn()
+        self._cut("They answered the question.")
+        if (
+            offer.boundary is None
+            or self.pending[0].began < offer.boundary
+            or any(
+                p.sent != p.plain or (p.alternative and not plain_yes(p.alternative))
+                for p in self.pending
+            )
+        ):
+            self._offer_gap(offer)
             return True
         self.offer = None
-        said = [line.text for line in self.spoken]
-        offer.said = said or [SAY_BACK.format(words=offer.plain)]
-        offer.last = self.spoken[-1].n if said else 0
-        offer.boundary, offer.state, offer.asked = None, "held", False
+        offer.said = [SAY_BACK.format(words=offer.plain)]
+        offer.last, offer.boundary, offer.state, offer.asked = 0, None, "held", False
         offer.at, offer.told = time.monotonic(), list(self.follow)
         self._stand(offer)
         self._save()
@@ -1717,18 +1979,18 @@ class Conversation:
                 break
             if request.heard is None or history.unchanged():
                 break
-        request.state = "held"
         # Speech may have begun meanwhile: it took the request back, or is about to.
         if self.request is not request or request.boundary != boundary or self.closed:
             return
+        request.state = "held"
         if not self._silent_since(boundary):
             return
         heard = request.heard
         stands = history is not None and history.unchanged()
         if heard and not (stands and history.newest_is(heard)):
-            if stands and history.holds(heard) and not bare_answer(request.words):
-                # Words that say what they answer still answer the reply heard when the chat
-                # wrote after it meanwhile, a start note or a turn already running (#5961);
+            if stands and history.holds(heard):
+                # They still answer the reply heard when the chat wrote after it meanwhile, a
+                # start note or a turn already running (#5961), also with a bare yes (#6347);
                 # the deck chat is told which reply that was, since it is not its newest.
                 request.context = f"{request.context} {answered_earlier(heard)}"
                 await self._attempt(request, history.unchanged)
@@ -1768,7 +2030,7 @@ class Conversation:
         return not self.taken and self.store.holder() == self.id
 
     async def _deliver(self, request: Request, unchanged: Callable[[], bool]) -> None:
-        text = f"{request.words}\n\n{talk_line(request.context, TALK_LINE)}\n\n{VOICE_LINE_FI}"
+        text = f"{request.words}\n\n{talk_line(request.context, TALK_LINE)}\n\n{ASK_VOICE_LINE_FI}"
         if self.family_name:
             text = f"{request.words}\n\n{VOICE_LINE_FI}"
         sending = asyncio.ensure_future(
@@ -1915,9 +2177,7 @@ class Conversation:
         async with self.busy:
             self.turn += 1
             turn, self.spoken = self.turn, []
-            reading = Reading(leg, reply, paragraph, [])
-            if self.offer is not None and self.offer.asked:  # a yes now may answer this one
-                self._drop_offer("A deck chat message was read before their answer.")
+            reading = Reading(leg, reply, paragraph, [], self.read_to)
             for sentence in sentences(paragraph.removeprefix(SPOKEN_MARK)):
                 if not _speakable(sentence):
                     continue
@@ -1986,6 +2246,16 @@ class Conversation:
             and not self.busy.locked()
         )
 
+    def _answer_time(self) -> bool:
+        """The last thing said asked something: the deck chat's next reply waits until they
+        answered or it stopped listening (#6347). With the microphone off nobody can."""
+        return (
+            not self.resting
+            and self.off_at is None
+            and any("?" in line.text for line in self.spoken)
+            and time.monotonic() - self.last_played < QUIET_S
+        )
+
     async def _ticker(self) -> None:
         while not self.closed:
             await asyncio.sleep(TICK_S)
@@ -2013,7 +2283,14 @@ class Conversation:
             return
         if self.tell:
             await self._say_own(self.tell.pop(0))
-        elif self.correct:
+        elif self.offer and not self.offer.asked and not self.pending:
+            if self.ear is None or self.off_at is not None:
+                return
+            if not self.resting and (self.sound_from is None or self._late()):
+                return
+            offer = self.offer
+            await self._say_own(offer.question.format(words=offer.plain), offer)
+        elif self.correct and not self.offer:
             self._answer()
         elif self.nudge_at and now > self.nudge_at:
             self.nudge_at = 0  # asked once: three dots now mean noise
@@ -2022,7 +2299,12 @@ class Conversation:
                 "words. Only noise: three dots."
             )
             self._answer()
-        elif now >= self.next_read and not self.pending and now - self.last_played > CALM_S:
+        elif (
+            now >= self.next_read
+            and not self.pending
+            and now - self.last_played > CALM_S
+            and not self._answer_time()
+        ):
             self.next_read = now + (REST_READ_EVERY_S if self.resting else READ_EVERY_S)
             await self._look_at_chat()
 

@@ -1,0 +1,25 @@
+{# What a chat or a Work has running or scheduled (#6137). `listed` = BackgroundList, its rows
+   already in words a page may show; `owner` = "this chat" or "this Work". #}
+{% macro rows(entries) %}
+<ul class="bg-rows">
+  {% for entry in entries %}
+  <li class="bg-row">
+    <div class="bg-head"><span class="bg-name">{{ entry.title }}</span>
+      <span class="bg-state bg-{{ entry.tone }}">{{ entry.state }}</span></div>
+    <div class="bg-facts">{{ entry.kind }}
+      {%- for name, value in entry.facts %} · {% if name %}{{ name }} {% endif %}
+      {%- if value is string %}{{ value }}{% else %}<time datetime="{{ value.isoformat() }}" title="{{ value | chat_time_title }}">{{ value | chat_time }}</time>{% endif %}
+      {%- endfor %}</div>
+    <div class="bg-facts">
+      {%- if entry.chat_path %}<a href="{{ entry.chat_path }}">{{ entry.chat_title }}</a>{% else %}{{ entry.chat_title }}{% endif %}
+      {%- for label, href in entry.works %}{% if entry.chat_title or not loop.first %} · {% endif %}<a href="{{ href }}">{{ label }}</a>{% endfor %}</div>
+  </li>
+  {% endfor %}
+</ul>
+{% endmacro %}
+{% for name in listed.unread %}<p class="bg-note bg-bad" role="status">Could not read {{ name }}.</p>{% endfor %}
+{% if listed.active %}{{ rows(listed.active) }}
+{% elif not listed.unread %}<p class="bg-note">Nothing of {{ owner }} is running or scheduled in the background.</p>{% endif %}
+{% if listed.ended %}<h3 class="bg-title">Ended lately</h3>{{ rows(listed.ended) }}{% endif %}
+<p class="bg-note">Read at {{ listed.read_at | chat_time }}
+  <button type="button" class="chip" hx-get="{{ refresh_url }}" hx-target="closest .bg-body" hx-swap="innerHTML">Refresh</button></p>

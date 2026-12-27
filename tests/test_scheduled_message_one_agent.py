@@ -26,7 +26,9 @@ from agentdeck.scheduled_messages import (
     MAYBE_SENT_REASON,
     MEMORY_WAKE_MOVED,
     MEMORY_WAKE_SOURCE_PREFIX,
+    OLD_AGENT_NOT_LOADED_REASON,
     OUTCOME_LIMIT,
+    OUTCOME_LOOK,
     REPEAT_LIMIT,
     RUNTIME_HOLD,
     SCHEDULED_BATCH_PREFIX,
@@ -407,6 +409,97 @@ async def test_an_older_agent_never_stands_in_for_the_newest(tmp_path, loaded):
         assert deck.row(name).reason == AGENT_NOT_LOADED_REASON
     for shown in deck.store.load_visible_scheduled_messages(deck.chat_id):
         assert ">Not sent</span>" in _held_html(shown)
+
+
+@pytest.mark.parametrize("held", [(), (OLD,)])
+@pytest.mark.parametrize("begun", [False, True])
+async def test_a_message_brings_back_the_agent_the_deck_let_go(tmp_path, held, begun):
+    """#6322 A1, A2, A4: a finished Work's chat is not in memory, and nobody opens it."""
+    deck = _Deck(tmp_path)
+    deck.begun(NEW) if begun else deck.save()
+    deck.exited.add("gone")
+    asked = []
+
+    async def load(leg):
+        asked.append(leg)
+        process.loaded.add(leg)
+
+    process = deck.process("two", *held, load_leg=load)
+    await _pass(process)
+    assert asked == [NEW]
+    assert process.injector.sent == [(NEW, "m1")]
+    assert deck.row().state == "delivered"
+
+
+async def test_gathered_messages_bring_back_their_agent(tmp_path):
+    """#6322 A5: the deck chat's messages, which go together."""
+    deck = _Deck(tmp_path)
+    for name in ("work-message:1", "work-message:2"):
+        deck.save(name)
+
+    async def load(leg):
+        process.loaded.add(leg)
+
+    process = deck.process("one", OLD, gathers=lambda _chat: True, load_leg=load)
+    await _pass(process)
+    ((leg, _batch),) = process.injector.sent
+    assert leg == NEW
+
+
+async def test_a_message_cancelled_while_its_agent_loads_is_not_sent(tmp_path):
+    """#6322 A6."""
+    deck = _Deck(tmp_path)
+    deck.save()
+
+    async def load(leg):
+        assert process.service.cancel("m1", deck.chat_id)
+        process.loaded.add(leg)
+
+    process = deck.process("one", load_leg=load)
+    await _pass(process)
+    assert process.injector.sent == [] and deck.row().state == "cancelled"
+
+
+async def test_a_failed_load_is_tried_again_in_a_quiet_chat(tmp_path):
+    """#6322 A7: nothing else happens in the chat, so the clock itself must ask again."""
+    deck = _Deck(tmp_path)
+    deck.save()
+    asked = []
+
+    async def load(leg):
+        asked.append(leg)
+        if len(asked) == 2:
+            process.loaded.add(leg)
+
+    process = deck.process("one", load_leg=load)
+    await _pass(process)
+    assert process.injector.sent == []
+    wait = process.service.next_due(datetime.now(UTC)) - datetime.now(UTC)
+    assert timedelta(seconds=50) < wait <= OUTCOME_LOOK
+    _time_passes(process)
+    await _pass(process)
+    assert process.injector.sent == [(NEW, "m1")]
+
+
+async def test_an_agent_that_cannot_be_loaded_ends_as_not_sent(tmp_path):
+    """#6322 A3, with a row that failed under the older words, which still shows."""
+    deck = _Deck(tmp_path)
+    deck.save()
+    deck.save("old")
+    assert deck.store.fail_waiting_scheduled_message("old", OLD_AGENT_NOT_LOADED_REASON)
+
+    async def load(_leg):
+        return None
+
+    process = deck.process("one", load_leg=load)
+    await _pass(process)
+    assert deck.row().state == "scheduled"
+    _time_passes(process, limit=True)
+    await _pass(process)
+    assert process.injector.sent == []
+    assert (deck.row().state, deck.row().reason) == ("failed", AGENT_NOT_LOADED_REASON)
+    shown = deck.store.load_visible_scheduled_messages(deck.chat_id)
+    assert {row.id for row in shown} == {"m1", "old"}
 
 
 async def test_an_expired_begun_message_keeps_its_time_to_find_the_receipt(tmp_path):

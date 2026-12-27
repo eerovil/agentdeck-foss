@@ -218,6 +218,9 @@ async def test_the_chat_page_links_its_live_prototype_once_there_is_one(tmp_path
         after = await client.get(f"/sessions/{KEY}")
         assert f'href="/live/{KEY}"' in after.text
         assert "live-diagram-link" not in after.text
+        # In sight above the transcript, not behind the ⋯ (#6054).
+        links = after.text.split('<div class="detail-links">')[1]
+        assert "live-prototype-link" in links.split('<div class="transcript-stage">')[0]
         # A diagram gets its own chip, opening the page on it (#3827).
         chat = app.state.app_state.chat_identity_key(KEY)
         drawn = tmp_path / "w" / "docs" / "diagrams" / "a.md"

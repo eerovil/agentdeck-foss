@@ -153,24 +153,21 @@ def test_a_run_stops_at_a_persons_step_with_what_to_ask_and_what_to_run(monkeypa
 
 
 def test_on_macos_the_services_are_launchd_agents(tmp_path, monkeypatch):
-    """macOS has no systemd: the web supervisor, the runtime, the Work services (#4454) and
-    the poller instance become launchd agents with the PATH Homebrew's tools need, loaded
+    """macOS has no systemd: the web supervisor, the runtime and the Work services (#4454)
+    become launchd agents with the PATH Homebrew's tools need, loaded
     fresh on a rerun; the repair adds only a job launchd is not running."""
     import plistlib
     import subprocess
 
     from agentdeck import launchd
 
-    repo, root = Path("/opt/agentdeck"), tmp_path / "poller"
-    jobs = [
-        *launchd.deck_jobs(repo, tmp_path),
-        launchd.poller_job(repo, tmp_path, root, "agent-tasks"),
-    ]
+    repo = Path("/opt/agentdeck")
+    jobs = launchd.deck_jobs(repo, tmp_path)
     calls: list[list[str]] = []
 
     def run(command):
         calls.append(command)
-        failed = command[1] == "bootstrap" and command[-1].endswith("poller.agent-tasks.plist")
+        failed = command[1] == "bootstrap" and command[-1].endswith("agentdeck.services.plist")
         return subprocess.CompletedProcess(command, 5 if failed else 0, "", "Input/output error")
 
     failures = launchd.install(jobs, tmp_path, run=run)
@@ -184,15 +181,6 @@ def test_on_macos_the_services_are_launchd_agents(tmp_path, monkeypatch):
     ]
     assert web["KeepAlive"] is True
     assert "/opt/homebrew/bin" in web["EnvironmentVariables"]["PATH"].split(":")
-    poller = plistlib.loads((agents / "com.agentdeck.poller.agent-tasks.plist").read_bytes())
-    assert poller["ProgramArguments"][1:] == [
-        "/opt/agentdeck/scripts/poller_wake.py",
-        "--root",
-        str(root),
-        "--instance",
-        "agent-tasks",
-    ]
-    assert poller["StartInterval"] == 120
     services = plistlib.loads((agents / "com.agentdeck.services.plist").read_bytes())
     assert services["ProgramArguments"] == ["/opt/agentdeck/.venv/bin/agentdeck", "services"]
     assert services["KeepAlive"] is True
@@ -200,8 +188,8 @@ def test_on_macos_the_services_are_launchd_agents(tmp_path, monkeypatch):
     assert services["EnvironmentVariables"]["GIT_TERMINAL_PROMPT"] == "0"
     assert services["StandardOutPath"] == str(tmp_path / "Library/Logs/agentdeck/services.log")
     assert "XDG_RUNTIME_DIR" not in services["EnvironmentVariables"]  # the web's socket path
-    assert [c[1] for c in calls] == ["bootout", "bootstrap"] * 4
-    assert len(failures) == 1 and "poller.agent-tasks" in failures[0]
+    assert [c[1] for c in calls] == ["bootout", "bootstrap"] * 3
+    assert len(failures) == 1 and "agentdeck.services" in failures[0]
 
     # A Mac set up before the services job: only that one is installed, nothing is unloaded.
     (agents / "com.agentdeck.services.plist").unlink()
@@ -405,7 +393,6 @@ def test_the_services_find_tools_kept_outside_the_system_folders(tmp_path, monke
     dropins = sorted(tmp_path.glob("*.service.d/agentdeck-init-path.conf"))
     assert [d.parent.name for d in dropins] == [
         "agentdeck-codex.service.d",
-        "agentdeck-poller@.service.d",
         "agentdeck-services.service.d",
         "agentdeck.service.d",
     ]
@@ -454,3 +441,36 @@ def test_a_mac_process_raises_its_open_file_limit(monkeypatch):
     for _ in range(3):
         raise_open_file_limit()
     assert seen == [(8192, unlimited), (1024, 1024)]
+
+
+def test_a_project_is_turned_on_without_a_timer_and_a_rerun_ends_an_old_one(tmp_path, monkeypatch):
+    """P15: a fresh install and a rerun over one from before #6096 end the same way."""
+    import subprocess
+    from types import SimpleNamespace
+
+    root, projects = tmp_path / "poller", tmp_path / "projects"
+    monkeypatch.setattr(setup_init, "PROJECTS", projects)
+    monkeypatch.setattr(setup_init.poller_host, "DEFAULT_ROOT", str(root))
+    stopped, asked = [], []
+    monkeypatch.setattr(setup_init.poller_host, "stop_old_timer", stopped.append)
+    code = 78
+
+    def run(argv, **_):
+        asked.append(argv[2])
+        return subprocess.CompletedProcess(argv, code, "", "no such checkout")
+
+    monkeypatch.setattr(setup_init.subprocess, "run", run)
+    answers = SimpleNamespace(owner="alice", repo="Agent-Tasks", full="alice/Agent-Tasks")
+    instance = root / "instances" / "agent-tasks"
+
+    with pytest.raises(setup_init.SetupError, match="no such checkout"):
+        setup_init.step_project(answers, tmp_path / "clone", "claude_code:main")
+    assert not (instance / "poller.toml").exists() and stopped == []
+
+    code = 0
+    for _run in range(2):
+        setup_init.step_project(answers, tmp_path / "clone", "claude_code:main")
+    assert asked == ["set-up"] * 3
+    assert (instance / "poller.toml").readlink() == projects / "agent-tasks" / "poller.toml"
+    assert poller_config.inspect(instance / "poller.toml", instance / "overlay.toml").ok
+    assert stopped == ["agent-tasks"] * 2

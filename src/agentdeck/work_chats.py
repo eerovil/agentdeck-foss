@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Iterable, Mapping
+from collections import Counter
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, fields
 from datetime import UTC, datetime
 from functools import cached_property
@@ -21,6 +22,7 @@ from .work_attention import ISSUE_CLOSED, NEEDS_ANSWER, START, UNSTARTED
 from .work_facts import MERGED
 from .work_overview import WorkCard
 from .work_story import FINISHED, IN_PROGRESS, NEEDS_YOU, FrontRow, FrontSections
+from .work_tree import finish_only, working_now
 
 # What a row is, which draws its face, its line and the chip that lists it.
 ASK = "ask"  # asks a question
@@ -30,7 +32,6 @@ RUN = "run"
 WAIT = "wait"  # waits on something automatic, or has nothing current
 TEST = "test"  # a person tests it before the merge
 LIVE = "live"  # merged, its live check still to come
-TRY = "try"  # live, and only a person can see whether it works
 DONE = "done"
 PARK = "park"
 # The states that fold once nothing has moved for ``work_story.IDLE_AFTER`` (#6047): the ones
@@ -50,6 +51,25 @@ _ENDED = re.compile(
 )
 
 
+# An epic's open sub-issues, in the order its folder lists them (#6122): the kinds are the Work
+# page's own (``work_tree.TreeLine.kind``), the colours this page's.
+OPEN_KINDS = ("you", "working", "waiting")
+MAX_PARTS = 8  # how many a folder lists; its last line counts the rest
+
+
+@dataclass(frozen=True)
+class ChatPart:
+    """One open sub-issue in an epic's folder (#6122)."""
+
+    work_id: str
+    label: str  # "#n", or "repo#n" in another repository
+    title: str
+    line: str
+    kind: str
+    href: str
+    chat_href: str
+
+
 @dataclass(frozen=True)
 class ChatRow:
     work_id: str
@@ -60,7 +80,7 @@ class ChatRow:
     emoji: str
     title: str
     state: str
-    label: str  # the bold start of the line: the question, "Try it:", what it waits for
+    label: str  # the bold start of the line: the question, what it waits for
     line: str
     foot: str
     at: datetime | None  # the row's place in the list and the time it shows
@@ -81,6 +101,21 @@ class ChatRow:
     # When a child leads the row, Start acts on that child, not its parent.
     start_href: str = ""
     start: ActionButton | None = None
+    # An epic (#6122): how many sub-issues are of each kind, which draws the bar and is empty
+    # for every other Work, and the open ones its folder lists.
+    tally: tuple[tuple[str, int], ...] = ()
+    parts: tuple[ChatPart, ...] = ()
+
+    @property
+    def open_parts(self) -> int:
+        return sum(count for kind, count in self.tally if kind != "done")
+
+    @property
+    def rest(self) -> str:
+        """The folder's last line: what it does not list."""
+        more, done = self.open_parts - len(self.parts), dict(self.tally).get("done", 0)
+        words = (f"{more} more open" if more else "", f"{done} done" if done else "")
+        return " · ".join(word for word in words if word)
 
     @cached_property
     def revision(self) -> str:
@@ -109,8 +144,6 @@ def state_of(row: FrontRow) -> str:
     if row.section == IN_PROGRESS:
         if row.parked:
             return PARK
-        if row.trying:
-            return TRY
         if row.testing:
             return TEST
         if row.live:
@@ -153,8 +186,6 @@ def _says(row: FrontRow, state: str) -> tuple[str, str]:
         if state == ASK:
             return bare or row.status.headline, ""
         return getattr(row.attention, "label", "") or row.status.headline, bare
-    if state == TRY:
-        return "Try it:", re.sub(r"^.*?Try it: ?", "", _LEAD.sub("", line)) or said
     if state == TIDY:
         return getattr(row.attention, "label", ""), said
     if state == DONE and not said:
@@ -171,22 +202,62 @@ def _says(row: FrontRow, state: str) -> tuple[str, str]:
 def _foot(row: FrontRow, state: str) -> str:
     until = _UNTIL.search(row.line) if state not in {ASK, RUN} else None
     steps = row.card.for_person
-    return " · ".join(
-        part
-        for part in (
-            row.card.project,
-            f"next look {until[1]}" if until else "",
-            row.progress,
-            f"✋ {steps} for you" if steps else "",
+    look = f"next look {until[1]}" if until else ""
+    asks = f"✋ {steps} for you" if steps else ""
+    found = (row.card.project, look, asks)
+    if row.progress:  # beside the bar the line is short: what matters most is cut last (#6122)
+        found = (row.progress, asks, look, row.card.project)
+    return " · ".join(part for part in found if part)
+
+
+def _part_kind(part: FrontRow, held: Collection[str]) -> str:
+    if part.section == FINISHED or finish_only(part):
+        return "done"
+    if part.section == NEEDS_YOU and part.card.work_id not in held:
+        return "you"
+    return "working" if working_now(part) else "waiting"
+
+
+def _folder(row: FrontRow) -> tuple[tuple[tuple[str, int], ...], list[ChatPart]]:
+    """An epic's tally and the open sub-issues it lists (#6122).
+
+    GitHub counts the direct sub-issues only, and those with no Work too, while the row folds in
+    nested ones: whichever says more are open is right, and what no Work tells of waits."""
+    if row.counts is None and not row.children:
+        return (), []
+    kinds = [(_part_kind(part, row.held), part) for part in row.children]
+    count = Counter(kind for kind, _ in kinds)
+    listed = sum(count[kind] for kind in OPEN_KINDS)
+    done, total = row.counts or (count["done"], len(kinds))
+    count["done"] = done
+    count["waiting"] += max(0, total - done - listed)
+    home = row.card.source_label.rpartition("#")[0]
+
+    def part_of(kind: str, part: FrontRow) -> ChatPart:
+        repository, _, number = part.card.source_label.rpartition("#")
+        state = state_of(part)
+        label, line = _says(part, state)
+        if part.card.work_id in row.held:
+            label = "Waits for another ticket"
+        return ChatPart(
+            work_id=part.card.work_id,
+            label=f"{'' if repository == home else repository.rpartition('/')[2]}#{number}",
+            title=part.card.title,
+            line="Working" if kind == "working" else label or line,
+            kind=kind,
+            href=part.card.href,
+            chat_href=part.card.chat_href,
         )
-        if part
-    )
+
+    parts = [part_of(kind, part) for kind in OPEN_KINDS for own, part in kinds if own == kind]
+    tally = tuple((kind, count[kind]) for kind in ("done", *OPEN_KINDS) if count[kind])
+    return tally, parts
 
 
 def _speakers(row: FrontRow) -> tuple[WorkCard, ...]:
-    """The Works whose replies make the row unread: while a tap opens a sub-issue's chat
-    (#5793), that one alone, so opening the row always reads it."""
-    return (row.card, row.actor) if row.opens is row.card else (row.opens,)
+    """The Works whose replies make the row unread: its own and the sub-issue whose words it
+    shows. Opening the row, which opens its own Work (#6230), reads both."""
+    return (row.card, row.actor)
 
 
 def _said(row: FrontRow) -> list[datetime]:
@@ -231,12 +302,20 @@ def chat_row(
     start = None
     if row.section == NEEDS_YOU and row.attention and START in row.attention.actions:
         start = next(button for button in row.buttons if button.action == START)
+    tally, parts = _folder(row)
+    if row.lead and row.section == NEEDS_YOU:
+        # Keep the named child reachable even when the folder cuts off its list.
+        parts.sort(key=lambda part: part.work_id != row.actor.work_id)
+        line = f"{row.lead_ref}: {label}" if state == ASK and label else row.line
+        label = row.headline
     return ChatRow(
+        tally=tally,
+        parts=tuple(parts[:MAX_PARTS]),
         start=start,
         start_href=row.actor.href if start else "",
         work_id=card.work_id,
         href=card.href,
-        chat_href=row.opens.chat_href,
+        chat_href=card.chat_href,
         project=card.project,
         source=card.source_label,
         emoji=card.emoji,

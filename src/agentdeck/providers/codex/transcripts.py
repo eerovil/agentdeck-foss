@@ -20,7 +20,7 @@ from pathlib import Path
 
 from ...images import SUPPORTED_IMAGE_MEDIA_TYPES
 from ...models import TokenTotals, TranscriptEvent, question_parts
-from ..instructions import strip_session_guide
+from ..session_guide_markers import strip_session_guide
 from ..transcript_reader import (
     AGENT_TEXT,
     PROMPT,

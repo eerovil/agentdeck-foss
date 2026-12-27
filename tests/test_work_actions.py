@@ -17,10 +17,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from test_work_attention import ORG, PR, PRESS, STOPPED_CHAT, WORK, _ask, _row
+from test_work_attention import ORG, PR, PRESS, WORK, _ask, _row
 from test_work_attention import _work as _work_of
 
-from agentdeck import chat_review, gh_cli
+from agentdeck import gh_cli
+from agentdeck.config import WorkControllerConfig
 from agentdeck.work_actions import (
     RECENT_ACTION_S,
     RETIRED_ACTIONS,
@@ -30,9 +31,16 @@ from agentdeck.work_actions import (
     buttons,
     plan,
     recent_press,
-    tried_buttons,
 )
-from agentdeck.work_attention import operator_attention
+from agentdeck.work_attention import WORK_ERROR, OperatorAttention, operator_attention
+from agentdeck.work_controller.view import (
+    COLD,
+    NOT_RUN,
+    UNREACHABLE,
+    Blocker,
+    ControllerView,
+    unknown,
+)
 from agentdeck.work_overview import work_href
 from agentdeck.work_story import work_status
 
@@ -44,11 +52,6 @@ def _idle(**extra):
     return _work_of(**extra)
 
 
-def _stopped(**extra):
-    """A Needs retry Work: a chat on it stopped, and nothing restarts it by itself."""
-    return _work_of(attention=(STOPPED_CHAT,), **extra)
-
-
 def _ready(**extra):
     """A Controller Work waiting on the owner's Merge press of Ready 3 (#5826)."""
     return _work_of(blockers=(PRESS,), ready=3, **extra)
@@ -57,15 +60,6 @@ def _ready(**extra):
 def _unstarted(**extra):
     """An open issue no agent works on (#3558): Start agent, or Close issue (#3562)."""
     return replace(_work_of(**extra), start_label="agent")
-
-
-TRY = ("try it live", WORK.work_id, "owner", "try it in the app")
-
-
-def _tried(**extra):
-    """A merged Controller Work whose agent asked a person to try it live (#4210, #5826)."""
-    extra.setdefault("rows", {PR.lower(): _row("merged")})
-    return _work_of(blockers=(TRY,), **extra)
 
 
 def _planned(work, action: str):
@@ -80,24 +74,6 @@ def test_close_makes_one_fixed_write_on_the_source_issue():
     assert (step.kind, step.issue, step.body) == ("close", ISSUE, "completed")
 
 
-def test_it_works_is_offered_only_while_the_controller_asks_for_a_try():
-    """#4210, #5826: one press, no confirm; Doesn't work is only a link to its chat."""
-    work = _tried()
-
-    (bad,) = tried_buttons(work)
-
-    assert (bad.action, bad.href) == ("tried_bad", work.href)
-    (on_page,) = tried_buttons(work, page=True, chat=("k", "/chats/x"))
-    assert (on_page.href, on_page.chat_key) == ("/chats/x", "k")
-    # With no chat to tell it to, the page adds nothing beside It works.
-    assert tried_buttons(work, page=True) == ()
-    assert tried_buttons(_idle()) == ()
-    # It works is the Controller's press alone; the old close-the-issue path is gone (#5826).
-    for other in (work, _idle(), _ready()):
-        with pytest.raises(Refused):
-            plan("tried_ok", other, operator_attention(other, work_status(other)))
-
-
 def test_merge_is_a_confirmed_form():
     """#2324: Merge no longer hands `/merge` to GitHub; it is one press, and it asks first."""
     work = _ready()
@@ -110,7 +86,7 @@ def test_merge_is_a_confirmed_form():
 
 
 def test_the_writes():
-    assert WRITES == {"close", "merge", "start", "tried_ok"}
+    assert WRITES == {"close", "merge", "start"}
 
 
 @pytest.mark.parametrize(
@@ -149,8 +125,7 @@ def test_the_row_and_the_page_offer_the_same_controls():
     assert [b.action for b in row] == ["merge", "open"]
     # Open would only open the Work page, so the page itself does not offer it (#5899).
     assert [b.action for b in page] == ["merge"]
-    parked = _stopped()
-    attention = operator_attention(parked, work_status(parked))
+    parked, attention = _idle(), OperatorAttention(WORK_ERROR, "", ("inspect",))
     assert [b.action for b in buttons(parked, attention)] == ["inspect"]
     # Inspect opens the Work page, so the Work page itself does not offer it.
     assert buttons(parked, attention, page=True) == ()
@@ -239,7 +214,7 @@ def _closable_app(tmp_path, monkeypatch, **kwargs):
 @pytest.mark.parametrize("action", sorted(RETIRED_ACTIONS))
 def test_a_retired_press_is_refused_before_its_reservation(tmp_path, monkeypatch, action):
     """#5829 P0-02: the Work controller that ran these presses is gone, so a stale control or
-    a replayed press records and sends nothing: Merge and It works, still Work actions, answer
+    a replayed press records and sends nothing: Merge, still a Work action, answers
     unavailable; the rest are no Work action any more (#5826)."""
     app, gh, _ = _route_app(tmp_path, monkeypatch, _ready)
 
@@ -479,18 +454,20 @@ def test_close_is_confirmed_unless_the_works_merges_are_done():
     asks = "Close this Work's issue on GitHub?"
     assert confirm(_unstarted()) == confirm(_no_pulls_open()) == asks
     assert confirm(_merged_open()) == ""
+    # Merged, but the agent still owes the live check (#6119); a failed close is the person's.
+    for cause, party, expected in (
+        ("live check pending", "agent", asks),
+        ("live check failed", "agent", asks),
+        ("close unknown", "owner", ""),
+        ("close refused", "owner", ""),
+    ):
+        view = ControllerView(True, "blocked", (Blocker(cause, WORK.work_id, party, "next"),))
+        assert confirm(replace(_merged_open(), controller=view)) == expected, cause
+    assert confirm(replace(_merged_open(), controller=ControllerView(True, "working"))) == ""
+    for why, expected in ((UNREACHABLE, asks), (COLD, asks), (NOT_RUN, "")):
+        assert confirm(replace(_merged_open(), controller=unknown(why))) == expected, why
     closed = tuple(replace(output, state="closed") for output in _merged_open().outputs)
     assert confirm(replace(_no_pulls_open(), outputs=closed)) == asks
-
-
-def test_it_works_without_a_controller_answer_is_refused_and_writes_nothing(tmp_path, monkeypatch):
-    """#5826: no Controller answer means no press, never the old close-the-issue way."""
-    app, gh, _ = _route_app(tmp_path, monkeypatch, _tried)
-
-    response = _post(_client(app), "tried_ok")
-
-    assert response.status_code == 503 and gh.calls == []
-    assert app.state.control_db.work_live_check(WORK.work_id) is None
 
 
 @pytest.mark.parametrize("action", ["start", "close"])
@@ -525,7 +502,6 @@ def test_a_cross_site_press_is_refused(tmp_path, monkeypatch, headers):
 def test_a_replayed_press_answers_with_what_it_did_and_writes_once(tmp_path, monkeypatch, action):
     app, gh, holder = _closable_app(tmp_path, monkeypatch)
     holder["card"] = replace(holder["card"], start_label="claude")
-    monkeypatch.setattr(chat_review, "open_review", None)  # never reached
     client = _client(app)
 
     first = _post(client, action)
@@ -629,6 +605,16 @@ def test_the_work_page_shows_the_controls_and_the_last_press(tmp_path, monkeypat
     assert f'hx-post="{URL}"' in status and 'value="close"' in status
     assert 'hx-confirm="Close this Work' in status
     assert 'data-work-last-action="close"' in status and f"Closed {ISSUE}" in status
+    # Once the timeline has something newer, the old receipt goes (#6070); a failed one stays.
+    from agentdeck.work_timeline import Event, Row, Timeline
+
+    for newer, outcome, shown in ((-1, "done", True), (1, "done", False), (1, "failed", True),
+                                  (1, None, True)):
+        event = Event(press.reserved + timedelta(minutes=newer), "x", "Later", "agent")
+        later = replace(detail, timeline=Timeline(rows=(Row(event=event),)),
+                        last_action=replace(press, outcome=outcome))
+        drawn = dict(render_work_sections(app.state.templates, later))["status"]
+        assert ("data-work-last-action" in drawn) == shown
     # Nothing on the page copies or opens GitHub.
     assert "data-github-handoff" not in status and "new_comment_field" not in status
 
@@ -636,20 +622,30 @@ def test_the_work_page_shows_the_controls_and_the_last_press(tmp_path, monkeypat
 # --- in the browser ------------------------------------------------------------------------------
 
 
-def _retry_app(tmp_path, monkeypatch):
-    """A real Needs retry Work: its worker chat stopped, and nothing restarts it by itself."""
+def _held_app(tmp_path, monkeypatch):
+    """A real Release blocked Work: the Work Controller holds it for the owner."""
     from test_work_ui import WORK as UI_WORK
-    from test_work_ui import _add, _app, _attention, _insight
+    from test_work_ui import _add, _app, _hold
 
     from agentdeck.web import routes_works
 
     app = _app(tmp_path)
     worker = _add(app, "claude_code:test:worker", UI_WORK, title="Worker chat")
-    _attention(app, _insight(worker, "stalled"))
+    _hold(app, UI_WORK)
     monkeypatch.setattr(routes_works.shutil, "which", lambda name: "/usr/bin/gh")
     gh = _Gh()
     monkeypatch.setattr(gh_cli, "run_once", gh)
     return app, gh, worker
+
+
+def _chats_come_without_their_work(monkeypatch):
+    """A phone's chat shows its own Work buttons only when no Work sits above it (#6187)."""
+    from agentdeck.web import routes_pages
+
+    async def nothing(request, work_id, page):
+        return None
+
+    monkeypatch.setattr(routes_pages, "chat_page_work", nothing)
 
 
 async def _no_overflow(page, width: int, scope: str = "main") -> None:
@@ -658,6 +654,8 @@ async def _no_overflow(page, width: int, scope: str = "main") -> None:
         # column, and a column to the screen only through the board, which must fit.
         """([w, scope]) => [...document.querySelectorAll(scope + ' *')].filter(node => {
             if (!node.getClientRects().length) return false;
+            // A chat's page keeps its closed diff off the screen, for its slide.
+            if (node.closest('.session-diff')) return false;
             const lane = node.closest('.front-lane');
             if (lane === node) return false;
             const edge = lane ? lane.getBoundingClientRect().right : w;
@@ -666,6 +664,71 @@ async def _no_overflow(page, width: int, scope: str = "main") -> None:
         [width, scope],
     )
     assert overflow == []
+
+
+@pytest.mark.browser
+@pytest.mark.asyncio
+async def test_an_open_chats_merge_goes_while_its_agent_works(tmp_path, monkeypatch):
+    """#6126: Merge leaves an open chat page once the agent runs a turn, with no reload, and
+    comes back for the newest Ready. A press's answer outlives the update."""
+    from conftest import async_playwright
+    from test_web import _live_server
+    from test_work_ui import WORK as UI_WORK
+    from test_work_ui import _add, _app
+
+    from agentdeck.work_controller import view as cv
+
+    _chats_come_without_their_work(monkeypatch)
+    app = _app(tmp_path)
+    press = Blocker("needs Merge press", UI_WORK.work_id, "owner", "press Merge on the Work page")
+    ready = [3]
+
+    async def read(_app, _ids):
+        return None
+
+    monkeypatch.setattr(cv, "read_views", read)
+    monkeypatch.setattr(cv, "view_of", lambda _app, work_id: ControllerView(
+        known=True, status="waiting for Merge", blockers=(press,), ready_seq=ready[0]
+    ) if work_id == UI_WORK.work_id else None)
+    worker = "claude_code:test:worker"
+
+    async def turn(thinking):
+        _add(app, worker, UI_WORK, title="Worker chat", thinking=thinking)
+        await app.state.work_overview.refresh()
+
+    await turn(False)
+    shots = os.environ.get("AGENTDECK_SCREENSHOT_DIR")
+    async with _live_server(app) as base, async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        page = await browser.new_page(viewport={"width": 390, "height": 760},
+                                      service_workers="block")
+
+        async def shot(name):
+            if shots:
+                await page.screenshot(path=str(Path(shots) / f"issue-6126-{name}.png"))
+
+        await page.goto(base + f"/sessions/{worker}")
+        slot = page.locator("[data-session-work-actions]")
+        merge = slot.locator('button[data-front-action="merge"]')
+        await merge.wait_for()
+        await shot("1-ready")
+        await turn(True)
+        await merge.wait_for(state="detached")
+        assert not await slot.is_visible()  # empty, it takes no room
+        await shot("2-agent-works")
+        ready[0] = 4
+        await turn(False)
+        await slot.locator('input[name="confirmed"][value="4"]').wait_for(state="attached")
+        await shot("3-stopped")
+        # No services process here, so the press is refused; its answer stays all the same.
+        page.once("dialog", lambda dialog: dialog.accept())
+        await merge.click()
+        answer = slot.locator(".work-action-result > *").first
+        await answer.wait_for()
+        await turn(True)
+        await merge.wait_for(state="detached")
+        assert await answer.is_visible()
+        await browser.close()
 
 
 @pytest.mark.browser
@@ -679,6 +742,7 @@ async def test_a_work_chat_presses_its_works_button_on_a_phone_not_beside_the_wo
     from conftest import async_playwright
     from test_web import _live_server
 
+    _chats_come_without_their_work(monkeypatch)
     app, work, worker, _manual, _card = _closed_chat_app(tmp_path, monkeypatch)
     await app.state.work_overview.refresh()
     screenshot_dir = os.environ.get("AGENTDECK_SCREENSHOT_DIR")
@@ -720,7 +784,7 @@ async def test_a_needs_you_row_carries_no_action_and_swaps_in_place(
     from test_work_ui import WORK as UI_WORK
     from test_work_ui import _add
 
-    app, gh, _worker = _retry_app(tmp_path, monkeypatch)
+    app, gh, _worker = _held_app(tmp_path, monkeypatch)
     await app.state.work_overview.refresh()
     async with _live_server(app) as base, async_playwright() as playwright:
         browser = await playwright.chromium.launch()
@@ -730,13 +794,13 @@ async def test_a_needs_you_row_carries_no_action_and_swaps_in_place(
             "document.addEventListener('htmx:sseOpen', () => { window.__sseOpen = true; }, true)"
         )
         await page.goto(base + "/")
-        row = page.locator(f'#works-needs_retry [data-work-id="{UI_WORK.work_id}"]')
+        row = page.locator(f'#works-release_blocked [data-work-id="{UI_WORK.work_id}"]')
         await row.wait_for()
         await page.wait_for_function("() => window.__sseOpen === true")
         assert await row.locator("[data-front-action], form").count() == 0
-        assert await row.get_attribute("data-op-category") == "needs_retry"
-        group = page.locator('#works-needs_retry [data-front-group="needs_retry"]')
-        assert "Needs retry" in await group.text_content()
+        assert await row.get_attribute("data-op-category") == "release_blocked"
+        group = page.locator('#works-release_blocked [data-front-group="release_blocked"]')
+        assert "Release blocked" in await group.text_content()
         assert await row.locator(".fr-body").get_attribute("href") == work_href(UI_WORK.work_id)
         await _no_overflow(page, width)
         assert await page.evaluate("() => document.documentElement.scrollWidth") <= width
@@ -749,11 +813,11 @@ async def test_a_needs_you_row_carries_no_action_and_swaps_in_place(
         await app.state.work_overview.refresh()
         await page.wait_for_function(
             "([id, rev]) => { const el = document.querySelector("
-            "`#works-needs_retry [data-work-id=\"${id}\"]`);"
+            "`#works-release_blocked [data-work-id=\"${id}\"]`);"
             " return el && !el.__before && el.dataset.workRev !== rev; }",
             arg=[UI_WORK.work_id, before],
         )
-        group = page.locator('#works-needs_retry [data-front-group="needs_retry"]')
+        group = page.locator('#works-release_blocked [data-front-group="release_blocked"]')
         assert await group.count() == 1
         assert gh.calls == []
         await browser.close()
@@ -765,7 +829,8 @@ def _closed_chat_app(tmp_path, monkeypatch):
     from test_work_ui import WORK as UI_WORK
     from test_work_ui import _add, _closed
 
-    app, gh, worker = _retry_app(tmp_path, monkeypatch)
+    app, gh, worker = _held_app(tmp_path, monkeypatch)
+    app.state.config.work_controller = WorkControllerConfig()  # the Finish is an older Work's
     manual = _add(app, "claude_code:test:manual")
     _closed(app, {UI_WORK.number: datetime.now(UTC)})
     return app, UI_WORK, worker, manual, gh
@@ -794,7 +859,10 @@ async def test_a_work_chat_shows_its_works_buttons_under_the_chips(tmp_path, mon
 def test_a_work_chat_adds_nothing_before_the_works_are_read(tmp_path, monkeypatch):
     """Read from the front page's snapshot alone: before the first one, the chat is as it was."""
     app, _work, worker, _manual, _card = _closed_chat_app(tmp_path, monkeypatch)
-    assert "data-session-work-actions" not in _client(app).get(f"/sessions/{worker}").text
+    page = _client(app).get(f"/sessions/{worker}").text
+    # Only the empty slot the live updates fill (#6126).
+    row = page.split("data-session-work-actions", 1)[1].split('id="worker-exit-slot"', 1)[0]
+    assert "data-front-action" not in row
 
 
 def test_chat_work_actions_drops_links_to_the_same_chat(tmp_path):
@@ -814,7 +882,6 @@ def test_chat_work_actions_drops_links_to_the_same_chat(tmp_path):
     stub = SimpleNamespace(where_href="")
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(work_view, "work_status", lambda _card: stub)
-        patch.setattr(work_view, "waiting_story", lambda *_a: None)
         patch.setattr(work_view, "operator_attention", lambda *_a: object())
         patch.setattr(work_view, "buttons", lambda *_a, **_k: offered)
         named, shown = work_view.chat_work_actions(app, "w", ("/chats/c1", "/sessions/k"))

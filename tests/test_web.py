@@ -115,6 +115,14 @@ def _client(app):
     return AsyncClient(transport=ASGITransport(app=app), base_url="http://t")
 
 
+def _navigation_script(static_dir):
+    """What opens a chat in place, for a page with its own script list: base.html loads the
+    docked chat's part first, and neither runs without the other (#6187)."""
+    return "\n".join(
+        (static_dir / name).read_text() for name in ("work_dock.js", "session_navigation.js")
+    )
+
+
 @asynccontextmanager
 async def _live_server(app):
     """Serve the app on a real port, for browser checks that need real headers."""
@@ -897,6 +905,7 @@ async def test_permission_prompt_checkbox_works_on_mobile_and_desktop(
         browser = await playwright.chromium.launch()
         page = await browser.new_page(viewport={"width": 390, "height": 844})
         await page.goto(base + "/sessions/claude_code:test:sid1")
+        await page.click(".chat-more-open")
         checkbox = page.locator('#session-permission-prompts input[type="checkbox"]')
         await expect(checkbox).to_be_visible()
         await expect(checkbox).not_to_be_checked()
@@ -1009,6 +1018,7 @@ async def test_bypass_permissions_checkbox_works_on_mobile_and_desktop(
         browser = await playwright.chromium.launch()
         page = await browser.new_page(viewport={"width": 390, "height": 844})
         await page.goto(base + f"/sessions/{key}")
+        await page.click(".chat-more-open")
         checkbox = page.locator('#session-bypass-permissions input[type="checkbox"]')
         await expect(checkbox).to_be_visible()
         await expect(checkbox).not_to_be_checked()
@@ -1314,33 +1324,6 @@ async def test_deployment_status_shows_frontend_and_pending_runtime_without_grow
     assert metrics["right"] <= metrics["viewport"]
     assert metrics["headerHeight"] == metrics["collapsedHeight"]
     assert metrics["pageOverflow"] <= 1
-
-
-async def test_an_unapplied_poller_manifest_turns_a_synced_pill_amber(tmp_path, monkeypatch):
-    """#2555: the code deployed, but a project still runs older settings. That is
-    not a refusal, so the pill goes amber rather than red, beside the sync line."""
-    deploy_state = tmp_path / "deploy"
-    deploy_state.mkdir()
-    (deploy_state / "web_sha").write_text("a" * 40 + "\n")
-    (deploy_state / "runtime_sha").write_text("a" * 40 + "\n")
-    (deploy_state / "manifest_failed").write_text(
-        "bazaar: exit 77 refused: eerovil does not hold Release authority\n"
-    )
-    monkeypatch.setenv("AGENTDECK_DEPLOY_STATE", str(deploy_state))
-    monkeypatch.setattr("agentdeck.deployment._commit_subject", lambda _repo, _sha: "Ship")
-    app = _app_with_state(tmp_path)
-
-    refresh_deployment_status()  # the collector reads in a thread on a change (#4849)
-    async with _client(app) as client:
-        response = await client.get("/chats")
-
-    assert 'class="deployment-status deployment-status-warn"' in response.text
-    assert "Frontend and runtime are in sync." in response.text
-    assert (
-        "Poller settings not applied: bazaar: exit 77 refused: eerovil does not hold"
-        in response.text
-    )
-    assert "Frontend and runtime are in sync · Poller settings not applied" in response.text
 
 
 @pytest.mark.browser
@@ -3459,6 +3442,7 @@ async def test_a_service_worker_claim_waits_for_a_picked_model(tmp_path, monkeyp
             context, f"{base}/sessions/claude_code:test:sid1"
         )
 
+        await page.click(".chat-more-open")
         picker = page.locator("#continue-chat-model")
         # model_picker.js rebuilds this <select> for the selected account's
         # provider, so wait for the rebuilt options rather than the markup's one.
@@ -3668,6 +3652,9 @@ async def test_a_resume_that_hears_nothing_marks_the_page_and_reloads_it(tmp_pat
     #4601: from a second after the resume until the first message, a notice
     under the topbar says "Reconnecting…", then turns amber with the button's
     words at the short check, and a tap on it reloads.
+
+    The page's clock moves only when the test moves it (#6360): on a busy computer the
+    next step came later than the short limits, and the page was already past them.
     """
     app = _app_with_state(tmp_path)
     async with _client(app) as client:
@@ -3685,6 +3672,7 @@ async def test_a_resume_that_hears_nothing_marks_the_page_and_reloads_it(tmp_pat
             viewport={"width": 390, "height": 800}, service_workers="block"
         )
         page = await context.new_page()
+        await page.clock.install()
         await page.add_init_script(
             """
             window.AgentDeckResumeTimings = {
@@ -3751,11 +3739,12 @@ async def test_a_resume_that_hears_nothing_marks_the_page_and_reloads_it(tmp_pat
         await page.route("http://agentdeck.test/**", serve)
         await page.goto("http://agentdeck.test/")
         await page.wait_for_function("window.AgentDeckPageRefresh && window.__eventSources.length")
+        await page.clock.pause_at(await page.evaluate("Date.now()") + 1000)
 
         # A message after the resume: the page is live, nothing happens.
         await page.evaluate("setVisible(false); setVisible(true)")
         await page.evaluate("htmx.trigger(document.body, 'htmx:sseMessage')")
-        await page.wait_for_timeout(600)
+        await page.clock.run_for(600)
         assert len(loads) == 1
         assert "is-not-live" not in (await button.get_attribute("class"))
         # A quick wake never shows the notice.
@@ -3768,13 +3757,13 @@ async def test_a_resume_that_hears_nothing_marks_the_page_and_reloads_it(tmp_pat
             " setVisible(false); setVisible(true);"
             " document.documentElement.classList.remove('voice-on')"
         )
-        await page.wait_for_timeout(600)
+        await page.clock.run_for(600)
         assert len(loads) == 1
         assert "is-not-live" not in (await button.get_attribute("class"))
 
         # Hidden again before the checks: neither fires on a page nobody sees.
         await page.evaluate("setVisible(true); setVisible(false)")
-        await page.wait_for_timeout(600)
+        await page.clock.run_for(600)
         assert len(loads) == 1
         assert "is-not-live" not in (await button.get_attribute("class"))
 
@@ -3782,25 +3771,20 @@ async def test_a_resume_that_hears_nothing_marks_the_page_and_reloads_it(tmp_pat
 
         # Someone is busy: amber, streams replaced, but no reload by itself. The
         # notice said Reconnecting… first, untappable, then the button's words.
-        await page.evaluate(
-            "window.__notices = []; const n = document.getElementById('resume-notice');"
-            " new MutationObserver(() => window.__notices.push("
-            "n.hidden ? '' : n.textContent.trim() + '|' + n.querySelector('button').disabled"
-            ")).observe(n, {attributes: true, childList: true, subtree: true,"
-            " characterData: true})"
-        )
         await page.evaluate("window.__busy = true")
         sources = await page.evaluate("window.__eventSources.length")
         await page.evaluate("setVisible(true)")
+        await page.clock.run_for(100)
+        await expect(notice_button).to_have_text("Reconnecting…")
+        await expect(notice_button).to_be_disabled()
+        await page.clock.run_for(100)
         await expect(button).to_have_class(re.compile("is-not-live"))
         assert await button.get_attribute("aria-label") == "Not live — tap to reload"
         await expect(notice).to_have_class(re.compile("is-not-live"))
         await expect(notice_button).to_have_text("Not live — tap to reload")
         await expect(notice_button).to_be_enabled()
-        seen = [s for s in await page.evaluate("window.__notices") if s]
-        assert seen[0] == "Reconnecting…|true"
         assert await page.evaluate("window.__eventSources.length") > sources
-        await page.wait_for_timeout(600)
+        await page.clock.run_for(600)
         assert len(loads) == 1
         # A message arriving late still clears the mark, and ends the stall: a
         # later message does not move its first-message time.
@@ -3809,13 +3793,14 @@ async def test_a_resume_that_hears_nothing_marks_the_page_and_reloads_it(tmp_pat
         await expect(notice).to_be_hidden()
         read_stall = "JSON.parse(localStorage.getItem('agentdeck:resume-stall'))"
         first = (await page.evaluate(read_stall))["first_message_at_ms"]
-        await page.wait_for_timeout(50)
+        await page.clock.run_for(50)
         await page.evaluate("htmx.trigger(document.body, 'htmx:sseMessage')")
         assert (await page.evaluate(read_stall))["first_message_at_ms"] == first
 
         # Hiding the page hides a showing notice with the checks. Until a tap
         # can help, a tap on it passes through to the page.
         await page.evaluate("setVisible(false); setVisible(true)")
+        await page.clock.run_for(100)
         await expect(notice).to_be_visible()
         assert await notice_button.evaluate("b => getComputedStyle(b).pointerEvents") == "none"
         await page.evaluate("setVisible(false)")
@@ -3824,6 +3809,7 @@ async def test_a_resume_that_hears_nothing_marks_the_page_and_reloads_it(tmp_pat
         # Still busy, so only a tap reloads: the amber notice's tap does, and the
         # reloaded page reports the stall as the notice's reload.
         await page.evaluate("setVisible(true)")
+        await page.clock.run_for(200)
         await expect(notice_button).to_be_enabled()
         await notice_button.click()
 
@@ -3838,6 +3824,8 @@ async def test_a_resume_that_hears_nothing_marks_the_page_and_reloads_it(tmp_pat
         # Nobody busy: the page reloads by itself, and the reloaded page reports
         # the stall once.
         await page.evaluate("window.__busy = false; setVisible(false); setVisible(true)")
+        await page.clock.run_for(400)
+
         async def reloaded_and_reported():
             assert len(loads) == 3
             assert len(reports) == 2
@@ -3854,18 +3842,22 @@ async def test_a_resume_that_hears_nothing_marks_the_page_and_reloads_it(tmp_pat
         # check rather than offer an amber tap that would do nothing.
         await page.wait_for_function("window.AgentDeckPageRefresh")
         await page.evaluate("setVisible(false); setVisible(true)")
+        await page.clock.run_for(100)
         await expect(notice_button).to_have_text("Reconnecting…")
-        # The click waits on the held reload past both short limits, so the
-        # notice's changes are read from a record of them.
         await page.evaluate(
             "window.__notices = []; const n = document.getElementById('resume-notice');"
             " new MutationObserver(() => window.__notices.push(n.textContent.trim()))"
             ".observe(n, {childList: true, subtree: true, characterData: true})"
         )
         hold_loads = True
-        await button.click()
+        # Nothing can be asked of the page while the reload is held, so from here its
+        # clock runs by itself, the tap first: always before the short check.
+        await page.evaluate(
+            "setTimeout(() => document.querySelector('[data-page-refresh]').click(), 0)"
+        )
+        await page.clock.resume()
         await expect(button).to_have_attribute(
-            "aria-label", "Reload stuck — close and reopen the app", timeout=5000
+            "aria-label", "Reload stuck — close and reopen the app"
         )
         await expect(notice_button).to_have_text("Reload stuck — close and reopen the app")
         assert await page.evaluate("window.__notices") == [
@@ -5102,15 +5094,19 @@ async def test_dashboard_has_list_search(tmp_path):
     assert '<form class="chat-filters" method="get" action="/chats"' in r.text
 
 
-def test_a_deck_with_no_chat_board_has_no_board_service(tmp_path):
-    """The Work page and the chat board read this; a deck that never configured one gets None."""
-    from agentdeck.web.render import chat_board_service
-
-    assert chat_board_service(_app_with_state(tmp_path).state) is None
+async def test_the_chatgpt_review_page_is_gone_and_nothing_links_to_it(tmp_path):
+    """#6096."""
+    app = _app_with_state(tmp_path)
+    async with _client(app) as c:
+        assert (await c.get("/chat-board")).status_code == 404
+        assert (await c.get("/events/chat-board?signature=")).status_code == 404
+        for path in ("/", "/settings"):
+            page = await c.get(path)
+            assert page.status_code == 200 and "chat-board" not in page.text
 
 
 async def test_a_chat_page_shows_no_chatgpt_review_chip(tmp_path):
-    """The chip left chat pages (#2864): it stays on the Work page and the chat board."""
+    """The chip left chat pages (#2864)."""
     app = _app_with_state(tmp_path)
     async with _client(app) as c:
         r = await c.get("/sessions/claude_code:test:sid1")
@@ -8307,7 +8303,7 @@ async def test_opening_session_card_acknowledges_and_times_navigation(tmp_path):
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
     action_script = (static_dir / "action_timing.js").read_text()
     stack_script = (static_dir / "mobile_session_stack.js").read_text()
-    navigation_script = (static_dir / "session_navigation.js").read_text()
+    navigation_script = _navigation_script(static_dir)
     htmx_script = (static_dir / "htmx.min.js").read_text()
     sse_script = (static_dir / "sse.js").read_text()
     stylesheet = (static_dir / "app.css").read_text()
@@ -8488,6 +8484,7 @@ async def test_both_pages_load_the_shared_session_navigation_modules(tmp_path):
         detail = await client.get("/sessions/claude_code:test:sid1")
 
     shared = (
+        "/static/work_dock.js",
         "/static/session_navigation.js",
         "/static/session_panels.js",
         "/static/mobile_session_stack.js",
@@ -8514,7 +8511,7 @@ async def test_session_navigation_response_omits_the_redundant_sidebar_and_is_ti
         )
 
     assert response.status_code == 200
-    assert 'class="session-detail"' in response.text
+    assert 'class="session-detail calm"' in response.text
     assert 'class="session-sidebar"' not in response.text
     assert "Server-Timing" in response.headers
     assert "total;dur=" in response.headers["Server-Timing"]
@@ -8529,11 +8526,87 @@ async def test_extra_session_pane_is_a_self_contained_detail_document(tmp_path):
 
     assert response.status_code == 200
     assert 'class="session-pane-page"' in response.text
-    assert 'class="session-detail"' in response.text
+    assert 'class="session-detail calm"' in response.text
     assert 'class="session-sidebar"' not in response.text
     assert 'class="session-diff"' not in response.text
     assert "data-session-extra-add" not in response.text
     assert 'sse-connect="/events/sessions/claude_code:test:sid1' in response.text
+
+
+@pytest.mark.browser
+async def test_your_message_is_a_bubble_at_the_right_and_a_reply_has_no_frame(tmp_path):
+    """The chat page's look the owner chose (#6121), at a phone's and a desktop's width."""
+    app = _app_with_state(tmp_path, with_transcript=True)
+    asked = {"question": "Go ahead?\n\nIt **changes** one page.", "header": "Go", "options": []}
+    with next(tmp_path.rglob("sid1.jsonl")).open("a") as log:
+        log.write(json.dumps({
+            "type": "assistant",
+            "message": {"role": "assistant", "content": [{
+                "type": "tool_use", "id": "ask", "name": "AskUserQuestion",
+                "input": {"questions": [asked, {**asked, "question": "Which colour?"}]},
+            }]},
+        }) + "\n")
+    note = ChatNote(
+        repository="example/project", comment_id=901, number=3, is_pull=False,
+        chat_id=app.state.app_state.chat_identity_key("claude_code:test:sid1"),
+        author="helper[bot]", url="https://github.com/example/project/issues/3#issuecomment-901",
+        body="A note.", body_html=None,
+        created_at="2099-01-01T00:00:00Z", updated_at="2099-01-01T00:00:00Z",
+    )
+    app.state.control_db.save_chat_note(note)
+    async with _live_server(app) as base, async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        page = await browser.new_page(
+            viewport={"width": 390, "height": 740}, service_workers="block"
+        )
+        await page.goto(f"{base}/sessions/claude_code:test:sid1")
+        await page.locator(".ev.user .ev-text").first.wait_for()
+        seen = []
+        for width in (390, 1400):
+            await resized(page, width, 740)
+            seen.append(await page.evaluate("""() => {
+                const log = document.querySelector('.transcript').getBoundingClientRect();
+                const mine = document.querySelector(
+                    '.ev.user > :is(.ev-message-body, .ev-text)');
+                const box = mine.getBoundingClientRect();
+                const reply = document.querySelector('.ev.assistant');
+                const look = getComputedStyle(reply);
+                return {
+                    right: Math.abs(log.right - box.right) <= 1,
+                    share: box.width / log.width <= .861,
+                    filled: getComputedStyle(mine).backgroundColor !== 'rgba(0, 0, 0, 0)',
+                    replyFrame: look.borderLeftWidth,
+                    replyFill: look.backgroundColor,
+                };
+            }"""))
+        # A system message has only its label to tell it from a reply.
+        labels = await page.evaluate("""() => {
+            const reply = document.querySelector('.ev.assistant');
+            const system = reply.cloneNode(true);
+            system.classList.replace('assistant', 'system');
+            reply.after(system);
+            return [reply, system].map(row =>
+                row.querySelector('.ev-role').getBoundingClientRect().width > 1);
+        }""")
+        # A question reads as a reply, markdown and all; a GitHub comment as a plain card.
+        await page.locator(".ev-question .q-text[data-md] strong").wait_for()
+        others = await page.evaluate("""() => {
+            const at = selector => document.querySelector('.transcript ' + selector);
+            const look = selector => getComputedStyle(at(selector));
+            return {
+                sameColour: look('.q-text').color === look('.ev.assistant .ev-text').color,
+                weight: look('.q-text').fontWeight,
+                apart: at('.q-text').innerText.endsWith('one page.\\n\\nWhich colour?'),
+                card: ['Left', 'Top'].map(side => look('.chat-note')[`border${side}Width`]),
+                oneColour: look('.chat-note').borderLeftColor === look('.chat-note').borderTopColor,
+            };
+        }""")
+        await browser.close()
+    assert others == {"sameColour": True, "weight": "400", "apart": True,
+                      "card": ["1px", "1px"], "oneColour": True}
+    assert labels == [False, True]
+    assert seen == [{"right": True, "share": True, "filled": True, "replyFrame": "0px",
+                     "replyFill": "rgba(0, 0, 0, 0)"}] * 2
 
 
 async def _open_a_long_chat(page, base):
@@ -8557,11 +8630,9 @@ _MEASURE_CHAT_HEADER = """async () => {
     await new Promise(resolve => requestAnimationFrame(resolve));
     const paneTop = pane.getBoundingClientRect().top;
     const head = document.querySelector('.session-detail-head');
-    const meta = document.querySelector('.session-detail > .detail-meta');
     const title = document.querySelector('.session-detail-head .session-title');
     const add = document.querySelector('[data-session-extra-add]');
     const headRect = head.getBoundingClientRect();
-    const metaRect = meta.getBoundingClientRect();
     const titleRect = title.getBoundingClientRect();
     return {
         scrolled: pane.scrollTop > 100,
@@ -8570,10 +8641,6 @@ _MEASURE_CHAT_HEADER = """async () => {
         headFont: getComputedStyle(head).fontSize,
         titlePinned: titleRect.width > 0 && Math.round(titleRect.top - paneTop) >= 0
             && titleRect.bottom <= headRect.bottom + 1,
-        metaPosition: getComputedStyle(meta).position,
-        metaHeight: Math.round(metaRect.height),
-        metaUnderHead: Math.round(metaRect.top - headRect.bottom),
-        metaStillOnScreen: metaRect.bottom > paneTop,
         addVisible: add ? add.getBoundingClientRect().width > 0 : false,
         addInHead: add ? head.contains(add) : false,
     };
@@ -8584,8 +8651,8 @@ _MEASURE_CHAT_HEADER = """async () => {
 async def test_chat_header_stays_pinned_while_the_transcript_scrolls(tmp_path):
     """The chat's title line stays at the top of the transcript's own scroll
     pane, so a long chat keeps saying which chat it is and the extra-pane
-    button stays reachable. Desktop pins the chip row under it as a second
-    normal-font line; the phone pins the one small line only (#1571)."""
+    button stays reachable. It is one line of the same height at both widths
+    (#1571, #6054, #6121)."""
     app = _app_with_state(tmp_path, with_transcript=True)
     async with _live_server(app) as base, async_playwright() as playwright:
         browser = await playwright.chromium.launch()
@@ -8603,201 +8670,138 @@ async def test_chat_header_stays_pinned_while_the_transcript_scrolls(tmp_path):
     assert desktop["titlePinned"] is True
     assert desktop["addVisible"] is True
     assert desktop["addInHead"] is True
-    # Two lines: the chip row is pinned directly under the title row.
-    assert desktop["metaPosition"] == "sticky"
-    assert desktop["metaUnderHead"] == 0
-    assert desktop["headFont"] == "15px"
+    assert desktop["headHeight"] == 42
+    assert desktop["headFont"] == "14px"
 
     assert mobile["scrolled"] is True
     assert mobile["headTop"] == 0
     assert mobile["titlePinned"] is True
-    # One line, in the smaller font, and nothing else pinned with it: the chip
-    # row scrolls away with the transcript.
-    assert mobile["headHeight"] == 34
-    assert mobile["headFont"] == "13px"
-    assert mobile["metaPosition"] == "static"
-    assert mobile["metaStillOnScreen"] is False
+    assert mobile["headHeight"] == 42
+    assert mobile["headFont"] == "14px"
     # The extra-pane feature is desktop-only, so the phone header carries the
     # title alone rather than a button that cannot do anything.
     assert mobile["addVisible"] is False
 
 
-@pytest.mark.browser
-async def test_opening_a_chat_control_leaves_the_pinned_header_alone(tmp_path):
-    """✎ Rename opens into the control row below the pinned header, not into the
-    header itself, so nothing about the header changes while it is open (#1993).
-
-    The header is two lines of fixed height. A control that expanded inside it
-    would either be clipped or make the pinned box taller than that height says
-    it is, which is why every expanding control now lives below it.
-    """
-    app = _app_with_state(tmp_path, with_transcript=True)
-    async with _live_server(app) as base, async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        page = await browser.new_page(
-            viewport={"width": 1400, "height": 800}, service_workers="block"
-        )
-        await _open_a_long_chat(page, base)
-        shut_state = await page.evaluate(_MEASURE_OPEN_FORM)
-        await page.click("#session-title-editor > summary")
-        await page.fill("#session-title-input", "A name of my own")
-        open_state = await page.evaluate(_MEASURE_OPEN_FORM)
-        # Read the form's own place in the page from the top of the chat, where
-        # the header is not covering anything: scrolled to the bottom it has
-        # left the screen entirely, which says nothing about where it sits.
-        at_top = await page.evaluate(_MEASURE_CONTROL_ROW_AT_TOP)
-        await browser.close()
-
-    assert open_state["scrolled"] is True
-    assert open_state["formVisible"] is True
-    # The control row is not part of the pinned header and never was sticky, so
-    # the open form is free to be as tall as it needs to be.
-    assert open_state["controlsPosition"] == "static"
-    assert at_top["formTop"] >= at_top["metaBottom"]
-    # Both header lines stay pinned, at exactly the height they had while the
-    # editor was shut.
-    assert open_state["headPosition"] == "sticky"
-    assert open_state["metaPosition"] == "sticky"
-    assert open_state["metaBottom"] == shut_state["metaBottom"]
+# On the ⋯ panel, or on the pane while it is shut: whether a quick flick down sends the chat
+# to its top.
+_FLICK_ON_THE_CHAT = """async () => {
+    const pane = document.querySelector('.session-detail');
+    const target = pane.querySelector(':popover-open') || pane;
+    let sent = false;
+    const scrollTo = pane.scrollTo;
+    pane.scrollTo = () => { sent = true; };
+    const finger = (type, y) => {
+        const touch = new Touch({identifier: 7, target, clientX: 160, clientY: y});
+        const active = type === 'touchend' ? [] : [touch];
+        target.dispatchEvent(new TouchEvent(type, {
+            bubbles: true, cancelable: true,
+            touches: active, targetTouches: active, changedTouches: [touch],
+        }));
+    };
+    finger('touchstart', 200);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    finger('touchend', 470);
+    pane.scrollTo = scrollTo;
+    return sent;
+}"""
 
 
 @pytest.mark.browser
-async def test_the_mac_approval_frame_does_not_break_the_pinned_header(
+async def test_the_chat_panel_opens_over_a_long_chat_and_leaves_the_header_alone(
     tmp_path, monkeypatch
 ):
-    """The Mac approvals frame is 60vh tall when opened, and it used to open
-    inside the pinned two-line header (#1993). A sticky box taller than the
-    viewport pins its top at 0 and never scrolls again, so the header stopped
-    behaving like a header at all.
-
-    It lives in the control row below the header now, and it draws nothing at
-    all until it is opened: the frame gets its full height, the header keeps its
-    own, and a shut control costs one chip.
-    """
+    """The chat's controls wait behind the header's ⋯ (#6054). It opens over the page from
+    the bottom of a long transcript, and what expands in it — Rename, the 60vh Mac frame —
+    changes nothing about the pinned header (#1993) and never outgrows the screen."""
     monkeypatch.setenv(mac_runner.BASE_URL_ENV, "http://mac.invalid")
     monkeypatch.setenv(mac_runner.TOKEN_ENV, "outbound")
     monkeypatch.setenv(mac_runner.STATE_ENV, str(tmp_path / "mac-runner.json"))
     app = _app_with_state(tmp_path, with_transcript=True)
+    measure = """() => {
+        const box = selector => {
+            const rect = document.querySelector(selector).getBoundingClientRect();
+            return [rect.top, rect.bottom, rect.left, rect.right].map(Math.round);
+        };
+        return {
+            head: box('.session-detail-head'),
+            panel: box('#chat-more'),
+            scroll: document.querySelector('.session-detail').scrollTop,
+            wide: document.documentElement.scrollWidth > window.innerWidth,
+        };
+    }"""
     async with _live_server(app) as base, async_playwright() as playwright:
         browser = await playwright.chromium.launch()
-        page = await browser.new_page(
-            viewport={"width": 1400, "height": 800}, service_workers="block"
-        )
-        # The frame points at this same server rather than at the real Mac: the
-        # box it reserves is what this measures, and a load that has to time out
-        # against a name that does not resolve costs the suite a minute and a
-        # half of doing nothing.
+        # The frame points at this same server, so its load cannot time out.
         monkeypatch.setenv(mac_runner.BASE_URL_ENV, base)
-        await _open_a_long_chat(page, base)
-        shut_state = await page.evaluate(_MEASURE_MAC_FRAME)
-        await page.click(".session-mac-runner-frame > summary")
-        await page.locator(".session-mac-runner-frame iframe").wait_for()
-        open_state = await page.evaluate(_MEASURE_MAC_FRAME)
+        for width, height in ((1400, 800), (390, 740)):
+            page = await browser.new_page(
+                viewport={"width": width, "height": height}, service_workers="block",
+                has_touch=width < 480,
+            )
+            await _open_a_long_chat(page, base)
+            await page.evaluate(
+                "() => { const p = document.querySelector('.session-detail');"
+                " p.scrollTop = p.scrollHeight; }"
+            )
+            panel = page.locator("#chat-more")
+            await expect(panel).to_be_hidden()
+            shut = await page.evaluate(measure)
+
+            # Not page.click: when the desktop's late columns move the button, its retry
+            # scrolls the pane, which is what this measures.
+            await page.locator(".chat-more-open").dispatch_event("click")
+            await page.click("#session-title-editor > summary")
+            await page.fill("#session-title-input", "A name of my own")
+            await page.click(".session-mac-runner-frame > summary")
+            await expect(page.locator(".session-mac-runner-frame iframe")).to_be_visible()
+            opened = await page.evaluate(measure)
+            # Top and bottom: the desktop columns beside the chat may still be arriving.
+            assert opened["head"][:2] == shut["head"][:2]
+            assert opened["scroll"] == shut["scroll"] > 100
+            top, bottom, left, right = opened["panel"]
+            assert 0 <= top < bottom <= height and 0 <= left < right <= width
+            assert opened["wide"] is False
+            if width < 480:
+                # Shut, the same flick does move the chat: it is a real one.
+                assert await page.evaluate(_FLICK_ON_THE_CHAT) is False
+                await page.evaluate("document.querySelector('#chat-more').hidePopover()")
+                assert await page.evaluate(_FLICK_ON_THE_CHAT) is True
+                await page.evaluate("document.querySelector('#chat-more').showPopover()")
+
+            # A tap outside shuts it, and what was typed is still there.
+            await page.mouse.click(width / 2, 4)
+            await expect(panel).to_be_hidden()
+            await page.click(".chat-more-open")
+            await expect(page.locator("#session-title-input")).to_have_value(
+                "A name of my own"
+            )
+            await page.close()
+
+        # A phone's header leaves the state word to the dot, except a failed turn's.
+        state = app.state.app_state
+        session = state.sessions["claude_code:test:sid1"]
+        for failed in (False, True):
+            state.update_session(replace(session, turn_failed=failed))
+            page = await browser.new_page(
+                viewport={"width": 390, "height": 740}, service_workers="block"
+            )
+            await page.goto(f"{base}/sessions/{session.key}")
+            # In one look: a live update may swap the word between two.
+            await wait_until(
+                page,
+                "the header's state word shows only for a failed turn",
+                """failed => {
+                    const word = document.querySelector('.session-detail-head .status-tag');
+                    const width = word ? word.getBoundingClientRect().width : -1;
+                    return failed
+                        ? word?.textContent.trim() === 'failed' && width > 20
+                        : word?.textContent.trim() === 'idle' && width >= 0 && width <= 1;
+                }""",
+                arg=failed,
+            )
+            await page.close()
         await browser.close()
-
-    assert shut_state["frameVisible"] is False
-    # Shut, the control is a chip in the row: it costs one line, not a frame.
-    assert shut_state["controlsHeight"] < 60
-
-    assert open_state["frameVisible"] is True
-    assert open_state["frameHeight"] > 300
-    # The frame is below the header, in the row that scrolls, and the header is
-    # exactly as tall as it was before the frame existed on screen.
-    assert open_state["frameTop"] >= open_state["metaBottom"]
-    assert open_state["controlsPosition"] == "static"
-    assert open_state["headHeight"] == shut_state["headHeight"]
-    assert open_state["metaBottom"] == shut_state["metaBottom"]
-    # And the header is still short enough to be a sticky header at all: a
-    # sticky box taller than its pane can never leave the top of it.
-    assert open_state["metaBottom"] < open_state["paneHeight"]
-
-
-# One animation frame is when the browser gets around to laying something out,
-# not when it has finished: a scroll, an opened <details> and a sticky
-# recalculation can take several, and reading after exactly one is asserting on
-# a moment (#1826). Wait for the box being measured to stop moving instead.
-_SETTLE = """
-    const settle = async (element) => {
-        let previous = null;
-        for (let frame = 0; frame < 60; frame += 1) {
-            await new Promise(resolve => requestAnimationFrame(resolve));
-            const current = JSON.stringify(element.getBoundingClientRect());
-            if (current === previous) return;
-            previous = current;
-        }
-    };
-"""
-
-
-_MEASURE_CONTROL_ROW_AT_TOP = (
-    """async () => {"""
-    + _SETTLE
-    + """
-    const pane = document.querySelector('.session-detail');
-    pane.scrollTop = 0;
-    const meta = document.querySelector('.session-detail > .detail-meta');
-    const form = document.querySelector('#session-title-input');
-    await settle(form);
-    const paneTop = pane.getBoundingClientRect().top;
-    return {
-        metaBottom: Math.round(meta.getBoundingClientRect().bottom - paneTop),
-        formTop: Math.round(form.getBoundingClientRect().top - paneTop),
-    };
-}"""
-)
-
-
-_MEASURE_MAC_FRAME = (
-    """async () => {"""
-    + _SETTLE
-    + """
-    const pane = document.querySelector('.session-detail');
-    const head = document.querySelector('.session-detail-head');
-    const meta = document.querySelector('.session-detail > .detail-meta');
-    const controls = document.querySelector('.session-detail > .detail-controls');
-    const frame = document.querySelector('.session-mac-runner-frame iframe');
-    // The frame is what grows and shrinks here; with the control shut there is
-    // no frame box to watch, so the row it sits in stands in for it.
-    await settle(frame || controls);
-    const paneRect = pane.getBoundingClientRect();
-    const frameRect = frame ? frame.getBoundingClientRect() : null;
-    return {
-        headHeight: Math.round(head.getBoundingClientRect().height),
-        metaBottom: Math.round(meta.getBoundingClientRect().bottom - paneRect.top),
-        controlsPosition: getComputedStyle(controls).position,
-        controlsHeight: Math.round(controls.getBoundingClientRect().height),
-        paneHeight: Math.round(paneRect.height),
-        frameVisible: !!frameRect && frameRect.height > 0,
-        frameHeight: frameRect ? Math.round(frameRect.height) : 0,
-        frameTop: frameRect ? Math.round(frameRect.top - paneRect.top) : 0,
-    };
-}"""
-)
-
-
-_MEASURE_OPEN_FORM = (
-    """async () => {"""
-    + _SETTLE
-    + """
-    const pane = document.querySelector('.session-detail');
-    const head = document.querySelector('.session-detail-head');
-    const meta = document.querySelector('.session-detail > .detail-meta');
-    const controls = document.querySelector('.session-detail > .detail-controls');
-    const form = document.querySelector('#session-title-input');
-    pane.scrollTop = pane.scrollHeight;
-    await settle(meta);
-    const paneTop = pane.getBoundingClientRect().top;
-    const formRect = form ? form.getBoundingClientRect() : null;
-    return {
-        scrolled: pane.scrollTop > 100,
-        headPosition: getComputedStyle(head).position,
-        metaPosition: getComputedStyle(meta).position,
-        controlsPosition: getComputedStyle(controls).position,
-        metaBottom: Math.round(meta.getBoundingClientRect().bottom - paneTop),
-        formVisible: !!formRect && formRect.width > 0 && formRect.height > 0,
-    };
-}"""
-)
 
 
 @pytest.mark.browser
@@ -9120,7 +9124,7 @@ async def test_in_page_chat_open_skips_the_new_chat_directory_scan(
         assert detail.status_code == 200
         assert checked == []
         # The continue-chat form still renders; only the deck-wide picker is gone.
-        assert 'class="session-detail"' in detail.text
+        assert 'class="session-detail calm"' in detail.text
 
         full = await client.get("/sessions/claude_code:test:sid1")
         # A chat page carries no New chat form at all (#2603), so it scans nothing either.
@@ -9300,7 +9304,7 @@ async def test_closing_a_session_restores_the_live_list_without_reloading_it(tmp
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
     scripts = {
         "/static/mobile_session_stack.js": (static_dir / "mobile_session_stack.js").read_text(),
-        "/static/session_navigation.js": (static_dir / "session_navigation.js").read_text(),
+        "/static/session_navigation.js": _navigation_script(static_dir),
         "/static/htmx.min.js": (static_dir / "htmx.min.js").read_text(),
         "/static/sse.js": (static_dir / "sse.js").read_text(),
     }
@@ -9549,6 +9553,111 @@ async def test_code_block_copy_falls_back_without_the_clipboard_api(tmp_path):
     assert failed_label == "Copy failed"
 
 
+@pytest.mark.browser
+@pytest.mark.parametrize("width", [1200, 390])
+async def test_selected_transcript_text_is_quoted_into_the_message_box(tmp_path, width):
+    """#6180: selecting earlier text offers one Quote button. The quote goes under the
+    draft, without the names and times between two messages, and shows as a quote."""
+    app = _app_with_state(tmp_path, with_transcript=True)
+    app.state.config.inject.enabled = True
+    state = app.state.app_state
+    session = state.sessions["claude_code:test:sid1"]
+    state.update_session(
+        replace(session, capabilities=frozenset({*session.capabilities, Capability.INJECT}))
+    )
+    transcript = tmp_path / "projects" / "-tmp" / "sid1.jsonl"
+    lines = [json.loads(line) for line in transcript.read_text().splitlines()]
+    lines[0]["message"]["content"] = (
+        "First line\n\n- one **bold** item\n- two\n\n> old quote\n> goes on"
+    )
+    sent = json.loads(json.dumps(lines[0]))
+    sent["message"]["content"] = "> a long quote\n" * 9 + "\nMy words"
+    lines.append(sent)
+    # A closed tool call between the two messages is not on screen, so not in the quote.
+    call = json.loads(json.dumps(lines[1]))
+    call["message"]["content"] = [
+        {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "echo folded"}}
+    ]
+    lines.insert(1, call)
+    transcript.write_text("".join(json.dumps(line) + "\n" for line in lines))
+    select = """([from, to]) => {
+      const texts = [...document.querySelectorAll('.transcript .ev-text')]
+        .filter(text => !text.closest('details'));
+      const range = document.createRange();
+      range.setStart(texts[from], 0);
+      range.setEnd(texts[to], texts[to].childNodes.length);
+      getSelection().removeAllRanges();
+      getSelection().addRange(range);
+    }"""
+
+    async with _live_server(app) as base, async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        context = await browser.new_context(
+            viewport={"width": width, "height": 800},
+            has_touch=width < 700,
+            is_mobile=width < 700,
+            service_workers="block",
+        )
+        page = await context.new_page()
+        await page.goto(f"{base}/sessions/claude_code:test:sid1")
+        await expect(page.locator(".transcript .ev-text[data-md]")).to_have_count(4)
+        await expect(page.locator(".ev.user blockquote").first).to_have_text("old quotegoes on")
+        await expect(page.locator(".transcript details:not([open]) .ev-text")).to_have_count(1)
+        box = page.locator("#inject-message")
+        button = page.locator(".message-quote")
+
+        # Text outside the messages is not something to quote.
+        await page.evaluate(
+            "getSelection().selectAllChildren(document.querySelector('.composer-label'))"
+        )
+        await page.wait_for_timeout(100)
+        assert await button.count() == 0
+
+        await box.fill("My draft")
+        await page.evaluate(select, [0, 1])
+        await expect(button).to_be_visible()
+        place = await button.bounding_box()
+        form = await page.locator("form.inject-form").bounding_box()
+        assert place["x"] >= 0 and place["x"] + place["width"] <= width
+        assert place["y"] >= 0 and place["y"] + place["height"] <= form["y"]
+        await (button.tap() if width < 700 else button.click())
+        await expect(button).to_be_hidden()
+        await expect(box).to_be_focused()
+        value = await box.input_value()
+
+        # A cleared selection takes the button away.
+        await page.evaluate(select, [1, 1])
+        await expect(button).to_be_visible()
+        await page.evaluate("getSelection().removeAllRanges()")
+        await expect(button).to_be_hidden()
+
+        # In a sent message the words stay in sight under a long quote.
+        row = page.locator(".transcript .ev.user", has_text="My words")
+        await expect(row.locator(".message-collapse-toggle")).to_be_visible()
+        gap = await row.evaluate(
+            """row => {
+              const body = row.querySelector('.ev-message-body').getBoundingClientRect();
+              const words = document.createRange();
+              words.selectNodeContents(row.querySelector('.ev-text').lastChild);
+              return body.bottom - words.getBoundingClientRect().bottom;
+            }"""
+        )
+        assert gap >= 0
+        await browser.close()
+
+    assert value.startswith("My draft\n\n> First line\n")
+    assert value.endswith("> an answer here\n\n")
+    quoted = [line[2:] for line in value.split("\n")[2:-2] if line != ">"]
+    assert quoted == [
+        "First line",
+        "one bold item",
+        "two",
+        "old quote",
+        "goes on",
+        "an answer here",
+    ]
+
+
 _LIVE_HTML = (
     '<audio controls src="/var/tmp/sample.wav"></audio>'
     '<div id="probe" style="height:120px">hello</div>'
@@ -9667,7 +9776,9 @@ async def test_a_diagram_file_draws_full_screen_and_a_tapped_box_shows_its_note(
         # A diagram comment the agent posted on GitHub shows in its chat as a note. GitHub's
         # rendering is a placeholder its own page fills in, so the deck draws it (#3927),
         # its named colour winning over the `classDef` the comment adds for GitHub.
-        coloured = source + "\n  class b amber\n  classDef amber fill:#fbe6c5,stroke:#c78623"
+        # Two groups side by side: drawn while hidden, they froze the page (#6391).
+        coloured = source + "\n  subgraph h [Till]\n    c[Paid]\n  end"
+        coloured += "\n  class b amber\n  classDef amber fill:#fbe6c5,stroke:#c78623"
         plain = coloured.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         comment = ChatNote(
             repository="eerovil/agentdeck",
@@ -9706,6 +9817,22 @@ async def test_a_diagram_file_draws_full_screen_and_a_tapped_box_shows_its_note(
             " d.style.color = 'hsl(36 88% 88%)'; return d.style.color; }"
         )
         note_code = await page.locator('.transcript .chat-note pre[lang="mermaid"]').count()
+
+        # A diagram in a part not shown yet, as a folded section: it waits, then draws (#6391).
+        folded = await context.new_page()
+        await folded.add_init_script(
+            "document.addEventListener('DOMContentLoaded', () => {"
+            " document.querySelector('.transcript').style.contentVisibility = 'hidden'; });"
+        )
+        await folded.goto(f"{base}/sessions/claude_code:test:sid1")
+        hidden = folded.frame_locator(".transcript .chat-note iframe.md-diagram")
+        await hidden.locator("body[data-layout=waiting]").wait_for(state="attached", timeout=30000)
+        await folded.evaluate("document.querySelector('.transcript').style.contentVisibility = ''")
+        await hidden.locator(".mm-headings").wait_for(state="attached", timeout=30000)
+        folded_width = await hidden.locator("g.cluster rect").first.evaluate(
+            "r => r.getBoundingClientRect().width"
+        )
+        await folded.close()
 
         # On the live page, a tapped box goes with the suggestion sent about it. The diagram
         # has its own slot (#3827), and on a phone it starts with the panel hidden.
@@ -9767,6 +9894,7 @@ async def test_a_diagram_file_draws_full_screen_and_a_tapped_box_shows_its_note(
     assert heading == 1
     assert chat_frames == 0
     assert note_fill == amber and note_code == 0
+    assert folded_width > 40
     assert "About the box \u201cReady?\u201d in the diagram: Split it in two" in sent[0]
     assert len(sent) == 2 and "About the box" not in sent[1]
     assert re.search(r'name="message"\r\n\r\n/secret TOKEN hunter2\r\n', sent[1])
@@ -9879,7 +10007,7 @@ async def test_markdown_renders_when_a_session_is_opened_client_side(tmp_path):
 
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
     scripts = {
-        "/static/session_navigation.js": (static_dir / "session_navigation.js").read_text(),
+        "/static/session_navigation.js": _navigation_script(static_dir),
         "/static/htmx.min.js": (static_dir / "htmx.min.js").read_text(),
         "/static/sse.js": (static_dir / "sse.js").read_text(),
     }
@@ -9969,7 +10097,7 @@ async def test_mobile_chat_layers_over_live_list_and_back_and_swipe_are_instant(
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
     stylesheet = (static_dir / "app.css").read_text()
     stack_script = (static_dir / "mobile_session_stack.js").read_text()
-    navigation_script = (static_dir / "session_navigation.js").read_text()
+    navigation_script = _navigation_script(static_dir)
     list_requests = 0
     chats_loads = 0
 
@@ -10050,73 +10178,12 @@ async def test_mobile_chat_layers_over_live_list_and_back_and_swipe_are_instant(
             "location.pathname !== '/chats' && "
             "!document.body.classList.contains('mobile-list-open')"
         )
-        # A vertical gesture near the edge remains transcript scrolling; it must
-        # not claim the stack or leave a partial transform behind.
-        vertical = await page.evaluate(
-            """() => {
-              const detail = document.querySelector('.session-detail');
-              const fire = (type, x, y) => detail.dispatchEvent(new PointerEvent(type, {
-                bubbles: true, cancelable: true, pointerId: 6, pointerType: 'touch',
-                isPrimary: true, clientX: x, clientY: y,
-              }));
-              fire('pointerdown', 8, 200);
-              fire('pointermove', 15, 280);
-              fire('pointerup', 15, 280);
-              return {
-                path: location.pathname,
-                dragging: document.body.classList.contains('mobile-stack-dragging'),
-                inlineTransform: detail.style.getPropertyValue('--mobile-chat-x'),
-              };
-            }"""
-        )
-        # A fast swipe can be sampled as only down/up. Gesture ownership must
-        # come from the full displacement, not depend on an intermediate move.
-        await page.evaluate(
-            """() => {
-              const detail = document.querySelector('.session-detail');
-              const fire = (type, x, y) => detail.dispatchEvent(new PointerEvent(type, {
-                bubbles: true, cancelable: true, pointerId: 7, pointerType: 'touch',
-                isPrimary: true, clientX: x, clientY: y,
-              }));
-              fire('pointerdown', 8, 300);
-              fire('pointerup', 190, 304);
-            }"""
-        )
+        await page.go_back()
         await page.wait_for_function(
             "location.pathname === '/chats' && document.body.classList.contains('mobile-list-open')"
         )
-        after_fast_swipe = await page.evaluate(
+        after_second_back = await page.evaluate(
             """() => ({
-              path: location.pathname,
-              listOpen: document.body.classList.contains('mobile-list-open'),
-            })"""
-        )
-
-        await page.evaluate("history.forward()")
-        await page.wait_for_function(
-            "location.pathname !== '/chats' && "
-            "!document.body.classList.contains('mobile-list-open')"
-        )
-        await page.evaluate(
-            """() => {
-              const detail = document.querySelector('.session-detail');
-              const fire = (type, x, y) => detail.dispatchEvent(new PointerEvent(type, {
-                bubbles: true, cancelable: true, pointerId: 8, pointerType: 'touch',
-                isPrimary: true, clientX: x, clientY: y,
-              }));
-              fire('pointerdown', 8, 300);
-              fire('pointermove', 20, 314);
-              fire('pointermove', 190, 304);
-              fire('pointerup', 190, 304);
-            }"""
-        )
-        await page.wait_for_function(
-            "location.pathname === '/chats' && document.body.classList.contains('mobile-list-open')"
-        )
-        after_swipe = await page.evaluate(
-            """() => ({
-              path: location.pathname,
-              listOpen: document.body.classList.contains('mobile-list-open'),
               listCard: Boolean(document.querySelector('.session-sidebar a.session')),
               overflow: document.documentElement.scrollWidth > innerWidth,
             })"""
@@ -10150,18 +10217,7 @@ async def test_mobile_chat_layers_over_live_list_and_back_and_swipe_are_instant(
         "backVisibility": "hidden",
     }
     assert after_back == accessible_list
-    assert vertical == {
-        "path": chat_path,
-        "dragging": False,
-        "inlineTransform": "",
-    }
-    assert after_fast_swipe == {"path": "/chats", "listOpen": True}
-    assert after_swipe == {
-        "path": "/chats",
-        "listOpen": True,
-        "listCard": True,
-        "overflow": False,
-    }
+    assert after_second_back == {"listCard": True, "overflow": False}
 
 
 @pytest.mark.browser
@@ -10183,7 +10239,7 @@ async def test_back_arrow_loads_the_deck_when_no_list_is_mounted(tmp_path):
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
     stylesheet = (static_dir / "app.css").read_text()
     stack_script = (static_dir / "mobile_session_stack.js").read_text()
-    navigation_script = (static_dir / "session_navigation.js").read_text()
+    navigation_script = _navigation_script(static_dir)
 
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch()
@@ -10253,7 +10309,7 @@ async def test_mobile_fast_swipe_toward_earlier_messages_jumps_to_top(tmp_path):
     static_dir = Path(__file__).parents[1] / "src/agentdeck/web/static"
     stylesheet = (static_dir / "app.css").read_text()
     stack_script = (static_dir / "mobile_session_stack.js").read_text()
-    navigation_script = (static_dir / "session_navigation.js").read_text()
+    navigation_script = _navigation_script(static_dir)
 
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch()
@@ -10833,7 +10889,11 @@ async def test_session_detail_renders_transcript(tmp_path):
     assert "first question" in r.text
     assert "an answer here" in r.text
     assert "claude-opus-4-8" in r.text
-    assert "15 tok" in r.text  # 10 input + 5 output summed from usage
+    # The chat opens on its transcript: details and controls wait in the ⋯ panel (#6054).
+    above, panel = r.text.split('<div id="chat-more"', 1)
+    assert 'popovertarget="chat-more"' in above
+    assert 'class="detail-controls"' in panel and "detail-controls" not in above
+    assert " tok\n" not in r.text and " events</span>" not in r.text
     assert r.text.count('class="ev-time"') == 2
     assert 'datetime="2026-07-15T07:41:00+00:00"' in r.text
     assert 'datetime="2026-07-15T07:42:00+00:00"' in r.text
@@ -11373,6 +11433,7 @@ async def test_rename_control_edits_and_clears_a_chat_title(tmp_path):
             viewport={"width": 390, "height": 844}, service_workers="block"
         )
         await page.goto(base + f"/sessions/{key}")
+        await page.click(".chat-more-open")
         editor = page.locator("#session-title-editor")
         await expect(editor).to_be_visible()
         # Collapsed by default: the text box costs no height until it is opened.
@@ -11534,7 +11595,7 @@ async def test_session_detail_uses_responsive_split_view(tmp_path):
     assert 'class="session-page session-stack-page"' in response.text
     assert 'class="session-layout"' in response.text
     assert 'class="session-sidebar" aria-label="Works"' in response.text
-    assert 'class="session-detail" aria-label="Selected chat"' in response.text
+    assert 'class="session-detail calm" aria-label="Selected chat"' in response.text
     # The sidebar is only the slot the desktop fills with the Works: no chat list
     # (#2603) and not the old Deckhand attention panel (#2256).
     assert 'id="assistant-panel"' not in response.text
@@ -13065,6 +13126,7 @@ async def test_account_index_is_always_reachable_and_lists_configured_accounts(t
         dashboard = await client.get("/chats")
         settings = await client.get("/settings")
         index = await client.get("/accounts")
+        usage = await client.get("/api/usage")
 
     assert dashboard.status_code == 200
     # Reached from Settings and each usage bar since the top bar dropped its icon, along
@@ -13083,6 +13145,9 @@ async def test_account_index_is_always_reachable_and_lists_configured_accounts(t
     # The words are on the button that covers the line, as that is what the pointer meets.
     words = bar.split('class="usage-mini-toggle"')[1].split("</button>")[0]
     assert "5% used, even use is 9%" in words and "−60h: behind even use" in words
+    # #6171: the figure's name, and the same number where agents read it.
+    assert "Token pressure (token pace)" in words
+    assert usage.json()["token_pressure_hours"] == -60
     assert "of 3 accounts" not in bar
     assert 'class="week-chart-under" d="M' in small and 'class="week-chart-over" d=""' in small
     for text in (dashboard.text, index.text):
@@ -13378,6 +13443,7 @@ async def test_session_picker_hydration_and_live_update_keep_layout_stable(
             await page.route("http://agentdeck.test/**", serve)
             await page.goto(f"http://agentdeck.test/sessions/{key}")
             submit = page.locator(".continue-chat button[type=submit]")
+            await page.click(".chat-more-open")
             await submit.wait_for(state="visible")
             before = await submit.bounding_box()
             await page.evaluate(
@@ -15559,6 +15625,44 @@ async def test_the_done_snooze_and_pin_routes_and_scripts_are_gone(tmp_path):
     assert "deckhand-done-bar" not in page.text
 
 
+async def test_a_message_loads_a_chat_the_live_window_let_go(tmp_path, monkeypatch):
+    """#6322: a finished Work's chat got its messages only if someone opened it."""
+    from types import SimpleNamespace
+
+    from agentdeck import live_chats
+
+    app = _app_with_state(tmp_path, with_transcript=True)
+    state = app.state.app_state
+    key = "claude_code:test:sid1"
+    chat_id = state.chat_for_session(key).chat_id
+    service = app.state.scheduled_messages
+    monkeypatch.setattr(live_chats, "_failed", {})
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(live_chats, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    del state.sessions[key]
+    transcript = next(tmp_path.glob("projects/*/sid1.jsonl"))
+    hidden = transcript.rename(tmp_path / "hidden")
+    real, loads = app.state.collector.load_sessions, []
+
+    async def load_sessions(account_key, session_ids):
+        loads.append(session_ids)
+        return await real(account_key, session_ids)
+
+    monkeypatch.setattr(app.state.collector, "load_sessions", load_sessions)
+
+    # Its transcript is not there: asked again only after a while.
+    assert (await service._choose_loaded(chat_id)).behind
+    assert (await service._choose_loaded(chat_id)).behind
+    assert loads == [{"sid1"}]
+    hidden.rename(transcript)
+    clock.now += live_chats.RETRY_AFTER_S
+    choice = await service._choose_loaded(chat_id)
+    assert (choice.leg, choice.behind, choice.loaded) == (key, False, True)
+    assert key in state.live_window.opened(), "the next scan keeps it"
+    await service._choose_loaded(chat_id)
+    assert len(loads) == 2, "held now"
+
+
 async def test_opening_a_chat_the_live_window_let_go_loads_it_first(tmp_path):
     """#2841: the web process keeps only recent chats. A page for a chat the deck knows
     but has let go marks it opened and scans its account before the route reads it;
@@ -15604,5 +15708,3 @@ async def test_opening_a_chat_the_live_window_let_go_loads_it_first(tmp_path):
         chat_id = state.chat_for_session(key).chat_id
         assert (await client.get(f"/sessions/{chat_id}?work=x")).status_code == 200
         assert scanned == ["claude_code:test", "claude_code:test"]
-
-

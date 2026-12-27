@@ -383,6 +383,11 @@ MIGRATIONS = (
     ),
     Migration(30, "the chat that set a Work's date", (("work_hidden", "set_by", "TEXT"),)),
     Migration(31, "list joined pull requests on their chats", (), _register_joined_pulls),
+    Migration(
+        32,
+        "recognize answers accepted directly from the owner form",
+        (("question_answer_claims", "source", "TEXT NOT NULL DEFAULT 'unknown'"),),
+    ),
 )
 
 

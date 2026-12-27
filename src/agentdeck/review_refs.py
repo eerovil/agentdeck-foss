@@ -3,9 +3,7 @@
 The names a review is about (``owner/repo#n``), a chat title's first line, a pull request's
 facts and the digest of its diff at a head are plain GitHub reads and text rules. The
 release needs them to record a person's Merge (``work_release``), new issues need the
-title rule, and the Work page reads the references. They lived in ``chat_review``, which
-the public copy replaces with a stand-in, so they live here and ``chat_review`` re-exports
-them.
+title rule, and the Work page reads the references.
 """
 
 from __future__ import annotations
@@ -13,28 +11,11 @@ from __future__ import annotations
 import json
 import logging
 import re
-from functools import lru_cache
 
-from . import code_lines, gh_cli
+from . import gh_cli
 from .review_history import head_digest
 
 log = logging.getLogger(__name__)
-
-
-def reviewer_available() -> bool:
-    """Whether this edition of the deck has a reviewer at all.
-
-    The public copy has none: ``chat_review`` is its stand-in there (``PUBLIC_STUB``), so a
-    person's Merge press stands for the review pass, and no review is offered (#3623).
-    """
-    from . import chat_review
-
-    return not getattr(chat_review, "PUBLIC_STUB", False)
-
-
-# What a review issue is called. Also how a later call recognises one it already opened, so
-# it is a fixed sentence naming the exact target rather than anything time-varying.
-TITLE = "Review {repository}#{issue}"
 
 
 DIGEST_UNREADABLE = "unreadable"
@@ -42,9 +23,7 @@ DIGEST_UNREADABLE = "unreadable"
 #: In every review of a pull request (#4721): the reviewer does not read diagrams. Until then
 #: it checked each one against the head and its issue comment (#3860, #4254), which caught no
 #: bug and cost review rounds: 32 in the week of 18-25 Nov 2026 were only about a diagram's
-#: `classDef` lines. A Work now draws one only when the owner asks. It lives here, not in
-#: ``chat_review``, because the agent reviewer's brief says it too and the public copy keeps
-#: that one.
+#: `classDef` lines. A Work now draws one only when the owner asks.
 DIAGRAM_NOTE = (
     "Do not review diagrams: leave `docs/diagrams/` files and the issue's comment ending"
     " `<!-- agentdeck-diagram -->` unread. A missing diagram, one that no longer matches the"
@@ -86,11 +65,6 @@ _TARGET_RE = re.compile(
 )
 
 
-# `TITLE` read backwards: which target a chat on the board is about. A round-trip test pins
-# this to `TITLE` itself, because the two have to agree and only one of them is a sentence.
-_TITLE_RE = re.compile(r"^Review (?P<repository>[A-Za-z0-9._-]+/[A-Za-z0-9._-]+)#(?P<issue>\d+)$")
-
-
 _TIMEOUT_S = 20.0
 
 
@@ -98,49 +72,8 @@ class ReviewError(Exception):
     """The review could not be requested, with a sentence an operator can act on."""
 
 
-class ReviewOff(ReviewError):
-    """This deck has no Work reviewer at all (``[review] reviewer`` is off, #3849).
-
-    Unlike a busy or refused start this never changes on its own, so the Work router keeps
-    nothing pending for it: a person reviews the pull request and presses Merge.
-    """
-
-
-#: Why a deck with no review pool starts no code review (#5601): it could only be a chat, and
-#: on 2026-12-14 those used a day's tokens twice over. A missing or misspelt setting ends
-#: here, held with this reason, and only ``[review] chat_reviews = true`` lets a chat through.
-NO_REVIEW_CHATS = (
-    "no code review was started: this deck has no review pool, so it would have been a chat."
-    " To run code reviews as one prepared call, set [review] pool_account in config.toml to"
-    ' an account of this deck: reviewer = "claude" with "claude_code:<label>", or reviewer ='
-    ' "codex" with "codex:<label>". chat_reviews = true allows review chats instead'
-)
-
-REVIEWER_OFF_TEXT = (
-    "this deck has no Work reviewer ([review] reviewer is off): a person reviews the pull"
-    " request and presses Merge on the Work page"
-)
-
-
 class ReviewBusy(ReviewError):
-    """Somebody else holds this review chat and would not let go. Ask again later.
-
-    Deliberately not the same answer as a refusal. A refusal is the deck saying no — the target
-    is malformed, there is no chat board here — and #1824 made that terminal for the poller, so
-    a head refused is a head not asked about again. A lock that could not be taken is the
-    opposite: nothing is wrong with the question, and the next wake is exactly when to put it
-    again. So the route answers this 503 rather than 400, which is what keeps the poller coming
-    back (`chat-review` marks 4xx refused and 5xx retryable).
-    """
-
-
-class ReviewTooBig(ReviewBusy):
-    """The review's text does not fit, and only a shorter change or issue helps (#5727).
-    ``key`` names the cause, so it is told once."""
-
-    def __init__(self, why: str, *, key: str) -> None:
-        super().__init__(why)
-        self.key = key
+    """No review could start now, though nothing is wrong with the request. Ask again later."""
 
 
 def normalise(target: str) -> tuple[str, int]:
@@ -166,22 +99,6 @@ def normalise(target: str) -> tuple[str, int]:
     if issue <= 0:
         raise ReviewError(f"{target!r} does not name an issue")
     return repository, issue
-
-
-@lru_cache(maxsize=16384)
-def review_target(title: str) -> tuple[str, int] | None:
-    """Which `owner/repo#N` a chat title is a review of, or None if it is not one (#1881).
-
-    The exact inverse of `TITLE`, and deliberately strict: a chat somebody typed into the
-    New chat box carries whatever words they used, and reading one of those as a review of
-    the card it happens to mention would put a chip on a session about nothing.
-
-    Remembered: one page build asks about every chat on the board (#4639).
-    """
-    match = _TITLE_RE.match((title or "").strip())
-    if match is None:
-        return None
-    return match.group("repository"), int(match.group("issue"))
 
 
 async def target_head(repository: str, number: int) -> str:
@@ -313,161 +230,6 @@ async def _read_json(argv: list[str], what: str, *, owner: str | None = None) ->
     except ValueError:
         return None
     return value if isinstance(value, dict) else None
-
-
-async def target_closed(repository: str, number: int) -> bool | None:
-    """Whether a review's target, an issue or a pull request, is closed; None if unreadable.
-
-    The issues endpoint answers for both, and a merged pull request reads as closed (#2838).
-    """
-    value = await _read_json(
-        ["gh", "api", f"repos/{repository}/issues/{number}"],
-        f"{repository}#{number}'s state",
-    )
-    state = (value or {}).get("state")
-    return None if state not in ("open", "closed") else state == "closed"
-
-
-async def pull_facts(repository: str, number: int) -> dict | None:
-    """A pull request's state, draft flag, head and base commits and the issues it closes;
-    None if it is none."""
-    return await _read_json(
-        [
-            "gh",
-            "pr",
-            "view",
-            str(number),
-            "--repo",
-            repository,
-            "--json",
-            "number,state,isDraft,isCrossRepository,headRefOid,baseRefOid,baseRefName,"
-            "closingIssuesReferences",
-        ],
-        f"{repository}#{number}",
-    )
-
-
-# GitHub's compare lists at most this many files, so a diff this wide has no full count.
-_COMPARE_FILES = 300
-
-
-async def _compared_lines(
-    repository: str, base: str, head: str
-) -> tuple[str, dict[str, int]] | None:
-    """GitHub's ``base...head`` compare: the commit the two share, and the changed lines (added
-    plus removed) of each file. None when it is unread or too wide to list whole."""
-    compare = await _read_json(
-        [
-            "gh",
-            "api",
-            f"repos/{repository}/compare/{base}...{head}",
-            "--jq",
-            "{base: .merge_base_commit.sha,"
-            " files: [.files[] | [.filename, .additions + .deletions]]}",
-        ],
-        f"{repository}@{head}",
-    )
-    files = (compare or {}).get("files")
-    if not isinstance(files, list) or len(files) >= _COMPARE_FILES:
-        return None
-    return str(compare.get("base") or ""), {str(name): int(lines) for name, lines in files}
-
-
-async def _code_lines(
-    repository: str, head: str, compared: tuple[str, dict[str, int]]
-) -> dict[str, int] | None:
-    """The compare's files with their code lines, whole-line comments left out (#4812); None
-    when no local checkout holds its commits. A diff from the shared commit is the compare's."""
-    shared, files = compared
-    counted = await code_lines.COUNTER.count(repository, shared, head)
-    if counted is None:
-        return None
-    sizes = counted.sizes()
-    return {name: sizes.get(name, 0) for name in files}
-
-
-async def own_lines(
-    repository: str, base: str, heads: tuple[str, ...]
-) -> dict[str, dict[str, int]] | None:
-    """Changed lines per file of a pull request into ``base`` at each of ``heads``, without what
-    came in only by merging the default branch (#5301).
-
-    An epic's branch (``epic/<n>``) lags the default branch, so once a part merges the default
-    branch in, GitHub's diff against the epic's branch holds those commits too. A file counts
-    only when the head changes it against both branches, with the smaller of the two counts: one
-    the head holds exactly as the default branch or the epic's branch does is not the pull
-    request's. Whole-line comments are left out when a local checkout can count every head.
-
-    Known gaps: a file changed on both branches and not by the pull request counts; one the
-    pull request turns back into the default branch's version (a file the epic added and it
-    deletes) does not, as a merge of the default branch looks the same.
-
-    None when ``base`` is the default branch, whose diff needs no narrowing, or when any read
-    failed or was too wide: the caller then counts the whole diff, for every head alike."""
-    if not base:
-        return None
-    try:
-        facts = await _read_json(
-            ["gh", "api", f"repos/{repository}", "--jq", "{default: .default_branch}"],
-            f"{repository}'s default branch",
-        )
-        default = (facts or {}).get("default")
-        if not isinstance(default, str) or not default or default == base:
-            return None
-        compares = []
-        for head in heads:
-            for branch in (base, default):
-                compared = await _compared_lines(repository, branch, head)
-                if compared is None:
-                    return None
-                compares.append((head, compared))
-        # All counted locally or none, as in ``diff_sizes``: sizes of two kinds do not compare.
-        local = [await _code_lines(repository, *item) for item in compares]
-        sizes = [lines for _head, (_shared, lines) in compares] if None in local else local
-        return {
-            head: {name: min(n, main[name]) for name, n in whole.items() if name in main}
-            for head, whole, main in zip(heads, sizes[::2], sizes[1::2], strict=True)
-        }
-    except (OSError, TimeoutError) as exc:
-        log.warning("chat review: %s's own files unread: %s", repository, exc)
-        return None
-
-
-async def diff_sizes(repository: str, number: int, heads: tuple[str, ...]) -> dict[str, int]:
-    """Changed lines (added plus removed) of a pull request's diff at each of ``heads``, against
-    its base branch as GitHub shows it (#4220), whole-line comments left out when a local
-    checkout can count it (#4812). A head left out was unread or too wide. Into a branch other
-    than the default one, what only a merge of the default branch brought is left out too
-    (``own_lines``, #5301)."""
-    facts = await _read_json(
-        ["gh", "pr", "view", str(number), "--repo", repository, "--json", "baseRefName,baseRefOid"],
-        f"{repository}#{number}",
-    )
-    base = (facts or {}).get("baseRefName")
-    if not isinstance(base, str) or not base:
-        return {}
-    base_oid = (facts or {}).get("baseRefOid")
-    wanted = tuple(dict.fromkeys(heads))
-    own = await own_lines(repository, base, wanted)
-    if own is not None:
-        return {head: sum(lines.values()) for head, lines in own.items()}
-    # Code lines without whole-line comments, counted locally when a checkout here holds
-    # every head (#4812); else GitHub's compare for all of them, as sizes of two kinds
-    # compared with each other would show growth that is only comments.
-    local = [
-        await code_lines.COUNTER.count(
-            repository, base_oid if isinstance(base_oid, str) else "", head
-        )
-        for head in wanted
-    ]
-    if all(counted is not None for counted in local):
-        return {head: counted.total for head, counted in zip(wanted, local, strict=True) if counted}
-    sizes: dict[str, int] = {}
-    for head in wanted:
-        compared = await _compared_lines(repository, base, head)
-        if compared is not None:
-            sizes[head] = sum(compared[1].values())
-    return sizes
 
 
 # Long enough for a real sentence, short enough that the board's rows stay one line on a

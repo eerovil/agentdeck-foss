@@ -6,9 +6,9 @@
    selection lives inside it. #}
 {% set deployment = deployment_status() %}
 {% if deployment.available %}
-<details class="deployment-status{% if deployment.blocked %} deployment-status-blocked{% elif not deployment.in_sync %} deployment-status-pending{% endif %}{% if deployment.poller_note and not deployment.blocked %} deployment-status-warn{% endif %}">
+<details class="deployment-status{% if deployment.blocked %} deployment-status-blocked{% elif not deployment.in_sync %} deployment-status-pending{% endif %}">
   <summary aria-label="Deployment status"
-           title="{% if deployment.blocked %}Deploy blocked: {{ deployment.blocked_reason }}{% elif deployment.in_sync %}Frontend and runtime are in sync{% else %}Runtime deployment pending{% endif %}{% if deployment.poller_note %} · Poller settings not applied{% endif %}">
+           title="{% if deployment.blocked %}Deploy blocked: {{ deployment.blocked_reason }}{% elif deployment.in_sync %}Frontend and runtime are in sync{% else %}Runtime deployment pending{% endif %}">
     <span class="deployment-status-dot" aria-hidden="true"></span>
     <span>deploy</span>
   </summary>
@@ -31,11 +31,6 @@
     <p class="deployment-status-note">Frontend and runtime are in sync.</p>
     {% else %}
     <p class="deployment-status-note">Runtime deployment pending.</p>
-    {% endif %}
-    {# Beside whichever line is above, not instead of it: the code deployed either
-       way, and this names the projects still on older settings (#2555). #}
-    {% if deployment.poller_note %}
-    <p class="deployment-status-note deployment-status-poller">Poller settings not applied: {{ deployment.poller_note }}</p>
     {% endif %}
   </div>
 </details>

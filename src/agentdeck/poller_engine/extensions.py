@@ -77,7 +77,7 @@ class Hook(Enum):
     """The fixed, small set of hooks an extension may implement (#112)."""
 
     VALIDATE_CONFIG = "validate-config"  # check its own settings into the shared report (#108)
-    PROVISION = "provision"              # idempotent, add-only setup at activation (#109)
+    PROVISION = "provision"              # idempotent, add-only setup of a new project (#109)
     HEALTH = "health"                    # report its own health for the record (#107)
     OBSERVE = "observe"                  # observe external state and propose work
     PROPOSE = "propose"                  # turn one operator-supplied ref into proposal requests
@@ -460,7 +460,7 @@ def config_validator(
     The loader knows nothing about any extension's settings; it hands each block to its own
     extension and folds the complaints into the one collect-all report. An extension that
     cannot be run at all is itself a problem — silently accepting settings nobody checked
-    would let a broken configuration activate.
+    would let a broken configuration run.
     """
 
     def validate(block: dict, problems: list) -> None:
@@ -646,9 +646,9 @@ def discover(
     ignored, never called.
 
     What cannot be loaded — no allow-list, no program, a program that will not say what it
-    implements, or one missing an allowed hook — is a problem for the offline check and for
-    activation, because a project that activates believing an extension is watching something,
-    when nothing is, is worse than one that refuses. At a ``wake`` the same extension is loaded
+    implements, or one missing an allowed hook — is a problem for the offline check,
+    because a project set up believing an extension is watching something, when nothing is, is
+    worse than one that refuses. At a ``wake`` the same extension is loaded
     **refused** instead: it carries its allowed hooks so a release gate is still known to be
     missing, answers nothing, and the rest of the wake carries on.
 

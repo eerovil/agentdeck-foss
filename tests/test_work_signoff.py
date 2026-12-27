@@ -159,8 +159,8 @@ async def test_a_closed_work_waits_in_needs_you_until_a_person_finishes_it(tmp_p
     page = client.get(work_href(WORK.work_id)).text
     assert 'value="finish"' in page and "This Work is finished" not in page
 
-    # #3187: with a pull request still open, the page reads it first and keeps Finish beside
-    # the headline; Finish asks once, naming it, and a press without the answer finishes nothing.
+    # #3187: with a pull request still open, Finish asks once, naming it, and a press without the
+    # answer finishes nothing.
     import re
 
     from agentdeck.web import routes_works
@@ -180,7 +180,7 @@ async def test_a_closed_work_waits_in_needs_you_until_a_person_finishes_it(tmp_p
     for name in ("load_held_detail", "load_work_detail"):
         monkeypatch.setattr(routes_works, name, with_open_pr(getattr(routes_works, name)))
     page = client.get(work_href(WORK.work_id)).text
-    form = re.search(r"data-work-finish>(<form.*?</form>)", page, re.S).group(1)
+    form = re.search(r"(<form(?:(?!</form>).)*Finish anyway.*?</form>)", page, re.S).group(1)
     assert 'hx-confirm="Store#3593 is still open. Finish anyway?"' in form
     fields = dict(re.findall(r'<input type="hidden" name="(\w+)" value="([^"]*)">', form))
     assert fields == {"action": "finish", "confirmed": "o/Store#3593"}

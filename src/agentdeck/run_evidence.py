@@ -121,8 +121,35 @@ class RunEvidenceLedger:
             return []
         return [entry for path in paths for entry in self._read(path)]
 
-    @staticmethod
-    def _read(path: Path, *, strict: bool = False) -> list[dict]:
+    def changed(self, marks: dict[str, str]) -> dict[str, dict]:
+        """The named Works whose file no longer has the mark the caller holds (#6283).
+
+        A mark is the file's time and size, taken before the read, so a line appended
+        meanwhile shows as a change next time. A file that cannot be read gets no mark and
+        is tried again on every call.
+        """
+        found: dict[str, dict] = {}
+        for work_id, held in marks.items():
+            path = self.path(work_id)
+            rows: list[dict] = []
+            try:
+                stat = path.stat()
+                mark = f"{stat.st_mtime_ns}-{stat.st_size}"
+                if mark == held:
+                    continue
+                rows = self._parse(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                mark = "none"
+                if mark == held:
+                    continue
+            except (OSError, ValueError):
+                log.warning("run evidence: could not read %s", path)
+                mark = ""
+            found[work_id] = {"mark": mark, "rows": rows}
+        return found
+
+    @classmethod
+    def _read(cls, path: Path, *, strict: bool = False) -> list[dict]:
         try:
             text = path.read_text(encoding="utf-8")
         except FileNotFoundError:
@@ -132,6 +159,10 @@ class RunEvidenceLedger:
                 raise
             log.warning("run evidence: could not read %s", path)
             return []
+        return cls._parse(text, strict=strict)
+
+    @staticmethod
+    def _parse(text: str, *, strict: bool = False) -> list[dict]:
         found: list[dict] = []
         for line in text.splitlines():
             try:

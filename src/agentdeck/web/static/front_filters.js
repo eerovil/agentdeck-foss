@@ -183,6 +183,22 @@
   }
 
   var announced = '';  // the search `agentdeck:front-search` last told of
+  var stood = {};  // when each row this search has shown last moved, as it was first seen
+
+  // The chats list draws what a search finds in three places: its own rows, the current Works
+  // past its limit and the finished ones. The stylesheet makes them one list, and these rules
+  // put it newest first (#6079). A row keeps its place until the search changes or
+  // `chats_order.js` lets the list sort (`resort`), so a push moves nothing under a finger.
+  function newestFirst() {
+    Array.prototype.forEach.call(document.querySelectorAll('#front-chats .ch-row'), function (row) {
+      var id = row.getAttribute('data-work-id');
+      var time = row.querySelector('time[data-list-time]');
+      if (!(id in stood)) stood[id] = (time && Date.parse(time.getAttribute('datetime'))) || 0;
+    });
+    return Object.keys(stood).sort(function (a, b) { return stood[b] - stood[a]; }).map(function (id, at) {
+      return '#front-chats .ch-row[data-work-id=' + quoted(id) + ']{order:' + (at + 1) + '}';
+    });
+  }
 
   function applySearch(hidden) {
     var bar = document.getElementById('front-bar');
@@ -197,6 +213,8 @@
     if (bar) bar.classList.toggle('finding', !!finding);
     if (finding !== announced) {
       announced = finding;
+      stood = {};
+      smartFind();
       document.dispatchEvent(new CustomEvent('agentdeck:front-search'));
     }
     var rules = [];
@@ -223,6 +241,7 @@
         else here += 1;
       });
     }
+    if (finding && chats) rules = rules.concat(newestFirst());
     if (style) style.textContent = rules.join('\n');
     if (!note) return;
     // Redrawn only when it changed: it is read out, and its button may hold the focus.
@@ -239,6 +258,49 @@
     all.setAttribute('data-find-all', '');
     all.textContent = more;
     note.appendChild(all);
+  }
+
+  // The Works a description may mean (#6179): asked of a model once the typing pauses, not for a
+  // bare number. Another search drops the last answer, and stops the one still on its way.
+  var SMART_PAUSE = 1200;
+  var smartTimer = null;
+  var smartCall = null;  // the request on its way, or answered, for the words in the box
+
+  function smartFind() {
+    clearTimeout(smartTimer);
+    if (smartCall) smartCall.abort();
+    smartCall = null;
+    var smart = document.getElementById('front-smart');
+    if (!smart) return;
+    var asks = query().replace(/[^\p{L}]/gu, '').length > 2;
+    smart.hidden = !asks;
+    smart.textContent = '';
+    if (!asks) return;
+    // Its line is there from the first letter, so the answer moves no row under a finger.
+    var line = document.createElement('p');
+    line.className = 'smart-find-line';
+    line.textContent = '✨ Looking for what you mean…';
+    smart.appendChild(line);
+    smartTimer = setTimeout(askSmart, SMART_PAUSE);
+  }
+
+  function askSmart() {
+    var smart = document.getElementById('front-smart');
+    if (!smart || smart.hidden || smartCall) return;
+    clearTimeout(smartTimer);
+    var call = smartCall = new AbortController();
+    fetch('/works/find', {method: 'POST', body: new URLSearchParams({q: query()}), signal: call.signal})
+      .then(function (answer) { return answer.ok ? answer.text() : ''; }, function () { return ''; })
+      .then(function (html) {
+        if (call !== smartCall) return;
+        smart.innerHTML = html;
+        smart.hidden = !html.trim();
+        // Open when no title matches; folded under rows that do, so they stay where they are.
+        var rows = Array.prototype.some.call(document.querySelectorAll('.front-page article[data-work-id]'),
+          function (row) { return row.offsetParent; });
+        var fold = smart.querySelector('details');
+        if (fold) fold.open = !rows;
+      });
   }
 
   // The search's current Works past the page's limit (#5885) go with the search.
@@ -296,6 +358,21 @@
     if (back && !Object.keys(hiddenProjects()).length) saveHidden(back);
   }
 
+  // A phone's Back on the front page (#6080, `mobile_session_stack.js`): the search, the chip and
+  // the project tabs all go. With none of them on, the list is left exactly as it is.
+  function clear() {
+    var form = document.getElementById('front-find');
+    var projects = Object.keys(hiddenProjects()).length > 0;
+    narrowed = null;  // not the tabs' choice from before the search either
+    if (form && !form.hidden) closeSearch();
+    var chip = window.AgentDeckChats && window.AgentDeckChats.clear();
+    if (projects) saveHidden({});
+    if (!projects && !chip) return;
+    // All, now chosen, comes first on both lines.
+    Array.prototype.forEach.call(document.querySelectorAll('#front-bar .ch-chips, .ch-projects .front-tabs-row'),
+      function (line) { line.scrollLeft = 0; });
+  }
+
   document.addEventListener('input', function (e) {
     if (e.target && e.target.id === 'front-find-input') { unsent = true; apply(); holdOlder(); }
   });
@@ -308,8 +385,9 @@
   });
   document.addEventListener('keydown', function (e) {
     if (!e.target || e.target.id !== 'front-find-input') return;
-    // Enter only puts the phone's keyboard away: the list is filtered already.
-    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); e.target.blur(); }
+    // Enter puts the phone's keyboard away, the list is filtered already, and asks for the Work
+    // the words mean without waiting for the pause (#6179).
+    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); e.target.blur(); askSmart(); }
   });
   // Escape closes the search from anywhere on the list, and from the body, where focus lands
   // when a push or the note takes the focused control away. Anything else it would close (a
@@ -493,6 +571,8 @@
       row.appendChild(tab);
     });
     row.scrollLeft = scroll;
+    // New buttons say what their projects have at once (#6336).
+    if (window.AgentDeckChats && document.getElementById('front-chats')) window.AgentDeckChats.projects();
   }
 
   function applyProjects() {
@@ -628,6 +708,7 @@
   var phone = window.matchMedia('(max-width: 999px)');
 
   function swipeRow(target) {
+    if (target.closest('.ch-parts')) return null;  // an epic's sub-issue is not its row (#6122)
     var row = phone.matches ? target.closest('main .fr:not(.ch-star)') : null;
     return row && row.querySelector('a.fr-body[href^="/works/"]') ? row : null;
   }
@@ -874,7 +955,8 @@
   });
 
   window.AgentDeckFront = {
-    apply: apply, found: found, onlyProject: onlyProject, finishable: finishable, showFinishAll: showFinishAll
+    landAt: landAt,
+    apply: apply, clear: clear, resort: function () { stood = {}; apply(); }, found: found, onlyProject: onlyProject, finishable: finishable, showFinishAll: showFinishAll
   };
   // A live push redraws the links with a plain `/works`, so each one is set again as it is
   // reached for, by press, keyboard or a long-press's open in new tab, as well as after a swap.

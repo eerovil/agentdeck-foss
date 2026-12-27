@@ -94,6 +94,11 @@ WAKE = (
             "Turn ended without a next step",
         ),
         (
+            deck_notices.STOPPED_PREFIX + "on o/r#1, so the person would be told.",
+            "work-stopped",
+            "Turn ended without a next step",
+        ),
+        (
             "AgentDeck: something new happened to o/r#1. Do a thing.",
             "work-release",
             "Something new happened to o/r#1",

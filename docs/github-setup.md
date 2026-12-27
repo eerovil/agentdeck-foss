@@ -18,8 +18,6 @@ Your App's key stays with you, its rate limit is yours, and its webhooks come to
 - **Repository permissions:** Contents, Issues and Pull requests: read and write. Actions,
   Checks, Commit statuses and Metadata: read only. Leave **Workflows** at No access: with it an
   agent could change a CI file on its own branch and run code with the repository's secrets.
-  A deck with a reviewer also shows each review as a GitHub check, which needs Checks at read
-  and write; refused, the deck logs it once an hour and goes on without the check.
 - **Organization permissions** (only if you will use an organization Project board):
   Projects, read and write.
 - **Where can this App be installed:** only on this account.
@@ -68,7 +66,7 @@ A poller watches one project's repositories and starts Works. Copy the example p
 `poller/reference/` and follow its README:
 
 ```sh
-python3 scripts/install_poller_host.py --instance my-project
+mkdir -p ~/.local/share/agentdeck/poller/instances/my-project
 cp poller/reference/overlay.example.toml \
    ~/.local/share/agentdeck/poller/instances/my-project/overlay.toml
 $EDITOR ~/.local/share/agentdeck/poller/instances/my-project/overlay.toml
@@ -76,7 +74,7 @@ scripts/poller_engine.py inspect --manifest poller/reference/poller.toml \
   --overlay ~/.local/share/agentdeck/poller/instances/my-project/overlay.toml
 ```
 
-The example deliberately refuses to activate until you set `board.project_number` to your
+The example deliberately fails this check until you set `board.project_number` to your
 organization board's number (the number in its URL). For repositories under a personal
 account, which an App cannot give a board, leave the `[board]` table out and move its `org`
 (your login) and its label settings to the top level: that absence is how a manifest says it
@@ -88,7 +86,7 @@ reviewed and merges them, so also list each repository under `[work_controller]`
 `systemctl --user restart agentdeck-services agentdeck`. Without it **New work** only files an
 issue.
 
-With that alone, the poller notices new issues, labels and reviews on its timer: a few
+With that alone, the deck notices new issues, labels and reviews when it next looks: a few
 minutes after they happen.
 
 ## 4. Optional: webhooks, for changes within seconds
@@ -126,7 +124,7 @@ the App is not installed on, so its webhook never reaches the deck. For one the 
 that has simply had no event yet, it creates the repository's empty webhook log, so the poller
 can skip quiet ticks instead of reading GitHub in full every time.
 
-If the gateway is down, nothing breaks: the pollers still find every change on their timer.
+If the gateway is down, nothing breaks: the deck still finds every change when it next looks.
 
 ## 5. Optional: sharing a repository with another deck
 

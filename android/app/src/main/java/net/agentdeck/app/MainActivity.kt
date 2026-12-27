@@ -443,7 +443,8 @@ class MainActivity : ComponentActivity() {
             mediaPlaybackRequiresUserGesture = false
             setSupportMultipleWindows(false)
             // How voice_mode.js knows it runs in the app and waits for its answer (#4860).
-            userAgentString = "$userAgentString AgentDeckApp"
+            // The version code lets android_update.js see that the deck has a newer app (#6184).
+            userAgentString = "$userAgentString AgentDeckApp/${BuildConfig.VERSION_CODE}"
         }
         view.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
         view.webViewClient = Client()

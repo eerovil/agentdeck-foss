@@ -25,6 +25,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 
 from .sqlite_open import is_lock_error, note_write_error, try_wal_once, write_wait
 
@@ -54,6 +55,11 @@ class _WalSwitch:
 
 
 _WAL_SWITCHES: dict[Path, _WalSwitch] = {}
+# Each thread's one connection per cache file, whichever instance asks (#6398). Kept per
+# instance, the web's nine instances opened up to nine in every thread, two files each.
+# Weak, so a file's connections close with its last instance: a test run makes hundreds of
+# files, and ran out of open files (#6395).
+_CONNECTIONS: WeakValueDictionary[Path, threading.local] = WeakValueDictionary()
 # A row read that failed, as against a row that is absent.
 _UNREAD = object()
 
@@ -158,8 +164,8 @@ class GitHubMetadataCache:
             )
         ).expanduser()
         self._locks: dict[str, asyncio.Lock] = {}
-        self._connections = threading.local()
         with _WRITE_LOCKS_GUARD:
+            self._connections = _CONNECTIONS.setdefault(self.path.resolve(), threading.local())
             self._write_lock = _WRITE_LOCKS.setdefault(self.path.resolve(), threading.Lock())
             self._wal = _WAL_SWITCHES.setdefault(self.path.resolve(), _WalSwitch())
         self._prepare()
@@ -175,7 +181,8 @@ class GitHubMetadataCache:
 
         The handle is kept per thread because a SQLite connection may not cross
         threads, and only for reuse — the cross-process coordination is still
-        the lease in the file itself, unchanged. Each caller keeps its own
+        the lease in the file itself, unchanged. Every instance on the file shares
+        it (#6398). Each caller keeps its own
         ``with connection:`` transaction, which commits as before and does not
         close the handle.
         """

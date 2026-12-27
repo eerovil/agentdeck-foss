@@ -5,7 +5,7 @@
 <span class="speech-control"{% if host_speech %} data-host-speech{% endif %}>
   <button type="button" class="speech-button" data-speech-button aria-pressed="false"
           {%- if voice_mic %} data-voice-mic{% endif %}
-          {%- if voice_mic %} aria-label="Listen" title="Tap to talk · hold for After replies or Off"{% else %} aria-label="Dictate" title="Dictate"{% endif %}>🎤</button>
+          {%- if voice_mic %} aria-label="Listen" title="Tap to talk · hold for {% if is_deck_chat is defined and is_deck_chat %}the menu{% else %}After replies or Off{% endif %}"{% else %} aria-label="Dictate" title="Dictate"{% endif %}>🎤</button>
   <span class="speech-status" role="status" hidden></span>
   {%- if voice_mic %}
   {#- How 🎤 listens in the chat composer (#3787): a long press opens this; voice_mode.js
@@ -23,10 +23,8 @@
         it (deck_voice_hold.js), kept on the device. Unticked until the script reads it. #}
     <button type="button" role="menuitemcheckbox" aria-checked="false" data-deck-voice-hold
             title="Other chats open over this one; your voice stays with the deck chat">Stay on deck chat</button>
-    {#- The voice conversation (#5767, voice_talk.js): on this device, whether 🎧 opens it
-        or voice mode, and whether talking over it stops it. #}
-    <button type="button" role="menuitemcheckbox" aria-checked="true" data-voice-talk
-            title="🎧 opens a live talk with the deck chat; unticked, it reads replies aloud">Conversation</button>
+    {#- The voice conversation (#5767, voice_talk.js), the only voice mode here (#6348): on
+        this device, whether talking over it stops it. #}
     <button type="button" role="menuitemcheckbox" aria-checked="true" data-voice-talk-over
             title="In a conversation, talking stops what is being read">Interrupt by talking</button>
     {%- endif %}

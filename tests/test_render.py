@@ -10,7 +10,7 @@ def test_ktok_compact():
 
 
 def test_ctx_level_thresholds():
-    # The cost dot's limits (#4168): #4059 compacts near 200k, so 500k was never reached.
+    # The cost dot's limits (#4168): #6389 compacts near 268k, so 500k was never reached.
     assert ctx_level(50_000) == ""
     assert ctx_level(99_999) == ""
     assert ctx_level(100_000) == "warn"

@@ -132,18 +132,6 @@ def test_a_blocked_deploy_is_visible_without_any_release_markers(tmp_path, monke
     assert status.blocked_reason == "live checkout is dirty and a deploy is waiting"
 
 
-def test_an_unapplied_poller_manifest_shows_without_blocking(tmp_path, monkeypatch):
-    """#2555: the deploy went through; only a project's settings did not."""
-    monkeypatch.setenv("AGENTDECK_DEPLOY_STATE", str(tmp_path))
-    (tmp_path / "manifest_failed").write_text("bazaar: exit 77 refused; trailhead: exit 75\n")
-
-    status = deployment_status()
-
-    assert status.available
-    assert not status.blocked
-    assert status.poller_note == "bazaar: exit 77 refused; trailhead: exit 75"
-
-
 def test_a_render_on_the_event_loop_reads_no_deploy_file(tmp_path, monkeypatch):
     """#4849: every page renders the pill on the event loop, so the template global only
     reads what the collector's thread last read: no file, no ``git show``. Before that

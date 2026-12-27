@@ -1,0 +1,21 @@
+{# What a description may mean (#6179, `routes_works.works_find`), best first, under one line. #}
+{%- if rows %}
+<details>
+  <summary class="smart-find-line">✨ {{ "Works" if model_off or model_failed else "You may mean" }} ({{ rows | length }})</summary>
+  {%- if model_off %}
+  <p class="smart-find-said">“Guess for me” is off in Settings, so these only match your words.</p>
+  {%- elif model_failed %}
+  <p class="smart-find-said">The model did not answer, so these only match your words.</p>
+  {%- endif %}
+  {%- for row in rows %}
+  <a class="smart-find-row" href="{{ row.href }}">{{ row.title }}<small>{{ row.ref.rpartition("/")[2] }} · {{ row.headline }}</small></a>
+  {%- endfor %}
+</details>
+{%- else %}
+<p class="smart-find-line">✨ No Work seems to match. Try other words.</p>
+{%- if model_off %}
+<p class="smart-find-said">“Guess for me” is off in Settings, so only your words were tried.</p>
+{%- elif model_failed %}
+<p class="smart-find-said">The model did not answer, so only your words were tried.</p>
+{%- endif %}
+{%- endif %}

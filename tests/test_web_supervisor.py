@@ -204,7 +204,7 @@ def test_failed_handoff_resumes_or_retires_the_old_worker(
     assert replacement.terminated
     assert old.terminated is old_stopped
     assert supervisor.worker is (None if old_stopped else old)
-    assert commands == [(301, b"Q"), (302, b"A"), (301, b"R")]
+    assert commands == [(301, b"T"), (301, b"Q"), (302, b"A"), (301, b"R")]
     assert (tmp_path / "reload.failed").read_text() == "failed b'A'\n"
 
 
@@ -243,7 +243,7 @@ def test_an_old_worker_too_slow_to_stop_accepting_is_replaced_anyway(
 
         supervisor._replace_worker()
 
-    assert commands == [(401, b"Q"), (402, b"A")]
+    assert commands == [(401, b"T"), (401, b"Q"), (402, b"A")]
     assert supervisor.worker is replacement
     assert (tmp_path / "worker.pid").read_text() == "402\n"
     assert not (tmp_path / "reload.failed").exists()
@@ -365,12 +365,49 @@ def test_replacement_does_not_wait_for_the_old_worker_to_finish_draining(
         # Well under the old worker's 5 s drain, with room for a loaded host.
         assert time.monotonic() - started < 2.0
         assert supervisor.worker is replacement
-        assert commands == [(101, b"Q"), (202, b"A")]
+        assert commands == [(101, b"T"), (101, b"Q"), (202, b"A")]
         # The drain thread terminates the old worker; on a busy host it may not
         # have run yet when the hand-over returns (#5171).
         assert old.terminated.wait(5)
         assert not old.killed
         release.set()
+
+
+@pytest.mark.parametrize(
+    ("answers", "limit", "asked"),
+    [
+        ([b"t", b"t", b"T"], 5.0, 3),  # they talk, then it rests
+        ([b"t"] * 99, 0.0, 1),  # the talk outlasts the limit
+        ([RuntimeError("no answer")], 5.0, 1),
+    ],
+)
+def test_a_hand_over_waits_for_a_voice_conversation_to_pause(
+    tmp_path: Path, monkeypatch, answers: list, limit: float, asked: int
+) -> None:
+    """An update cut a conversation off two seconds after it began (#6103)."""
+    commands: list[bytes] = []
+
+    def send(_worker, command: bytes) -> bytes:
+        commands.append(command)
+        answer = answers[len(commands) - 1] if command == b"T" else command
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(web_supervisor, "_LOOP_POLL_S", 0.001)
+    with socket.socket() as listener:
+        supervisor = web_supervisor.WebSupervisor(
+            listener, pid_file=tmp_path / "worker.pid", talk_timeout_s=limit
+        )
+        old, new = SimpleNamespace(pid=501), SimpleNamespace(pid=502)
+        supervisor.worker = old  # type: ignore[assignment]
+        monkeypatch.setattr(supervisor, "_spawn_ready_worker", lambda: new)
+        monkeypatch.setattr(supervisor, "_send_worker_command", send)
+        monkeypatch.setattr(supervisor, "_drain_worker", lambda _worker: None)
+        supervisor._replace_worker()
+
+    assert commands == [b"T"] * asked + [b"Q", b"A"]
+    assert supervisor.worker is new
 
 
 class _ThreadWorker:
@@ -480,7 +517,8 @@ def in_process_workers(tmp_path: Path, monkeypatch):
     # The real watchdog starts a thread per worker; record its life instead.
     app.state.loop_watch = []
 
-    async def watch() -> None:
+    async def watch(*, pages: bool) -> None:
+        assert pages
         app.state.loop_watch.append("started")
         try:
             await asyncio.Event().wait()

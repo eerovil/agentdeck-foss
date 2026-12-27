@@ -40,9 +40,9 @@ from agentdeck.providers.delivery import DELIVERY_RETRY_HORIZON_S, SessionDelive
 from agentdeck.providers.instructions import (
     agentdeck_session_instructions,
     relocation_notice,
-    strip_session_guide,
     wrap_session_guide,
 )
+from agentdeck.providers.session_guide_markers import strip_session_guide
 
 #: Only a guard against a hang: these waits take milliseconds, but a loaded full-suite
 #: run once stalled one past a 1 s limit after its work had finished (#5488, #5490).
@@ -151,6 +151,7 @@ async def test_app_server_enables_live_web_search(tmp_path, monkeypatch):
     # workers only because this directory shadows `pytest` and friends (#1346).
     path = spawned["kwargs"]["env"]["PATH"].split(os.pathsep)
     assert str(tmp_path / "heavy-shim") in path
+    assert str(tmp_path / "timeout-shim") in path
     pythonpath = spawned["kwargs"]["env"]["PYTHONPATH"].split(os.pathsep)
     assert str(tmp_path / "heavy-shim" / "python") in pythonpath
     git_env = spawned["kwargs"]["env"]
@@ -703,6 +704,7 @@ async def test_app_server_does_not_inherit_another_sessions_identity(
         return Process()
 
     monkeypatch.setenv("AGENTDECK_URL", "http://127.0.0.1:9999")
+    monkeypatch.setenv("AGENTDECK_PUBLIC_URL", "https://live.example")
     monkeypatch.setenv("AGENTDECK_SESSION_KEY", "codex:other:thread-xyz")
 
     server = CodexAppServer(
@@ -717,6 +719,7 @@ async def test_app_server_does_not_inherit_another_sessions_identity(
 
     await server.start()
     env = spawned["kwargs"]["env"]
+    assert "AGENTDECK_PUBLIC_URL" not in env
     assert env["AGENTDECK_URL"] == "http://127.0.0.1:8756"  # ours, not the ambient one
     assert "AGENTDECK_SESSION_KEY" not in env
     await server.stop()
@@ -2590,7 +2593,8 @@ def _questions_server(tmp_path: Path) -> CodexAppServer:
     return server
 
 
-async def test_an_async_question_opens_a_box_its_answer_reaches_codex_once(tmp_path):
+@pytest.mark.parametrize("standin", [False, True])
+async def test_an_async_question_opens_a_box_its_answer_reaches_codex_once(tmp_path, standin):
     server = _questions_server(tmp_path)
     server._loaded.add("thread-1")
     _asks(server, "msg-1", "Which colour?")
@@ -2626,10 +2630,21 @@ async def test_an_async_question_opens_a_box_its_answer_reaches_codex_once(tmp_p
 
     server._steer_unlocked = steer
     server._active_turn["thread-1"] = "turn-1"
+    from agentdeck.standin import digest
+
+    stale = await server.answer(
+        "thread-1", box.id, answers={"msg-1:0": ["Teal"]}, decision="standin:stale"
+    )
+    assert not stale.accepted and server.interaction("thread-1") == box
     # The box's Submit button sends ``decision=accept`` with the pick, here an "Other" text.
     # The answer is taken at once, though Codex is still working (#5400 Simplify).
     result = await asyncio.wait_for(
-        server.answer("thread-1", box.id, answers={"msg-1:0": ["Teal"]}, decision="accept"),
+        server.answer(
+            "thread-1",
+            box.id,
+            answers={"msg-1:0": ["Teal"]},
+            decision="standin:" + digest(box) if standin else "accept",
+        ),
         timeout=30,
     )
 

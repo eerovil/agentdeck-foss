@@ -64,6 +64,10 @@ def _write(store: Db) -> None:
                 f"wc-msg:{WORK}:live-check:1ff9", WORK, "wc_deliver", at(16), at(16), "done",
                 json.dumps({"chat_id": "c1", "phase": "new"}),
             ),
+            (
+                f"wc-msg:{WORK}:comment:501", WORK, "wc_deliver", at(17), at(17), "done",
+                json.dumps({"chat_id": "c1", "observation_at": 1}),
+            ),
             # Bookkeeping the timeline leaves out.
             (f"wc-close:{WORK}:1", WORK, "wc_close", at(31), at(31), "done", "{}"),
         ],
@@ -125,6 +129,7 @@ def test_the_timeline_tells_the_works_life_in_order_and_who_had_it(store):
         ("review", "reviewer", "Review of #6: pass"),
         ("merge", "deck", "Merged #6 · +40/−3 · 2 files"),
         ("msg", "deck", "Asked the agent to check the merged change live"),
+        ("msg", "deck", "Sent a comment to the agent"),
         ("comment", "person", "someone commented"),
         ("live", "agent", "Checked live: verified"),
         ("done", "deck", "Work completed"),
@@ -354,6 +359,12 @@ def test_an_epics_parts_read_their_records_and_join_its_timeline(store):
     # E5: an unreadable read leaves the parts as GitHub listed them.
     assert work_tree.with_parts(children, refs, None, {}) == (tuple(children), ())
     from agentdeck.web import work_view
+
+    times = work_view.StepTimes()
+    issues = SimpleNamespace(cached_pulls=lambda refs: {})
+    app = SimpleNamespace(state=SimpleNamespace(control_db=store, issues=issues))
+    work_view._epic_parts(app, children, refs, times)
+    assert "epic.sql=" in times.summary() and "epic.cache=" in times.summary()
 
     broken = SimpleNamespace(epic_part_rows=lambda parts: (_ for _ in ()).throw(sqlite3.Error()))
     app = SimpleNamespace(state=SimpleNamespace(control_db=broken))

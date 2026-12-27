@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import uvicorn
+from worker_harness import claude_host, leave_command_running, settle
 
 from agentdeck.config import AccountConfig, AppConfig
 from agentdeck.providers import PROVIDERS
@@ -1617,3 +1618,120 @@ async def test_new_binding_before_shutdown_retry_never_redirects(tmp_path, monke
     assert not nudges._refused
     host.deliver.assert_not_awaited()
     server._request.assert_not_awaited()
+
+
+# --- a chat whose background work was stopped to make room (#6359) ---------
+
+
+async def _run_to_idle(host, spawned, tmp_path, key):
+    await host.deliver(key, "start", cwd=str(tmp_path), delegated=False)
+    spawned[-1]["process"].stdout.emit({"type": "result", "subtype": "success"})
+    await settle()
+    host._records[key].last_delivery_at -= 61
+
+
+async def _lost_a_command(tmp_path, *, started_ago=0.0):
+    """One place, taken by a new chat from the only idle one, which had a command running."""
+    state = _runtime(tmp_path)
+    host, spawned = claude_host(tmp_path, max_workers=1)
+    state.claude_workers.hosts["main"] = host
+    await _run_to_idle(host, spawned, tmp_path, "film")
+    leave_command_running(tmp_path, "sid-auto-1", started_ago=started_ago)
+    await _run_to_idle(host, spawned, tmp_path, "new")
+    assert host.snapshot()["workers"]["film"]["live"] is False
+    return state.restart_nudges, host, spawned
+
+
+def _sent(spawned):
+    return [
+        line["message"]["content"][0]["text"]
+        for spawn in spawned
+        for line in spawn["process"].stdin.lines
+        if line.get("type") == "user"
+    ]
+
+
+async def test_a_chat_that_lost_a_command_is_told_once(tmp_path):
+    nudges, host, spawned = await _lost_a_command(tmp_path)
+    ((_, _, note),) = host.owed_lost_background()
+
+    await nudges.tell_lost_background()
+    await nudges.tell_lost_background()
+
+    told = [text for text in _sent(spawned) if "Review the film" in text]
+    assert len(told) == 1
+    assert "to make room for another chat" in told[0] and "job submit" in told[0]
+    assert time.strftime("%H:%M", time.localtime(note["at"])) in told[0]
+    assert host.snapshot()["workers"]["film"]["live"] is True
+    await host.stop()
+
+
+async def test_telling_a_chat_never_stops_another_ones_command(tmp_path):
+    """Else two chats with commands running would push each other out for ever."""
+    nudges, host, spawned = await _lost_a_command(tmp_path)
+    leave_command_running(tmp_path, "sid-auto-2")
+
+    await nudges.tell_lost_background()
+
+    assert host.snapshot()["workers"]["new"]["live"] is True
+    assert len(spawned) == 2
+    assert [key for key, _, _ in host.owed_lost_background()] == ["film"]
+    await host.stop()
+
+
+async def test_what_a_chat_lost_outlives_the_runtime(tmp_path):
+    _, host, _ = await _lost_a_command(tmp_path)
+    await host.stop()
+
+    fresh, _ = claude_host(tmp_path, max_workers=1)
+
+    ((key, session_id, note),) = fresh.owed_lost_background()
+    assert (key, session_id) == ("film", "sid-auto-1")
+    assert note["work"] == ["background command: Review the film"]
+
+
+async def test_a_failed_save_does_not_stop_the_reclaim_or_lose_the_note(tmp_path, monkeypatch):
+    host, spawned = claude_host(tmp_path, max_workers=1)
+    await _run_to_idle(host, spawned, tmp_path, "film")
+    leave_command_running(tmp_path, "sid-auto-1")
+    monkeypatch.setattr(host, "_save_state", MagicMock(side_effect=OSError("disk full")))
+
+    assert await host._free_admission_slot("new") == "film"
+
+    assert "film" not in host._live
+    assert spawned[0]["process"].returncode is not None
+    ((key, _, note),) = host.owed_lost_background()
+    assert key == "film" and note["work"] == ["background command: Review the film"]
+    monkeypatch.undo()
+    await host.stop()
+
+
+@pytest.mark.parametrize("end", ["stop_worker", "park_worker"])
+async def test_a_chat_stopped_on_purpose_since_is_not_woken(tmp_path, end):
+    nudges, host, spawned = await _lost_a_command(tmp_path)
+    await getattr(host, end)("film")
+
+    await nudges.tell_lost_background()
+
+    assert len(spawned) == 2 and host._records["film"].lost_background is None
+    await host.stop()
+
+
+async def test_a_command_from_before_this_process_is_not_reported_lost(tmp_path):
+    _, host, _ = await _lost_a_command(tmp_path, started_ago=600)
+    assert host.owed_lost_background() == []
+    await host.stop()
+
+
+@pytest.mark.parametrize(
+    "answer", [DeliverResult(False, "rejected", reason="resume_failed"), RuntimeError("died")]
+)
+async def test_a_note_that_may_have_been_written_or_is_refused_is_not_repeated(tmp_path, answer):
+    nudges, host, _ = await _lost_a_command(tmp_path)
+    host.deliver = AsyncMock(side_effect=[answer])
+
+    await nudges.tell_lost_background()
+    await nudges.tell_lost_background()
+
+    host.deliver.assert_awaited_once()
+    await host.stop()

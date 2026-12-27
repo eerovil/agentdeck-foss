@@ -62,6 +62,7 @@ import tomllib
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -72,6 +73,7 @@ from .host_slots import (
     HEAVY_SLOT_HELD_ENV,
     QUEUED_JOB_ENV,
     MemoryGate,
+    flock_is_held,
     heavy_slot_paths,
     local_suite_workers,
     try_take_slot,
@@ -91,6 +93,7 @@ from .poller_engine.workspace import (
     github_repository,
     repository_snapshots,
 )
+from .public_origin import PUBLIC_URL_ENV
 from .run_evidence import DEFAULT_DIRNAME as EVIDENCE_DIRNAME
 from .run_evidence import RunEvidenceLedger
 from .test_timings import TIMINGS_ENV, read_timings, summarize, timings_path_for_log
@@ -512,7 +515,7 @@ NOTIFY_GIVE_UP_S = 3600.0
 NOTIFY_HOST_BUSY_GIVE_UP_S = 24 * 3600.0
 # Environment the child must not inherit: it would make a test suite act as the
 # chat that submitted it, and several tests assert these are absent from a spawn.
-_STRIPPED_ENV = ("AGENTDECK_SESSION_KEY", "AGENTDECK_URL", JOB_SCRATCH_ENV)
+_STRIPPED_ENV = ("AGENTDECK_SESSION_KEY", "AGENTDECK_URL", PUBLIC_URL_ENV, JOB_SCRATCH_ENV)
 
 
 class _PlanWriteError(Exception):
@@ -619,6 +622,9 @@ class Job:
     max_minutes: int | None = None
     # Whether the chat asked for a progress message every few minutes (``--progress``, #4080).
     progress: bool = False
+    # The lock file the command takes itself (``--lock``, #6287): the queue only looks at it,
+    # to keep the job out of a slot while another holds it.
+    lock: str = ""
     time_limit_s: float | None = None
     time_limit_basis: str = ""
     # The quarantined tests this verification left out (#3055), fixed when it starts.
@@ -635,7 +641,6 @@ class Job:
     pid_start: int | None = None
     exit_path: str = ""
     slot_inode: int | None = None
-    helper_binding: dict[str, str] | None = None
 
     @property
     def is_final(self) -> bool:
@@ -671,7 +676,6 @@ class Job:
                 moved_from_lane=canonical_lane(str(raw.get("moved_from_lane", ""))),
                 spilled=bool(raw.get("spilled", False)),
                 session_key=raw.get("session_key") or None,
-                helper_binding=raw.get("helper_binding"),
                 label=str(raw.get("label", "")),
                 started_at=_optional_float(raw.get("started_at")),
                 finished_at=_optional_float(raw.get("finished_at")),
@@ -730,6 +734,7 @@ class Job:
                 # Absent before #3038: the queue learns a limit, as for any job that named none.
                 max_minutes=_optional_int(raw.get("max_minutes")),
                 progress=raw.get("progress") is True,
+                lock=str(raw.get("lock", "")),
                 time_limit_s=_optional_float(raw.get("time_limit_s")),
                 time_limit_basis=str(raw.get("time_limit_basis", "")),
                 # Absent before #3055: nothing was left out.
@@ -831,6 +836,7 @@ class JobQueue:
         kill_grace_s: float = KILL_GRACE_S,
         clock: Callable[[], float] = time.time,
         starred: Callable[[], Collection[str]] | None = None,
+        checking_live: Callable[[], Collection[str]] | None = None,
         survive_restart: bool = False,
         memory_gate: MemoryGate | None = None,
         configure_slice: Callable[[], Awaitable[bool]] | None = None,
@@ -863,6 +869,8 @@ class JobQueue:
         self._resumable: list[str] = []
         # The starred Works' ids (#3116), read once per sweep; their jobs start first.
         self._starred = starred
+        # The merged Works whose live check has no answer yet (#6300), read the same way.
+        self._checking_live = checking_live
         self._path = self._dir / "jobs.json"
         self._log_dir = self._dir / "logs"
         self._notify = notify
@@ -1107,25 +1115,31 @@ class JobQueue:
     def waiting(self) -> list[Job]:
         """The queued jobs in the order they start: a failed verification's reruns first
         (``_jumps_the_queue``), then a starred Work's jobs (#3116), then verifications
-        (#3611), each by submission.
+        (#3611) and a merged Work's live check (#6300), each by submission.
 
         A verification is what a merge waits on; a plain job (a render, an errand) never is.
         One chat's thirty renders held three Works' zero-second checks, and so their merges,
-        for two and a half hours on this host's one slot."""
+        for two and a half hours on this host's one slot. A live check is all a merged Work
+        still waits on."""
         queued = [job for job in self._ordered() if job.state == QUEUED]
-        starred: frozenset[str] = frozenset()
-        if len(queued) > 1 and self._starred is not None:
+
+        def works(read: Callable[[], Collection[str]] | None) -> frozenset[str]:
+            if len(queued) < 2 or read is None:
+                return frozenset()
             try:
-                starred = frozenset(work.casefold() for work in self._starred())
-            except Exception:  # noqa: BLE001 -- a star only reorders; unreadable is none
-                log.debug("jobs: starred Works unreadable", exc_info=True)
+                return frozenset(work.casefold() for work in read())
+            except Exception:  # noqa: BLE001 -- it only reorders; unreadable is none
+                log.debug("jobs: Works that go first unreadable", exc_info=True)
+                return frozenset()
+
+        starred, checking_live = works(self._starred), works(self._checking_live)
 
         def place(job: Job) -> tuple[bool, bool, bool]:
             work = (job.owner_work_id or job.work_id).casefold()
             return (
                 not _jumps_the_queue(job),
                 not (work and work in starred),
-                job.purpose != VERIFICATION,
+                job.purpose != VERIFICATION and work not in checking_live,
             )
 
         return sorted(queued, key=place)
@@ -1188,7 +1202,7 @@ class JobQueue:
         follow_tests: Iterable[str] = (),
         max_minutes: int | None = None,
         progress: bool = False,
-        helper_binding: dict[str, str] | None = None,
+        lock: str = "",
         submitted_workspace: Mapping[str, Any] | None = None,
         planning: tuple[str, Callable[[Job], str]] | None = None,
     ) -> Job:
@@ -1197,6 +1211,8 @@ class JobQueue:
         argv = [str(part) for part in command]
         if not argv:
             raise JobError("a command is required")
+        if is_retired_command(argv):
+            raise JobError(RETIRED_COMMAND.format(name=argv[1]))
         if max_minutes is not None and max_minutes < 0:
             raise JobError("max_minutes must be 0 (no limit) or more")
         if purpose not in PURPOSES:
@@ -1207,10 +1223,6 @@ class JobQueue:
             # A Work the deck releases has no Run, so its Work alone is enough (#2895).
             raise JobError("a verification job must name the Run or the Work it verifies")
         lane = canonical_lane(lane)
-        if is_helpers_command(argv):
-            # The helper checks run on this host, where the Claude login is, and never move
-            # (#4662): no pod or remote machine has it.
-            lane, lane_defaulted = LOCAL, False
         if lane not in LANES:
             raise JobError(f"unknown lane {lane!r}; expected one of {', '.join(LANES)}")
         if lane in REMOTE_LANES and lane not in configured_lanes():
@@ -1218,6 +1230,13 @@ class JobQueue:
                 f"the {lane} lane is not set up on this host; list it under [lanes.{lane}] "
                 f"in {lanes_file()}, or submit without --where to run here"
             )
+        if lock:
+            if not os.path.isabs(lock):
+                raise JobError(f"the lock must be a full path: {lock}")
+            if lane != LOCAL and not lane_defaulted:
+                raise JobError(f"a lock file is this host's, so the {lane} lane cannot use --lock")
+            # Here, and never moved: a pod cannot take this host's lock.
+            lock, lane, lane_defaulted = os.path.realpath(lock), LOCAL, False
         directory = Path(cwd).expanduser()
         if not directory.is_dir():
             raise JobError(f"working directory does not exist: {cwd}")
@@ -1276,7 +1295,6 @@ class JobQueue:
             # it that), but the poller holds a card while its worker waits on it (#2622).
             work_id=work_id if purpose or follows or run_id else "",
             owner_work_id=work_id,
-            helper_binding=helper_binding,
             run_id=run_id,
             workspaces=extra,
             follows=follows,
@@ -1284,6 +1302,7 @@ class JobQueue:
             follow_tests=tuple(str(test) for test in follow_tests),
             max_minutes=max_minutes,
             progress=progress,
+            lock=lock,
             note=note,
             submitted_workspace=dict(submitted_workspace) if submitted_workspace else None,
         )
@@ -1500,6 +1519,7 @@ class JobQueue:
                 work_id=last.work_id,
                 run_id=last.run_id,
                 max_minutes=None if named else last.max_minutes,
+                lock="" if named else last.lock,
                 submitted_workspace=workspace,
             )
             admitted = True
@@ -1516,6 +1536,10 @@ class JobQueue:
         if strict and work_id:
             return self._evidence.checked_rows(work_id)
         return self._evidence.rows(work_id=work_id)
+
+    def changed_evidence(self, marks: dict[str, str]) -> dict[str, dict]:
+        """The evidence of the named Works that differs from what the caller holds (#6283)."""
+        return self._evidence.changed(marks)
 
     def list(self) -> list[Job]:
         return self._ordered()
@@ -1588,8 +1612,8 @@ class JobQueue:
         idle for exactly the reason the remote lane exists.
 
         A same-commit rerun or merge-base check of a failed verification goes first
-        (``_jumps_the_queue``), then a starred Work's jobs, then verifications ahead of plain
-        jobs (``waiting``); otherwise it is first come, first served.
+        (``_jumps_the_queue``), then a starred Work's jobs, then verifications and live
+        checks ahead of plain jobs (``waiting``); otherwise it is first come, first served.
 
         A job whose own lane is full may start on one of its spill lanes instead,
         tried in order (``_spill_order``); it is asked again every sweep, so it
@@ -1598,25 +1622,12 @@ class JobQueue:
         This host counts as full while the jobs' temp folder cannot be used: falling back
         to the runtime's TMPDIR would put the run on the deck's own disk (#4143). A job
         that can spill goes to a pod, and the rest wait.
+
+        A job whose lock is taken keeps its place but takes no slot (#6287), so the jobs
+        behind it go ahead. The queue never holds the lock: the command takes it, and one
+        taken by someone else between this look and that makes the job wait in its slot.
         """
         waiting = self.waiting()
-        # The helper checks start at once, before any lane is asked (#4662): they hold their
-        # own ``helpers`` host slot inside the command, not a heavy one, so neither a full
-        # lane nor test suites queued ahead may hold them back. ``/dev/null`` stands in for
-        # the slot; with no slot inode no heavy-slot count sees them.
-        for job in waiting:
-            if job.id in self._running or not is_helpers_command(job.command):
-                continue
-            try:
-                fd = os.open(os.devnull, os.O_RDONLY)
-            except OSError:  # pragma: no cover - /dev/null is always there
-                log.exception("jobs: could not start helper checks %s", job.id)
-                continue
-            self._running[job.id] = _Running(
-                task=self._executor(job, fd),
-                slot_inode=None,
-            )
-        waiting = [job for job in waiting if not is_helpers_command(job.command)]
         full: set[str] = set()
         short = False
         skipped = self._skipped_lanes()
@@ -1624,7 +1635,7 @@ class JobQueue:
         if no_scratch:
             full.add(LOCAL)
         for job in waiting:
-            if job.id in self._running:
+            if job.id in self._running or self._lock_taken(job):
                 continue
             fd = None
             # This host marked down (#3614): a suite the queue placed here goes to a pod and
@@ -1641,7 +1652,7 @@ class JobQueue:
                 if fd is None:
                     full.add(job.lane)
                 elif job.lane == LOCAL:
-                    self._memory.admit()
+                    self._memory.admit(partial(self._running.__contains__, job.id))
             if fd is None:
                 home = job.lane
                 for spill in _spill_lanes(job, skipped):
@@ -1675,6 +1686,15 @@ class JobQueue:
         if (held, no_room) != (self.memory_waiting, self.scratch_waiting):
             self.memory_waiting, self.scratch_waiting = held, no_room
             self.on_change()  # the panel says why, and it reads the queue only on a change
+
+    def _lock_taken(self, job: Job) -> bool:
+        """Whether another running job names ``job``'s lock, or anyone on this host holds it.
+
+        Both, because a job just started has not taken its lock yet."""
+        return bool(job.lock) and (
+            any(self._jobs[other].lock == job.lock for other in self._running)
+            or flock_is_held(Path(job.lock))
+        )
 
     def _scratch_is_short(self) -> bool:
         """Whether local jobs must wait for their temp folder; says why once in the log.
@@ -2240,8 +2260,8 @@ class JobQueue:
         """
         if self._quarantine is None or not _is_verification(job) or not _runs_pytest(job):
             return ()
-        if not _leaves_out_quarantined(job):
-            return ()
+        if flaky.environment(job.command) or not _leaves_out_quarantined(job):
+            return ()  # one started with a setting runs every test it names, as before #6360
         return self._quarantine.tests(repository, keep_for_issue=_own_issue(job, repository))
 
     def _say_not_run(self, finished: Job) -> None:
@@ -2367,8 +2387,9 @@ class JobQueue:
             await asyncio.to_thread(_remove_pinned_checkout, pinned)
 
     def _say_not_followed(self, finished: Job) -> None:
-        """Say why a verification's failures got no same-commit rerun, when the tree or the
-        command is why, or why a rerun whose pytest could not start is the last one (#5312)."""
+        """Say why a verification's failures got no same-commit rerun, when its result, the
+        tree or the command is why, or why a rerun whose pytest could not start is the last one
+        (#5312)."""
         if flaky.superseded_by(finished.to_dict(), [job.to_dict() for job in self._jobs.values()]):
             return  # its chat already moved to a newer head (#5186)
         if flaky.could_not_start(finished.to_dict()):
@@ -2386,21 +2407,26 @@ class JobQueue:
                 said += "The verification stays red."
             self._add_note(finished.id, said)
             return
-        if flaky.not_pytest(finished.to_dict()):
+        # The log tells a script's failed tests from a failed build (#6360).
+        hidden = not _runs_pytest(finished) and _log_reports_failures(finished)
+        if flaky.not_pytest(finished.to_dict(), log_reports_failures=hidden):
             said = (
                 "Its command is not a plain pytest call, so the queue does not rerun its "
                 "failing tests alone: they would run outside whatever the command sets up. "
-                "Fix them, recheck them through the same command narrowed to their ids, and "
-                "then rerun the whole command."
+                "Keep that setup for rechecks and final verification."
             )
             self._add_note(finished.id, said)
+            return
+        said = flaky.unfollowable_result(finished.to_dict())
+        if said is not None:
+            self._add_note(finished.id, f"The queue did not rerun its failing tests: {said}")
             return
         reason = flaky.unfollowable_tree(finished.to_dict())
         if reason is None:
             return
         said = {
             flaky.UNKNOWN_SCOPE: "Automatic retries of failed tests need a run at the Git root. "
-            "Recheck the failures in the original directory and rerun the selected suite there.",
+            "Use the original directory for rechecks and final verification.",
             flaky.DIRTY: "The verified tree had uncommitted changes, so its failures cannot be "
             "rerun on the same commit.",
             flaky.MOVED: "The tree changed while the verification ran, so its failures cannot "
@@ -2478,6 +2504,7 @@ class JobQueue:
                 # learned limit the first run was never under (#3038).
                 max_minutes=verification.max_minutes,
                 progress=verification.progress,
+                lock=verification.lock,
                 submitted_workspace=_claimed_workspace(verification),
             )
         else:
@@ -2486,14 +2513,12 @@ class JobQueue:
             if plan.kind == flaky.BASE:
                 base = str(tested.get("base_head") or "")
                 cwd = await asyncio.to_thread(_pinned_checkout, source, base, BASE_CHECKOUT_PREFIX)
-                prefix = _checkout_pytest()
                 where = f"its merge base {base[:12]}"
             else:
                 head = str(tested.get("head") or "")
                 # The card's worktree may hold later commits or edits by now (#2625), so the
                 # rerun gets a checkout of the commit that was verified, run like the base's.
                 cwd = await asyncio.to_thread(_pinned_checkout, source, head, RERUN_CHECKOUT_PREFIX)
-                prefix = _checkout_pytest()
                 attempt = 1 + sum(
                     1
                     for job in self._jobs.values()
@@ -2516,7 +2541,14 @@ class JobQueue:
                 )
                 return
             # ``-rA`` lists each passed test, the only proof one ran rather than skipped (#4197).
-            command = [*prefix, "-rA", "-q", *plan.tests]
+            command = [
+                *flaky.environment(verification.command),
+                *_follow_up_pytest(verification, cwd),
+                *flaky.selection_options(verification.command),
+                "-rA",
+                "-q",
+                *plan.tests,
+            ]
             down = self._skipped_lanes()
             placed = _follow_up_lane(verification, cwd, command, down)
             # A lane where an earlier follow-up skipped one of these tests would skip it again
@@ -2559,6 +2591,7 @@ class JobQueue:
                 follows=verification.id,
                 follow_kind=plan.kind,
                 follow_tests=plan.tests,
+                lock=verification.lock,
             )
 
     async def _announce_by_id(self, job_id: str) -> None:
@@ -3105,6 +3138,9 @@ def _argv(job: Job) -> list[str]:
     completion message read as the suite someone wanted rather than as the
     plumbing that carried it.
     """
+    if is_retired_command(job.command):
+        # Queued before the command was removed: it fails with the reason instead of running.
+        raise JobError(RETIRED_COMMAND.format(name=job.command[1]))
     if job.lane not in REMOTE_LANES:
         argv = _local_argv(job.cwd, job.command)
         workers = local_suite_workers()
@@ -3140,6 +3176,32 @@ def _asks_for_workers(command: list[str]) -> bool:
         if arg == "-pno:xdist" or (arg == "-p" and command[index + 1 : index + 2] == ["no:xdist"]):
             return True
     return False
+
+
+def _follow_up_pytest(verification: Job, checkout: str) -> list[str]:
+    """How a rerun in ``checkout`` starts pytest: with the Python the verification used here,
+    since ``uv run`` may have no project to install it from (#6294). A Python inside the
+    repository can import another worktree's code (#3043), so that one is not kept."""
+    command = verification.command[len(flaky.environment(verification.command)) :]
+    if verification.lane == LOCAL and command[1:3] == ["-m", "pytest"]:
+        python = command[0]
+        if "/" not in python or _outside_repository(python, verification, checkout):
+            return command[:3]
+    return _checkout_pytest()
+
+
+def _outside_repository(python: str, verification: Job, checkout: str) -> bool:
+    """Whether ``python`` is an absolute path in neither the tested worktree nor the main
+    checkout. Unknown counts as inside. Only its directory is resolved: a virtualenv's
+    ``python`` is itself a link to one elsewhere."""
+    root = (verification.tested_workspace or {}).get("root")
+    if not root or not Path(python).is_absolute():
+        return False
+    folder = Path(python).parent.resolve()
+    return not any(
+        folder.is_relative_to(Path(inside).resolve())
+        for inside in (str(root), _lasting_cwd(checkout))
+    )
 
 
 def _checkout_pytest() -> list[str]:
@@ -3447,6 +3509,9 @@ def _local_argv(cwd: str, command: list[str]) -> list[str]:
     that is not pytest at all is none of this function's business.
     """
     parts = list(command)
+    settings = flaky.environment(parts)
+    if settings and parts[len(settings) :][:2] == ["uv", "run"]:
+        return [*settings, *_local_argv(cwd, parts[len(settings) :])]
     if parts[:3] == ["uv", "run", "pytest"] and (
         Path(cwd).name.startswith(PINNED_CHECKOUT_PREFIXES) or _head_checkout(cwd)
     ):
@@ -3673,12 +3738,18 @@ _SPILL_TARGETS = frozenset(
 )
 
 
-def is_helpers_command(command: Iterable[str]) -> bool:
-    """Whether a job runs ``agentdeck pre-review-helpers`` (#4662): an ``agentdeck`` program,
-    by any path to it, whose first argument is that subcommand. Nothing wrapped in another
-    program (a shell, ``timeout``) is taken: only this exact command skips the heavy slot."""
+RETIRED_COMMAND = "agentdeck {name} was removed (#6096): this job cannot run"
+
+
+def is_retired_command(command: Iterable[str]) -> bool:
+    """Whether a job runs an ``agentdeck`` command that was removed, by any path to the
+    program: one naming an older checkout's program would still run the old code."""
     argv = [str(part) for part in command]
-    return len(argv) > 1 and Path(argv[0]).name == "agentdeck" and argv[1] == "pre-review-helpers"
+    return (
+        len(argv) > 1
+        and Path(argv[0]).name == "agentdeck"
+        and argv[1] in ("pre-review-helpers", "review-package")
+    )
 
 
 def _spill_lanes(job: Job, down: frozenset[str] | None = None) -> list[str]:
@@ -3805,30 +3876,13 @@ def _child_env(job: Job, scratch: str = "") -> dict[str, str]:
     env[HEAVY_SLOT_HELD_ENV] = "1"
     env[QUEUED_JOB_ENV] = "1"
     env["AGENTDECK_JOB_ID"] = job.id
-    env.pop("AGENTDECK_BOUND_HELPER", None)
-    if getattr(job, "helper_binding", None):
-        env["AGENTDECK_BOUND_HELPER"] = "1"
     # Where a pytest run records when each test started and stopped, read back
     # by `agentdeck job tests` (#2297). Anything that is not this suite ignores it.
     env[TIMINGS_ENV] = str(timings_path_for_log(job.log_path))
     # The queue started this job only with ``scratch`` usable (``_scratch_is_short``), and
-    # passes the folder it checked then. The helper checks start without that gate and keep
-    # their temporary files in their own clones, so they keep the runtime's own TMPDIR (#4662).
-    helpers = is_helpers_command(getattr(job, "command", ()))
-    if scratch and job.lane not in REMOTE_LANES and not helpers:
+    # passes the folder it checked then.
+    if scratch and job.lane not in REMOTE_LANES:
         env["TMPDIR"] = scratch
-    if helpers:
-        # The helpers spend the submitting chat's own Claude account while it has room
-        # (``pre_review_helpers.own_claude_account``), not whichever has the most (#4662).
-        env.pop("AGENTDECK_ACCOUNT_KEY", None)
-        from .restart_nudge import session_key_parts
-
-        parts = session_key_parts(getattr(job, "session_key", None) or "")
-        if parts is not None and parts[0] == "claude_code":
-            env["AGENTDECK_ACCOUNT_KEY"] = f"{parts[0]}:{parts[1]}"
-        # They read the deck's usage over its API (``--url``), which a test suite must not.
-        if os.environ.get("AGENTDECK_URL"):
-            env["AGENTDECK_URL"] = os.environ["AGENTDECK_URL"]
     if job.quarantined:
         env[QUARANTINE_ENV] = json.dumps(list(job.quarantined))
         if job.lane in REMOTE_LANES:
@@ -4138,6 +4192,13 @@ def _failing_tests_lines(job: Job, tail: str) -> list[str]:
         f"the job's own command, `{shlex.join(job.command)}`, keeping its options and "
         "replacing its test paths with the node ids"
     )
+    verification = (
+        "If you cannot safely narrow the command, run it unchanged. "
+        "Unless project rules explicitly allow keeping unaffected passes, run the full set "
+        "once, on your final commit, as the verification. Always run required final checks. "
+        "Reuse a documented pass only if no later change could affect that file. "
+        "Rerun all affected files and any you are unsure about. Report coverage."
+    )
     failures = list(job.failures)
     if not failures:
         if not (
@@ -4157,8 +4218,7 @@ def _failing_tests_lines(job: Job, tail: str) -> list[str]:
             "or the part of it that was read ends before one; open the full output to find "
             "them.",
             f"Once you know them, recheck just those tests by node id ({through}), not the "
-            "whole file or suite, and run the full set once, on your final commit, as the "
-            "verification.",
+            f"whole file or suite. {verification}",
         ]
     capped = len(failures) >= baseline.MAX_FAILURES and not job.failures_complete
     heading = (
@@ -4172,9 +4232,11 @@ def _failing_tests_lines(job: Job, tail: str) -> list[str]:
         more = len(failures) - _LISTED_FAILURES
         # A list cut at the read's cap holds as many as were read; there may be more.
         lines.append(f"- and {'at least ' if capped else ''}{more} more in the full output")
+    if not job.failures_complete or len(failures) > _LISTED_FAILURES:
+        lines.append("Check the full output for any other failures before rechecking.")
     lines.append(
-        f"After a fix, recheck just these by node id: run {through}, not the whole file or "
-        "suite. Then run the full set once, on your final commit, as the verification."
+        f"After a fix, recheck all failures by node id: run {through}, not the whole file or "
+        f"suite. {verification}"
     )
     return lines
 

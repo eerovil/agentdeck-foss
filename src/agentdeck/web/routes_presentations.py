@@ -1,4 +1,5 @@
-"""Work page presentations. Only the button POST can reserve a turn."""
+"""Work page presentations. Only the presentation POST, from the button or the
+Work's agent, can reserve a turn."""
 
 from __future__ import annotations
 
@@ -16,10 +17,12 @@ from PIL import Image
 from .. import work_presentations
 from ..chat_owners import current_leg, owner_of_issue
 from ..scheduled_messages import ScheduledMessage
+from ..standin import big_choice
 from ..state import chat_topic
 from ..work import WorkRef
+from ..work_controller.policy import needs_press
 from ..work_message import message_refusal
-from .deps import get_state
+from .deps import get_control_db, get_state
 from .work_view import _can_send, load_work_detail, other_deck_work
 
 router = APIRouter()
@@ -86,7 +89,19 @@ async def open_presentation(request: Request, work_id: str, heads: dict[str, str
         else:
             item["gap"] = "No available Work agent. Reopen when its chat can take a message."
         items.append(item)
-    return dict(title=card.title, items=items)
+    # Tells the agent whether the owner still has a Merge press to hold back (#6124), by the
+    # Controller's rule (``policy.needs_press``).
+    pulls = [
+        (pull.partition("#")[0], outputs[pull].base if pull in outputs else "")
+        for pull in map(str.lower, heads)
+    ]
+    config = request.app.state.config.work_controller
+    press = big_choice(get_control_db(request), ref.work_id, config) or any(
+        r.repository.lower() == repo and needs_press(r, base)
+        for r in config.repositories
+        for repo, base in pulls
+    )
+    return dict(title=card.title, items=items, merge_press=press)
 
 
 @router.get("/api/work-presentations/{batch}/brief", response_class=PlainTextResponse)

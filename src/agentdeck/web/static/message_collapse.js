@@ -78,7 +78,12 @@
     // does not change, so only a deliberate resize re-measures it.
     if (expanded && !force) return;
     row.classList.remove('message-expanded');
-    var overflows = body.scrollHeight > body.clientHeight + 1;
+    // A quote the message opens with is cut to two lines of its own, so the words
+    // under it stay in sight (#6180).
+    var quote = body.querySelector(':scope > .ev-text > blockquote:first-child');
+    var overflows = [body, quote].some(function (box) {
+      return box && box.scrollHeight > box.clientHeight + 1;
+    });
     row.classList.toggle('message-collapsible', overflows);
     if (overflows && expanded) row.classList.add('message-expanded');
     if (!overflows) {

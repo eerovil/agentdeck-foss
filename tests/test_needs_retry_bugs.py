@@ -16,7 +16,7 @@ from poller_engine_fakes import NOW, FakePort, run_wake, store_for
 from agentdeck import work_bugs
 from agentdeck.poller_engine import bug_reports
 from agentdeck.poller_engine.ports import EffectKind
-from agentdeck.work_attention import NEEDS_ANSWER, NEEDS_RETRY, NOTES
+from agentdeck.work_attention import NEEDS_ANSWER, NEEDS_RETRY
 from agentdeck.work_overview import WorkAttention
 
 REPOS = frozenset({"agentdeck"})
@@ -154,6 +154,39 @@ def test_the_poller_files_one_labelled_issue_per_cause_and_removes_the_reports(t
     _write(store.paths.state, "github_issue:eerovil/bazaar#1")
     run_wake(store, port, now=NOW, issue_repos=REPOS)
     assert len(port.opened_calls) == 2 and _reports(store.paths.state) == []
+
+
+def _interrupted_filing(tmp_path):
+    """A store whose bug report was about to be filed when the program stopped."""
+    store = store_for(tmp_path, _state())
+    _write(store.paths.state, "github_issue:eerovil/bazaar#1")
+    run_wake(store, _port(), now=NOW, issue_repos=REPOS)
+    record = store.read()[bug_reports.RECORDS]["agentdeck::worker_died"]
+    assert record["opening_at"] and "number" not in record
+    return store
+
+
+def test_an_interrupted_bug_report_is_found_and_not_filed_twice(tmp_path):
+    store = _interrupted_filing(tmp_path)
+    marker = "<!-- agentdeck-needs-retry-bug: agentdeck::worker_died -->"
+    port = _port(marked={marker: 901}, opened=[902])
+
+    run_wake(store, port, now=NOW + timedelta(minutes=2), issue_repos=REPOS)
+
+    assert port.opened_calls == []
+    record = store.read()[bug_reports.RECORDS]["agentdeck::worker_died"]
+    assert record["number"] == 901 and "opening_at" not in record
+
+
+def test_an_interrupted_bug_report_waits_while_the_lookup_is_unreadable(tmp_path):
+    store = _interrupted_filing(tmp_path)
+    port = _port(markers_readable=False, opened=[902])
+
+    run_wake(store, port, now=NOW + timedelta(minutes=2), issue_repos=REPOS)
+
+    assert port.opened_calls == []
+    record = store.read()[bug_reports.RECORDS]["agentdeck::worker_died"]
+    assert record["opening_at"] and "number" not in record
 
 
 def test_another_work_on_an_open_issue_is_a_comment_and_a_closed_one_files_again(tmp_path):
@@ -350,19 +383,3 @@ def test_the_topic_list_says_last_known_issue_and_what_still_waits(tmp_path):
     state_path.write_text("{broken")
     broken = deck_bug.topics(_board(state_path))
     assert broken["partial"] and [t["topic"] for t in broken["topics"]] == ["just_now"]
-
-
-# --- what the person sees ------------------------------------------------------------------
-
-
-def test_the_needs_retry_header_says_what_the_group_means(tmp_path, monkeypatch):
-    from test_work_actions import _client, _retry_app
-
-    # The list, however slow this host builds it (#5773).
-    monkeypatch.setattr("agentdeck.web.routes_pages.FRESH_WAIT_S", 30.0)
-    app, _gh, _card = _retry_app(tmp_path, monkeypatch)
-    page = _client(app).get("/").text
-
-    header = page.split('data-front-group="needs_retry"', 1)[1].split("</h3>", 1)[0]
-    assert NOTES[NEEDS_RETRY] in header
-    assert page.count(NOTES[NEEDS_RETRY]) == 1

@@ -156,7 +156,7 @@ async def test_a_part_review_reads_its_epic_and_parts_through_the_same_parent_re
     _github(monkeypatch, {PARENT: (0, parent, b"")})
     assert (await epic_branch.epic_part(REPO, 7, "epic/5")).parts_problem == "unexpected call"
     # Not this epic's branch, no opted-in parent, or an unread parent: a problem, nothing else.
-    # Each tells both reviewers to read the Work's parent and judge the base (#5250).
+    # Each tells the reviewer to read the Work's parent and judge the base (#5250).
     for answers, base in (
         ({PARENT: _epic("epic-branch")}, "epic/6"),
         ({PARENT: _epic("agent")}, "epic/5"),
@@ -166,10 +166,8 @@ async def test_a_part_review_reads_its_epic_and_parts_through_the_same_parent_re
         found = await epic_branch.epic_part(REPO, 7, base)
         assert found.problem and not found.epic and not found.parts
         note, copy = agent_review.epic_copy(found, issue=f"{REPO}#7", base=base)
-        chat = agent_review.epic_chat_note(found, issue=f"{REPO}#7", base=base)
-        for text in (note, chat):
-            assert found.problem in text and "judge it yourself" in text, text
-            assert "one step of that epic" not in text and not copy
+        assert found.problem in note and "judge it yourself" in note, note
+        assert "one step of that epic" not in note and not copy
     # The rule that lets a part merge with no press (#5260) is the same, and reads no parts.
     asked = _github(monkeypatch, {PARENT: _epic("epic-branch")})
     assert await epic_branch.part_problem(REPO, 7, "epic/5", REPO, epic_branch.NO_LAYOUT) == ""
@@ -385,6 +383,37 @@ async def test_a_tracker_with_no_code_checkout_named_cannot_place_its_epic(monke
     layout = epic_branch.Layout(code={TRACKER: ()})
     found = await epic_base(TRACKER, 7, layout)
     assert "holds no code and its project names no code checkout" in found.problem
+
+
+async def test_6372_the_epics_own_work_may_use_its_own_branch(monkeypatch):
+    """Epic ``acme/issues#5`` builds some of its code itself, into its own ``epic/5``."""
+    issue = f"repos/{TRACKER}/issues/5"
+    subs = f"{issue}/sub_issues?per_page=100"
+    answers = {
+        issue: _tracker_epic(),
+        **_code_repo(WEB),
+        f"repos/{WEB}/issues?per_page=1&state=all": (0, b"array", b""),
+        subs: (0, b"", b""),
+    }
+    asked = _repos(monkeypatch, answers)
+
+    async def problem(base="epic/5", where=WEB):
+        return await epic_branch.part_problem(TRACKER, 5, base, where, LAYOUT)
+
+    assert await problem() == ""
+    assert not any("/parent" in arg for argv in asked for arg in argv)
+    found = await epic_branch.epic_part(TRACKER, 5, "epic/5", WEB, LAYOUT)
+    assert (found.epic, found.problem) == (f"{TRACKER}#5", "")
+    # Another epic's branch, a repository it does not gather in, a rival, no label, unread.
+    assert await problem("epic/6")
+    assert "gathers no parts in acme/other" in await problem(where="acme/other")
+    _repos(monkeypatch, {**answers, **_code_repo(WEB, labelled=True)})
+    assert "claimed by acme/web#5" in await problem()
+    plain = json.dumps({**json.loads(_tracker_epic()[1]), "labels": []}).encode()
+    _repos(monkeypatch, {**answers, issue: (0, plain, b"")})
+    assert await problem() == f"{TRACKER}#5 is not labelled `epic-branch`"
+    _repos(monkeypatch, {**answers, issue: (1, b"", b"HTTP 502")})
+    assert await problem() == f"{TRACKER}#5 could not be read (HTTP 502)"
 
 
 async def test_a_tracker_parts_review_finds_its_epic_from_the_works_issue(monkeypatch):

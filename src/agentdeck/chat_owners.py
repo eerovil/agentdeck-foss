@@ -8,7 +8,7 @@ old Work router (#5829) when that was removed.
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
@@ -62,26 +62,40 @@ def _controller_chat(state, repository: str, number: int) -> str | None:
     return state.chat_identity_key(session_key) if session_key else (chat_id or None)
 
 
-def controller_chat_link(state, repository: str, number: int) -> tuple[str, str] | None:
+def controller_chat_link(
+    state,
+    repository: str,
+    number: int,
+    *,
+    chats: Any = None,
+    starts: Mapping[str, tuple[str, str]] | None = None,
+) -> tuple[str, str] | None:
     """``(session key, path)`` of the chat the Work Controller started this issue's Work in
     (#5886), on the leg it works on now, or ``None`` when it started none or the deck holds
     no leg of that chat. A Continue keeps the chat id, so the newest leg is found by it.
 
     Helps the owner reach the agent: the Work page's Open chat and ``/works/<id>/chat`` read
-    this, since a Controller Work's chat is not in the old router's start records."""
-    start = getattr(getattr(state, "db", None), "controller_start", None)
-    found = start(repository, number) if start is not None else None
+    this, since a Controller Work's chat is not in the old router's start records.
+
+    ``chats`` and ``starts`` are the chat map and ``Db.controller_starts`` a caller walking
+    every Work already holds, so no Work reads the database again (#6358)."""
+    if starts is not None:
+        found = starts.get(WorkRef(repository.lower(), number).work_id)
+    else:
+        start = getattr(getattr(state, "db", None), "controller_start", None)
+        found = start(repository, number) if start is not None else None
     if not found:
         return None
     chat_id, session_key = found
-    chat = state.chat_by_id(chat_id) if chat_id else None
+    by_id = chats.chat_by_id if chats is not None else state.chat_by_id
+    chat = by_id(chat_id) if chat_id else None
     if chat is None and session_key:
-        chat = state.chat_for_session(session_key)
+        chat = state.chat_for_session(session_key, chats)
     session = state.current_session_for_chat(chat) if chat is not None else None
     key = session.key if session is not None else session_key
     if not key or key not in state.sessions:
         return None
-    return key, state.chat_path_for_session(key)
+    return key, state.chat_path_for_session(key, chats)
 
 
 def owner_of_issue(

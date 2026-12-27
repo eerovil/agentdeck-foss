@@ -142,7 +142,7 @@
       // chat list behind a disclosure of its own, and the New chat form and the
       // settings panels live inside it — without this, opening the chat list once
       // would hold every future deploy back for the page's whole life.
-      var panels = document.querySelectorAll('details[open]');
+      var panels = document.querySelectorAll('details[open], dialog[open]');
       for (var i = 0; i < panels.length; i++) {
         var fields = valueFields(panels[i]);
         for (var j = 0; j < fields.length; j++) {
@@ -285,11 +285,13 @@
   <script src="/static/error_reporting.js?v={{ asset_ver }}" defer></script>
   <script src="/static/htmx.min.js?v={{ asset_ver }}" defer></script>
   <script src="/static/work_list.js?v={{ asset_ver }}" defer></script>
+  <script src="/static/work_dock.js?v={{ asset_ver }}" defer></script>
   <script src="/static/work_stop_sound.js?v={{ asset_ver }}" defer></script>
   <script src="/static/sse.js?v={{ asset_ver }}" defer></script>
   <script src="/static/cold_chat.js?v={{ asset_ver }}" defer></script>
   <script src="/static/action_timing.js?v={{ asset_ver }}" defer></script>
   <script src="/static/mobile_session_stack.js?v={{ asset_ver }}" defer></script>
+  <script src="/static/swipe_up.js?v={{ asset_ver }}" defer></script>
   <script src="/static/session_diff.js?v={{ asset_ver }}" defer></script>
   <script src="/static/session_bottom_follow.js?v={{ asset_ver }}" defer></script>
   <script src="/static/session_last_user_jump.js?v={{ asset_ver }}" defer></script>
@@ -305,6 +307,7 @@
   <script src="/static/work_presentations.js?v={{ asset_ver }}" defer></script>
   <script src="/static/session_navigation.js?v={{ asset_ver }}" defer></script>
   <script src="/static/chats_front.js?v={{ asset_ver }}" defer></script>
+  <script src="/static/chats_order.js?v={{ asset_ver }}" defer></script>
   <script src="/static/inbox_rows.js?v={{ asset_ver }}" defer></script>
   <script src="/static/session_panels.js?v={{ asset_ver }}" defer></script>
   <script src="/static/activity_elapsed.js?v={{ asset_ver }}" defer></script>
@@ -331,7 +334,9 @@
   <script src="/static/deck_voice_hold.js?v={{ asset_ver }}" defer></script>
   <script src="/static/issue_post.js?v={{ asset_ver }}" defer></script>
   <script src="/static/code_copy.js?v={{ asset_ver }}" defer></script>
+  <script src="/static/message_quote.js?v={{ asset_ver }}" defer></script>
   <script src="/static/page_refresh.js?v={{ asset_ver }}" defer></script>
+  <script src="/static/android_update.js?v={{ asset_ver }}" defer></script>
   <script src="/static/wayfinder_map.js?v={{ asset_ver }}" defer></script>
   {#- Not deferred: the folds and the hidden projects are stylesheets before the first row is
       parsed, so a reload never paints them and then hides them (#3108). On every page, not
@@ -341,6 +346,10 @@
   <script src="/static/needs_you_menu.js?v={{ asset_ver }}" defer></script>
 </head>
 <body class="{% block body_class %}{% endblock %}" hx-ext="sse,keyed-works,keyed-rows" {% block body_sse %}sse-connect="/events"{% endblock %}>
+  {# The front page has built its form already; a chat's own form is another one. A chat shown
+     as a pane has no top bar, so nothing there could open it. #}
+  {% if new_work is defined and new_work and not new_work.session_key %}{% set deck_new_work = new_work %}
+  {% elif deck_new_work_form is defined and not session_pane %}{% set deck_new_work = deck_new_work_form(request) %}{% endif %}
   <header class="topbar">
     {# Says the page is not live yet after the app comes back (#4601): a phone's
        network can take 10–20 s to wake, and the old page looked live meanwhile.
@@ -373,14 +382,14 @@
             <path fill="currentColor" d="M6.9.9h2.2l.3 1.7c.4.14.79.3 1.15.52l1.5-.86 1.56 1.56-.86 1.5c.21.36.38.75.51 1.15l1.7.3v2.2l-1.7.3c-.13.4-.3.79-.51 1.15l.86 1.5-1.56 1.56-1.5-.86c-.36.21-.75.38-1.15.51l-.3 1.7H6.9l-.3-1.7a5.4 5.4 0 0 1-1.15-.51l-1.5.86L2.39 12.6l.86-1.5A5.4 5.4 0 0 1 2.74 9.95L1.04 9.65v-2.2l1.7-.3c.13-.4.3-.79.51-1.15l-.86-1.5L3.95 2.94l1.5.86c.36-.22.75-.38 1.15-.52L6.9.9Zm1.2 1.4-.2 1.15-.79.24c-.3.1-.6.23-.87.4l-.72.42-1.02-.59-.36.36.59 1.02-.43.72c-.16.28-.29.57-.39.87l-.24.79-1.15.2v.5l1.15.2.24.79c.1.3.23.6.4.87l.42.72-.59 1.02.36.36 1.02-.59.72.43c.28.16.57.29.87.39l.79.24.2 1.15h.5l.2-1.15.79-.24c.3-.1.6-.23.87-.4l.72-.42 1.02.59.36-.36-.59-1.02.43-.72c.16-.28.29-.57.39-.87l.24-.79 1.15-.2v-.5l-1.15-.2-.24-.79a4 4 0 0 0-.4-.87l-.42-.72.59-1.02-.36-.36-1.02.59-.72-.43a4 4 0 0 0-.87-.39l-.79-.24-.2-1.15h-.5Z"/>
           </svg>
         </a>
-        {# The chat board is the only page a phone cannot reach from anywhere else, and
-           the one somebody opens to start a chat (#1820). Named by a short word (#5324):
-           its speech bubble read as the deck's own chats; the row does not grow. #}
-        {% if chat_board_shown %}
-        <a class="chat-board-nav-link" href="/chat-board"
-           aria-label="ChatGPT chats" title="ChatGPT chats"{% if request.url.path.startswith('/chat-board') %} aria-current="page"{% endif %}>
-          <span class="nav-word" aria-hidden="true">GPT</span>
-        </a>
+        {# New work from every page (#6069): opens the form at the end of this page, over it. #}
+        {% if deck_new_work %}
+        <button class="new-work-nav-link" type="button" data-new-work-open aria-haspopup="dialog"
+                aria-label="New work" title="New work">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+            <path fill="currentColor" d="M7.2 2.5h1.6v4.7h4.7v1.6H8.8v4.7H7.2V8.8H2.5V7.2h4.7V2.5Z"/>
+          </svg>
+        </button>
         {% endif %}
         {# The deck chat (#3403): one always-on chat for steering the deck, a tap away
            from every page. A speech bubble, since it opens a chat (#5324): its microphone
@@ -432,6 +441,14 @@
   <main>
     {% block content %}{% endblock %}
   </main>
+  {# Only in the Android app, when the deck has a newer build of it (#6184, android_update.js). #}
+  <div class="android-update" id="android-update" role="status" hidden>
+    <a href="/android/agentdeck.apk" download>New app version · Update</a>
+    <button type="button" data-android-update-later aria-label="Hide until the next version"
+            title="Hide until the next version">✕</button>
+  </div>
+  {# After the page's own forms, so a script looking for the chat's composer meets that first. #}
+  {% if deck_new_work %}{% with new_work = deck_new_work %}{% include "partials/new_work.html" %}{% endwith %}{% endif %}
   <script>
   // Minimal, injection-safe markdown → HTML (escape first, then format). Used to
   // prettify transcript messages in the detail view and expanded list cards.
@@ -636,6 +653,15 @@
         var ln = lines[j], li = ln.match(/^\s*[-*+]\s+(.*)$/), hd = ln.match(/^\s*(#{1,6})\s+(.*)$/);
         if (li) { if (!inList) { buf += '<ul>'; inList = true; } buf += '<li>' + mdInline(li[1], sessionKey) + '</li>'; continue; }
         if (inList) { buf += '</ul>'; inList = false; }
+        if (/^&gt;(\s|$)/.test(ln)) {            // a run of quoted lines (#6180)
+          var quoted = [];
+          for (; j < lines.length && /^&gt;(\s|$)/.test(lines[j]); j++) {
+            quoted.push(mdInline(lines[j].replace(/^&gt;\s?/, ''), sessionKey));
+          }
+          j--;
+          buf += '<blockquote>' + quoted.join('<br>') + '</blockquote>';
+          continue;
+        }
         var headers = mdTableCells(ln);
         var alignments = j + 1 < lines.length ? mdTableAlignments(mdTableCells(lines[j + 1])) : null;
         if (headers && alignments && headers.length === alignments.length) {
@@ -670,7 +696,7 @@
     }
     return out
       .replace(/<br>(\s*<(?:ul|pre|iframe)\b|\s*<div class="md-code">)/g, '$1')
-      .replace(/(<\/button><\/div>|<\/(?:ul|pre|iframe)>)<br>/g, '$1')
+      .replace(/(<\/button><\/div>|<\/(?:ul|pre|iframe|blockquote)>)<br>/g, '$1')
       .replace(/<br>\s*$/, '');
   }
 
@@ -723,7 +749,9 @@
       });
     }
     function recover() {
-      if (document.visibilityState === 'visible' && streamStale()) {
+      if (document.visibilityState !== 'visible') return;
+      reopenStreams();  // shown again without a visibility event
+      if (streamStale()) {
         reconnectStreams(true);
         startResumeChecks();
       }
@@ -797,7 +825,20 @@
     // A page that loaded is past any restarting-screen loop (restarting.html).
     try { sessionStorage.removeItem('agentdeck:restarting-reloads'); } catch (_) {}
 
-    var bgClosed = false;
+    // Streams are kept shut from here until the page is shown again. sse.js asks before
+    // it opens any: a timer or a load that ends just after the page was hidden opened one
+    // that nothing closed (#6344). A page loaded in the background waits the same way.
+    var bgClosed = document.hidden;
+    var streamsAsked = false;
+    window.AgentDeckStreamsPaused = function () { streamsAsked = true; return bgClosed; };
+    function reopenStreams() {
+      if (!bgClosed) return;
+      bgClosed = false;
+      // Before htmx has reached the page there is nothing to reopen: it opens them itself.
+      if (!streamsAsked) return;
+      reconnectStreams(false);
+      startResumeChecks();
+    }
     function streamElements() {
       return Array.prototype.slice.call(document.querySelectorAll('[sse-connect]'));
     }
@@ -844,10 +885,14 @@
     }
     applyBgPause();
     // Voice mode (voice_mode.js, #3408) goes on reading replies with the page hidden,
-    // so the stream stays open while it is on and closes once it turns off.
+    // so the stream stays open while it is on and closes once it turns off. Turned on
+    // with the page already hidden, it needs the stream back.
     function voiceOn() { return document.documentElement.classList.contains('voice-on'); }
     document.addEventListener('agentdeck:voice-state', function (e) {
-      if (document.hidden && e.detail.mode === 'off' && !bgClosed) {
+      if (!document.hidden) return;
+      if (e.detail.mode !== 'off') {
+        reopenStreams();
+      } else if (!bgClosed) {
         closeStreams();
         bgClosed = true;
       }
@@ -865,11 +910,7 @@
       }
       // Only a reopened stream owes a prompt first message. One kept open for
       // voice mode may be quiet for up to 30 s; the watchdog below covers it.
-      if (bgClosed) {
-        bgClosed = false;
-        reconnectStreams(false);
-        startResumeChecks();
-      }
+      reopenStreams();
       refreshPendingInteraction();
       setTimeout(recover, 2000);
     });
@@ -930,6 +971,7 @@
     function enhance(scope) {
       (scope || document).querySelectorAll(
         '.ev-text:not([data-md]),'
+        + ' .ev-question .q-text:not([data-md]),'
         + ' .interaction-prompt:not([data-md]),'
         + ' .wd-issue-text:not([data-md])'
       ).forEach(function (el) {
@@ -1129,7 +1171,8 @@
       var rect = button.getBoundingClientRect();
       note.style.left = Math.max(8, Math.min(rect.left, window.innerWidth - 220)) + 'px';
       note.style.top = Math.max(8, rect.top - 36) + 'px';
-      document.body.appendChild(note);
+      // An open dialog or popover covers everything in body, so its own note goes inside (#6069).
+      (button.closest('dialog, [popover]') || document.body).appendChild(note);
       setTimeout(function () { note.remove(); }, 2500);
     }
     document.addEventListener('click', function (event) {

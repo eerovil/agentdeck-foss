@@ -565,7 +565,7 @@ async def test_open_question_transcripts_are_read_concurrently(tmp_path):
             session.key,
             session.question,
             now,
-            "trailing",
+            "interaction",
             1,
             1,
         )
@@ -666,7 +666,7 @@ async def test_a_sweep_never_brings_back_an_old_legs_answered_question(tmp_path)
         status=SessionStatus.IDLE,
         last_role="agent",
         last_text="Filed #2051.",
-        last_activity=now,
+        last_activity=now + timedelta(seconds=1),
         last_event_seq=4,
     )
     lone = Session(
@@ -683,7 +683,9 @@ async def test_a_sweep_never_brings_back_an_old_legs_answered_question(tmp_path)
     state.budget_db.append_chat_leg(old.key, current.key)
     for session in (old, current, lone):
         state.update_session(session)
-    state.open_questions[old.key] = OpenQuestion(old.key, question, now, "trailing", 0, 0)
+    for session in (old, lone):  # each said it waits, so its last message is its question
+        state.attention_reports[session.key] = AttentionReport("waiting", now)
+    state.open_questions[old.key] = OpenQuestion(old.key, question, now, "waiting_report", 0, 0)
     transcript = [
         TranscriptEvent(seq=1, role="user", text="Carry on."),
         TranscriptEvent(seq=2, role="assistant", text="Carrying on."),
@@ -702,12 +704,13 @@ async def test_a_sweep_never_brings_back_an_old_legs_answered_question(tmp_path)
 
     assert state.open_question_for(current.key) is None
     # A chat with one leg is its own current leg: its question is still derived.
-    assert state.open_question_for(lone.key).question == question
+    assert state.open_question_for(lone.key).question == lone.last_text
 
     # An old leg holding its own question still clears it once that leg carries on.
-    state.open_questions[old.key] = OpenQuestion(old.key, question, now, "trailing", 1, 1)
+    state.open_questions[old.key] = OpenQuestion(old.key, question, now, "interaction", 1, 1)
     old.last_event_seq = 3
     old.last_text = "Carrying on."
+    old.last_activity = now + timedelta(seconds=1)
     state.apply_session_changes([old], lambda session: None)
     assert state.open_question_for(current.key) is None
     db.close()

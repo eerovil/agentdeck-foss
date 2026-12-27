@@ -19,6 +19,7 @@ from .config import config_path, load_config
 from .error_reporting import initialize_error_reporting
 from .github_accounts import check_at_start
 from .shared_file import refresh_shared_files
+from .web import routes_voice_talk
 from .web_idle import (
     IDLE_EXIT_CODE,
     IdleWatchdog,
@@ -163,6 +164,10 @@ class _ReadyServer(uvicorn.Server):
                 await asyncio.gather(
                     *(server.start_serving() for server in self.servers)
                 )
+            elif command == b"T":
+                # Is a voice conversation awake (#6103)? The new worker waits while it is.
+                os.write(self._acknowledgement_fd, b"t" if routes_voice_talk.awake() else b"T")
+                continue
             elif command == b"D":
                 # The worker this one replaced has exited, so its last writes are on
                 # disk: re-read every shared store it may have written (#3070). Not
@@ -219,7 +224,9 @@ class _ReadyServer(uvicorn.Server):
         self._start_idle_watchdog()
         # Here rather than in the app's lifespan: a test that builds the app must not
         # start a watchdog thread that outlives it (#3970).
-        self._loop_watch_task = asyncio.create_task(loop_watchdog.watch(), name="loop-watchdog")
+        self._loop_watch_task = asyncio.create_task(
+            loop_watchdog.watch(pages=True), name="loop-watchdog"
+        )
 
     async def serve_listener(self, listener: socket.socket) -> None:
         try:

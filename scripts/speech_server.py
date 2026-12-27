@@ -1091,6 +1091,8 @@ class Speech:
         short = heard.get("speech_s", SHORT_SPEECH_S) < SHORT_SPEECH_S
         retried = heard.pop("retried", False)
         if retried and short and only == "fi":
+            if not hint and (other := self.finnish_fragment(data, previous)):
+                return other
             log.info("dropped %r: a fragment Whisper heard only on a retry", heard["text"])
             return {**heard, "text": "", "segments": []}
         if FOREIGN_LETTER.search(heard["text"]) and short and only == "fi":
@@ -1104,6 +1106,23 @@ class Speech:
         if only == "fi" and heard["text"] and short and not hint:
             return self.second_opinion(heard, data, previous)
         return heard
+
+    def finnish_fragment(self, data: bytes, previous: str) -> dict | None:
+        """Parakeet's words for a fragment about to be dropped as noise, when every one is
+        more Finnish than English: Whisper wrote the owner's "Kyllä." as "Kiula." and the
+        answer was lost (#6103). Of 60 dropped fragments with speech in them it brings back
+        6, all likely words; "See." or "Then." is what it writes of a noise."""
+        frequency = word_frequency()
+        if frequency is None:
+            return None
+        try:
+            other = self.transcribe_parakeet(data, previous, "fi")
+        except Exception as exc:  # noqa: BLE001 - the fragment is dropped, as before
+            log.warning("Parakeet failed on a fragment (%s)", exc)
+            return None
+        words = _said(other["text"]).split()
+        finnish = [w for w in words if frequency(w, "fi") > frequency(w, "en")]
+        return other if words and finnish == words else None
 
     def second_opinion(self, heard: dict, data: bytes, previous: str) -> dict:
         """A short pinned-Finnish phrase heard by Parakeet too (#5134): its words win

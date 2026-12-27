@@ -51,7 +51,9 @@ owner's pick): the line asks the agent to ask in its 🔊 paragraph, with number
 and a recommendation, and to act only on an explicit pick. A Claude chat that opens a
 box anyway while its page has voice mode on has it turned down by the web process
 (``ClaudeCodeProvider._deny_voice_questions``) with ``VOICE_QUESTION_DENIED``; a Codex
-chat has only the line. A box read aloud on its page takes an option's number or words;
+chat has only the line. The deck chat has its own line (``DECK_VOICE_LINE``), because the
+owner does not want choices read aloud as numbers there (#6354): one plain question, usually
+a yes or no to the recommendation. A box read aloud on its page takes an option's number or words;
 other words are sent wrapped by ``free_answer``, so the agent hears they are no choice.
 
 The spoken note comes before the first tool call of every turn, not only before work
@@ -70,6 +72,13 @@ _ASK_ALOUD = (
     " Do not use your question tool: ask in that paragraph, numbering the options and "
     "saying which you recommend, and act only on an explicit pick."
 )
+# The same in the deck chat (#6354): the owner finds numbered choices annoying to hear there.
+_ASK_ALOUD_DECK = (
+    " Do not use your question tool: ask one plain question in that paragraph, usually a yes "
+    "or no to what you recommend. Say another choice in ordinary words only when it matters. "
+    "Never number the choices or offer 'none of these'. Act only on an explicit pick; a plain "
+    "yes to what you recommended is one."
+)
 # The line before #4927, as sent then.
 _BEFORE_ASK_ALOUD = (
     '(Voice mode: before your first tool call, send one short sentence starting "🔊" '
@@ -78,6 +87,7 @@ _BEFORE_ASK_ALOUD = (
     "code, paths or links; put everything else after it.)"
 )
 VOICE_LINE = _BEFORE_ASK_ALOUD[:-2] + "." + _ASK_ALOUD + ")"
+DECK_VOICE_LINE = _BEFORE_ASK_ALOUD[:-2] + "." + _ASK_ALOUD_DECK + ")"
 # The line while the note came only before work of over 5 seconds (before #4544), as
 # sent then: old lines are written out, so a later change to ``VOICE_LINE`` keeps them.
 _FIVE_SECONDS = (
@@ -109,9 +119,13 @@ _FINNISH_ALOUD = (
     "any standing instruction to answer or write in English.)"
 )
 VOICE_LINE_FI = VOICE_LINE[:-2] + "." + _FINNISH_ALOUD
-# After a question of the voice helper's own (``ASK_LINE``, #5810): no note before the work.
-ASK_VOICE_LINE_FI = "(Voice mode: open" + VOICE_LINE_FI.partition("then work. Open")[2]
+DECK_VOICE_LINE_FI = DECK_VOICE_LINE[:-2] + "." + _FINNISH_ALOUD
+# Skip the start note after the helper says a request back (#6208). Originally used for
+# the helper's own questions (``ASK_LINE``, #5810) before #5905. Only the deck chat gets it.
+ASK_VOICE_LINE_FI = "(Voice mode: open" + DECK_VOICE_LINE_FI.partition("then work. Open")[2]
 OLD_VOICE_LINES += (
+    # The deck chat's helper line while it asked for numbered options (before #6354).
+    "(Voice mode: open" + VOICE_LINE_FI.partition("then work. Open")[2],
     VOICE_LINE[:-2] + "." + _FINNISH,
     _BEFORE_ASK_ALOUD,
     _BEFORE_ASK_ALOUD[:-2] + "." + _FINNISH,
@@ -121,7 +135,14 @@ OLD_VOICE_LINES += (
     _FIVE_SECONDS[:-2] + "." + _FINNISH,
 )
 # What a message may end with, with voice mode on.
-_VOICE_LINES = (VOICE_LINE, VOICE_LINE_FI, ASK_VOICE_LINE_FI, *OLD_VOICE_LINES)
+_VOICE_LINES = (
+    VOICE_LINE,
+    VOICE_LINE_FI,
+    DECK_VOICE_LINE,
+    DECK_VOICE_LINE_FI,
+    ASK_VOICE_LINE_FI,
+    *OLD_VOICE_LINES,
+)
 VOICE_MARK = "🎧"
 # What opens the paragraph a reply wants read aloud.
 SPOKEN_MARK = "🔊"
@@ -294,6 +315,7 @@ def deck_line(
     text: str,
     *,
     voice_on: bool,
+    deck_chat: bool,
     language: str,
     too_long: Callable[[str], bool],
 ) -> str:
@@ -305,5 +327,8 @@ def deck_line(
 
     if not voice_on or kind_of_record(message_id) is None:
         return ""
-    line = VOICE_LINE_FI if language == "fi" else VOICE_LINE
+    if deck_chat:
+        line = DECK_VOICE_LINE_FI if language == "fi" else DECK_VOICE_LINE
+    else:
+        line = VOICE_LINE_FI if language == "fi" else VOICE_LINE
     return "" if too_long(f"{text}\n\n{line}") else line

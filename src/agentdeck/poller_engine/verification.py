@@ -49,6 +49,7 @@ __all__ = [
     "forgiven_tests",
     "snapshots_after",
     "snapshots_tested",
+    "uncredited_pass_reason",
     "unfinished_for_heads",
     "unfinished_jobs",
     "verification_at",
@@ -114,6 +115,17 @@ def proven_commit(job: dict) -> str:
 
 def _passed(job: dict) -> bool:
     return str(job.get("state") or "") == _DONE and str(job.get("result_class") or "") == _SUCCESS
+
+
+def uncredited_pass_reason(job: dict) -> str:
+    """Explain a rejected pass to the worker without making another credit decision."""
+    if not _passed(job):
+        return ""
+    before = WorkspaceSnapshot.from_record(job.get("tested_workspace"))
+    after = WorkspaceSnapshot.from_record(job.get("verified_workspace"))
+    if before.head and after.head and before.head != after.head:
+        return f"the checkout changed from {before.head[:12]} to {after.head[:12]} during the run"
+    return "the deck could not verify clean, unchanged checkouts for this Work"
 
 
 def forgiven_tests(job: object, jobs: Iterable[object] = ()) -> tuple[dict, ...]:
@@ -236,30 +248,6 @@ def verification_at(
     return None
 
 
-SCRIPT_COMMAND = ("bin/test.sh",)
-
-
-def _runs_script(job: object, commands: Iterable[Iterable[str]] = (SCRIPT_COMMAND,)) -> bool:
-    """Does ``job`` run exactly one of ``commands`` (#4399; a repository's own, #5068)?"""
-    wanted = {tuple(str(part) for part in command) for command in commands}
-    return isinstance(job, dict) and tuple(str(part) for part in job.get("command") or []) in (
-        wanted
-    )
-
-
-def script_green_head_for_work_alone(
-    job: object, *, work_id: str, commands: Iterable[Iterable[str]] = (SCRIPT_COMMAND,)
-) -> str:
-    """The commit a verification of exactly one of ``commands`` proves green (#4399), or "".
-
-    The lighter review merges on the script passing on its own: unlike a full suite, a failed
-    script is never forgiven by flaky follow-ups (#4401 review), so no other row is read.
-    """
-    if not _runs_script(job, commands):
-        return ""
-    return credited_head_for_work_alone(job, work_id=work_id)
-
-
 def _unsettled(row: dict, job: object) -> bool:
     if row.get("state") in {"queued", "running"} or row.get("preparing"):
         return True
@@ -270,25 +258,6 @@ def _unsettled(row: dict, job: object) -> bool:
         and bool(row.get("follows"))
         and row["follows"] == job.get("id")
     )
-
-
-def script_failed_head_for_work_alone(
-    job: object,
-    *,
-    work_id: str,
-    jobs: Iterable[object] = (),
-    commands: Iterable[Iterable[str]] = (SCRIPT_COMMAND,),
-) -> str:
-    """The commit a verification of exactly one of ``commands`` failed at, settled (#4401
-    review).
-
-    Only unfinished rows are read: they keep a failure unsettled, while finished follow-ups
-    forgive nothing, as ``script_green_head_for_work_alone`` credits no forgiven failure.
-    """
-    if not _runs_script(job, commands):
-        return ""
-    unfinished = [row for row in jobs if isinstance(row, dict) and _unsettled(row, job)]
-    return failed_head_for_work_alone(job, work_id=work_id, jobs=unfinished)
 
 
 def moved_head_for_work_alone(job: object, *, work_id: str) -> str:
@@ -402,7 +371,7 @@ def awaited_run_job(
     and cancelling a rejected head's suite stay with verification jobs.
 
     A job naming no Run counts too when ``session_key``, the chat the Run's turn ended in,
-    queued it (#2902). The CLI learns the Run only from ``--session-token``; a job submitted
+    queued it (#2902). The CLI learns the Run only from the chat's session token; a job submitted
     without one still tells its chat when it finishes, so that chat is just as much waiting.
     On one tracker card such a job was missed, and the card was restarted while
     its worker was waiting on it.

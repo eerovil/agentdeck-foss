@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from . import chat_scopes, containers, live_prototype, run_execution, runtime_feed
@@ -85,6 +86,7 @@ from .revival import (
     find_session_survivors,
     find_survivors,
     late_revival_message,
+    lost_background_message,
     revival_looped,
     revival_message,
     revival_paths,
@@ -112,6 +114,9 @@ RUN_OUTCOME_REFRESH_S = 30.0
 # until the restart-nudge window closes (#3009). Before this a refused revival waited
 # for the next restart, and a person's chat sat unanswered behind it.
 REFUSED_BOOT_DELIVERY_RETRY_S = 30.0
+# How often the chats whose background work was stopped to make room are told so, and a
+# note refused for want of a place is tried again (#6359).
+LOST_BACKGROUND_INTERVAL_S = 30.0
 # The change-feed key of a Claude account's owed revivals, beside its worker keys (#3008).
 # A tuple, so no worker key (always a string) can collide with it.
 REVIVAL_FEED_KEY = ("revival",)
@@ -230,14 +235,12 @@ class VerificationRerunRequest(BaseModel):
     command: list[str] | None = None
 
 
-class HelperReceipt(BaseModel):
-    head: str
-    text: str
-    token: str = Field(repr=False)
+class ChangedEvidenceRequest(BaseModel):
+    # Work id -> the mark of the evidence the caller holds, empty for none.
+    marks: dict[str, str]
 
 
 class JobSubmitRequest(BaseModel):
-    helper_token: str = Field(default="", repr=False)
     command: list[str]
     cwd: str
     # Where to run it: this host, or a dev-cluster pod (#1368). Defaulted rather
@@ -260,6 +263,8 @@ class JobSubmitRequest(BaseModel):
     max_minutes: int | None = Field(default=None, ge=0)
     # Whether the chat wants a progress message every few minutes (#4080).
     progress: bool = False
+    # The lock file the command takes itself; the job gets no slot while it is held (#6287).
+    lock: str = ""
 
 
 class WorkWorkspaceReleaseRequest(BaseModel):
@@ -426,7 +431,8 @@ class ContainerStopRequest(BaseModel):
     session_keys: list[str] = Field(default_factory=list)
     # The ``agentdeck.owner`` annotation the web saw on it ("" for none).
     expect_owner: str = Field(default="", max_length=64)
-    # For an idle stop, how long each chat must have been quiet; None for any other.
+    # For an idle or closed-Work stop, how long each chat must have been quiet; None for
+    # any other.
     idle_after_s: float | None = Field(default=None, ge=0)
     reason: str = Field(max_length=200)
     actor: str = Field(default="sweep", pattern=r"^(sweep|person)$")
@@ -1580,6 +1586,47 @@ class RestartNudges:
             # Whatever left ``_refused`` this round is no longer owed (#3008).
             self._revivals_changed()
 
+    async def tell_lost_background_forever(self) -> None:
+        while True:
+            await asyncio.sleep(LOST_BACKGROUND_INTERVAL_S)
+            try:
+                await self.tell_lost_background()
+            except Exception:  # noqa: BLE001 -- one bad pass must not end the rest
+                log.exception("lost-background: pass failed")
+
+    async def tell_lost_background(self) -> None:
+        """Tell each chat whose background work was stopped to make room (#6359).
+
+        The note is in the chat's saved record, so it outlives this runtime. It takes a
+        place only from a chat with nothing running, so telling one chat never stops
+        another's work: two chats cannot push each other out in turn.
+        """
+        runtime = self._workers.get("claude_code")
+        if runtime is None:
+            return
+        for label, host in runtime.all_hosts().items():
+            for owed in host.owed_lost_background():
+                if owed not in host.owed_lost_background():
+                    continue  # stopped by a person while an earlier chat was being told
+                key, session_id, note = owed
+                session_key = f"claude_code:{label}:{session_id}"
+                try:
+                    outcome = await self.deliver_to_session(
+                        session_key,
+                        message=lost_background_message(note),
+                        delivery_id=f"lost-background:{session_id}:{note['at']}",
+                        spare_running=True,
+                    )
+                except Exception:  # noqa: BLE001 -- it may have written: never again
+                    log.exception("lost-background: could not tell %s", session_key)
+                else:
+                    if _refused_for_capacity(outcome) or (
+                        outcome.reason == "context_operation_pending"
+                    ):
+                        continue
+                    log.info("lost-background: %s -> %s", session_key, _nudge_result(outcome))
+                host.settle_lost_background(key, note)
+
     def reconcile_run_bindings(self) -> int:
         """Restore session↔Run bindings a death kept the web side from writing (#2142).
 
@@ -1982,6 +2029,7 @@ class RestartNudges:
         message: str,
         delivery_id: str,
         shutdown_turn: str | None = None,
+        spare_running: bool = False,
     ) -> DeliverResult:
         """Write one fenced message into any owned chat, by session key.
 
@@ -2039,6 +2087,7 @@ class RestartNudges:
                 role,
                 message=message,
                 delivery_id=delivery_id,
+                **({"spare_running": True} if spare_running else {}),
             )
         session_runtime = self._session_runtimes.get(provider_id)
         if session_runtime is not None:
@@ -2061,6 +2110,7 @@ class RestartNudges:
         *,
         message: str,
         delivery_id: str,
+        **admission: bool,
     ) -> DeliverResult:
         async def send() -> DeliverResult:
             # Checked under the delivery lock, immediately before the write, which is the
@@ -2081,6 +2131,7 @@ class RestartNudges:
                 # Every message this path carries is the deck's own, never a person's,
                 # so it waits for a slot even in a person's chat (#3009).
                 automated=True,
+                **admission,
             )
 
         return await self._deliveries.serialized(send)
@@ -2552,6 +2603,7 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
         quarantine=quarantine,
         # The deck's starred Works (#3116), from the history DB the web writes them to.
         starred=budget_db.starred_works,
+        checking_live=budget_db.works_checking_live,
         notify=_tell_submitter,
         prepare_failure=lambda job, text: job_review_pointer(budget_db, pull_cache, job, text),
         notify_progress=_tell_progress,
@@ -2624,6 +2676,9 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
             restart_nudges.deliver_all(),
             name="restart-nudge-delivery",
         )
+        lost_background_task = asyncio.create_task(
+            restart_nudges.tell_lost_background_forever(), name="lost-background-notes"
+        )
         try:
             yield
         finally:
@@ -2635,7 +2690,8 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
                 return_exceptions=True,
             )
             nudge_task.cancel()
-            await asyncio.gather(nudge_task, return_exceptions=True)
+            lost_background_task.cancel()
+            await asyncio.gather(nudge_task, lost_background_task, return_exceptions=True)
             if quarantine_task is not None:
                 quarantine_task.cancel()
                 await asyncio.gather(quarantine_task, return_exceptions=True)
@@ -2756,16 +2812,8 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
                 raise HTTPException(
                     status_code=422, detail=JOB_CI_PROVES_REFUSAL.format(repository=repository)
                 )
-        from .helper_binding import admission
-
-        try:
-            binding = await asyncio.to_thread(admission, budget_db, config, body)
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from None
         try:
             if conditional:
-                if binding:
-                    raise JobError("helper checks are separate from verification")
                 if policy and policy.light(repository) is not None:
                     script = tuple(body.command) in policy.light_commands(repository)
                 existing = queue.existing_verification(
@@ -2774,7 +2822,6 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
                 if existing:
                     return existing
             job = queue.submit(
-                helper_binding=vars(binding) if binding else None,
                 command=body.command,
                 cwd=body.cwd,
                 lane=body.lane,
@@ -2782,47 +2829,17 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
                 session_key=body.session_key,
                 label=body.label,
                 purpose=body.purpose,
-                work_id=binding.work.work_id if binding else body.work_id,
+                work_id=body.work_id,
                 run_id=body.run_id,
                 workspaces=body.workspaces,
                 max_minutes=body.max_minutes,
                 progress=body.progress,
+                lock=body.lock,
                 submitted_workspace=submitted_workspace,
             )
         except JobError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
         return job.to_dict()
-
-    @app.get("/jobs/{job_id}/helper")
-    async def verify_helper(job_id: str) -> dict:
-        from .helper_binding import Binding
-
-        job = _job_or_404(job_id)
-        if job.state != JOB_RUNNING or not job.helper_binding:
-            raise HTTPException(409, "no active bound helper job")
-        try:
-            await asyncio.to_thread(Binding(**job.helper_binding).verify, budget_db, config)
-        except ValueError as exc:
-            raise HTTPException(409, str(exc)) from None
-        if job.helper_binding.get("session") != job.session_key:
-            # Adopted at admission (#5502): it may continue its chat's run, never start one.
-            return {**job.helper_binding, "continues": True}
-        return job.helper_binding
-
-    @app.post("/jobs/{job_id}/helper-receipt")
-    async def post_helper_receipt(job_id: str, body: HelperReceipt) -> dict:
-        from .helper_binding import Binding, receipt
-
-        job = _job_or_404(job_id)
-        if not job.helper_binding:
-            raise HTTPException(409, "no bound helper job")
-        try:
-            url = await receipt(
-                budget_db, config, Binding(**job.helper_binding), body.head, body.text, body.token
-            )
-        except (ValueError, OSError) as exc:
-            raise HTTPException(409, str(exc)) from None
-        return {"url": url}
 
     @app.post("/jobs/rerun-verification")
     async def rerun_verification(body: VerificationRerunRequest) -> dict[str, Any]:
@@ -2913,6 +2930,14 @@ def create_runtime_app(config: AppConfig) -> FastAPI:
             return {"evidence": evidence}
         except (ValueError, OSError) as exc:
             raise HTTPException(503, "Verification evidence unreadable") from exc
+
+    @app.post("/job-evidence")
+    def changed_job_evidence(req: ChangedEvidenceRequest) -> JSONResponse:
+        """Many Works' evidence in one read, only what changed since the caller's marks (#6283).
+
+        In a worker thread, answer included: the first read after a web start is megabytes.
+        """
+        return JSONResponse({"changed": _require_jobs().changed_evidence(req.marks)})
 
     def _require_work_workspaces() -> work_claims.WorkWorkspaceService:
         if work_workspaces is None:

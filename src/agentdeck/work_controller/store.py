@@ -16,6 +16,8 @@ defined in ``schema.py``:
   its newest event is ``add``; the Work's membership seq is its newest event's.
 - ``work_ready``: each Ready the agent reported, with the heads and targets it was checked
   against. Only the newest counts.
+- ``work_shown``: what the screens last showed of each Work, kept for the next process (#6076).
+  Never read to decide anything.
 - ``work_claims``: who runs a pass now; the lock lives here, never in a process's memory, so
   two processes are safe (#5838).
 """
@@ -124,6 +126,29 @@ class WorkStore:
         )
         return {str(r[0]) for r in rows}
 
+    def unsent_starts(self) -> set[str]:
+        """Every Work with an agent's or a reviewer's start recorded and not sent yet."""
+        rows = self._rows(
+            "SELECT work_id, result FROM work_actions WHERE outcome IS NULL"
+            " AND (substr(action_id, 1, 9) = 'wc-start:'"
+            " OR substr(action_id, 1, 10) = 'wc-review:')"
+        )
+        return {str(w) for w, result in rows if _load(result).get("phase") == "new"}
+
+    def keep_shown(self, work_id: str, decision: dict) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO work_shown(work_id, decision) VALUES (?, ?)",
+                (work_id, json.dumps(decision)),
+            )
+
+    def kept_shown(self) -> dict[str, dict]:
+        """What the screens last showed of every Work the Controller acted for (#6076). The
+        first scan comes by every unfinished one; a finished one stays as it was (#6368)."""
+        acted = set(self.active_works())
+        rows = self._rows("SELECT work_id, decision FROM work_shown")
+        return {str(w): _load(text) for w, text in rows if w in acted}
+
     def lifecycle(self, work_id: str) -> tuple[p.LifecycleEvent, ...]:
         return tuple(
             p.LifecycleEvent(int(seq), str(event), _load(detail))
@@ -200,9 +225,15 @@ class WorkStore:
         return True
 
     def complete(
-        self, work_id: str, membership_seq: int, merges: Mapping[str, str], epic: str = ""
+        self,
+        work_id: str,
+        membership_seq: int,
+        merges: Mapping[str, str],
+        epic: str = "",
+        issue_closed: bool = False,
     ) -> bool:
         """Record the completion, and with it the close it owes, if nothing moved meanwhile.
+        ``issue_closed``: the issue was closed already, so none is owed (#6109).
         ``epic`` is the issue's parent read at completion: its chat is told once (#5910)."""
         with self._tx() as c:
             last = c.execute(
@@ -212,6 +243,8 @@ class WorkStore:
             if last is None or last[0] == "completed" or _membership(c, work_id) != membership_seq:
                 return False
             detail = {"merges": dict(merges), "membership_seq": membership_seq, "epic": epic}
+            if issue_closed:
+                detail["issue_closed"] = True
             _lifecycle(c, work_id, "completed", detail)
         return True
 
@@ -311,6 +344,7 @@ class WorkStore:
         previous: int,
         bases: Mapping[str, str] | None = None,
         carry_press: bool = False,
+        standin_hold: bool = True,
     ) -> None:
         """Store one Ready; the latest one counts, so a repeated Ready is harmless (#5838). A
         membership that moved since it was checked is refused."""
@@ -339,17 +373,17 @@ class WorkStore:
             )
 
             if carry_press:
-                _carry_press(c, work_id, previous, int(cursor.lastrowid))
+                _carry_press(c, work_id, previous, int(cursor.lastrowid), standin_hold)
 
     def ready(self, work_id: str) -> p.Ready | None:
         rows = self._rows(
-            "SELECT seq, chat, pulls, membership_seq, considered FROM work_ready"
+            "SELECT seq, chat, pulls, membership_seq, considered, at FROM work_ready"
             " WHERE work_id = ? ORDER BY seq DESC LIMIT 1",
             (work_id,),
         )
         if not rows:
             return None
-        seq, chat, pulls, membership, considered = rows[0]
+        seq, chat, pulls, membership, considered, at = rows[0]
         recorded = _load(pulls)
         return p.Ready(
             int(seq),
@@ -358,6 +392,7 @@ class WorkStore:
             int(membership),
             frozenset(json.loads(considered or "[]")),
             {k: str(v[2]) for k, v in recorded.items() if len(v) > 2},
+            datetime.fromisoformat(at).timestamp(),
         )
 
     def handed_over(self, work_id: str, head: str) -> bool:
@@ -446,6 +481,15 @@ class WorkStore:
         with self._tx() as c:
             c.execute("DELETE FROM work_claims WHERE name = ? AND holder = ?", (name, holder))
 
+    def drop_dead_passes(self) -> int:
+        """[Help] Frees the Works whose pass a restart cut off; until its claim ran out, 30
+        minutes, a recorded verdict was read by nobody (#6284). Only for the services process
+        as it starts: it is the one process that runs passes, so each claim is a dead one's."""
+        with self._tx() as c:
+            return c.execute(
+                "DELETE FROM work_claims WHERE substr(name, 1, 10) = 'reconcile:'"
+            ).rowcount
+
     # --- release slots (#5825) -------------------------------------------------------------
     # Stops a wrong release: one Work at a time updates and merges into a target. A slot is
     # a claim held by the Work, renewed by each of its passes and changed only by the pass
@@ -497,7 +541,15 @@ class WorkStore:
             return pass_current(c, work_id, holder, now) and holds_slot(c, slot, work_id, now)
 
     def carry_ready(
-        self, work_id: str, source_seq: int, pull: str, head: str, new_head: str, update: str
+        self,
+        work_id: str,
+        source_seq: int,
+        pull: str,
+        head: str,
+        new_head: str,
+        update: str,
+        *,
+        standin_hold: bool = True,
     ) -> bool:
         """Carry the Ready ``source_seq`` and its Merge press over to ``new_head``, the head
         the deck's own update ``update`` made: once, and only while that Ready is still the
@@ -536,7 +588,14 @@ class WorkStore:
                 ),
             )
             seq = int(cursor.lastrowid or 0)
-            _carry_press(c, work_id, source_seq, seq)
+            # A base update is no evidence the agent addressed the correction.
+            c.execute(
+                "UPDATE work_actions SET result=json_set(result,'$.ready_floor',?)"
+                " WHERE work_id=? AND action='wc_standin' AND outcome='done'"
+                " AND json_extract(result,'$.ready_floor')>=?",
+                (seq, work_id, source_seq),
+            )
+            _carry_press(c, work_id, source_seq, seq, standin_hold)
             result.update(carried_to=new_head, carried_seq=seq)
             c.execute(
                 "UPDATE work_actions SET result = ? WHERE action_id = ?",
@@ -553,10 +612,17 @@ class WorkStore:
         now = datetime.now(UTC)
         with self._tx() as c:
             row = c.execute(
-                "SELECT outcome FROM work_actions WHERE action_id = ?", (attempt,)
+                "SELECT outcome, result FROM work_actions WHERE action_id = ?", (attempt,)
             ).fetchone()
             if row is not None and row[0] is not None:
                 return False
+            # A bot observation cannot follow the issue through completion and reopening.
+            if row and (observed := _load(row[1]).get("observation_at")) is not None:
+                latest = c.execute(
+                    "SELECT MAX(seq) FROM work_lifecycle WHERE work_id = ?", (work_id,)
+                ).fetchone()[0]
+                if latest != observed:
+                    return False
             if row is None:
                 _insert(c, attempt, work_id, "wc_deliver", {"chat_id": chat})
             message = ScheduledMessage(
@@ -825,7 +891,17 @@ class WorkStore:
         )
         return (str(rows[0][0]), str(rows[0][1] or "")) if rows else None
 
-    def press_merge(self, work_id: str, ready_seq: int, *, offered: bool = False) -> bool:
+    def settled_before(self, request: str, at: str) -> bool:
+        """Whether ``request`` was delivered before ``at``, a time GitHub gave."""
+        rows = self._rows(
+            "SELECT settled_at FROM work_actions WHERE action_id = ? AND outcome = 'done'",
+            (request,),
+        )
+        return bool(rows) and datetime.fromisoformat(rows[0][0]) < datetime.fromisoformat(at)
+
+    def press_merge(
+        self, work_id: str, ready_seq: int, *, offered: bool = False, standin_hold: bool = True
+    ) -> bool:
         """Record the owner's Merge press for the Ready they saw; False when it already
         stands. A press for a Ready that is no longer the latest is refused (#5825)."""
         intent = p.press_intent(work_id, ready_seq)
@@ -843,6 +919,8 @@ class WorkStore:
             ).fetchone()
             if not active or active[0] == "completed" or latest[1] != _membership(c, work_id):
                 raise Refused("the Work changed; look again")
+            if standin_hold and _reply_blocks_press(c, work_id, ready_seq):
+                raise Refused("Wait for a new Ready after the stand-in reply")
             if not _insert(c, intent, work_id, "wc_press", {"ready_seq": ready_seq}):
                 return False
             if not offered:
@@ -926,7 +1004,23 @@ def start_on_bind(c: sqlite3.Connection, token: str, session_key: str, chat: str
     return ""
 
 
-def _carry_press(c: sqlite3.Connection, work_id: str, source_seq: int, seq: int) -> None:
+def _reply_blocks_press(c: sqlite3.Connection, work_id: str, seq: int) -> bool:
+    return (
+        c.execute(
+            "SELECT 1 FROM work_actions WHERE work_id=? AND action='wc_standin'"
+            " AND (outcome IS NULL OR (outcome='done' AND "
+            "json_extract(result,'$.ready_floor')>=?))",
+            (work_id, seq),
+        ).fetchone()
+        is not None
+    )
+
+
+def _carry_press(
+    c: sqlite3.Connection, work_id: str, source_seq: int, seq: int, standin_hold: bool
+) -> None:
+    if standin_hold and _reply_blocks_press(c, work_id, source_seq):
+        return
     pressed = c.execute(
         "SELECT 1 FROM work_actions WHERE action_id = ? AND outcome = 'done'",
         (p.press_intent(work_id, source_seq),),

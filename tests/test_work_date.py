@@ -19,7 +19,7 @@ from test_work_hidden import (
     _plain_hide,
 )
 from test_work_story import _work
-from test_work_ui import NOW, WORK, _add, _app, _board, _closed
+from test_work_ui import NOW, WORK, _add, _app, _attention, _board, _closed, _insight
 from test_work_unstarted import _backlog, _issue
 
 from agentdeck import epic_branch, work_date
@@ -345,6 +345,7 @@ async def test_a_new_question_ends_the_date_also_while_a_turn_runs(tmp_path, mon
     from agentdeck.models import InteractionQuestion, PendingInteraction
 
     app, _record = _deck(tmp_path, monkeypatch)
+    _attention(app, _insight(CHAT, "stalled"))
     live = {"id": "q1"}
 
     def box(session, accounts):
@@ -375,7 +376,7 @@ async def test_a_new_question_ends_the_date_also_while_a_turn_runs(tmp_path, mon
     getattr(app.state, "work_card_cache", {}).clear()
     await _refresh(app)
     page = client.get(href).text
-    assert "Waiting until" not in page and "data-wd-you" in page
+    assert "When it finishes: Waiting until" in page and "data-wd-you" in page
     assert "data-wd-questions" not in page and "data-wd-attention=" not in page
     state = app.state.app_state
     state.update_session(replace(state.sessions[busy], thinking=False))

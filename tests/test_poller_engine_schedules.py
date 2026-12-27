@@ -237,6 +237,26 @@ def test_an_inconclusive_lookup_never_files_a_second_card(tmp_path):
     assert "opening" in store.read()["scheduled_tasks"]["store#7"]
 
 
+@pytest.mark.parametrize("readable", [True, False])
+def test_an_interrupted_task_list_is_never_filed_twice(tmp_path, readable):
+    store = store_for(tmp_path, {})
+    wake(store, FakePort(scheduled=task()), NOW)  # the list could not be opened
+    assert store.read()["scheduled_lists"]["store"]["opening_at"]
+    port = FakePort(
+        scheduled=task(), marked={schedules.LIST_MARKER: 89}, markers_readable=readable
+    )
+    port.list_opened = [90]
+
+    wake(store, port, NOW + timedelta(minutes=2))
+
+    assert port.list_opened_calls == []
+    rec = store.read()["scheduled_lists"]["store"]
+    if readable:
+        assert rec["number"] == 89 and "opening_at" not in rec
+    else:
+        assert rec["opening_at"] and "number" not in rec
+
+
 def test_editing_closing_and_reopening_take_effect_and_are_announced(tmp_path):
     store = store_for(tmp_path, {})
     port = FakePort(scheduled=task())
@@ -399,11 +419,11 @@ def test_a_due_run_turns_a_quiet_wake_into_a_full_one(tmp_path):
     store_state["last_live_wake"] = (MONDAY_6 - timedelta(seconds=60)).isoformat()
     store = store_for(tmp_path / "quiet", store_state)
 
-    early = wake(store, port, MONDAY_6 - timedelta(seconds=30), webhook_quiet=True)
+    early = wake(store, port, MONDAY_6 - timedelta(seconds=30), github_every_s=900)
     assert early.quiet
     assert port.opened_calls == []
 
-    due = wake(store, port, MONDAY_6 + timedelta(seconds=1), webhook_quiet=True)
+    due = wake(store, port, MONDAY_6 + timedelta(seconds=1), github_every_s=900)
     assert not due.quiet
     assert len(port.opened_calls) == 1
 

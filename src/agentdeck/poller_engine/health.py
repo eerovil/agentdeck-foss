@@ -1,7 +1,7 @@
 """Structured health: the engine's self-report and the operator's pause note (#176 slice 8).
 
-A Poller Instance is a oneshot timer job — it wakes, works, and exits — so there is
-no resident process to ask how it is doing (#107, #116). Every wake therefore writes
+The services process gives each Poller Instance a wake in turn (#6096): it works and is
+done, so there is nothing to ask how it is doing (#107, #116). Every wake therefore writes
 a structured health record to durable state, and an observer reconstructs the whole
 picture from that record alone. Nothing here needs a log file: the reference
 launcher logged a nonzero cycle result and exited 0, which made failure invisible
@@ -31,9 +31,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
 
-# How often a wake happens (systemd/agentdeck-poller@.timer: OnUnitInactiveSec=120, #3010).
+# How often the services process wakes an instance (`[poller] interval_s`, #3010).
 WAKE_INTERVAL_S = 120
-# Freshness is judged against the timer's own wake interval, so it moves with it (#3010).
 DEFAULT_INTERVAL_S = WAKE_INTERVAL_S
 # An instance is late after a couple of missed wakes and unbelievable after many.
 LATE_AFTER_INTERVALS = 2
@@ -61,10 +60,9 @@ class HealthState(Enum):
 
 class HealthReason(Enum):
     CONFIG_DRIFT = "config-drift"                        # Manifest/contract mismatch (#108/#116)
-    ENGINE_DRIFT = "engine-drift"                        # activated engine hash mismatch (#116)
     STUCK_LOCK = "stuck-lock"                            # the state lock could not be taken
     ERROR_STREAK = "error-streak"                        # repeated failing cycles
-    TIMER_NOT_FIRING = "timer-not-firing"                # overdue with no pause to explain it
+    NOT_WAKING = "not-waking"                            # overdue with no pause to explain it
     WORKER_DELIVERY_DEGRADED = "worker-delivery-degraded"  # the worker backend is unreachable
     EXTENSION_DEGRADED = "extension-degraded"            # an extension was skipped or said degraded
     WORKER_ENDED_WITHOUT_REPORT = "worker-ended-without-report"  # a lease can no longer resolve
@@ -174,7 +172,7 @@ def record_cycle(state: dict, report: CycleReport, *, now: datetime) -> dict:
 def set_paused(state: dict, paused: bool, *, note: str | None = None) -> None:
     """Set or clear the durable pause note the next wake honours.
 
-    The timer keeps waking a paused instance — the no-op wakes are cheap and keep it
+    A paused instance keeps being woken — the no-op wakes are cheap and keep it
     fresh and visibly paused rather than indistinguishable from a crashed host.
     """
     if paused:
@@ -250,9 +248,7 @@ def evaluate(
 
     reasons: list[HealthReason] = []
     drift = last.get("drift")
-    if drift == "engine":
-        reasons.append(HealthReason.ENGINE_DRIFT)
-    elif drift:
+    if drift:
         reasons.append(HealthReason.CONFIG_DRIFT)
     if last.get("stuck_lock"):
         reasons.append(HealthReason.STUCK_LOCK)
@@ -273,7 +269,7 @@ def evaluate(
         # A skipped extension is degradation, never failure: the cycle itself ran (#112).
         reasons.append(HealthReason.EXTENSION_DEGRADED)
     if fresh is Freshness.STALE and not paused:
-        reasons.append(HealthReason.TIMER_NOT_FIRING)
+        reasons.append(HealthReason.NOT_WAKING)
 
     if drift or last.get("stuck_lock"):
         # Fail-closed conditions outrank freshness: this instance must not run at all.

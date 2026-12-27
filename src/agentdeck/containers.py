@@ -375,6 +375,7 @@ class ChatFacts:
 
 
 STOP_FINISHED = "work_finished"
+STOP_CLOSED = "work_closed"
 STOP_IDLE = "chat_idle"
 
 
@@ -382,7 +383,7 @@ STOP_IDLE = "chat_idle"
 class Verdict:
     container: Container
     owner: Owner
-    stop: str = ""  # STOP_FINISHED, STOP_IDLE, or "" to leave it
+    stop: str = ""  # STOP_FINISHED, STOP_CLOSED, STOP_IDLE, or "" to leave it
     why: str = ""
 
 
@@ -393,10 +394,17 @@ def decide(
     now: datetime,
     chat: Callable[[str], ChatFacts | None],
     work_done: Callable[[str], bool | None],
+    work_closed: Callable[[str], bool | None],
     idle_after_s: float,
+    closed_quiet_s: float,
     min_age_s: float,
+    waiting: bool,
 ) -> Verdict:
-    """Whether the deck should stop this owned container, and why; unknown never stops."""
+    """Whether the deck should stop this owned container, and why; unknown never stops.
+
+    Few Works get a Finish press (16% in December 2026), so for a container, unlike a chat's
+    leftover programs, a closed issue is enough once every owning chat has been quiet for
+    ``closed_quiet_s`` and none is ``waiting`` on a wake-on (#6385)."""
     if owner.kind not in (TAGGED, COMPOSE, MOUNT):
         return Verdict(container, owner)
     started = container.started_at
@@ -405,6 +413,21 @@ def decide(
     stop, why = chat_verdict(
         owner.session_keys, now=now, chat=chat, work_done=work_done, idle_after_s=idle_after_s
     )
+    if stop or waiting:
+        return Verdict(container, owner, stop, why)
+    lasts = [facts.last_activity if (facts := chat(key)) else None for key in owner.session_keys]
+    if all(last is not None and (now - last).total_seconds() >= closed_quiet_s for last in lasts):
+        # The finish rule's own checks, with a closed issue in place of the press.
+        closed, _ = chat_verdict(
+            owner.session_keys, now=now, chat=chat, work_done=work_closed, idle_after_s=idle_after_s
+        )
+        if closed:
+            return Verdict(
+                container,
+                owner,
+                STOP_CLOSED,
+                "every Work it belongs to is closed and its chats quiet",
+            )
     return Verdict(container, owner, stop, why)
 
 

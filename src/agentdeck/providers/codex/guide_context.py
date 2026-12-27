@@ -16,10 +16,9 @@ from typing import Any
 from ..instructions import (
     GUIDE_OPENING,
     OWN_GUIDE_NOTICE,
-    SESSION_GUIDE_CLOSE,
-    SESSION_GUIDE_OPEN,
     SessionRole,
 )
+from ..session_guide_markers import SESSION_GUIDE_CLOSE, SESSION_GUIDE_OPEN
 
 #: The guide is among a thread's first lines, after Codex's own opening messages.
 HEAD_LINES = 12

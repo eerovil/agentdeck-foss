@@ -24,9 +24,6 @@ class DeploymentStatus:
     frontend_subject: str | None
     runtime_subject: str | None
     blocked_reason: str | None = None
-    # A committed poller Manifest the deploy could not apply (#2555). Not a refusal:
-    # the code deployed, but a project still runs its older settings.
-    poller_note: str | None = None
 
     @property
     def available(self) -> bool:
@@ -36,7 +33,6 @@ class DeploymentStatus:
             self.frontend_sha is not None
             or self.runtime_sha is not None
             or self.blocked_reason is not None
-            or self.poller_note is not None
         )
 
     @property
@@ -175,7 +171,6 @@ def deployment_status() -> DeploymentStatus:
         frontend_subject=_commit_subject(repo, frontend_sha) if frontend_sha else None,
         runtime_subject=_commit_subject(repo, runtime_sha) if runtime_sha else None,
         blocked_reason=_read_blocked_reason(state_dir / "blocked"),
-        poller_note=_read_blocked_reason(state_dir / "manifest_failed"),
     )
 
 

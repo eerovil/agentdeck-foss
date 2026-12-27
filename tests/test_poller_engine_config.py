@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
@@ -549,16 +548,6 @@ def test_a_host_cannot_widen_an_extensions_hooks(tmp_path):
     overlay = _OVERLAY + '\n[extensions.sentry]\nhooks = ["observe", "propose"]\n'
     draft = _inspect(tmp_path, manifest=_WITH_HOOKS, overlay=overlay)
     assert "overlay.extensions.sentry.hooks" in _locations(draft)
-
-
-def test_changing_the_hook_list_is_a_policy_change_that_needs_an_apply(tmp_path):
-    """The Manifest fingerprint covers the list, so widening it cannot take effect silently."""
-    manifest_path, overlay_path, binding_path = _activate(tmp_path, manifest=_WITH_HOOKS)
-    assert config.load(manifest_path, overlay_path, binding_path)
-    manifest_path.write_text(_WITH_HOOKS.replace('"observe", "health"', '"observe", "propose"'))
-    with pytest.raises(config.DriftError) as refused:
-        config.load(manifest_path, overlay_path, binding_path)
-    assert "manifest changed" in refused.value.report.render()
 
 
 def test_the_fallback_order_always_starts_with_the_primary_account(tmp_path):
@@ -1251,388 +1240,47 @@ def test_a_single_extension_block_that_is_not_a_table_is_refused(tmp_path):
     assert "manifest.extensions.sentry" in _locations(draft)
 
 
-# --- stage 2: resolve at activation ---
+# --- the load every pass makes (#6096) ---
 
-_DEFAULT = object()
-
-
-class FakeDiscovery:
-    """A recording read-only Discovery: the board's ids and columns, and repo reachability."""
-
-    def __init__(self, *, board=_DEFAULT, columns=None, repos=None):
-        self._board = board if board is not _DEFAULT else config.BoardSnapshot(
-            project_id="PVT_kwabc",
-            status_field_id="PVTSSF_lakbc",
-            status_options=dict(columns) if columns is not None else {
-                "Backlog": "f75ad846",
-                "Todo": "61e4505c",
-                "In Progress": "47fc9ee4",
-                "In review": "df73e18b",
-                "Done": "98236657",
-                "Needs More Info": "5923bc46",
-                "Blocked": "7d32c486",
-            },
-        )
-        self._repos = dict(repos or {})
-        self.board_calls = 0
-        self.repo_calls = []
-
-    def board(self, org, project_number):
-        self.board_calls += 1
-        return self._board
-
-    def repo_check(self, org, repo_id):
-        self.repo_calls.append(repo_id)
-        found = self._repos.get(repo_id, config.Reachability.REACHABLE)
-        return found if isinstance(found, config.RepoCheck) else config.RepoCheck(found)
-
-
-def _resolve(tmp_path, discovery=None, **kwargs):
-    manifest_path, overlay_path = _write(tmp_path, **kwargs)
-    return config.resolve(
-        manifest_path,
-        overlay_path,
-        discovery or FakeDiscovery(),
-        extension_validators={"sentry": _accept},
-    )
-
-
-def test_the_discovery_protocol_is_satisfied_by_the_fake():
-    assert isinstance(FakeDiscovery(), config.Discovery)
-
-
-def test_resolving_freezes_the_board_ids_and_a_fingerprint(tmp_path):
-    resolved, report = _resolve(tmp_path)
-    assert report.ok, report.render()
-    assert resolved.binding.project_id == "PVT_kwabc"
-    assert resolved.binding.status_field_id == "PVTSSF_lakbc"
-    # The board's own spelling is matched case-insensitively onto the role.
-    assert resolved.option_id(Role.IN_PROGRESS) == "47fc9ee4"
-    assert resolved.option_id(Role.DONE) == "98236657"
-    assert resolved.binding.fingerprint["digest"]
-    assert resolved.checkout("store") == "/var/home/me/trailhead/web"
-
-
-def test_a_broken_manifest_is_never_taken_to_github(tmp_path):
-    discovery = FakeDiscovery()
-    resolved, report = _resolve(tmp_path, discovery, manifest="contract = 0")
-    assert resolved is None
-    assert not report.ok
-    assert discovery.board_calls == 0
-
-
-def test_an_unreadable_board_fails_closed(tmp_path):
-    resolved, report = _resolve(tmp_path, FakeDiscovery(board=None))
-    assert resolved is None
-    problem = next(p for p in report.problems if p.location == "board")
-    assert "could not be read" in problem.what
-
-
-def test_a_missing_column_for_a_required_role_is_refused(tmp_path):
-    columns = {"Todo": "1", "In Progress": "2", "In review": "3", "Done": "4",
-               "Needs More Info": "5"}
-    resolved, report = _resolve(tmp_path, FakeDiscovery(columns=columns))
-    assert resolved is None
-    assert "board.statuses.Blocked" in [p.location for p in report.problems]
-
-
-def test_a_board_without_a_backlog_column_still_activates(tmp_path):
-    columns = {"Todo": "1", "In Progress": "2", "In review": "3", "Done": "4",
-               "Needs More Info": "5", "Blocked": "6"}
-    resolved, report = _resolve(tmp_path, FakeDiscovery(columns=columns))
-    assert report.ok, report.render()
-    assert resolved.option_id(Role.BACKLOG) == ""
-    # Human review pending (#1465) is optional the same way, and the empty binding is what tells
-    # a worker's finish to park in Needs More Info instead of writing an unbound option.
-    assert resolved.option_id(Role.HUMAN_REVIEW_PENDING) == ""
-
-
-def test_a_board_that_made_the_human_review_column_binds_it(tmp_path):
-    columns = {"Todo": "1", "In Progress": "2", "In review": "3", "Done": "4",
-               "Needs More Info": "5", "Blocked": "6", "human review pending": "7"}
-    resolved, report = _resolve(tmp_path, FakeDiscovery(columns=columns))
-    assert report.ok, report.render()
-    assert resolved.option_id(Role.HUMAN_REVIEW_PENDING) == "7"
-
-
-def test_an_unreachable_repo_is_refused(tmp_path):
-    resolved, report = _resolve(
-        tmp_path, FakeDiscovery(repos={"issues": config.Reachability.ABSENT})
-    )
-    assert resolved is None
-    problem = next(p for p in report.problems if p.location == "manifest.repos.issues")
-    assert "does not exist or is not visible" in problem.what
-
-
-def test_a_repo_these_credentials_may_not_see_asks_for_a_grant(tmp_path):
-    resolved, report = _resolve(
-        tmp_path,
-        FakeDiscovery(
-            repos={
-                "store": config.RepoCheck(
-                    config.Reachability.DENIED, "Resource not accessible by integration"
-                )
-            }
-        ),
-    )
-    assert resolved is None
-    problem = next(p for p in report.problems if p.location == "manifest.repos.store")
-    assert "could not be checked with these credentials" in problem.what
-    assert "Resource not accessible by integration" in problem.what
-    assert "grant access" in problem.fix
-
-
-def test_a_repo_github_could_not_answer_for_says_so_instead_of_blaming_credentials(tmp_path):
-    """#707: a rate-limited read used to send the reader hunting a permissions problem."""
-    resolved, report = _resolve(
-        tmp_path,
-        FakeDiscovery(
-            repos={
-                "store": config.RepoCheck(
-                    config.Reachability.UNAVAILABLE, "API rate limit exceeded for user ID 1"
-                )
-            }
-        ),
-    )
-    assert resolved is None  # still fails closed; only the diagnosis changed
-    problem = next(p for p in report.problems if p.location == "manifest.repos.store")
-    assert "GitHub could not answer right now" in problem.what
-    assert "API rate limit exceeded" in problem.what
-    assert "credentials" not in problem.what
-    assert "grant" not in problem.fix
-    assert "transient" in problem.fix
-    assert "read the detail" in problem.fix
-
-
-def test_every_repo_is_checked_once(tmp_path):
-    discovery = FakeDiscovery()
-    _resolve(tmp_path, discovery)
-    assert discovery.repo_calls == ["store", "issues"]
-
-
-# --- the binding artifact ---
-
-def test_a_binding_round_trips_through_its_json_file(tmp_path):
-    resolved, _ = _resolve(tmp_path)
-    binding_path = tmp_path / "binding.json"
-    config.write_binding(binding_path, resolved.binding)
-    again = config.read_binding(binding_path)
-    assert again == resolved.binding
-    # Engine-written, never hand-authored: it is plain JSON with no secrets in it.
-    text = binding_path.read_text()
-    assert "PVT_kwabc" in text and "token" not in text
-
-
-def test_a_new_binding_records_no_extension_code(tmp_path):
-    """Activation approves policy, not one build of an extension (#2158): a fresh binding
-    carries no code hash for anything, so a later code fix has nothing to disagree with."""
+def test_a_pass_loads_the_two_files_as_they_are_now(tmp_path):
+    """There is no approved copy: an edit to either file is what the next pass reads."""
     manifest_path, overlay_path = _write(tmp_path)
-    resolved, report = config.resolve(
-        manifest_path, overlay_path, FakeDiscovery(), extension_validators={"sentry": _accept},
-    )
-    assert report.ok, report.render()
-    assert resolved.binding.as_json()["extension_pins"] == {}
-
-    binding_path = tmp_path / "binding.json"
-    config.write_binding(binding_path, resolved.binding)
-    assert "code_hash" not in binding_path.read_text()
-
-
-def test_a_missing_or_corrupt_binding_reads_as_none(tmp_path):
-    assert config.read_binding(tmp_path / "nope.json") is None
-    broken = tmp_path / "broken.json"
-    broken.write_text("{not json")
-    assert config.read_binding(broken) is None
-
-
-# --- stage 3: the per-cycle load ---
-
-def _activate(tmp_path, **kwargs):
-    """Activate, and publish the binding the way an apply does."""
-    manifest_path, overlay_path = _write(tmp_path, **kwargs)
-    resolved, report = config.resolve(
-        manifest_path, overlay_path, FakeDiscovery(), extension_validators={"sentry": _accept},
-    )
-    assert report.ok, report.render()
-    binding_path = tmp_path / "binding.json"
-    config.write_binding(binding_path, resolved.binding)
-    return manifest_path, overlay_path, binding_path
-
-
-def test_a_wake_loads_what_was_activated_without_re_discovering_anything(tmp_path):
-    manifest_path, overlay_path, binding_path = _activate(tmp_path)
-    loaded = config.load(manifest_path, overlay_path, binding_path)
-    assert loaded.option_id(Role.IN_REVIEW) == "df73e18b"
-    assert loaded.manifest.auto_deploy_repos() == frozenset({"store"})
+    loaded = config.load(manifest_path, overlay_path)
     assert loaded.org == "Northwind"
+    assert loaded.checkout("store") == "/var/home/me/trailhead/web"
+    assert loaded.manifest.auto_deploy_repos() == frozenset({"store"})
 
-
-def test_a_manifest_installed_before_verification_was_required_still_loads(
-    tmp_path, monkeypatch
-):
-    """#2832 review: a deploy must not stop an instance whose installed Manifest predates the
-    rule. Only activation asks for the line; a wake reads the old file as ``agentdeck_job``."""
-    old = _MANIFEST.replace('verification = "agentdeck_job"\n', "", 1)
-    with monkeypatch.context() as patch:
-        patch.setattr(config, "_verification_named", lambda raw, report: None)  # older engine
-        manifest_path, overlay_path, binding_path = _activate(tmp_path, manifest=old)
-
-    loaded = config.load(manifest_path, overlay_path, binding_path)
-    assert loaded.manifest.repo("store").verification == "agentdeck_job"
-    assert not config.inspect(manifest_path, overlay_path).ok, "re-activation still asks"
-
-
-def test_an_edited_manifest_fails_closed_as_drift(tmp_path):
-    manifest_path, overlay_path, binding_path = _activate(tmp_path)
-    manifest_path.write_text(_MANIFEST.replace("project_number = 2", "project_number = 3", 1))
-    try:
-        config.load(manifest_path, overlay_path, binding_path)
-    except config.DriftError as exc:
-        assert "manifest" in exc.report.render()
-    else:
-        raise AssertionError("an edited manifest must not load")
-
-
-def test_a_tampered_binding_fails_closed_as_drift(tmp_path):
-    manifest_path, overlay_path, binding_path = _activate(tmp_path)
-    binding_path.write_text(
-        binding_path.read_text().replace("47fc9ee4", "deadbeef")
-    )
-    try:
-        config.load(manifest_path, overlay_path, binding_path)
-    except config.DriftError as exc:
-        assert "binding" in exc.report.render()
-    else:
-        raise AssertionError("a tampered binding must not load")
-
-
-def test_a_binding_from_before_extensions_were_pinned_drifts_rather_than_crashes(tmp_path):
-    """An instance activated by an older engine has no pins. It must ask for re-activation —
-    the one remedy that mints them — not raise, and not run on an activation that pinned
-    nothing (#269)."""
-    manifest_path, overlay_path, binding_path = _activate(tmp_path)
-    stored = json.loads(binding_path.read_text())
-    old_derived = {
-        key: stored[key] for key in ("project_id", "status_field_id", "status_option_ids")
-    }
-    stored.pop("extension_pins")
-    stored["fingerprint"] = config.fingerprint_of(
-        manifest_path, old_derived, contract=config.CONTRACT
-    )
-    binding_path.write_text(json.dumps(stored))
-
-    try:
-        config.load(manifest_path, overlay_path, binding_path)
-    except config.DriftError as exc:
-        assert "re-activate" in exc.report.render()
-    else:
-        raise AssertionError("a binding that pinned no extension code must not load")
-
-
-def _restamp(binding_path, manifest_path, raw):
-    """Write ``raw`` with a fingerprint that is honest about its own derived facts."""
-    derived = {
-        key: raw[key]
-        for key in ("project_id", "status_field_id", "status_option_ids", "extension_pins")
-    }
-    raw["fingerprint"] = config.fingerprint_of(manifest_path, derived, contract=config.CONTRACT)
-    binding_path.write_text(json.dumps(raw))
-
-
-def test_a_binding_with_pre_2158_extension_pins_is_drift(tmp_path):
-    """Pins stopped granting hooks in #2196, so a binding that still has them was never applied
-    under explicit Manifest lists: it must be applied again, not run with its pins dropped."""
-    manifest_path, overlay_path, binding_path = _activate(tmp_path)
-    raw = json.loads(binding_path.read_text())
-    raw["extension_pins"] = {"sentry": {"code_hash": "abc123", "hooks": ["observe", "health"]}}
-    _restamp(binding_path, manifest_path, raw)
-
-    with pytest.raises(config.DriftError) as refused:
-        config.load(manifest_path, overlay_path, binding_path)
-    assert "binding.extension_pins" in refused.value.report.render()
-
-
-@pytest.mark.parametrize(
-    "pins", [{"sentry": {"hooks": ["observe", "release-gate"]}}, ["observe"], "sentry", None]
-)
-def test_editing_extension_pins_without_restamping_is_drift(tmp_path, pins):
-    """#2213 review: the pins grant nothing any more, but they are still a fingerprinted fact,
-    so a hand edit — whatever shape it takes — must change the digest and fail closed."""
-    manifest_path, overlay_path, binding_path = _activate(tmp_path)
-    raw = json.loads(binding_path.read_text())
-    raw["extension_pins"] = pins
-    binding_path.write_text(json.dumps(raw))
-
-    with pytest.raises(config.DriftError) as refused:
-        config.load(manifest_path, overlay_path, binding_path)
-    assert "binding.fingerprint" in refused.value.report.render()
-    assert "binding changed" in refused.value.report.render()
-
-
-def test_an_engine_code_change_alone_never_invalidates_a_binding(tmp_path):
-    """Activation approves the project, not one engine build (#2153)."""
-    manifest_path, overlay_path, binding_path = _activate(tmp_path)
-    fingerprint = json.loads(binding_path.read_text())["fingerprint"]
-    assert set(fingerprint) == {"contract", "manifest", "binding", "digest"}
-    assert config.load(manifest_path, overlay_path, binding_path).binding.fingerprint == (
-        fingerprint
-    )
-
-
-def test_a_pre_2153_engine_bound_binding_is_drift_and_left_as_it_was(tmp_path):
-    """The engine-free migration is gone (#2196): an engine part is a changed fingerprint."""
-    manifest_path, overlay_path, binding_path = _activate(tmp_path)
-    raw = json.loads(binding_path.read_text())
-    parts = {part: raw["fingerprint"][part] for part in ("contract", "manifest", "binding")}
-    parts["engine"] = "0f1e2d3c4b5a"
-    raw["fingerprint"] = {**parts, "digest": config._digest(parts)}
-    binding_path.write_text(json.dumps(raw))
-    before = binding_path.read_text()
-
-    with pytest.raises(config.DriftError):
-        config.load(manifest_path, overlay_path, binding_path)
-    assert binding_path.read_text() == before
-    assert "engine_free_fingerprint" not in before
-
-
-def test_a_rotated_credential_does_not_require_re_activation(tmp_path):
-    manifest_path, overlay_path, binding_path = _activate(tmp_path)
-    overlay_path.write_text(
-        _OVERLAY.replace("/var/home/me/.config/poller/token", "/var/home/me/.config/new-token")
-    )
-    loaded = config.load(manifest_path, overlay_path, binding_path)
-    # The Overlay is host-local and deliberately not fingerprinted.
+    manifest_path.write_text(_MANIFEST.replace("worker_cap = 4", "worker_cap = 5"))
+    overlay_path.write_text(_OVERLAY.replace(".config/poller/token", ".config/new-token"))
+    loaded = config.load(manifest_path, overlay_path)
+    assert loaded.manifest.worker_cap == 5
     assert loaded.overlay.credentials["github_token_file"].endswith("new-token")
 
 
-def test_an_overlay_that_breaks_an_invariant_still_fails_closed(tmp_path):
-    manifest_path, overlay_path, binding_path = _activate(tmp_path)
-    overlay_path.write_text(_OVERLAY.replace('store = "/var/home/me/trailhead/web"', "", 1))
-    try:
-        config.load(manifest_path, overlay_path, binding_path)
-    except config.ConfigError as exc:
-        assert "overlay.checkouts.store" in exc.report.render()
-    else:
-        raise AssertionError("a code repo with no checkout must not load")
+def test_a_manifest_from_before_verification_was_required_still_loads(tmp_path):
+    """#2832 review: a deploy must not stop a project whose settings predate the rule. The
+    offline check asks for the line; a pass reads the old file as ``agentdeck_job``."""
+    old = _MANIFEST.replace('verification = "agentdeck_job"\n', "", 1)
+    manifest_path, overlay_path = _write(tmp_path, manifest=old)
+
+    loaded = config.load(manifest_path, overlay_path)
+    assert loaded.manifest.repo("store").verification == "agentdeck_job"
+    assert not config.inspect(manifest_path, overlay_path).ok
 
 
-def test_a_missing_binding_says_to_activate(tmp_path):
-    manifest_path, overlay_path = _write(tmp_path)
-    try:
-        config.load(manifest_path, overlay_path, tmp_path / "absent.json")
-    except config.ConfigError as exc:
-        assert "activate" in exc.report.render()
-    else:
-        raise AssertionError("loading without a binding must fail closed")
+def test_an_overlay_that_does_not_fit_the_manifest_fails_closed(tmp_path):
+    manifest_path, overlay_path = _write(
+        tmp_path, overlay=_OVERLAY.replace('store = "/var/home/me/trailhead/web"', "", 1)
+    )
+    with pytest.raises(config.ConfigError) as refused:
+        config.load(manifest_path, overlay_path)
+    assert "overlay.checkouts.store" in refused.value.report.render()
 
 
 def test_unreadable_files_raise_with_their_report(tmp_path):
-    try:
-        config.load(tmp_path / "a.toml", tmp_path / "b.toml", tmp_path / "c.json")
-    except config.ConfigError as exc:
-        assert len(exc.report) == 2
-    else:
-        raise AssertionError("missing files must fail closed")
+    with pytest.raises(config.ConfigError) as refused:
+        config.load(tmp_path / "a.toml", tmp_path / "b.toml")
+    assert len(refused.value.report) == 2
 
 
 # --- host paths resolve once, here (#183) ---

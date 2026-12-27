@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+
+{% block title %}{{ circle.name }} · agentdeck{% endblock %}
+{% block topbar_nav %}<a class="back" href="/" aria-label="back to sessions">←</a>{% endblock %}
+
+{#- A helper with no chat yet, or one the deck cannot run (#6270). #}
+{% block content %}
+<main class="meta-chat-main">
+  <header class="page-head"><h1>{{ circle.emoji }} {{ circle.name }}</h1></header>
+  {% if not chat %}<p>This helper has not run yet. Its chat opens here after its first look.</p>{% endif %}
+  <p>{{ circle.why }}</p>
+  {% if chat %}<p><a href="{{ chat }}">Open its chat</a></p>{% endif %}
+  <p class="muted">To change or run it, ask in {% if chat %}its chat{% else %}the <a href="/meta">deck chat</a>{% endif %}.</p>
+</main>
+{% endblock %}

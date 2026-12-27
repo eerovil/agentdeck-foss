@@ -289,6 +289,29 @@ def test_job_submit_passes_max_minutes_and_hints_at_quiet_output(tmp_path, monke
     assert "hint:" not in capsys.readouterr().out
 
 
+def test_job_submit_sends_the_lock_and_says_when_the_runtime_dropped_it(
+    tmp_path, monkeypatch, capsys
+):
+    """An older runtime ignores the field, and the job then waits in its slot (#6287)."""
+    sent: list[dict] = []
+
+    def submit_job(_socket, **kwargs):
+        sent.append(kwargs)
+        known = {"lock": kwargs["lock"]} if len(sent) == 1 else {}
+        return {"id": "job-1", "log_path": "log", "state": "queued", **known}
+
+    monkeypatch.setattr(cli, "submit_job", submit_job)
+    monkeypatch.delenv("AGENTDECK_SESSION_KEY", raising=False)
+    monkeypatch.chdir(tmp_path)
+    submit = ["submit", "--cwd", str(tmp_path), "--lock", "live.lock", "--", "pytest"]
+
+    cli._job(submit)
+    assert (sent[0]["lock"], sent[0]["lane"]) == (str(tmp_path / "live.lock"), "local")
+    assert "--lock" not in capsys.readouterr().err
+    cli._job(submit)
+    assert "does not know --lock yet" in capsys.readouterr().err
+
+
 def test_job_submit_refuses_a_negative_limit(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "submit_job", lambda _socket, **kwargs: {})
     try:

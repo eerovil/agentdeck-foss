@@ -16,10 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from public_copy import private_feature
 
-from agentdeck import chat_board as _chat_board
-from agentdeck import chat_review as _chat_review
 from agentdeck import wake_on
 from agentdeck.app import create_app
 from agentdeck.config import (
@@ -29,20 +26,18 @@ from agentdeck.config import (
     HistoryConfig,
     RestartNudgeConfig,
 )
+from agentdeck.db import Db
 from agentdeck.deck_notices import ROUTINE_LINE
 from agentdeck.github_webhook_log import Repository, WebhookLog
 from agentdeck.models import PullRequestRef
 from agentdeck.providers.instructions import agentdeck_session_instructions, guide_topics
+from agentdeck.scheduled_messages import ScheduledMessageService
 from agentdeck.wake_on import (
     LIVE_READ_AGAIN_S,
     LIVE_READ_CAP_S,
     MERGE_HOLD_S,
     MERGE_HOLD_SUFFIX,
     MERGE_TOLD_S,
-    RECOVER_RETRY_S,
-    RECOVER_UNCERTAIN_NOTE,
-    REVIEW_TIMEOUT_MINUTES,
-    STOP_SETTLE_S,
     WATCH_UNAVAILABLE,
     NeedsYouStop,
     NothingToReport,
@@ -56,7 +51,6 @@ from agentdeck.wake_on import (
     register_deck_wait,
     registry_path,
     seen_result,
-    timeout_message,
 )
 from agentdeck.webhook_tailer import Delivery, WebhookTailer
 
@@ -180,16 +174,13 @@ def test_a_merge_wakes_the_chat_once_with_what_happened(root, service, scheduled
     assert service.registry.all() == ()
 
 
-def test_a_review_wait_ends_quietly_on_the_verdict_and_wakes_only_on_its_timeout(
+def test_a_review_wait_ignores_deliveries_and_wakes_once_on_its_timeout(
     root, service, scheduled, clock
 ):
     """#3183: the deck hands the verdict to the chat itself, so that message is the wake."""
     request = register(service, review="eerovil/agentdeck#12", timeout_minutes=30)
     assert request.target == "the review of pull request eerovil/agentdeck#12"
     kept = register(service, pull_request="eerovil/agentdeck#12")
-    other = register(
-        service, "claude_code:alt:two", review="eerovil/agentdeck#12", timeout_minutes=30
-    )
     deliver(
         root,
         event="pull_request",
@@ -200,268 +191,32 @@ def test_a_review_wait_ends_quietly_on_the_verdict_and_wakes_only_on_its_timeout
     )
     drain(service)
     assert [message.id for message in scheduled] == [f"wake-on:{kept.id}"]
-    second = register(service, review="eerovil/agentdeck#13", timeout_minutes=30)
-    # A verdict on one pull request leaves the wait on another (#3183 review); none is the Work.
-    assert service.registry.answer_reviews("claude_code:alt:one", ["Eerovil/AgentDeck#12"]) == 1
-    assert service.registry.answer_reviews("claude_code:alt:one", ["eerovil/agentdeck#99"]) == 0
-    # #4089: a verdict naming no pull request cannot say whose it is, so of several waits it
-    # ends none; quarry#77's wait went with store#3849's findings.
-    third = register(service, review="eerovil/agentdeck#14", timeout_minutes=30)
-    assert service.registry.answer_reviews("claude_code:alt:one", None) == 0
-    assert service.registry.answer_reviews("claude_code:alt:one", ["eerovil/agentdeck#14"]) == 1
-    assert third.id not in {item.id for item in service.registry.all()}
-    assert service.registry.answer_reviews("claude_code:alt:one", None) == 1
-    assert second.id not in {item.id for item in service.registry.all()}
-    assert scheduled[1:] == []
-    original = register(service, review="eerovil/agentdeck#15")
-    answer_at = clock.now
-    clock.now += 1
-    replacement = register(service, review="eerovil/agentdeck#15")
-    assert replacement.id == original.id
-    assert not service.registry.answer_reviews(
-        "claude_code:alt:one", ["eerovil/agentdeck#15"], answer_at=answer_at
-    )
-    assert replacement in service.registry.all()
-    assert service.registry.answer_reviews(
-        "claude_code:alt:one", ["eerovil/agentdeck#15"], answer_at=clock.now
-    ) == 1
     # #3389: a review wait defaults to 20 minutes, the others keep 120.
     default = register(service, "claude_code:alt:three", review="eerovil/agentdeck#12")
     assert default.deadline - default.registered_at == 20 * 60
     assert parse_request(pull_request="eerovil/agentdeck#12")["timeout_s"] == 120 * 60
     clock.now += 31 * 60
     service.expire_due()
-    assert [message.id for message in scheduled[1:]] == [
-        f"wake-on:{other.id}",
+    service.expire_due()
+    assert {message.id for message in scheduled[1:]} == {
+        f"wake-on:{request.id}",
         f"wake-on:{default.id}",
-    ]
-    text = scheduled[2].text
+    } and len(scheduled) == 3
+    texts = {message.id: message.text for message in scheduled}
+    assert "within 30 minutes" in texts[f"wake-on:{request.id}"]
+    text = texts[f"wake-on:{default.id}"]
     assert text.startswith(
         "AgentDeck wake-on: no verdict reached this chat for the review of pull request"
-        " eerovil/agentdeck#12 within 20 minutes. Check once that the reviewer is making progress"
+        " eerovil/agentdeck#12 within 20 minutes."
     )
     for step in (
         "`gh pr view 12 --repo eerovil/agentdeck --json headRefOid,isDraft`",
-        "Is a review chat open for that head?",
-        '/review-request` with `{"pull_request": "eerovil/agentdeck#12", "no_verdict": true,'
-        ' "note": "no review chat started for this head"}`',
-        "do not ask the person first",
-        "register this review wait again and end the turn",
-        "this is your second timeout on the same head with no review queued",
-        '`"outcome": "already asked"` means the deck has the request',
+        "report Ready again",
         "tell the person in the question box",
     ):
         assert step in text
-    again = register(service, "claude_code:alt:three", review="eerovil/agentdeck#12")
-    clock.now += 21 * 60
-    service.expire_due()
-    assert scheduled[-1].id == f"wake-on:{again.id}"
-    for notice in (text, scheduled[-1].text):
-        assert "A queued review may have no open chat yet." in notice
-        assert "End the turn on the wait it kept." in notice
-    assert "within 30 minutes" in scheduled[1].text
-    assert "the review chat the Work page links" in text
-    assert "`Review <owner/repo>#<your issue number>` in `eerovil/review-chats`" in (
-        timeout_message(default, "eerovil/review-chats")
-    )
-    # #4064: when no reviewer can start, the timeout says so instead of sending the worker
-    # to ask for another chat nobody reads; a health read that fails changes nothing.
-    down = register(service, "claude_code:alt:four", review="eerovil/agentdeck#12")
-    broken = register(
-        service, "claude_code:alt:five", review="eerovil/agentdeck#12", timeout_minutes=30
-    )
-    service._reviewer_down = lambda: "ChatGPT has failed to start 3 times since 16:53 UTC"
-    clock.now += 21 * 60
-    service.expire_due()
-    service._reviewer_down = lambda: 1 / 0
-    clock.now += 10 * 60
-    service.expire_due()
-    texts = {message.id: message.text for message in scheduled}
-    assert (
-        "the reviewer is not running: ChatGPT has failed to start 3 times since 16:53 UTC."
-        in (texts[f"wake-on:{down.id}"])
-    )
-    assert "Do not ask for a fresh review" in texts[f"wake-on:{down.id}"]
-    assert "Check once that the reviewer is making progress" in texts[f"wake-on:{broken.id}"]
-
-
-@private_feature(_chat_board)
-def test_a_review_chat_that_stops_wakes_its_review_waits_unless_a_verdict_lands(
-    root, scheduled, clock
-):
-    """#3316: a reviewer that could not post its verdict, or a repeat review that posted none,
-    left the Work's review wait running for hours on nothing. #3611: the same for a chat that
-    waited only on the merge; a verdict in time gives that wait its own deadline back."""
-    chats = Repository(owner="eerovil", name="review-chats")
-    service = WakeOnService(
-        root,
-        schedule=lambda message: scheduled.append(message) or message,
-        message_exists=lambda message_id: any(m.id == message_id for m in scheduled),
-        clock=clock,
-        review_chats="eerovil/review-chats",
-    )
-    blocked = register(service, review="acmecorp/bazaar#351", timeout_minutes=120)
-    repeat = register(service, "claude_code:alt:two", review="eerovil/agentdeck#12")
-    untouched = register(service, "claude_code:alt:three", review="eerovil/agentdeck#13")
-    # The chat's other pull request, which its closing line does not name, is still under review.
-    still = register(service, "claude_code:alt:four", review="eerovil/agentdeck#14")
-    # #3453: this chat asked for a fresh review, still pending behind an older chat.
-    asked = service.register(
-        "claude_code:alt:five",
-        "claude_code:alt:five",
-        asked=True,
-        **parse_request(review="eerovil/agentdeck#15"),
-    )
-    merge = register(
-        service, "claude_code:alt:six", pull_request="acmecorp/bazaar#351", timeout_minutes=120
-    )
-    told = register(
-        service, "claude_code:alt:two", pull_request="eerovil/agentdeck#12", timeout_minutes=120
-    )
-    other = register(service, "claude_code:alt:three", pull_request="eerovil/agentdeck#13")
-    # A clean pass usually reaches the chat before the reviewer's closing line: that line is
-    # no news then, and a review chat opened after the pass still cuts.
-    passed = register(
-        service, "claude_code:alt:seven", pull_request="eerovil/agentdeck#17", timeout_minutes=120
-    )
-    later = register(
-        service, "claude_code:alt:eight", pull_request="eerovil/agentdeck#18", timeout_minutes=120
-    )
-    service.registry.answer_reviews("claude_code:alt:seven", ["eerovil/agentdeck#17"])
-    service.registry.answer_reviews("claude_code:alt:eight", ["eerovil/agentdeck#18"])
-    # The pass came first and the merge wait after it: the closing line is no news either.
-    service.registry.answer_reviews("claude_code:alt:nine", ["eerovil/agentdeck#19"])
-    after = register(
-        service, "claude_code:alt:nine", pull_request="eerovil/agentdeck#19", timeout_minutes=120
-    )
-
-    def chat(number, target, pull, head=SHA):
-        return {
-            "number": number,
-            "title": f"Review {target}",
-            "state": "open",
-            "html_url": f"https://github.com/eerovil/review-chats/issues/{number}",
-            "body": f"<!-- agentdeck: review-head {head} {pull} -->",
-        }
-
-    bazaar = chat(6231, "acmecorp/bazaar#344", "acmecorp/bazaar#351")
-    why = "Review found no actionable findings, but the release verdict was not posted: 404."
-    deliver(
-        root,
-        event="issue_comment",
-        delivery="c1",
-        repository=chats,
-        action="created",
-        issue=bazaar,
-        comment={"body": why},
-    )
-    deliver(
-        root,
-        event="issues",
-        delivery="l1",
-        repository=chats,
-        action="labeled",
-        issue=bazaar,
-        label={"name": "blocked"},
-    )
-    closing = f"Reviewed agentdeck#12 at `{SHA[:12]}`: 1 outstanding finding (sent)."
-    two = chat(6226, "eerovil/agentdeck#11", "eerovil/agentdeck#12")
-    two["body"] += f"\n<!-- agentdeck: review-head {SHA} eerovil/agentdeck#14 -->"
-    deliver(
-        root,
-        event="issue_comment",
-        delivery="c2",
-        repository=chats,
-        action="created",
-        issue=two,
-        comment={"body": closing},
-    )
-    # The older chat closing on its own summary does not end the wait on the review asked for.
-    opened = datetime.fromtimestamp(clock.now - 600, UTC).isoformat()
-    old = {**chat(6230, "eerovil/agentdeck#16", "eerovil/agentdeck#15"), "created_at": opened}
-    deliver(
-        root,
-        event="issue_comment",
-        delivery="c4",
-        repository=chats,
-        action="created",
-        issue=old,
-        comment={"body": f"Reviewed agentdeck#15 at `{SHA[:12]}`: pass."},
-    )
-    for number, pull, opened_at in (
-        (6240, "eerovil/agentdeck#17", clock.now - 600),
-        (6241, "eerovil/agentdeck#18", clock.now + 0.5),
-        (6242, "eerovil/agentdeck#19", clock.now - 600),
-    ):
-        created = datetime.fromtimestamp(opened_at, UTC).isoformat()
-        deliver(
-            root,
-            event="issue_comment",
-            delivery=f"c{number}",
-            repository=chats,
-            action="created",
-            issue={**chat(number, pull, pull), "created_at": created},
-            comment={"body": f"Reviewed {pull.partition('/')[2]} at `{SHA[:12]}`: pass."},
-        )
-    # Not a review chat, and not a closing line: neither cuts anything short.
-    deliver(
-        root,
-        event="issues",
-        delivery="l2",
-        repository=chats,
-        action="labeled",
-        issue={**chat(7, "x", "eerovil/agentdeck#13"), "title": "Something else"},
-        label={"name": "blocked"},
-    )
-    deliver(
-        root,
-        event="issue_comment",
-        delivery="c3",
-        repository=chats,
-        action="created",
-        issue=chat(8, "eerovil/agentdeck#11", "eerovil/agentdeck#13"),
-        comment={"body": "Reviewed the protocol; reading the diff next."},
-    )
-    clock.now += 1
-    drain(service)
-    assert scheduled == []
-    deadlines = {item.id: item.deadline for item in service.registry.all()}
-    assert deadlines[untouched.id] == untouched.deadline
-    assert deadlines[still.id] == still.deadline
-    assert deadlines[asked.id] == asked.deadline
-    assert deadlines[blocked.id] < blocked.deadline
-    assert deadlines[merge.id] < merge.deadline and deadlines[told.id] < told.deadline
-    assert deadlines[other.id] == other.deadline
-    assert deadlines[passed.id] == passed.deadline and deadlines[later.id] < later.deadline
-    assert deadlines[after.id] == after.deadline
-    assert {item.id: item.stopped for item in service.registry.all()}[repeat.id].startswith(
-        "the review chat https://github.com/eerovil/review-chats/issues/6226 closed its review"
-    )
-    # Registered again after the stop, it is a fresh wait.
-    again = register(service, "claude_code:alt:two", review="eerovil/agentdeck#12")
-    assert again.id == repeat.id and again.stopped == ""
-    # The verdict reached one chat in time: its wait ends quietly as before.
-    assert service.registry.answer_reviews("claude_code:alt:two", ["eerovil/agentdeck#12"]) == 1
-    # A stop settles from when the delivery was received, which is wall time, not the fake
-    # clock: step past it from the real now, or a slow run leaves it not yet due (#3649).
-    clock.now = datetime.now(UTC).timestamp() + STOP_SETTLE_S
-    service.expire_due()
-    assert sorted(message.id for message in scheduled) == sorted(
-        [f"wake-on:{blocked.id}", f"wake-on:{merge.id}", f"wake-on:{later.id}"]
-    )
-    by_id = {message.id: message.text for message in scheduled}
-    merged = by_id[f"wake-on:{merge.id}"]
-    assert "No verdict reached this chat for pull request acmecorp/bazaar#351" in merged
-    assert why in merged and "register the merge wait again" in merged
-    text = by_id[f"wake-on:{blocked.id}"]
-    assert "register the merge wait again" not in text
-    assert "review-chats/issues/6231 was labelled `blocked`" in text and why in text
-    assert "No verdict reached this chat for the review of pull request acmecorp/bazaar#351" in text
-    assert '{"pull_request": "acmecorp/bazaar#351", "no_verdict": true,' in text
-    assert "without asking the person" in text
-    held = {item.id: item for item in service.registry.all()}
-    assert set(held) == {untouched.id, still.id, asked.id, told.id, other.id, passed.id, after.id}
-    assert (held[told.id].deadline, held[told.id].stopped) == (told.deadline, "")
+    # #6096: the old ways to get a review are gone, so the message names none of them.
+    assert "review-request" not in text and "review chat" not in text
 
 
 def test_a_pull_request_closed_unmerged_says_so(root, service, scheduled):
@@ -1149,19 +904,14 @@ def test_the_extra_round_survives_a_restart_and_a_delivery_still_ends_it(
     assert restarted.registry.all() == ()
 
 
-def test_a_renewal_or_a_stopped_review_beats_the_extra_round(root, service, scheduled, clock):
+def test_a_renewal_beats_the_extra_round(root, service, scheduled, clock):
     body = {"pull_request": "eerovil/agentdeck#12", "timeout_minutes": 5}
     request = register(service, **body)
     clock.now += 5 * 60
     renewed = register(service, **body)  # lands between the deadline pass's read and its write
     service.registry.extend(request.id, clock.now)
     assert service.registry.all() == (renewed,)
-    # A merge wait a stopped review brought forward says so at once.
-    service.registry.update(
-        replace(renewed, stopped="no verdict", cut_from=renewed.deadline, deadline=clock.now)
-    )
-    service.expire_due()
-    assert len(scheduled) == 1 and "nothing arrived" not in scheduled[0].text
+    assert scheduled == []
 
 
 def test_a_wait_stored_before_the_extra_round_times_out_at_once(root, service, scheduled, clock):
@@ -1374,417 +1124,6 @@ async def test_a_live_read_says_what_the_commit_checks_finished_with():
             ),
         )
     ).state == "success"
-
-
-async def test_a_timed_out_review_wait_first_reads_back_a_verdict_its_webhook_dropped(
-    root, scheduled, clock
-):
-    """#4478: before saying no verdict came, the deck reads the posted verdict back once. Taken
-    in, it ends the wait itself, or a held wait hears where it was; nothing found or a failed
-    read times out as before; an unanswered call is read once more, a renewal earning a fresh
-    retry, then times out saying a late verdict stands. A merge wait reads nothing."""
-    from agentdeck.services_link import ServicesUncertain
-
-    answers: list[object] = []
-    calls: list[tuple[str, int]] = []
-    service = None
-
-    async def recover_review(repository, number):
-        calls.append((repository, number))
-        answer = answers.pop(0)
-        if isinstance(answer, Exception):
-            raise answer
-        if answer == "ends":  # taken in: the verdict's own delivery ended the wait
-            service.registry.answer_reviews("claude_code:alt:one", [f"{repository}#{number}"])
-            return "https://x/c1"
-        return answer
-
-    service = settling_service(
-        root,
-        scheduled,
-        clock,
-        recover_review=recover_review,
-        reviewer_down=lambda: "the reviewer is paused",
-    )
-
-    def timed_out(answer, number=12, **body):
-        answers.append(answer)
-        request = register(service, **(body or {"review": f"eerovil/agentdeck#{number}"}))
-        service.registry.update(replace(request, deadline=clock.now))
-        return request
-
-    timed_out("ends")
-    await settle(service)
-    assert calls == [("eerovil/agentdeck", 12)] and scheduled == []
-    assert service.registry.all() == ()
-    held = timed_out("https://x/c2", 13)
-    await settle(service)
-    [message] = scheduled
-    assert message.id == f"wake-on:{held.id}" and "posted at https://x/c2" in message.text
-    assert "do not ask for a fresh review" in message.text
-    for answer in ("", RuntimeError("boom")):
-        scheduled.clear()
-        timed_out(answer, 14)
-        await settle(service)
-        [message] = scheduled
-        assert "no verdict reached this chat" in message.text
-        assert "the reviewer is paused" in message.text
-        assert RECOVER_UNCERTAIN_NOTE not in message.text
-    scheduled.clear()
-    unsure = timed_out(ServicesUncertain(), 15)
-    await settle(service)
-    [moved] = service.registry.all()
-    assert scheduled == [] and moved.deadline == clock.now + RECOVER_RETRY_S
-    # A renewal before the retry is a fresh timeout: its own uncertain call is retried too.
-    assert register(service, review="eerovil/agentdeck#15", timeout_minutes=10).id == moved.id
-    clock.now += 600
-    answers.append(ServicesUncertain())
-    await settle(service)
-    [moved] = service.registry.all()
-    assert scheduled == [] and moved.deadline == clock.now + RECOVER_RETRY_S
-    service = settling_service(root, scheduled, clock, recover_review=recover_review)
-    clock.now += RECOVER_RETRY_S
-    answers.append(ServicesUncertain())
-    await settle(service)
-    [message] = scheduled
-    assert message.id == f"wake-on:{unsure.id}" and message.text.endswith(RECOVER_UNCERTAIN_NOTE)
-    assert "no verdict reached this chat" in message.text
-    assert service.registry.all() == ()
-    calls.clear()
-    timed_out("", pull_request="eerovil/agentdeck#16")
-    service.registry.update(
-        replace(service.registry.all()[0], deadline=clock.now, cut_from=clock.now)
-    )
-    await settle(service)
-    assert calls == [] and answers == [""]
-
-
-@pytest.mark.parametrize("kind", ["review", "pull_request"])
-@pytest.mark.parametrize("interrupt", [False, True])
-async def test_reask_defers_to_live_caller(root, scheduled, clock, kind, interrupt):
-    from agentdeck.wake_on import PENDING_RETRY_S
-
-    calls, notes = [], []
-    started, finish = asyncio.Event(), asyncio.Event()
-
-    async def ask(*args):
-        calls.append(args)
-        started.set()
-        await finish.wait()
-        return ""
-
-    def worker():
-        return settling_service(
-            root, scheduled, clock, ask_review=ask, note=lambda *args: notes.append(args) or True
-        )
-
-    first, second = worker(), worker()
-    wait = register(first, **{kind: "eerovil/agentdeck#12"})
-    first.registry.update(
-        replace(
-            wait,
-            stopped="chat closed its review",
-            deadline=clock.now,
-            cut_from=wait.deadline if kind == "pull_request" else 0,
-        )
-    )
-    first.expire_due()
-    (task,) = first._side_tasks
-    try:
-        await asyncio.wait_for(started.wait(), 1)
-        (claimed,) = second.registry.all()
-        assert claimed.reask_started
-        for _ in range(2):
-            await settle(second)
-            assert second.registry.all() == (claimed,) and not scheduled and not notes
-            assert second.next_due() == clock.now + PENDING_RETRY_S
-            clock.now += PENDING_RETRY_S
-    finally:
-        if interrupt:
-            task.cancel()
-        finish.set()
-        await asyncio.gather(task, return_exceptions=True)
-    await settle(second)
-    assert len(calls) == 1
-    if interrupt:
-        assert not second.registry.all() and not notes
-        assert len(scheduled) == 1 and "outcome unknown" in scheduled[0].text
-    else:
-        (held,) = second.registry.all()
-        assert held.id == wait.id and not held.stopped and not held.reask_started
-        assert held.deadline > clock.now and len(notes) == 1 and not scheduled
-
-
-@pytest.mark.parametrize("kind", ["review", "pull_request"])
-@pytest.mark.parametrize("outcome", ["accepted", "uncertain", "refused", "restart", "renew"])
-async def test_reask_survives_failed_settlement(root, scheduled, clock, monkeypatch, kind, outcome):
-    from agentdeck.wake_on import PENDING_RETRY_S
-
-    calls = []
-    notes = []
-
-    async def ask(*args):
-        calls.append(args)
-        if outcome == "uncertain":
-            raise TimeoutError("no response")
-        return "busy" if outcome == "refused" else ""
-
-    def start():
-        return settling_service(
-            root,
-            scheduled,
-            clock,
-            ask_review=ask,
-            note=lambda *args: notes.append(args) or True,
-        )
-
-    service = start()
-    wait = register(service, **{kind: "eerovil/agentdeck#12"})
-    stop = replace(
-        wait,
-        deadline=clock.now,
-        stopped="chat closed its review",
-        cut_from=wait.deadline if kind == "pull_request" else 0,
-    )
-    service.registry.update(stop)
-    save = service.registry._save
-
-    def fail_after_ask(rows):
-        if calls:
-            raise OSError("disk full")
-        save(rows)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(service.registry, "_save", fail_after_ask)
-        for _ in range(2):
-            await settle(service)
-            assert len(calls) == 1 and not notes and not scheduled
-            assert service.next_due() == clock.now + PENDING_RETRY_S
-            clock.now += PENDING_RETRY_S
-        if outcome == "renew":
-            other = WakeOnRegistry(service.registry.path)
-            other.add(wait)
-            renewed = replace(
-                other.all()[0], deadline=clock.now, stopped=stop.stopped, cut_from=stop.cut_from
-            )
-            other.update(renewed)
-            await settle(service)
-            assert len(calls) == 1 and not notes and not scheduled
-            assert service.next_due() == clock.now + PENDING_RETRY_S
-            clock.now += PENDING_RETRY_S
-    if outcome == "restart":
-        service = start()
-    await settle(service)
-    assert len(calls) == (2 if outcome == "renew" else 1)
-    if outcome in ("accepted", "renew"):
-        (held,) = service.registry.all()
-        assert not held.stopped and not held.reask_started and held.deadline > clock.now
-        assert len(notes) == 1 and not scheduled
-    else:
-        expected = {"refused": "busy", "uncertain": "no response", "restart": "outcome unknown"}
-        assert not service.registry.all() and not notes
-        assert len(scheduled) == 1 and expected[outcome] in scheduled[0].text
-        assert ("register the merge wait again" in scheduled[0].text) == (kind == "pull_request")
-
-
-async def test_a_review_chat_closing_with_no_verdict_is_asked_again_by_the_deck(
-    root, scheduled, clock
-):
-    """#4253: the deck asks for a fresh review itself; only a refusal or a reviewer that is
-    down wakes the chat, saying what the deck tried. A label stop still wakes it as before."""
-    asks: list[tuple] = []
-    refusals: list[str] = []
-    down = [""]
-
-    async def ask_review(repository, number, note):
-        asks.append((repository, number, note))
-        return refusals.pop(0) if refusals else ""
-
-    notes: dict[str, tuple[str, str]] = {}
-    service = settling_service(
-        root,
-        scheduled,
-        clock,
-        ask_review=ask_review,
-        reviewer_down=lambda: down[0],
-        note=lambda chat, note_id, text: notes.setdefault(note_id, (chat, text)) is not None,
-    )
-    stopped = "the review chat https://x/9 closed its review, saying:\n\nno verdict"
-
-    def stop(**body):
-        request = register(service, **body)
-        cut = replace(request, stopped=stopped, deadline=clock.now)
-        if request.kind == "pull_request":
-            cut = replace(cut, cut_from=request.deadline)
-        service.registry.update(cut)
-        return request
-
-    review = stop(review="eerovil/agentdeck#12")
-    merge = stop(pull_request="eerovil/agentdeck#12")
-    await settle(service)
-    assert scheduled == [] and [ask[:2] for ask in asks] == [("eerovil/agentdeck", 12)] * 2
-    assert "no verdict" in asks[0][2]
-    held = {item.id: item for item in service.registry.all()}
-    assert held[review.id].stopped == "" and held[review.id].asked_at == clock.now
-    assert held[review.id].deadline == clock.now + REVIEW_TIMEOUT_MINUTES * 60
-    assert (held[merge.id].stopped, held[merge.id].deadline) == ("", merge.deadline)
-    # #4306: each accepted re-ask is a pending note saying why, never a wake.
-    assert sorted(note_id.rsplit(":", 1)[0] for note_id in notes) == sorted(
-        f"wake-on:reask:{item.id}" for item in (review, merge)
-    )
-    assert all("asked for a fresh review itself" in text for _, text in notes.values())
-    assert all("no verdict" in text and chat == review.chat_id for chat, text in notes.values())
-    notes.clear()
-
-    # Refused: the chat hears the refusal and is told not to ask again.
-    service.registry.update(replace(held[review.id], stopped=stopped, deadline=clock.now))
-    refusals.append("this head was already asked again twice")
-    await settle(service)
-    assert len(scheduled) == 1
-    assert "it was refused: this head was already asked again twice" in scheduled[0].text
-    assert "Do not ask again" in scheduled[0].text
-    assert notes == {}, "a refusal wakes the chat instead"
-
-    # The reviewer is down: no ask, and the chat is told why.
-    scheduled.clear()
-    asks.clear()
-    down[0] = "no reviewer account is signed in"
-    stop(review="eerovil/agentdeck#12")
-    await settle(service)
-    assert asks == [] and len(scheduled) == 1
-    assert "did not ask for a fresh review itself" in scheduled[0].text
-    assert "no reviewer account is signed in" in scheduled[0].text
-
-    # A label stop wakes the chat with today's message, and asks nothing.
-    scheduled.clear()
-    down[0] = ""
-    request = register(service, review="eerovil/agentdeck#13")
-    service.registry.update(
-        replace(request, stopped="the review chat x was labelled `blocked`", deadline=clock.now)
-    )
-    await settle(service)
-    assert asks == [] and "ask for the review again yourself" in scheduled[0].text
-
-
-@private_feature(_chat_review)
-async def test_a_review_chat_closed_on_github_with_no_verdict_is_asked_again(
-    root, scheduled, clock
-):
-    """#4253 review: the close itself, from its webhook, starts the deck's own re-ask once the
-    settle window passes; a verdict in that window, or an earlier stop's note, wins."""
-    asks: list[tuple] = []
-
-    async def ask_review(repository, number, note):
-        asks.append((repository, number, note))
-        return ""
-
-    chats = Repository(owner="eerovil", name="review-chats")
-    service = settling_service(
-        root, scheduled, clock, ask_review=ask_review, review_chats="eerovil/review-chats"
-    )
-    waiting = register(service, review="eerovil/agentdeck#12")
-    answered = register(service, "claude_code:alt:two", review="eerovil/agentdeck#14")
-    background = register(service, "claude_code:alt:three", review="eerovil/agentdeck#16")
-    replaced = register(service, "claude_code:alt:four", review="eerovil/agentdeck#20")
-    late = register(service, "claude_code:alt:five", review="eerovil/agentdeck#22")
-    late_merge = register(service, "claude_code:alt:five", pull_request="eerovil/agentdeck#22")
-
-    def chat(number, pull, body=""):
-        return {
-            "number": number,
-            "title": f"Review {pull}",
-            "state": "closed",
-            "html_url": f"https://github.com/eerovil/review-chats/issues/{number}",
-            "body": body or f"<!-- agentdeck: review-head {SHA} {pull} -->",
-        }
-
-    # A chat for #18 that lists #16 only as already passed background posts no verdict on
-    # #16, so its close leaves #16's wait alone (#4599).
-    listing = (
-        f"- `eerovil/agentdeck#18` at commit `{SHA}`\n"
-        f"- `eerovil/agentdeck#16` at commit `{SHA}` — {_chat_review.PASSED_LINE}\n\n"
-        f"<!-- agentdeck: review-head {SHA} eerovil/agentdeck#18 -->\n"
-        f"<!-- agentdeck: review-head {SHA} eerovil/agentdeck#16 -->"
-    )
-    deliver(
-        root, event="issues", delivery="x72", repository=chats, action="closed",
-        issue=chat(72, "eerovil/agentdeck#18", listing),
-    )
-
-    clock.now += 1
-    deliver(
-        root, event="issue_comment", delivery="c1", repository=chats, action="created",
-        issue=chat(70, "eerovil/agentdeck#12"), comment={"body": "Ran out of time."},
-    )
-    for number, pull in ((70, "eerovil/agentdeck#12"), (71, "eerovil/agentdeck#14")):
-        deliver(
-            root, event="issues", delivery=f"x{number}", repository=chats, action="closed",
-            issue=chat(number, pull),
-        )
-    # A chat the deck retired for a new one (#5026), as `open_review` and `close_duplicate`
-    # word it: the review goes on in the new chat, so its wait is not cut and nothing is
-    # asked again. Asked again, it retired the new chat, cutting another pull request's wait.
-    for number, why in (
-        (73, "This chat no longer names the Work's current commits: `eerovil/agentdeck#21`"
-         " (not in this chat). A new review chat that names each pull request's current"
-         " commit replaces it."),
-        (74, "The Work asked for a fresh review of the same commits. A new review chat that"
-         " names each pull request's current commit replaces it."),
-        (75, "Opened at the same moment as #74, which is the same review. Closing this one."),
-    ):
-        deliver(
-            root, event="issue_comment", delivery=f"c{number}", repository=chats,
-            action="created", issue=chat(number, "eerovil/agentdeck#20"), comment={"body": why},
-        )
-        deliver(
-            root, event="issues", delivery=f"x{number}", repository=chats, action="closed",
-            issue=chat(number, "eerovil/agentdeck#20"),
-        )
-    # The other order (#5026 review): the close lands first and cuts #22's waits; the deck's
-    # replacement comment after it gives them back, so the settle window asks nothing.
-    deliver(
-        root, event="issues", delivery="x76", repository=chats, action="closed",
-        issue=chat(76, "eerovil/agentdeck#22"),
-    )
-    drain(service)
-    cut = {item.id: item for item in service.registry.all()}
-    assert "closed its review: it was closed" in cut[late.id].stopped
-    assert cut[late_merge.id].cut_from == late_merge.deadline
-    deliver(
-        root, event="issue_comment", delivery="c76", repository=chats, action="created",
-        issue=chat(76, "eerovil/agentdeck#22"),
-        comment={"body": "The Work asked for a fresh review of the same commits. A new review"
-                 " chat that names each pull request's current commit replaces it."},
-    )
-    drain(service)
-    held = {item.id: item for item in service.registry.all()}
-    assert not held[late.id].stopped and held[late.id].deadline > cut[late.id].deadline
-    assert (held[late_merge.id].stopped, held[late_merge.id].cut_from) == ("", 0.0)
-    assert held[late_merge.id].deadline == late_merge.deadline
-    assert not held[replaced.id].stopped
-    assert "closed its review: it was closed" in held[waiting.id].stopped
-    assert "Ran out of time." in held[waiting.id].stopped
-    assert not held[background.id].stopped
-    # A closing line naming only the background one cuts no one's wait, not the reviewed one's.
-    said = SimpleNamespace(
-        stream="eerovil/review-chats",
-        event="issue_comment",
-        payload={
-            "action": "created",
-            "issue": chat(72, "eerovil/agentdeck#18", listing),
-            "comment": {"body": "Reviewed eerovil/agentdeck#16 at abcdef1: clean"},
-        },
-    )
-    assert wake_on.review_stop(said, "eerovil/review-chats") is None
-    said.payload["comment"]["body"] = "Reviewed eerovil/agentdeck#18 at abcdef1: clean"
-    stop = wake_on.review_stop(said, "eerovil/review-chats")
-    assert stop is not None and stop.pulls == ("eerovil/agentdeck#18",)
-    service.registry.answer_reviews("claude_code:alt:two", ["eerovil/agentdeck#14"])
-    clock.now = datetime.now(UTC).timestamp() + STOP_SETTLE_S + 5  # deliveries: wall clock
-    await settle(service)
-
-    assert [ask[:2] for ask in asks] == [("eerovil/agentdeck", 12)] and scheduled == []
-    assert answered.id not in {item.id for item in service.registry.all()}, "its verdict won"
 
 
 def test_green_ci_wakes_its_chat_and_an_already_told_merge_ends_without_a_message(
@@ -2208,6 +1547,8 @@ def test_a_chat_cannot_hold_unbounded_waits(service):
         {"after_minutes": 300, "check": {"command": "  "}},
         {"after_minutes": 300, "check": "true"},
         {"after_minutes": 300, "check": {"command": "true", "every_minutes": 4}},
+        {"after_minutes": 121, "check": {"command": "true", "every_minutes": 4}},
+        {"after_minutes": 120, "check": {"command": "true", "every_minutes": 0}},
         {"after_minutes": 300, "check": {"command": "true", "every_minutes": 300}},
         {"after_minutes": 300, "check": {"command": "true", "every_minutes": True}},
         {"after_minutes": 300, "check": {"command": "true", "every": 10}},
@@ -2250,7 +1591,7 @@ def test_a_time_wait_wakes_the_chat_at_its_time_naming_what_it_waits_on(
     assert request.target == "the render on the GTX 970"
     # Its Work stays current until the wait fires, however long it sits quiet; the owner's
     # needs-you wait keeps no Work current.
-    from agentdeck.web.work_view import wait_works, waiting_work_ids
+    from agentdeck.web.work_view import wait_works, waiting_work_ids, work_waits
     from agentdeck.work import WorkEvidence, WorkMembership, WorkProvenance, WorkRef
 
     def work(number, chat, evidence=WorkEvidence.REGISTERED_ISSUE):
@@ -2281,6 +1622,14 @@ def test_a_time_wait_wakes_the_chat_at_its_time_naming_what_it_waits_on(
         )
     )
     assert waiting_work_ids(restarted, projection) == both
+    # Each says which wait it is (#6076), the soonest of several.
+    later = register(service, "claude_code:alt:two", after_minutes=180, waiting_for="the copy")
+    waits = work_waits(app, projection)
+    assert {w.rsplit("#")[1]: wait.target for w, wait in waits.items()} == {
+        "1": "the render on the GTX 970",
+        "4": "the backup",
+    }
+    service.registry.remove([later.id])
     deliver(
         root,
         event="pull_request",
@@ -2624,6 +1973,86 @@ def test_a_needs_you_wait_notes_a_told_work_that_no_longer_needs_the_owner(root,
     assert len(notes) == 4
 
 
+def test_an_unsent_needs_you_message_is_taken_back_when_its_work_leaves(root, clock, tmp_path):
+    """#6355: a message still waiting in the store when its Work leaves is cancelled with no
+    note; one that went is corrected; nothing that still needs the owner is lost."""
+    db = Db(tmp_path / "deck.db")
+    messages = ScheduledMessageService(db, SimpleNamespace(), lambda _chat_id: None)
+    notes, here, usable = [], [True], [True]
+    service = WakeOnService(
+        root,
+        schedule=messages.schedule,
+        message_exists=messages.exists,
+        clock=clock,
+        present=lambda request: here[0],
+        note=lambda chat, note_id, text: notes.append(text) or True,
+        message_state=messages.state_of,
+        take_back=lambda *ids: usable[0] and messages.take_back(*ids),
+    )
+    register(service, "claude_code:alt:deck", needs_you="all")
+
+    def waiting():
+        rows = db.load_due_scheduled_messages(datetime.now(UTC) + timedelta(minutes=1))
+        return [row for row in rows if row.state == "scheduled"]
+
+    def asks(work, after, reason="Which colour?", **kw):
+        return needs_you_stop(work, at=clock.now + after, reason=reason, **kw)
+
+    first = asks(1, 1)
+    service.needs_you([first])
+    service.needs_you([], complete=False)  # A7: a degraded pass takes nothing back
+    assert len(waiting()) == 1
+    service.needs_you([])  # A1
+    assert waiting() == [] and notes == []
+    assert service.registry.all()[0].reported == ()
+    # A5: back under the very same stop, twice: told again each time, once.
+    for _ in range(2):
+        assert service.needs_you([first]) == 1 and service.needs_you([first]) == 0
+        assert len(waiting()) == 1
+        service.needs_you([])
+        assert waiting() == [] and notes == []
+    # A6: a new stop met while the owner is away is not told, so the old message stays.
+    service.needs_you([asks(2, 1, "Old?")])
+    here[0] = False
+    service.needs_you([asks(2, 2, "Newer?")])
+    assert ["Old?" in row.text for row in waiting()] == [True]
+    here[0] = True
+    # A3: once the new question is told, only that one waits.
+    newest = asks(2, 3, "Newest?")
+    service.needs_you([newest])
+    [row] = waiting()
+    assert "Newest?" in row.text and notes == []
+    # A4: that one went; the next is unsent when the Work leaves: one note, for the sent one.
+    assert db.claim_scheduled_message(row.id)
+    service.needs_you([asks(2, 4, category="ready_for_merge")])
+    assert len(waiting()) == 1
+    service.needs_you([])
+    assert waiting() == [] and len(notes) == 1  # A2 too: a claimed message is never taken back
+    assert notes[0].startswith("eerovil/agentdeck#2 (Needs answer")
+    assert messages.state_of(row.id) == "dispatching"
+    # A8: a message that cannot be taken back goes, with its note.
+    service.needs_you([asks(3, 1)])
+    usable[0] = False
+    service.needs_you([])
+    assert len(waiting()) == 1 and len(notes) == 2
+    usable[0] = True
+    # A9: an answer-only wait drops the message once its Work only waits for a merge.
+    [request] = service.registry.all()
+    service.registry.remove([request.id])
+    register(service, "claude_code:alt:deck", needs_you="all", only="answer")
+    service.needs_you([asks(4, 1)])
+    assert len(waiting()) == 2
+    service.needs_you([asks(4, 2, category="ready_for_merge")])
+    service.needs_you([])
+    assert len(waiting()) == 1 and len(notes) == 2
+    # A failed message is left as it is: the person may still send it again.
+    service.needs_you([asks(5, 1)])
+    [row] = [row for row in waiting() if "#5" in row.text]
+    assert db.fail_waiting_scheduled_message(row.id, "no agent")
+    service.needs_you([])
+    assert messages.state_of(row.id) == "failed" and len(notes) == 3
+
+
 def test_a_time_wait_check_stays_silent_until_it_says_it_happened(root, service, scheduled, clock):
     """#4256: a check runs every interval until the deadline; exit 3 wakes nobody, exit 0
     wakes the chat once with its output, and two workers never run the same run twice."""
@@ -2662,6 +2091,115 @@ def test_a_time_wait_check_stays_silent_until_it_says_it_happened(root, service,
     assert service.registry.all() == ()
     service.check_done(second, 0, "late duplicate", "")  # the wait is gone: nothing more
     assert len(scheduled) == 1
+
+
+def test_a_check_shows_when_it_runs_and_what_became_of_it(root, service, scheduled, clock):
+    """#6137: a claimed run reads as running once it has a slot, and only while it can still be
+    going; the end is kept without the command or its output, once, and never blocks a wake."""
+    from agentdeck.wake_on import CHECK_NOT_YET, ENDED_KEEP_S, ENDED_PER_CHAT, WakeOnRegistry
+
+    registry = service.registry
+
+    def held():
+        (one,) = WakeOnRegistry(registry.path).read_strict()
+        return one
+
+    def start(name, **more):
+        return register(
+            service, after_minutes=90, waiting_for=name,
+            check={"command": "curl -H TOPSECRET", "every_minutes": 30}, **more
+        )
+
+    def run():
+        clock.now += 1800
+        (claimed,) = service.due_checks()
+        assert not held().check_running(clock.now)  # claimed, waiting for a slot
+        registry.start_check(claimed.id, claimed.check_gen, clock.now)
+        assert held().check_running(clock.now)
+        return claimed
+
+    start("one")
+    service.check_done(run(), CHECK_NOT_YET, "TOPSECRET", "")
+    assert not held().check_running(clock.now) and held().check_runs == 1
+    going = run()
+    assert not held().check_running(clock.now + 361)  # its process died mid-run
+    start("one")  # registered again: the old run is not this one's
+    assert not held().check_running(clock.now)
+    registry.start_check(going.id, going.check_gen, clock.now)
+    assert not held().check_running(clock.now)
+    service.check_done(run(), 0, "TOPSECRET", "")
+    start("two")
+    service.check_done(run(), 5, "TOPSECRET", "exit 5")
+    start("three")
+    clock.now += 90 * 60
+    service.expire_due()
+    register(service, after_minutes=10, waiting_for="four")
+    clock.now += 600
+    service.expire_due()
+    ends = [(e.note, e.outcome) for e in registry.ended()]
+    assert ends == [("four", "came"), ("three", "expired"), ("two", "failed"), ("one", "finished")]
+    assert "TOPSECRET" not in registry._ended.path.read_text() and len(scheduled) == 4
+
+    # Cancelled before it settled, against settled with its message still owed.
+    registry.remove([start("five").id], outcome="cancelled", now=clock.now + 1)
+    start("six")
+    claimed = run()
+    registry.settle_check(claimed.id, claimed.check_gen, clock.now, wake=lambda held: "owed",
+                          outcome="finished")
+    assert registry.remove([claimed.id], outcome="cancelled", now=clock.now) == 1
+    assert registry.remove([claimed.id], outcome="cancelled", now=clock.now) == 0
+    kept = [(e.note, e.outcome) for e in registry.ended()]
+    assert kept[:2] == [("six", "finished"), ("five", "cancelled")]
+    assert len(kept) == ENDED_PER_CHAT
+
+    clock.now += ENDED_KEEP_S + 1
+    registry.remove([start("seven").id], outcome="cancelled", now=clock.now)
+    assert [e.note for e in registry.ended()] == ["seven"]
+
+    registry._ended.path.write_text("{broken")
+    register(service, after_minutes=10, waiting_for="eight")
+    clock.now += 600
+    service.expire_due()
+    assert len(scheduled) == 5 and registry.all() == ()
+    registry.path.write_text("{broken")
+    with pytest.raises(ValueError):
+        registry.read_strict()
+
+
+@pytest.mark.asyncio
+async def test_a_real_check_goes_from_scheduled_to_running_to_finished(
+    service, scheduled, clock, tmp_path
+):
+    """#6137, the whole path with a harmless command: not yet, then found. A wait of up to two
+    hours may check every minute, the first run a minute after registering (#6308)."""
+    here, go = tmp_path / "here", tmp_path / "go"
+    command = f"until [ -e {go} ]; do sleep 0.01; done; [ -e {here} ] || exit 3"
+    check = {"command": command, "every_minutes": 1}
+    register(service, after_minutes=120, waiting_for="the test file", check=check)
+    assert service.next_due() == clock.now + 60 and service.due_checks() == []
+    assert parse_request(
+        at="11:30", check=check, now=datetime(2026, 11, 11, 9, 45, tzinfo=UTC)
+    )["check_every_s"] == 60
+
+    async def run_once():
+        clock.now += 60
+        (claimed,) = service.due_checks()
+        running = asyncio.create_task(service._run_check(claimed))
+        async with asyncio.timeout(5):
+            while not service.registry.all()[0].check_running(clock.now):
+                await asyncio.sleep(0.005)
+            go.touch()
+            await running
+        go.unlink()
+
+    await run_once()
+    (held,) = service.registry.all()
+    assert (held.check_runs, held.check_running(clock.now), scheduled) == (1, False, [])
+    here.touch()
+    await run_once()
+    (end,) = service.registry.ended()
+    assert (end.note, end.outcome) == ("the test file", "finished")
+    assert service.registry.all() == () and len(scheduled) == 1
 
 
 def test_a_time_wait_check_error_wakes_and_the_deadline_quotes_the_last_not_yet(
@@ -2934,6 +2472,10 @@ def test_the_session_guide_offers_the_wait_next_to_the_no_polling_rule():
     # #4256: a time wait's check, its "not yet" exit, and the MCP tool command.
     assert '"check": {"command": "<shell>", "every_minutes": 60}' in waits
     assert "agentdeck mcp-call <server> <tool>" in waits
+    # #6308: the interval limits, when the first run comes, and a check for another chat's job.
+    assert "The first run comes one interval after you register." in waits
+    assert "1 minute when the whole wait is at most 120 minutes, else 5" in waits
+    assert "agentdeck job status <id>" in waits
     guide_pattern = "out=$(<read>) || exit 1; grep -q '<what you wait for>' <<<\"$out\""
     assert guide_pattern + " || exit 3" in waits
 
@@ -3537,75 +3079,9 @@ def test_a_wait_read_off_the_loop_is_taken_only_while_nothing_changed_here(tmp_p
     assert here.adopt(here.read_fresh()) == ()
 
 
-@pytest.mark.parametrize("uncertain", [False, True])
-async def test_failed_async_review_write_backs_off(root, scheduled, clock, monkeypatch, uncertain):
-    from agentdeck.services_link import ServicesUncertain
-    from agentdeck.wake_on import PENDING_RETRY_S
-
-    reads = []
-    progress = []
-
-    async def recover(*args):
-        reads.append(args)
-        if uncertain:
-            raise ServicesUncertain()
-        return ""
-
-    async def local_progress(wait):
-        progress.append(wait.id)
-        return "local progress"
-
-    service = settling_service(
-        root,
-        scheduled,
-        clock,
-        recover_review=recover,
-        review_progress=local_progress,
-    )
-    wait = register(service, review="eerovil/agentdeck#12")
-    clock.now = wait.deadline
-
-    def fail(*args, **kwargs):
-        raise OSError("disk full")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(service.registry, "_save", fail)
-        for count in (1, 2):
-            await settle(service)
-            retry = clock.now + PENDING_RETRY_S
-            assert service.next_due() == retry
-            clock.now = retry - 1
-            await settle(service)
-            assert len(reads) == count and len(progress) == (0 if uncertain else count)
-            assert not scheduled and service.registry.all() == (wait,)
-            if count == 1:
-                clock.now = retry
-    # Another process can renew even with the same deadline. Don't hold that generation.
-    WakeOnRegistry(service.registry.path).add(wait)
-    assert service.next_due() <= clock.now
-    await settle(service)
-    assert len(reads) == 3
-    if uncertain:
-        assert not scheduled and service.next_due() == clock.now + RECOVER_RETRY_S
-        assert service.registry.all()[0].recovery_extended
-    else:
-        assert len(scheduled) == 1 and "local progress" in scheduled[0].text
-        assert not service.registry.all()
-
-
-@pytest.mark.parametrize("route", ["direct", "recovered", "uncertain"])
-@pytest.mark.parametrize("winner", ["answer", "release", "cancel", "renew", "stop", "claim"])
-async def test_review_expiry_loses_to_registry_write(root, scheduled, clock, route, winner):
-    from agentdeck.services_link import ServicesUncertain
-
-    async def recover(*_):
-        if route == "uncertain":
-            raise ServicesUncertain()
-        return ""
-
-    service = settling_service(
-        root, scheduled, clock, recover_review=None if route == "direct" else recover
-    )
+@pytest.mark.parametrize("winner", ["cancel", "renew", "claim"])
+async def test_review_expiry_loses_to_registry_write(root, scheduled, clock, winner):
+    service = settling_service(root, scheduled, clock)
     other = WakeOnRegistry(service.registry.path)
     pull = "eerovil/agentdeck#12"
     wait = register(service, review=pull)
@@ -3614,14 +3090,10 @@ async def test_review_expiry_loses_to_registry_write(root, scheduled, clock, rou
     original = service.registry.revise
 
     def race(*args, **kwargs):
-        if winner in ("answer", "release"):
-            assert other.answer_reviews(wait.chat_id, [pull] if winner == "answer" else None) == 1
-        elif winner == "cancel":
+        if winner == "cancel":
             other.remove([wait.id])
         elif winner == "renew":
             other.add(wait)
-        elif winner == "stop":
-            other.update(replace(wait, stopped="stopped"), expected=wait)
         else:
             other.revise(wait.id, clock.now, pending_text="already owed")
         return original(*args, **kwargs)
@@ -3630,7 +3102,7 @@ async def test_review_expiry_loses_to_registry_write(root, scheduled, clock, rou
     await settle(service)
     assert not scheduled and unrelated in other.all()
     remaining = [w for w in other.all() if w.id == wait.id]
-    if winner in ("answer", "release", "cancel"):
+    if winner == "cancel":
         assert not remaining
     else:
         assert remaining == [
@@ -3638,51 +3110,10 @@ async def test_review_expiry_loses_to_registry_write(root, scheduled, clock, rou
                 wait,
                 **{
                     "renew": {"check_gen": 1, "renewed_at": wait.registered_at},
-                    "stop": {"stopped": "stopped"},
                     "claim": {"pending_text": "already owed"},
                 }[winner],
             )
         ]
-
-
-@pytest.mark.parametrize("kind", ["review", "pull_request"])
-@pytest.mark.parametrize("failed", [False, True])
-async def test_reask_warning_keeps_new_wait(root, scheduled, clock, kind, failed):
-    async def refuse(*args):
-        return "busy"
-
-    service = settling_service(root, scheduled, clock, ask_review=refuse)
-    other = settling_service(root, scheduled, clock)
-    target = {kind: "eerovil/agentdeck#12"}
-    wait = register(service, **target)
-    service.registry.update(
-        replace(
-            wait,
-            stopped="chat closed its review",
-            deadline=clock.now,
-            cut_from=wait.deadline if kind == "pull_request" else 0,
-        )
-    )
-    fresh = []
-
-    def schedule(message):
-        if failed:
-            return None
-        fresh.append(register(other, **target))
-        scheduled.append(message)
-        return message
-
-    service._schedule = schedule
-    await settle(service)
-    if failed:
-        (owed,) = other.registry.all()
-        assert "busy" in owed.pending_text and not scheduled
-        fresh.append(register(other, **target))
-        other.expire_due()
-    (message,) = scheduled
-    assert message.id == f"wake-on:{wait.id}" and "busy" in message.text
-    assert other.registry.all() == tuple(fresh)
-    assert fresh[0].id != wait.id and not fresh[0].pending_text and not fresh[0].stopped
 
 
 def test_timeout_claim_survives_restart_and_renewal(root, scheduled, clock, service):
@@ -3694,14 +3125,14 @@ def test_timeout_claim_survives_restart_and_renewal(root, scheduled, clock, serv
     service.expire_due()
     [owed] = other.registry.all()
     assert owed.pending_text and not other.registry.update(
-        replace(wait, stopped="late"), expected=wait
+        replace(wait, failed="late"), expected=wait
     )
     fresh = register(other, review=pull)
     assert fresh.id != wait.id and not fresh.pending_text
-    assert other.registry.answer_reviews(wait.chat_id, None) == 1
+    other.registry.remove([fresh.id])
     assert other.registry.all() == (owed,)
     fresh = register(other, review=pull)
-    other.registry.remove = lambda _: 0  # scheduled, but interrupted before cleanup
+    other.registry.remove = lambda *_, **__: 0  # scheduled, but interrupted before cleanup
     other.expire_due()
     [saved] = scheduled
     assert saved.text == owed.pending_text
@@ -3715,7 +3146,11 @@ def test_old_review_wait_and_failed_timeout_claim(service, scheduled, clock, mon
     wait = register(service, review="eerovil/agentdeck#12")
     path = service.registry.path
     raw = json.loads(path.read_text())
-    del raw["requests"][0]["recovery_extended"]
+    # #6096: a wait the review-chat code wrote, with the fields that code kept on it.
+    raw["requests"][0].update(
+        stopped="", cut_from=0.0, asked_at=0.0, reask_started=False, recovery_extended=False
+    )
+    raw["answered"] = {}
     path.write_text(json.dumps(raw))
     service.registry = WakeOnRegistry(path)
     assert service.registry.all() == (wait,)

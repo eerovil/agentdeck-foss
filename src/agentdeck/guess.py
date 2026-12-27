@@ -80,13 +80,14 @@ def chosen_repository(reply: str | None, repositories: Iterable[str]) -> str | N
     return next((name for name in repositories if name.casefold() == wanted), None)
 
 
-async def ask(app, prompt: str) -> str | None:
-    """One Haiku call on a Claude account with room, or None when there is none."""
+async def ask(app, prompt: str, **options: Any) -> str | None:
+    """One call on a Claude account with room, or None when there is none. ``options`` are
+    ``guess_cli.run_claude``'s: Haiku answers unless they name a ``model``."""
     account = guess_account(app.state.accounts, app.state.app_state.usage)
     if account is None:
         return None
     async with _slots:
-        return await guess_cli.run_claude(account, prompt)
+        return await guess_cli.run_claude(account, prompt, **options)
 
 
 def guessing_enabled(app) -> bool:

@@ -536,17 +536,19 @@
   // play/pause key only while earbuds play, and sends each press once as
   // `agentdeck-app-press`, with no resend. A press listens once (`v.once`), so after
   // the message 🎤's own mode decides what comes next. While it listens, a press ends
-  // the message without changing 🎤's mode (`pressFinish`). While the microphone is
+  // the message without changing 🎤's mode (`pressFinish`). In a voice conversation a
+  // press always opens the listening (`AgentDeckVoiceTalk.press`, #6103). While the microphone is
   // open, the earbuds' double press arrives as a short drop of their call link, which
   // the app turns into the same press; the press records below show which it was.
   var pressTold = false;
   function tellPresses() {
     if (!app.inApp) return;
-    var want = !!voice;
+    var want = !!voice || conversing();
     if (want === pressTold) return;
     pressTold = want;
     console.log('agentdeck-app-presses:' + (want ? 1 : 0));
   }
+  document.addEventListener('agentdeck:voice-state', tellPresses);  // a conversation too
   // "Send press log" asks the app for its records now; it answers at once, under the
   // chat on screen. Records otherwise come with the next press (#5122: the owner chose
   // no collection of its own on each voice-mode change).
@@ -577,6 +579,7 @@
   });
   // What a press does, by state; the answer is logged with the press's number.
   function pressAct(v, call) {
+    if (conversing()) return conversation.press(call);
     if (!v) return 'ignored: voice mode off';
     // A call-link drop is a press only on the page's own open microphone: with it
     // closed, the drop is another call's (#5003 review).
@@ -590,7 +593,7 @@
     if (paused(v)) endPause(v);
     if (v.mode === 'listening') { pressFinish(v); return 'finished the message'; }
     if (v.mode === 'speaking') stopSpeaking(v);
-    v.once = true;
+    v.once = 'AirPods press';
     if (!v.captureReady) openMicrophone(v);
     listen(v.question ? 'question' : working() ? 'turn' : 'answer');
     // What really happened: dictation running, or a deck-chat jump due, take the
@@ -1362,7 +1365,7 @@
         doubts = after.doubts;
       }
       var stop = words(text).join(' ') === 'stop';
-      if (!stop) v.once = true;
+      if (!stop) v.once = 'talked over the reading';
       // Its end listens, and that listening starts from these words.
       if (!stop) {
         v.interrupted = text;
@@ -1482,6 +1485,9 @@
     v.cutReading = false;
     v.cutHeard = null;
     v.lastAloud = text;
+    v.answerUntil = v.hears && text.indexOf('?') >= 0
+      ? Date.now() + Math.min(v.idleMs, AFTER_REPLY_MS) : 0;
+    answerTime(v);  // its timer ends it
     owesListening(v, over);
   }
 
@@ -1502,6 +1508,7 @@
   function cutShort(v, reading, played) {
     if (!reading) return;
     v.due = false;
+    v.answerUntil = 0;
     v.cutReading = true;
     v.lastAloud = reading.last;
     v.cutHeard = null;
@@ -2773,6 +2780,7 @@
     v.beeped = 0;
     v.doneTap = false;
     // A tap on 🎤, or "Hey Jarvis" alone, listens for one message in any mode (#3540).
+    // `v.once` says which, for the voice log (#6103).
     var once = v.once;
     v.once = false;
     var wasListening = v.mode === 'listening';
@@ -2879,10 +2887,11 @@
     v.endTold = false;
     setMode('listening');
     showStatus(purpose === 'question' ? 'Listening for your answer…' : 'Listening…');
+    var started = 'listening started: ' + (opens ? 'After replies' : once || '🎤 tapped');
     // The stream beeped already when it heard the name (#4539).
     var opening = !v.capture && v.captureReady;
     if (!opening) {
-      if (!beeped) soundMic(v, 880, 'listening started');
+      if (!beeped) soundMic(v, 880, started);
       idle(v);
     }
     if (interrupted) v.hearing = false;
@@ -2891,7 +2900,7 @@
     // since a headset takes a moment to switch.
     if (opening) opening.then(function () {
       if (current() !== v || v.mode !== 'listening' || v.captureReady !== opening || !v.capture) return;
-      soundMic(v, 880, 'listening started');
+      soundMic(v, 880, started);
       idle(v);
     });
     // Words said over the reading are sent like any heard, unless more follow.
@@ -3431,7 +3440,7 @@
         v.interruptedDoubts = doubts;
         v.interruptedClock = clock;
         // Once, so Hey Jarvis mode listens for the rest rather than for the name.
-        v.once = true;
+        v.once = 'the rest of the sentence';
         listen(working() ? 'turn' : (v.relayPurpose || 'answer'));
         if (current() === v && v.heldFor === text) {
           v.unheardWords = unheard;
@@ -3896,12 +3905,12 @@
     var misheard = v.misheard;
     v.misheard = false;
     if (!message) {
-      v.once = true;
+      v.once = 'Jarvis';
       v.beeped = beeped;
       var next = v.question ? 'question' : working() ? 'turn' : 'answer';
       // Sound went on past the name but its words were not a sentence (#4825): it
       // says so, then listens, so a lost sentence is never only a second beep.
-      if (misheard) { speak(ownLine('again'), function () { v.once = true; listen(next); }); return; }
+      if (misheard) { speak(ownLine('again'), function () { v.once = 'Jarvis'; listen(next); }); return; }
       listen(next);
       return;
     }
@@ -4390,6 +4399,24 @@
     }
   }
 
+  // The line just heard asked something (#6347): nothing else is said until the owner had
+  // AFTER_REPLY_MS to answer, and any listening since is over. What waits is read then;
+  // an answer sent meanwhile stands in for it, by the unheard warning (`dress`).
+  function answerTime(v) {
+    if (!v.answerUntil) return false;
+    if (!v.hears || (v.mode !== 'listening' && Date.now() >= v.answerUntil)) {
+      v.answerUntil = 0;
+      return false;
+    }
+    clearTimeout(v.askedTimer);
+    v.askedTimer = setTimeout(function () {
+      if (current() !== v || answerTime(v)) return;
+      if (working() && !endedUnread(v)) speakNote(v);
+      else if (nextReply(v) || v.replyDeadline) speakReply(v);
+    }, 500);
+    return true;
+  }
+
   // The unread final reply of a turn that ended before the running one (#5228): read
   // before anything of the running turn, so its note or draft never skips it.
   function endedUnread(v) {
@@ -4412,6 +4439,7 @@
       v.replyTimer = setTimeout(function () { speakReply(v); }, 500);
       return;
     }
+    if (answerTime(v)) return;
     // Speaking would cut off someone mid-answer: wait for their silence to send it.
     if (talking(v)) {
       clearTimeout(v.replyTimer);
@@ -4463,8 +4491,9 @@
       heardOut(v, text, true);
       // Replies that landed while this one was read follow it, in order (#5228).
       // A turn running meanwhile reads its note after them.
+      // After a question it listens first (#6347).
       if (current() === v && !questionForm() &&
-          (working() ? endedUnread(v) : nextReply(v))) {
+          (working() ? endedUnread(v) : nextReply(v)) && !answerTime(v)) {
         speakReply(v);
         return;
       }
@@ -4502,6 +4531,7 @@
     if (!text) return;
     // A hidden page reads it too (#3408); a browser that will not is found by `speak`.
     if (v.mode === 'speaking' || (v.mode === 'resting' && !v.idled)) return;
+    if (answerTime(v)) return;
     if (talking(v)) {
       v.noteTimer = setTimeout(function () { speakNote(v); }, SEND_AFTER_MS);
       return;
@@ -4535,7 +4565,7 @@
   // or a short turn whose reply was the note just read, listen at once as before.
   function replyIfEnded(v) {
     if (current() !== v || working() || !v.replyDeadline || v.interrupted) return false;
-    if (!nextReply(v)) return false;
+    if (!nextReply(v) || answerTime(v)) return false;
     setMode('idle');
     showStatus('');
     settleReply(v);
@@ -4585,7 +4615,7 @@
     // A question box, even one left to answer on screen, or something being said,
     // speaks for the chat already; the box closing watches again.
     if (v.question || questionForm() || v.speaking || v.mode === 'speaking') return;
-    if (v.relaying || talking(v) ||
+    if (v.relaying || talking(v) || answerTime(v) ||
         (v.mode === 'resting' && !v.idled)) {
       v.quietTimer = setTimeout(function () { quietSpell(v); }, SEND_AFTER_MS);
       return;
@@ -4643,7 +4673,7 @@
   // the microphone is as it was.
   function sayQuietly(v, text) {
     if (v.mode === 'speaking' || (v.mode === 'resting' && !v.idled)) return false;
-    if (talking(v)) return false;
+    if (talking(v) || answerTime(v)) return false;
     var asleep = v.mode === 'waiting';
     var idled = v.mode === 'resting';
     speak(text, function () {
@@ -4730,6 +4760,7 @@
   function draftHold(v) {
     if (v.speaking || v.mode === 'speaking') return 'speaking';
     if (talking(v)) return 'talking';
+    if (answerTime(v)) return 'answer time';
     if (v.relaying) return 'relaying';
     if (v.question || questionForm()) return 'question';
     if (v.mode === 'resting' && !v.idled) return 'resting';
@@ -5006,6 +5037,7 @@
     clearTimeout(v.noteTimer);
     clearTimeout(v.quietTimer);
     v.replyDeadline = 0;
+    v.answerUntil = 0;
     v.due = false;
     v.quiet = null;
     v.awaiting = false;
@@ -5048,6 +5080,13 @@
   document.addEventListener('agentdeck:side-mode', function (event) {
     var v = current();
     if (!v) return;
+    // Back from the side chat on the deck chat: the conversation takes over (#6348).
+    if (onSide(v) && conversation && conversation.only(v.form)) {
+      var form = v.form;
+      off('', true);  // what it carries says whether 🎤 was on
+      on(form);
+      return;
+    }
     switchTo(v, event.detail && event.detail.mode === 'side' ? 'side' : 'main');
   });
 
@@ -5067,12 +5106,23 @@
   // record later; with both off it ends.
   function on(form) {
     if (heldAbove()) return null;
-    if (conversing()) conversation.stop();
     var input = form && form.querySelector('textarea[name="message"]');
     var control = form && form.querySelector('.voice-control');
     if (!input || !control) return null;
+    // The deck chat has the conversation and nothing else (#6348): every way in ends here.
+    if (conversation && conversation.only(form) && control.hasAttribute('data-host-speech')) {
+      if (!conversing()) {
+        var kept = carried();
+        forget();
+        if (spare) spare.close().catch(function () { /* closed */ });
+        spare = null;
+        conversation.startOnly(!!kept && !kept.hears);  // 🎤 off stays off
+      }
+      return null;
+    }
     // A running dictation would hear "Voice mode on": its own stop keeps what it
     // heard, then voice mode starts.
+    if (conversing()) conversation.stop();
     stopDictation();
     var audio = spare;
     spare = null;
@@ -5524,15 +5574,18 @@
     var menu = menuOf(mic);
     if (!menu) return;
     var v = current();
-    var picked = conversing() ? '' : !(v && v.hears) ? 'off' : v.after ? 'after' : 'jarvis';
+    var picked = !(v && v.hears) ? 'off' : v.after ? 'after' : 'jarvis';
+    // The deck chat's conversation always listens after every reply, so it has no such
+    // choice (#6103).
+    var talks = !!conversation && conversation.only(mic.closest('form'));
     // Jarvis only with 🎧 on (#4201): without it, 🎤 waits for no name.
     var jarvis = menu.querySelector('[data-voice-mic-mode="jarvis"]');
-    if (jarvis) jarvis.hidden = !(v && v.reads);
     // The AirPods press records (#5003): the Android app only.
     var pressLog = menu.querySelector('[data-voice-press-log]');
     if (pressLog) pressLog.hidden = !app.inApp;
     menu.querySelectorAll('[data-voice-mic-mode]').forEach(function (item) {
       item.setAttribute('aria-checked', item.getAttribute('data-voice-mic-mode') === picked ? 'true' : 'false');
+      item.hidden = !!talks || (item === jarvis && !(v && v.reads));
     });
     // It hangs from 🎤's right edge; on a crowded phone composer 🎤 sits far left, so
     // it slides right until it is back on the screen, as the status bubble does.
@@ -5550,7 +5603,6 @@
   // that way, or switches it while it is on. After replies turns 🎧 on too, which reads
   // the replies it listens after (#5628).
   function pickListening(form, mode) {
-    if (conversing()) conversation.stop();
     var v = current();
     if (mode === 'off') {
       if (v && (v.hears || listeningMode(v))) stopHearing(v);
@@ -5621,7 +5673,7 @@
     if (!v) v = on(mic.closest('form'));
     if (!v) return;
     if (paused(v)) {
-      if (afterReplies(v)) v.once = true;
+      if (afterReplies(v)) v.once = '🎤 tapped';
       resumeFromPause(v);
       return;
     }
@@ -5634,7 +5686,7 @@
     if (!v.hears && v.doneTap && v.rec && !v.rec.aborted && listeningMode(v)) {
       v.hears = true;
       v.after = false;
-      v.once = true;
+      v.once = '🎤 tapped';
       remember(v);
       if (!v.captureReady) openMicrophone(v);
       showMic(v);
@@ -5642,13 +5694,13 @@
     }
     if (!v.hears) {
       v.after = false;
-      v.once = true;
+      v.once = '🎤 tapped';
       startHearing(v);
       return;
     }
     if (v.mode === 'listening') { doneTalking(v); return; }
     if (v.mode === 'speaking') stopSpeaking(v);
-    v.once = true;
+    v.once = '🎤 tapped';
     listen(v.question ? 'question' : working() ? 'turn' : 'answer');
   }, true);
 
@@ -5705,7 +5757,7 @@
     // reply being read or turns reading off.
     if (button.hasAttribute('data-voice-resume-only')) {
       if (paused(v) || v.mode === 'resting') {
-        if (button.closest('[data-family-talk]') && quietNight()) v.once = true;
+        if (button.closest('[data-family-talk]') && quietNight()) v.once = '🎧 tapped';
         resumeFromPause(v);
       }
       else if (!v.reads) startReading(v);
@@ -5758,6 +5810,7 @@
   // request (#4349), so it asks through `agentdeckVoiceMode.dress` below.
   function dress(v, message) {
     v.sentAt = Date.now();
+    v.answerUntil = 0;
     // Sent by hand while heard words wait for the fast agent (#4541): those words
     // went with this send, so later words start a phrase of their own.
     if (listeningMode(v) && heard(v)) {
@@ -5839,16 +5892,29 @@
   // and is acknowledged like any send; a resend with the same action id once (#4349).
   // `misheardName` is here for the tests, which read its cut on real misspellings.
   // `off`, `carry` and `start` are the voice conversation's (#5767): what it ends as it
-  // starts, and what goes on with 🎧 and 🎤 both on once it ends by itself.
+  // starts, and what goes on in another chat, or in the family's, with 🎧 and 🎤 both on.
   window.agentdeckVoiceMode = {
     quietNight: quietNight,
     untilNight: function () {
       var hours = quietHours();
       return hours && untilMinute(hours[0]) + 50;
     },
-    off: function () { stopDictation(); off(''); },
-    carry: bothOn,
-    start: function () { bothOn(); carryOn(); },
+    // A conversation starts: nothing this tab carried may start voice again after it (#6348).
+    off: function () { stopDictation(); off(''); forget(); },
+    carry: function (muted) { bothOn(true, muted); },
+    start: function (muted) { bothOn(true, muted); carryOn(); },
+    // The kiosk's button on the page around it (#6365): "listen to me now",
+    // also in the quiet hours. It never turns listening off.
+    listen: function (form) {
+      var v = current() || on(form);
+      if (!v || v.mode === 'listening') return;
+      v.carrying = false;
+      if (v.mode === 'speaking') stopSpeaking(v);
+      v.once = 'kiosk button';
+      if (paused(v) || v.mode === 'resting') resumeFromPause(v);
+      else if (!v.hears) startHearing(v);
+      else listen(v.question ? 'question' : working() ? 'turn' : 'answer');
+    },
     misheardName: function (text) {
       var found = misheardName(text, []);
       return found && found.text;
@@ -5887,9 +5953,8 @@
   });
   // `?voice=on`, which the Android app's "Deck chat 🎙" shortcut opens (#4978), starts the
   // voice conversation (#5767), as the owner chose: it hears everything from the first
-  // moment. Where that cannot run ("Conversation" off in the 🎤 menu, or a browser without
-  // what it needs) voice mode starts here with 🎧 and 🎤 on, through the carry above, and 🎤
-  // listens as it last did in this tab, else for "Hey Jarvis". Both wait for the app's first
+  // moment. In any other chat voice mode starts here with 🎧 and 🎤 on, through the carry
+  // above, and 🎤 listens as it last did in this tab, else for "Hey Jarvis". Both wait for the app's first
   // answer, and for a tap in a browser that will not play without one. The flag leaves the
   // address at once, so a reload after 🎧 was turned off does not turn it back on. Not in a
   // frame held under the deck chat's voice mode, nor on a page with no 🎧, where it would
@@ -5908,11 +5973,15 @@
     } catch (e) { /* the address keeps it */ }
     if (!(conversation && conversation.start())) bothOn();
   }
-  function bothOn() {
+  // `talked`: a conversation goes on as voice mode, so it listens after every reply too. As
+  // it started, the conversation let go of what the tab carried (#6103).
+  function bothOn(talked, muted) {
     var kept = carried();
+    var after = talked || document.querySelector('[data-family-talk]') ||
+      (kept && kept.hears && kept.room === false);
     try {
       sessionStorage.setItem(CARRY_KEY, JSON.stringify({
-        reads: true, hears: true, room: !document.querySelector('[data-family-talk]') && !(kept && kept.hears && kept.room === false), key: ''
+        reads: true, hears: !muted, room: !after, key: ''
       }));
     } catch (e) { /* not stored: nothing starts */ }
   }

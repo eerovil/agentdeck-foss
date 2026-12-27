@@ -1,4 +1,5 @@
-"""Loading a chat the live window let go, when someone opens it (#2841).
+"""Loading a chat the live window let go, when someone opens it (#2841) or a message is
+due for it (#6322).
 
 ``live_window.LiveWindow`` keeps only recent chats, and those still in use, in the web
 process. Every chat and session route reads its chat from memory and answers "unknown"
@@ -117,6 +118,15 @@ def _due(state: Any, legs: tuple[str, ...]) -> tuple[tuple[str, ...], bool]:
     failed_at = _failed.get(legs)
     due = failed_at is None or time.monotonic() - failed_at >= RETRY_AFTER_S
     return legs, due
+
+
+async def load_leg(state: Any, collector: Any, leg: str) -> None:
+    """Load the agent a due message waits for (#6322), unless it is held or just failed to.
+
+    Asked about the one leg: an older leg of its chat may be held while this one is not.
+    """
+    if _due(state, (leg,))[1]:
+        await load(state, collector, (leg,))
 
 
 async def load(state: Any, collector: Any, legs: Iterable[str]) -> bool:

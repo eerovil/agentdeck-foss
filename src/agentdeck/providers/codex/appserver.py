@@ -38,6 +38,7 @@ from ...models import (
     InteractionQuestion,
     PendingInteraction,
 )
+from ...public_origin import PUBLIC_URL_ENV
 from ..instructions import (
     OWN_GUIDE_NOTICE,
     SessionRole,
@@ -535,6 +536,8 @@ class CodexAppServer:
             # it is wrong for every one of them. Drop both and inject only the
             # base this server actually serves.
             env.pop("AGENTDECK_URL", None)
+            # A test deck launched by this chat learns its own address (#6188).
+            env.pop(PUBLIC_URL_ENV, None)
             env.pop("AGENTDECK_SESSION_KEY", None)
             env["CODEX_HOME"] = str(self.account.root)
             # One app-server hosts many threads, so account-level attribution is
@@ -558,6 +561,8 @@ class CodexAppServer:
             # Keep #1346's PATH/Python queue interception even though current
             # Codex also supports per-thread hooks: queue safety must not depend
             # on an optional artifact policy or one provider hook generation.
+            # A test run cut by its `timeout` still prints its summary (#6370).
+            env["PATH"] = heavy_shim.timeout_path(env)
             env["PATH"] = heavy_shim.worker_path(env)
             # PATH order is not enough on its own: Codex runs commands in a
             # login shell, whose profile can put the real `pytest` back in
@@ -2497,6 +2502,20 @@ class CodexAppServer:
         decision: str | None = None,
     ) -> InjectResult:
         request = self._interactions.get(interaction_id)
+        if decision and decision.startswith("standin:"):
+            from ...standin import digest
+
+            current = self.interaction(thread_id)
+            if (
+                not current
+                or current.kind != "question"
+                or current.id != interaction_id
+                or decision != "standin:" + digest(current)
+                or not set(answers) <= {q.id for q in current.questions}
+                or (not current.dismissible and len(answers) != len(current.questions))
+            ):
+                return InjectResult(False, "question set changed")
+            decision = None
         if request is None and interaction_id.startswith(OPEN_QUESTIONS_PREFIX):
             if decision == "answer-all":
                 box = self.interaction(thread_id)

@@ -1,6 +1,6 @@
 """#183: the Reference Poller Project's committed configuration, and the canary scenario.
 
-The live half of #183 — a real board, a real activation, a real worker — is an operator action.
+The live half of #183 — a real board, a real host, a real worker — is an operator action.
 What is checkable here is that the example a fresh operator copies is complete and honest, and
 that the acceptance scenario covers what #115 said it must.
 """
@@ -147,17 +147,6 @@ def test_the_reference_project_names_no_bot_and_says_why():
     assert "account of its own" in text, "the file must say what would make setting it real"
 
 
-def test_an_operator_of_this_project_can_actually_approve_its_activation():
-    """The gate has to be passable by someone. With no bot named, the repository's own Release
-    role decides — which is the whole point of stage four."""
-    from agentdeck.poller_engine import authorization as auth
-
-    policy = auth.parse_policy(_raw(MANIFEST)["authorization"])
-    assert auth.holds(policy, auth.Tier.RELEASE, login="eerovil", permission="admin")
-    # A drive-by with no role still cannot approve.
-    assert not auth.holds(policy, auth.Tier.RELEASE, login="stranger", permission="read")
-
-
 def test_the_overlay_template_asks_only_for_secrets_and_paths():
     overlay = _raw(OVERLAY_TEMPLATE)
     assert set(overlay) <= {"contract", "paths", "checkouts", "worker", "credentials", "extensions"}
@@ -167,12 +156,11 @@ def test_the_overlay_template_asks_only_for_secrets_and_paths():
     assert not any("token" in key for key in overlay.get("credentials", {}))
 
 
-def test_the_readme_states_both_prerequisites_this_host_lacks():
+def test_the_readme_says_what_a_board_needs_and_which_step_turns_the_project_on():
     text = (REFERENCE / "README.md").read_text()
     assert "read:project" in text
     assert "project_number" in text
-    # And that the first write only happens after the one human gate.
-    assert "single human gate" in text
+    assert "Step 4 is the switch" in text
 
 
 # --- the board-creation helper (#183) ---

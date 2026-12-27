@@ -109,8 +109,10 @@
   function shut(row) {
     var panel = panelOf(row);
     if (panel) panel.remove();
-    var link = row.querySelector('a.fr-body');
-    if (link) link.setAttribute('aria-expanded', 'false');
+    // Either may have opened it: the head, or the card's own Later (#6113).
+    Array.prototype.forEach.call(
+      row.querySelectorAll(':scope > a.fr-body[aria-expanded], :scope > .ib-actions > [data-fr-later-card]'),
+      function (opener) { opener.setAttribute('aria-expanded', 'false'); });
     row.classList.remove('fr-open');
     if (row.hasAttribute('data-fr-gone')) {
       // Gone, unless the Work came back while the row was held: then its newer row is owed.
@@ -133,9 +135,7 @@
   // over the list shows them all: "Show N new", or "Tidy up" when none are new.
   var DID = {'Merge': 'Merged', 'Start agent': 'Start requested', 'Close issue': 'Issue closed',
     'Finish': 'Finished', 'Release': 'Released', 'Approve spec': 'Spec approved',
-    'Merge when ready': 'Set to merge when ready', 'Withdraw': 'Withdrawn', 'Ship now': 'Shipping',
-    'Works, close': 'Closed as working',
-    "Doesn't work": 'Said it does not work'};
+    'Merge when ready': 'Set to merge when ready', 'Withdraw': 'Withdrawn', 'Ship now': 'Shipping'};
   function didFor(form, button) {
     if (form.matches('form.fr-later')) return 'Put off';
     if (form.matches('form.fr-reply')) return 'Answered';
@@ -285,16 +285,19 @@
     Array.prototype.forEach.call(row.querySelectorAll('.fr-panel-gone'), function (note) { note.remove(); });
   }
 
-  function open(row, link) {
+  // `opener` is the card's head, or its Later button (#6113), whose panel is only the times.
+  function open(row, opener) {
+    var link = row.querySelector('a.fr-body');
     var seq = ++opened;
     var panel = document.createElement('div');
     panel.className = 'fr-panel';
     panel.setAttribute('data-fr-panel', String(seq));
+    if (opener !== link) panel.setAttribute('data-fr-later-panel', '');
     panel.innerHTML = '<p class="fr-panel-note">Loading…</p>';
     row.appendChild(panel);
     row.classList.add('fr-open');
-    link.setAttribute('aria-expanded', 'true');
-    var url = link.getAttribute('href') + '/inbox';
+    opener.setAttribute('aria-expanded', 'true');
+    var url = link.getAttribute('href') + (opener === link ? '/inbox' : '/later');
     fetch(url, {headers: {'HX-Request': 'true'}, credentials: 'same-origin'}).then(function (res) {
       if (!res.ok) throw new Error(String(res.status));
       return res.text();
@@ -303,6 +306,8 @@
       panel.innerHTML = html;
       if (window.htmx) htmx.process(panel);
       restore(panel);
+      var times = panel.querySelector('form[data-fr-later]:not([hidden])');
+      if (times) drawTimes(times);
       if (window.AgentDeckQuestionDrafts) window.AgentDeckQuestionDrafts.restoreWithin(panel);
       syncSend(panel);
     }).catch(function () {
@@ -310,7 +315,8 @@
       panel.innerHTML = '';
       var note = document.createElement('p');
       note.className = 'fr-panel-note';
-      note.textContent = 'Could not load this Work. Tap the row to shut it, then again to retry, or ';
+      note.textContent = 'Could not load this Work. Tap ' + (opener === link ? 'the row' : 'Later') +
+        ' to shut it, then again to retry, or ';
       var page = document.createElement('a');
       page.href = link.getAttribute('href');
       page.textContent = 'open its page';
@@ -321,10 +327,11 @@
 
   document.addEventListener('click', function (e) {
     if (e.defaultPrevented) return;
-    var link = e.target && e.target.closest ? e.target.closest('article.fr[data-inbox] > a.fr-body') : null;
+    var link = e.target && e.target.closest ? e.target.closest(
+      'article.fr[data-inbox] > a.fr-body, article.fr > .ib-actions > [data-fr-later-card]') : null;
     if (!link) return;
     if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-    var row = link.parentElement;
+    var row = link.closest('article.fr');
     if (row.classList.contains('fr-swiping')) return;
     e.preventDefault();
     // Before the phone's open-the-chat handler (#2512), which this tap replaces.
@@ -400,14 +407,16 @@
     var show = form.hidden;
     form.hidden = !show;
     opener.setAttribute('aria-expanded', String(show));
-    if (!show) return;
+    if (show) drawTimes(form);
+  });
+  function drawTimes(form) {
     var now = new Date();
     Array.prototype.forEach.call(form.querySelectorAll('.fr-later-pick'), function (button) {
       var at = laterMoment(button.value, now);
       button._frAt = at;
       button.querySelector('[data-fr-later-at]').textContent = at ? clock(at) : '';
     });
-  });
+  }
   document.addEventListener('htmx:configRequest', function (e) {
     var form = e.detail && e.detail.elt;
     if (!form || !form.matches || !form.matches('form[data-fr-later]')) return;
@@ -430,6 +439,13 @@
   // Put off, the times and their opener go, so the receipt stands where they were, in sight,
   // and no second press is refused over it (#5592).
   function laterDone(form, panel) {
+    // The card's own Later opened nothing else, so the card shuts and says "Put off" itself (#6113).
+    var card = panel.parentElement;
+    if (panel.hasAttribute('data-fr-later-panel')) {
+      shut(card);
+      if (form._frDidFocused && card.isConnected) card.querySelector('a.fr-body').focus({preventScroll: true});
+      return;
+    }
     var result = form.querySelector('.fr-later-result');
     var lost = document.activeElement === document.body || form.contains(document.activeElement);
     var picks = form.querySelector('fieldset');

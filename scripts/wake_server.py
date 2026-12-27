@@ -74,6 +74,12 @@ MODELS = {"jarvis": MODEL, "alexa": "alexa_v0.1"}
 # score of a wake word said at its very end rise.
 FRAME = 1280
 TAIL_FRAMES = 12
+STARTS = 4
+# A phrase under this is not scored again: most of what a room says, and of 836 kept
+# phrases without the name the only one the later starts would have woken on.
+NEAR = 0.2
+# A stream's phrase scored again: 10 s take 0.6 s, and the page waits 2 s for the answer.
+AGAIN_BYTES = 10 * SAMPLE_RATE * 2
 # Speech after the frame the score peaked on, at least this long, is a message said
 # in the same breath as the wake word. Silero closes a stretch after this much quiet;
 # shorter than the page's own 0.8 s pause, so a phrase's quiet tail is not speech.
@@ -139,22 +145,32 @@ class Detector:
             self.streams -= 1
             self.idle.setdefault(word, []).append(model)
 
-    def scores(self, samples, word: str = "jarvis") -> list[float]:
+    def scores(self, samples, word: str = "jarvis", enough: float = 1.0) -> list[float]:
+        """Each 80 ms frame's score. The same "Hey Jarvis" scored 0.41 or 0.83 by where its
+        clip happened to begin (#6103), so one from ``NEAR`` up to ``enough`` is scored
+        again from a part of a frame later, ``STARTS`` times in all, and the best pass kept."""
         import numpy as np
 
         pcm = (np.clip(samples, -1.0, 1.0) * 32767).astype(np.int16)
         pcm = np.concatenate([pcm, np.zeros(FRAME * TAIL_FRAMES, np.int16)])
+        best: list[float] = []
         with self.lock:
-            self.model.reset()
-            return [
-                float(self.model.predict(pcm[start : start + FRAME])[self.names[word]])
-                for start in range(0, len(pcm) - FRAME + 1, FRAME)
-            ]
+            for late in range(0, FRAME, FRAME // STARTS):
+                shifted = np.concatenate([np.zeros(late, np.int16), pcm])
+                self.model.reset()
+                scores = [
+                    float(self.model.predict(shifted[start : start + FRAME])[self.names[word]])
+                    for start in range(0, len(pcm) - FRAME + 1, FRAME)
+                ]
+                best = max(best, scores, key=lambda found: max(found, default=0.0))
+                if not NEAR <= max(best, default=0.0) < enough:
+                    break
+        return best
 
     def wake(self, data: bytes, threshold: float, word: str = "jarvis") -> dict:
         started = time.monotonic()
         samples = read_wav(data)
-        scores = self.scores(samples, word) or [0.0]
+        scores = self.scores(samples, word, threshold) or [0.0]
         peak = max(range(len(scores)), key=scores.__getitem__)
         woken = scores[peak] >= threshold
         after = woken and speech_after(samples[(peak + 1) * FRAME :])
@@ -211,6 +227,7 @@ class Stream:
         """A new phrase: the model forgets the last one, as a clip's reset does."""
         self.model.reset()
         self.phrase = phrase
+        self.audio = bytearray()
         self.pending = b""
         self.frames = 0
         self.peak = 0.0
@@ -220,6 +237,8 @@ class Stream:
     def feed(self, audio: bytes) -> list[dict]:
         """Scores every whole frame in ``audio``; the phrase's first crossing, and its
         first frame at or over ``sure``, when they are in it."""
+        if len(self.audio) <= AGAIN_BYTES:
+            self.audio += audio
         data = self.pending + audio
         whole = len(data) // (FRAME * 2) * FRAME * 2
         self.pending = data[whole:]
@@ -243,10 +262,21 @@ class Stream:
 
     def end(self) -> list[dict]:
         """The phrase's last frames, as a clip scores them: the part frame and the
-        tail of silence, which a name said at the very end still rises in. Returns
-        the events in that tail, if any, then the phrase's end."""
+        tail of silence, which a name said at the very end still rises in. A phrase that
+        came near is scored again from the later starts, as ``scores`` does (#6103), unless
+        it is longer than ``AGAIN_BYTES``.
+        Returns the events found here, if any, then the phrase's end."""
         events = self.feed(bytes(FRAME * 2 * TAIL_FRAMES))
-        return [*events, {"end": self.phrase, "score": round(self.peak, 4), "at": self.crossed}]
+        audio, best = bytes(self.audio), self.peak
+        if best < NEAR or len(audio) > AGAIN_BYTES:
+            audio = b""
+        for late in range(FRAME // STARTS, FRAME, FRAME // STARTS):
+            if self.crossed is not None or not audio:
+                break
+            self.start(self.phrase)
+            events = self.feed(bytes(late * 2) + audio)
+            best = max(best, self.peak)
+        return [*events, {"end": self.phrase, "score": round(best, 4), "at": self.crossed}]
 
 
 def int16_frame(data: bytes):

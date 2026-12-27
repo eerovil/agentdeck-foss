@@ -52,20 +52,6 @@ def test_owned_session_base_url_ignores_blank_override(monkeypatch):
     assert owned_session_base_url(config) == "http://127.0.0.1:8756"
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def test_native_model_override_resolves_each_provider_through_one_map():
     """#789: the New chat default came from a `provider_id == "claude_code"` test."""
     config = load_config(Path(__file__).parents[1] / "config.example.toml")
@@ -160,21 +146,23 @@ def test_a_config_with_removed_sections_and_keys_still_loads(tmp_path):
         'state_dir = "~/.local/share/agentdeck/cursor"\n'
         "[work_brief]\n"
         "enabled = true\n"
+        "[review_check]\n"
+        "enabled = false\n"
         "[chat_board]\n"
         "auto_nudge = true\n"
         "auto_nudge_min_interval_s = 60\n"
         "auto_nudge_busy_backoff_s = 300\n"
         "max_workers = 6\n"
         "auto_nudge_stalled_after_s = 900\n"
+        # #6096 removed the ChatGPT review chats; `chatgpt` reads as no reviewer named.
+        "enabled = true\n"
+        'repository = "your-login/review-chats"\n'
+        "[review]\n"
+        'reviewer = "chatgpt"\n'
+        "chat_reviews = false\n"
     )
 
     config = load_config(path)
 
-    assert not hasattr(config, "search")
-    assert not hasattr(config.chat_board, "auto_nudge")
-    assert config.chat_board.auto_nudge_stalled_after_s == 900
-    # #4227: an unclaimed review chat goes to the fallback reviewer well inside the Work's
-    # review wait, so its agent never has to ask the owner about a chat nobody took.
-    from agentdeck.wake_on import REVIEW_TIMEOUT_MINUTES
-
-    assert config.chat_board.auto_nudge_unclaimed_after_s <= REVIEW_TIMEOUT_MINUTES * 60 / 2
+    assert not hasattr(config, "search") and not hasattr(config, "chat_board")
+    assert config.review.reviewer == "chatgpt" and not hasattr(config.review, "chat_reviews")

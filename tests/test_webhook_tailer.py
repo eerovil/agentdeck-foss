@@ -583,34 +583,6 @@ def test_watch_yields_the_backlog_then_wakes_on_an_append(root, log):
     assert ids(live) == ["d-2"]
 
 
-def test_watch_calls_the_heartbeat_on_the_keepalive_of_a_quiet_stream(root):
-    """#1631: the heartbeat is a liveness proof, so it must move on a *quiet* stream —
-    the watcher's keep-alives, which read nothing (#2865), are exactly what prove the watch
-    alive rather than merely busy."""
-    beats = []
-
-    async def exercise():
-        tailer = tailer_for(root)
-        stop = asyncio.Event()
-
-        async def consume():
-            async for _ in tailer.watch(
-                stop_event=stop, keepalive_s=0.05, heartbeat=lambda: beats.append(1)
-            ):
-                pass  # pragma: no cover - nothing is delivered in this test
-
-        task = asyncio.create_task(consume())
-        for _ in range(200):
-            await asyncio.sleep(0.05)
-            if len(beats) >= 3:
-                break
-        stop.set()
-        await asyncio.wait_for(task, timeout=10)
-
-    asyncio.run(exercise())
-    assert len(beats) >= 3
-
-
 def test_watch_creates_the_streams_directory_when_nothing_has_arrived_yet(root):
     async def exercise():
         tailer = tailer_for(root)

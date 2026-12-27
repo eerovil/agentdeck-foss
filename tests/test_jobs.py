@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import hashlib
 import json
 import os
@@ -18,6 +19,7 @@ from unittest.mock import AsyncMock, MagicMock
 import conftest as harness
 import pytest
 from httpx import ASGITransport, AsyncClient
+from review_rows import add_review_event
 
 from agentdeck import deck_notices, job_scratch
 from agentdeck import jobs as jobs_module
@@ -570,45 +572,54 @@ async def test_only_as_many_jobs_run_at_once_as_there_are_slots(tmp_path):
     assert final.state == DONE
 
 
-async def test_the_helper_checks_start_at_once_here_beside_a_held_slot(tmp_path):
-    """#4662: an ``agentdeck pre-review-helpers`` job holds the command's own ``helpers``
-    slot, not a heavy one. It starts while every heavy slot is held and suites wait ahead
-    of it, on this host even when submitted for another lane, and never counts as a slot."""
-    queue = _queue(tmp_path, slots=1)
-    outsider = try_take_slot(queue._slots())
-    assert outsider is not None
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    program = bin_dir / "agentdeck"
-    program.write_text(
-        '#!/bin/sh\necho "account=$AGENTDECK_ACCOUNT_KEY tmp=${TMPDIR:-unset}"\n',
-        encoding="utf-8",
-    )
+async def test_a_removed_command_is_refused_and_an_old_queued_one_fails_without_running(tmp_path):
+    """#6096: the program may be an older checkout's that still has the command, so neither a
+    new job nor one an older runtime left waiting may run it. Its record stays readable."""
+    ran = tmp_path / "ran"
+    program = tmp_path / "agentdeck"
+    program.write_text(f"#!/bin/sh\ntouch {ran}\n", encoding="utf-8")
     program.chmod(0o755)
+    queue = _queue(tmp_path)
+    for name in ("pre-review-helpers", "review-package"):
+        with pytest.raises(JobError, match=f"agentdeck {name} was removed"):
+            queue.submit(command=[str(program), name, "--pull", "o/r#1"], cwd=str(tmp_path))
+    assert not jobs_module.is_retired_command(["agentdeck", "job", "pre-review-helpers"])
+    assert not jobs_module.is_retired_command(["pytest", "pre-review-helpers"])
+    kept = queue.submit(command=[str(program), "read"], cwd=str(tmp_path))
+    row = kept.to_dict() | {
+        "command": [str(program), "pre-review-helpers"],
+        "helper_binding": {"session": "s", "issue": "o/r#1", "pull": "o/r#2"},
+    }
+    queue._jobs[kept.id] = jobs_module.Job.from_dict(row)
+    queue._save()
     await queue.start()
-    suite = queue.submit(command=[sys.executable, "-c", "print('suite')"], cwd=str(tmp_path))
-    helpers = queue.submit(
-        command=[str(program), "pre-review-helpers", "--pull", "o/r#1"],
-        cwd=str(tmp_path),
-        lane="kube",
-        lane_defaulted=True,
-        session_key="claude_code:alt:abc-123",
-    )
-    assert (helpers.lane, helpers.lane_defaulted) == (LOCAL, False)
-    final = await _settle(queue, helpers.id)
-    assert final.state == DONE and queue.get(suite.id).state == QUEUED
-    assert queue.held_slot_inodes() == {}
-    log_text = Path(final.log_path).read_text()
-    own_tmp = os.environ.get("TMPDIR") or "unset"
-    assert f"account=claude_code:alt tmp={own_tmp}\n" in log_text, "no scratch TMPDIR"
-    os.close(outsider)
-    assert (await _settle(queue, suite.id)).state == DONE
+    final = await _settle(queue, kept.id)
     await queue.stop()
-    assert jobs_module.is_helpers_command(["/x/.venv/bin/agentdeck", "pre-review-helpers"])
-    assert not jobs_module.is_helpers_command(["agentdeck", "job", "pre-review-helpers"])
-    assert not jobs_module.is_helpers_command(["pytest", "pre-review-helpers"])
-    wrapped = ["timeout", "600", "agentdeck", "pre-review-helpers"]
-    assert not jobs_module.is_helpers_command(wrapped), "only the exact command skips the slot"
+    assert final.state == FAILED and "pre-review-helpers was removed" in final.note
+    assert not ran.exists()
+
+
+@pytest.mark.parametrize(
+    "name", ["pre-review-helpers", "review-package", "chat-review", "review-fallback"]
+)
+def test_a_removed_command_names_itself_and_never_starts_the_web_server(name, monkeypatch, capsys):
+    from agentdeck import __main__ as cli
+
+    monkeypatch.setattr(sys, "argv", ["agentdeck", name, "--pull", "o/r#1"])
+    monkeypatch.setattr(cli, "raise_open_file_limit", lambda: None)
+    with pytest.raises(SystemExit) as stopped:
+        cli.main()
+    assert stopped.value.code == 2
+    assert f"unknown command {name}" in capsys.readouterr().err
+
+
+def test_a_runtime_from_before_the_removal_still_takes_ordinary_jobs():
+    """#6096: it first imports this file at a submission, which may come after the deploy."""
+    from agentdeck.helper_binding import admission
+
+    assert admission(None, None, SimpleNamespace(command=["true"])) is None
+    with pytest.raises(ValueError, match="was removed"):
+        admission(None, None, SimpleNamespace(command=["/x/agentdeck", "pre-review-helpers"]))
 
 
 async def test_a_slot_held_outside_the_queue_still_holds_the_queue_back(tmp_path):
@@ -631,6 +642,104 @@ async def test_a_slot_held_outside_the_queue_still_holds_the_queue_back(tmp_path
     final = await _settle(queue, job.id)
     await queue.stop()
     assert final.state == DONE
+
+
+# ---- a job that needs a lock (#6287) ----------------------------------------
+
+
+def _locked_command(lock: Path, log: Path, name: str, release: Path, code: int = 0) -> list[str]:
+    """A command that takes ``lock`` itself, as the real wrappers do, and logs its turn."""
+    return [
+        sys.executable,
+        "-c",
+        "import fcntl, os, time\n"
+        f"held = open({str(lock)!r}, 'a'); fcntl.flock(held, fcntl.LOCK_EX)\n"
+        f"log = open({str(log)!r}, 'a', buffering=1); log.write('start {name}\\n')\n"
+        f"while not os.path.exists({str(release)!r}): time.sleep(0.01)\n"
+        f"log.write('end {name}\\n'); raise SystemExit({code})",
+    ]
+
+
+@pytest.mark.parametrize("ending", ["done", "failed", "cancelled"])
+async def test_a_job_whose_lock_is_taken_leaves_the_slot_to_independent_work(tmp_path, ending):
+    lock, log, release = tmp_path / "live.lock", tmp_path / "log", tmp_path / "release"
+    queue = _queue(tmp_path, slots=2)
+    first = queue.submit(
+        command=_locked_command(lock, log, "first", release, code=ending == "failed"),
+        cwd=str(tmp_path),
+        lock=str(lock),
+    )
+    second = queue.submit(
+        command=_locked_command(lock, log, "second", release), cwd=str(tmp_path), lock=str(lock)
+    )
+    free = queue.submit(command=[sys.executable, "-c", "print('free')"], cwd=str(tmp_path))
+    await queue.start()
+
+    assert (await _settle(queue, free.id)).state == DONE, "independent work goes ahead"
+    await _wait_for(log.exists, what="the first job to take the lock")
+    assert queue.get(first.id).state == RUNNING
+    assert queue.get(second.id).state == QUEUED and second.id not in queue._running
+    spare = try_take_slot(queue._slots())
+    assert spare is not None, "the waiting job holds no slot"
+    os.close(spare)
+
+    if ending == "cancelled":
+        await queue.cancel(first.id)
+        await _settle(queue, first.id)
+    release.touch()
+    ended, last = await _settle(queue, first.id), await _settle(queue, second.id)
+    await queue.stop()
+
+    assert (ended.state, last.state) == (ending, DONE)
+    turns = ["start first", "end first", "start second", "end second"]
+    if ending == "cancelled":
+        turns.remove("end first")
+    assert log.read_text().splitlines() == turns
+
+
+async def test_a_lock_held_outside_the_queue_holds_back_only_the_job_that_needs_it(
+    tmp_path, monkeypatch
+):
+    # Looking must not touch the lock: a caller that will not wait would fail (#6287).
+    monkeypatch.setattr("agentdeck.host_slots._is_locked", MagicMock(side_effect=AssertionError))
+    lock = tmp_path / "live.lock"
+    alias = tmp_path / "alias.lock"
+    alias.symlink_to(lock)
+    queue = _queue(tmp_path, slots=1)
+    with lock.open("a") as outsider:
+        fcntl.flock(outsider, fcntl.LOCK_EX)
+        needs = queue.submit(
+            command=[sys.executable, "-c", ""], cwd=str(tmp_path), lock=str(alias)
+        )
+        free = queue.submit(command=[sys.executable, "-c", ""], cwd=str(tmp_path))
+        await queue.start()
+        assert (await _settle(queue, free.id)).state == DONE
+        assert queue.get(needs.id).state == QUEUED
+    assert (await _settle(queue, needs.id)).state == DONE
+    await queue.stop()
+
+
+def test_a_lock_survives_a_restart_and_keeps_the_job_on_this_host(tmp_path):
+    queue = _queue(tmp_path)
+    lock = str(tmp_path / "live.lock")
+    job = queue.submit(
+        command=["true"], cwd=str(tmp_path), lane=KUBE, lane_defaulted=True, lock=lock
+    )
+    assert (job.lane, job.lane_defaulted) == (LOCAL, False), "it can never spill to a pod"
+
+    restarted = _queue(tmp_path)
+    restarted.load()
+    # A job taken back from the last runtime counts before anything probes the file.
+    restarted._running["old"] = _Running(task=MagicMock())
+    restarted._jobs["old"] = replace(job, id="old", state=RUNNING)
+    assert restarted._lock_taken(restarted.get(job.id))
+    del restarted._running["old"]
+    assert not restarted._lock_taken(restarted.get(job.id))
+
+    with pytest.raises(JobError, match="full path"):
+        queue.submit(command=["true"], cwd=str(tmp_path), lock="live.lock")
+    with pytest.raises(JobError, match="cannot use --lock"):
+        queue.submit(command=["true"], cwd=str(tmp_path), lane=MAC, lock=lock)
 
 
 # ---- the workspace's own interpreter (#1635) --------------------------------
@@ -1793,13 +1902,109 @@ def test_a_spill_is_known_by_its_state_not_its_note_and_memory_is_reserved_per_s
     now = [0.0]
     gate = MemoryGate(available=lambda: 7 * gib, floor=lambda: 6 * gib, clock=lambda: now[0])
     assert gate.ok()
-    gate.admit()
+    gate.admit(lambda: True)
     assert not gate.ok(), "the first start's share is still counted as free"
     leases = SlotLeases(slot_paths=slot_paths("lease", 1, tmp_path), memory_gate=gate)
     assert asyncio.run(leases.acquire(label="scan")) is None
     assert leases.short_of_memory is True
     now[0] += 121
     assert gate.ok(), "its own use shows in MemAvailable by now"
+
+
+async def test_a_local_job_that_ends_gives_its_memory_share_back_at_once(tmp_path):
+    """#6296: with room for one share, the next job starts when the last one ends, however it
+    ends, not two minutes after it started; a job still running keeps its share."""
+    worktree = _fake_worktree(tmp_path)
+    gib = 1024**3
+    # The gate's clock stands still, so only the end of a job can free its share.
+    gate = MemoryGate(available=lambda: 7 * gib, floor=lambda: 6 * gib, clock=lambda: 0.0)
+    queue = _queue(tmp_path, slots=3, memory_gate=gate)
+    await queue.start()
+
+    def submit(*command: str) -> Job:
+        return queue.submit(command=list(command), cwd=str(worktree))
+
+    try:
+        for command, state in ((["true"], DONE), (["false"], FAILED), (["/no/such"], FAILED)):
+            assert (await _settle(queue, submit(*command).id)).state == state
+        running = submit("sleep", "60")
+        await _wait_for(lambda: queue.get(running.id).state == RUNNING, what="the long job")
+        held = submit("true")
+        await _wait_for(lambda: queue.memory_waiting == 1, what="the memory check")
+        assert queue.get(held.id).state == QUEUED, "the running job's share is still reserved"
+        await queue.cancel(running.id)
+        assert (await _settle(queue, held.id)).state == DONE
+        assert gate.reserved_bytes() == 0
+    finally:
+        await queue.stop()
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+@pytest.mark.parametrize("python", ["python3.14", "python3", "/opt/venv/bin/python"])
+async def test_follow_ups_keep_the_python_the_local_verification_used(
+    tmp_path, monkeypatch, automatic, python
+):
+    queue = _queue(tmp_path)
+    pinned = {ref: _fake_worktree(tmp_path / ref) for ref in ("head", "base")}
+    monkeypatch.setattr(jobs_module, "_pinned_checkout", lambda cwd, ref, prefix: str(pinned[ref]))
+    prefix = [python, "-m", "pytest"]
+    verification = Job.from_dict(
+        _row(
+            command=[*prefix, "-v", "-rf", "-n", "4", "--dist", "loadfile", "tests"],
+            cwd=str(tmp_path),
+            lane=LOCAL,
+            lane_defaulted=automatic,
+            purpose=VERIFICATION,
+            state=FAILED,
+            tested_workspace={"root": str(tmp_path), "head": "head", "base_head": "base"},
+        )
+    )
+    queue._jobs[verification.id] = verification
+    finished = verification
+    test = "tests/test_a.py::t"
+    for kind, ref in [(flaky.RERUN, "head"), (flaky.RERUN, "head"), (flaky.BASE, "base")]:
+        before = set(queue._jobs)
+        await queue._submit_follow_up(finished, flaky.FollowUp(kind, verification.id, (test,)))
+        [added] = set(queue._jobs) - before
+        finished = queue.get(added)
+        assert finished.command == [*prefix, "-rA", "-q", test]
+        assert finished.cwd == str(pinned[ref])
+        assert finished.lane == LOCAL
+
+
+def test_follow_ups_never_keep_a_python_from_inside_the_repository(tmp_path):
+    """#3043: such a virtualenv can import another worktree's code (#6294)."""
+    main = tmp_path / "repo"
+    tested = tmp_path / "elsewhere" / "issue-1"  # a worktree need not lie under the main checkout
+    checkout = str(main / ".worktrees" / "verify-rerun-abc")
+    outside = tmp_path / "venv" / "bin"
+    for folder in (main / ".venv/bin", tested / ".venv/bin", outside):
+        folder.mkdir(parents=True)
+    (outside / "python").touch()
+    (tested / ".venv/bin/python").symlink_to(outside / "python")
+    (tmp_path / "alias").symlink_to(main)  # /home and /var/home are one place on the host
+
+    def launcher(python: str, **changes) -> list[str]:
+        row = _row(
+            command=[python, "-m", "pytest"], lane=LOCAL, tested_workspace={"root": str(tested)}
+        )
+        return jobs_module._follow_up_pytest(Job.from_dict({**row, **changes}), checkout)
+
+    kept = str(outside / "python")
+    assert launcher(kept) == [kept, "-m", "pytest"]
+    uv = ["uv", "run", "pytest"]
+    for inside in (
+        ".venv/bin/python",
+        str(tested / ".venv/bin/python"),
+        str(main / ".venv/bin/python"),
+        str(tmp_path / "alias/.venv/bin/python"),
+    ):
+        assert launcher(inside) == uv, inside
+    assert launcher(kept, tested_workspace=None) == uv
+    for python in (kept, "python3.14"):
+        assert launcher(python, lane=KUBE) == uv
+    for command in (["pytest", "-q"], ["uv", "run", "pytest"], [str(outside / "pytest")]):
+        assert launcher("", command=command) == uv
 
 
 async def test_a_follow_up_of_a_queue_placed_verification_can_leave_this_host(
@@ -1912,12 +2117,14 @@ async def test_a_rerun_or_base_check_starts_ahead_of_a_suite_queued_before_it(tm
     suite for this host's one slot. A same-commit rerun or merge-base check goes first; a
     resubmitted verification is a whole suite again and keeps its place. A starred Work's
     ordinary job comes right after them (#3116), found by its chat's Work, and then a
-    verification ahead of a plain job queued before it (#3611): a merge waits on the one."""
+    verification ahead of a plain job queued before it (#3611): a merge waits on the one.
+    A merged Work's live check is level with it (#6300)."""
     hold = tmp_path / "hold"
     hold.touch()
     order = tmp_path / "order"
     queue = _queue(tmp_path, slots=1)
     queue._starred = lambda: {"GitHub_Issue:eerovil/AgentDeck#7"}  # case as spelled anywhere
+    queue._checking_live = lambda: {"github_issue:eerovil/AgentDeck#9"}
     await queue.start()
     busy = queue.submit(
         command=["bash", "-c", f"while [ -e {hold} ]; do sleep 0.05; done"], cwd=str(tmp_path)
@@ -1949,15 +2156,26 @@ async def test_a_rerun_or_base_check_starts_ahead_of_a_suite_queued_before_it(tm
             purpose=VERIFICATION,
             work_id="github_issue:eerovil/agentdeck#8",
         ),
+        queue.submit(
+            command=noting("live"), cwd=str(tmp_path), work_id="github_issue:eerovil/agentdeck#9"
+        ),
     ]
     assert queue.get(jobs[4].id).work_id == "", "an ordinary job is still no Work's evidence"
-    assert [job.id for job in queue.waiting()] == [jobs[i].id for i in (2, 3, 4, 5, 0, 1)]
+    assert [job.id for job in queue.waiting()] == [jobs[i].id for i in (2, 3, 4, 5, 6, 0, 1)]
+
+    def unreadable():
+        raise OSError("no history")
+
+    readable, queue._checking_live = queue._checking_live, unreadable
+    assert [job.id for job in queue.waiting()] == [jobs[i].id for i in (2, 3, 4, 5, 0, 1, 6)]
+    queue._checking_live = readable
     hold.unlink()
     for job in jobs:
         await _settle(queue, job.id)
     await queue.stop()
 
-    assert order.read_text().split() == ["base", "rerun", "starred", "verify", "suite", "resubmit"]
+    ran = ["base", "rerun", "starred", "verify", "live", "suite", "resubmit"]
+    assert order.read_text().split() == ran
 
 
 def test_whether_the_lane_was_chosen_survives_a_restart(tmp_path):
@@ -2317,10 +2535,19 @@ def test_a_submission_needs_a_command_and_a_real_directory(tmp_path):
         queue.submit(command=["true"], cwd=str(tmp_path / "does-not-exist"))
 
 
-async def test_a_command_that_cannot_start_fails_rather_than_wedging_the_queue(tmp_path):
+@pytest.mark.parametrize("version_missing", [True, False])
+async def test_a_command_that_cannot_start_fails_rather_than_wedging_the_queue(
+    tmp_path, version_missing
+):
     queue = _queue(tmp_path, slots=1)
     await queue.start()
-    broken = queue.submit(command=[str(tmp_path / "not-a-program")], cwd=str(tmp_path))
+    command = [str(tmp_path / "not-a-program")]
+    if version_missing:
+        job = Job.from_dict(_row(command=["python999.99", "-m", "pytest"], lane=LOCAL))
+        launcher = jobs_module._follow_up_pytest(job, str(tmp_path))
+        command = [*launcher, "-rA", "-q", "tests/test_a.py::t"]
+        assert command[0] == "python999.99"
+    broken = queue.submit(command=command, cwd=str(tmp_path))
     final = await _settle(queue, broken.id)
 
     assert final.state == FAILED
@@ -2575,14 +2802,14 @@ async def test_a_crash_after_fenced_delivery_replays_without_a_second_write(tmp_
         head = row["tested_workspace"]["head"]
         db.ensure_session_chats([row["session_key"]])
         db.record_session_pull_request(row["session_key"], PullRequestRef("o/r", 2, row["work_id"]))
-        db.append_review_event("o/r#2", head, "asked", "ask", 1)
+        add_review_event(db, "o/r#2", head, "asked", "ask", 1)
         cache.offer(
             "pr-ref:v1:o/r:2",
             GitHubMetadata(dict(state="OPEN", headRefName="topic", headRefOid=head)),
         )
 
         def finding():
-            db.append_review_event("o/r#2", head, "findings", "found", 2, {"text": "detail"})
+            add_review_event(db, "o/r#2", head, "findings", "found", 2, {"text": "detail"})
 
         if review == "accepted":
             finding()
@@ -2599,7 +2826,7 @@ async def test_a_crash_after_fenced_delivery_replays_without_a_second_write(tmp_
     if review:
         assert ("pending review findings" in writes[0]) == (review == "accepted")
         if review == "accepted":
-            db.append_review_event("o/r#2", head, "accepted", "accept", 3)
+            add_review_event(db, "o/r#2", head, "accepted", "accept", 3)
         else:
             finding()
         assert first._prepare_failure(pending[0], job_message(pending[0])) != writes[0]
@@ -3123,6 +3350,16 @@ def test_a_failed_test_job_names_its_failing_tests_and_asks_for_a_focused_rerun(
         job_message(unread)
     )
 
+    for case in (job, cut, many, capped, script, unread):
+        notice = job_message(case)
+        assert "Unless project rules explicitly allow keeping unaffected passes, run" in notice
+        assert "Always run required final checks" in notice
+        assert "Reuse a documented pass only if no later change could affect that file" in notice
+        assert "Rerun all affected files and any you are unsure about. Report coverage" in notice
+        assert "cannot safely narrow the command, run it unchanged" in notice
+    for case in (cut, many, capped):
+        assert "Check the full output for any other failures" in job_message(case)
+
     # When the queue already reruns or resubmits its failures, or the job is that rerun, its
     # note speaks for them and the notice adds no advice of its own.
     assert "Failing tests" not in job_message(job, followed_up=True)
@@ -3270,7 +3507,10 @@ async def test_a_verification_submitted_to_the_runtime_records_the_head_it_was_q
         lambda cwd: read.append(cwd) or {"head": "h", "repository": "o/r"},
     )
     app = _runtime_app(tmp_path)
-    body = {"command": ["true"], "cwd": str(tmp_path), "session_key": None, "label": "a"}
+    lock = str(tmp_path / "live.lock")
+    body = {
+        "command": ["true"], "cwd": str(tmp_path), "session_key": None, "label": "a", "lock": lock
+    }
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://runtime") as client:
         plain = await client.post("/jobs", json=body)
         proof = await client.post(
@@ -3278,17 +3518,29 @@ async def test_a_verification_submitted_to_the_runtime_records_the_head_it_was_q
         )
 
     assert plain.json()["submitted_workspace"] is None
+    assert plain.json()["lock"] == lock
     assert proof.json()["submitted_workspace"] == {"head": "h", "repository": "o/r"}
     assert read == [str(tmp_path)]
     app.state.budget_db.close()
 
 
-async def test_follow_up_preparation_is_pending_until_it_fails(tmp_path, monkeypatch):
-    from test_review_paperwork import HEAD, W, _job
+HEAD = "a" * 40
+W = "github_issue:o/robot#7"
+_EMPTY = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+_CLEAN = {
+    "root": "/w",
+    "head": HEAD,
+    "staged_sha256": _EMPTY,
+    "tracked_diff_sha256": _EMPTY,
+    "untracked_sha256": _EMPTY,
+    "untracked_count": 0,
+}
 
+
+async def test_follow_up_preparation_is_pending_until_it_fails(tmp_path, monkeypatch):
     queue = _queue(tmp_path)
     cwd = str(tmp_path)
-    snapshot = dict(_job("j", "failed", HEAD)["tested_workspace"], root=cwd, repository="o/r")
+    snapshot = dict(_CLEAN, root=cwd, repository="o/r")
     job = queue.submit(command=["true"], cwd=cwd, work_id=W, purpose=VERIFICATION)
     queue._jobs[job.id] = replace(
         job,
@@ -3359,7 +3611,6 @@ async def test_final_admission_uses_the_original_subdirectory(tmp_path, monkeypa
 
 async def test_conditional_verification_at_submission(tmp_path, monkeypatch):
     from agentdeck import runtime
-    from agentdeck.review_paperwork import verification_gap
 
     app = _runtime_app(tmp_path)
     queue = app.state.jobs
@@ -3378,11 +3629,11 @@ async def test_conditional_verification_at_submission(tmp_path, monkeypatch):
         first, second = await asyncio.gather(submit(), submit())
         assert first["id"] == second["id"] != plain.json()["id"]
         assert {first.get("reused"), second.get("reused")} == {None, "queued"}
-        assert not verification_gap([first], work, workspace["head"], "o/r")
         assert (await submit(work_id="github_issue:o/r#2"))["id"] != first["id"]
         # A final review's report no longer asks for a fresh job: final review was removed
         # for the Work rewrite (#5829), so the queued one is named again.
-        app.state.budget_db.append_review_event(
+        add_review_event(
+            app.state.budget_db,
             "o/r#8",
             workspace["head"],
             "final_review",
@@ -3395,7 +3646,6 @@ async def test_conditional_verification_at_submission(tmp_path, monkeypatch):
         (tmp_path / "sub").mkdir()
         assert (await submit(cwd=str(tmp_path / "sub")))["id"] != first["id"]
         workspace["head"] = "b" * 40
-        assert verification_gap([first], work, workspace["head"], "o/r")
         changed = await submit()
         assert changed["id"] != first["id"]
         await queue.cancel(changed["id"])
@@ -3416,20 +3666,14 @@ async def test_conditional_verification_at_submission(tmp_path, monkeypatch):
 async def test_conditional_submission_respects_the_newest_valid_result_across_suites(
     tmp_path, monkeypatch
 ):
-    from test_review_paperwork import HEAD, _job
-
     from agentdeck import runtime
-    from agentdeck.review_paperwork import verification_gap
 
     app = _runtime_app(tmp_path)
     queue = app.state.jobs
     work = "github_issue:o/r#1"
     workspace = {"head": HEAD, "repository": "o/r", "root": str(tmp_path)}
     monkeypatch.setattr(runtime, "checkout_at", lambda cwd: dict(workspace))
-    clean = {**_job("a", "done", HEAD)["tested_workspace"], **workspace}
-
-    def gap():
-        return verification_gap([queue.live_row(j) for j in queue.list()], work, HEAD, "o/r")
+    clean = {**_CLEAN, **workspace}
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://runtime") as client:
 
@@ -3450,7 +3694,6 @@ async def test_conditional_submission_respects_the_newest_valid_result_across_su
             tested_workspace=dict(clean, head="", unprovable=["head"]),
         )
         queue._finalizing[first] = asyncio.current_task()
-        assert gap()
         green = await submit("a")
         assert green != first
         for suite, state, result in [
@@ -3466,9 +3709,8 @@ async def test_conditional_submission_respects_the_newest_valid_result_across_su
                 tested_workspaces={"o/r": clean},
                 verified_workspaces={"o/r": clean},
             )
-        assert "failed" in gap()
         retry = await submit("a")
-        assert retry not in {first, green} and not gap()
+        assert retry not in {first, green}
         assert await submit("a") == retry
     app.state.budget_db.close()
 
@@ -3626,6 +3868,13 @@ async def test_the_runtime_lists_one_works_rows_when_asked(tmp_path):
             assert "strict_proof" not in plain
             assert strict.pop("strict_proof") is True
             assert strict == plain
+        # Many Works in one read (#6283): the cancelled job's row and its mark, then nothing.
+        many = (await client.post("/job-evidence", json={"marks": {work: ""}})).json()["changed"]
+        assert many[work]["rows"] == (
+            await client.get("/job-evidence", params={"work_id": work})
+        ).json()["evidence"]
+        again = await client.post("/job-evidence", json={"marks": {work: many[work]["mark"]}})
+        assert again.json() == {"changed": {}}
         for params in ({"active": "true", "work_id": work}, {}):
             partial = await client.get("/jobs", params={**params, "strict": "true"})
             assert "strict_proof" not in partial.json()
@@ -3930,24 +4179,10 @@ def test_a_job_on_a_remote_lane_keeps_its_temp_folder(tmp_path, monkeypatch):
 
     assert jobs_module._child_env(job, "/ssd")["TMPDIR"] == "/var/tmp"
     assert JOB_SCRATCH_ENV not in jobs_module._child_env(job, "/ssd")
-    # #4662: the helper checks run on this host but write no test files, so they take no
-    # scratch folder either, and run as their chat's own Claude account.
-    monkeypatch.setenv("AGENTDECK_ACCOUNT_KEY", "claude_code:main")
     monkeypatch.setenv("AGENTDECK_URL", "http://127.0.0.1:9999")
+    monkeypatch.setenv("AGENTDECK_PUBLIC_URL", "https://live.example")
+    assert "AGENTDECK_PUBLIC_URL" not in jobs_module._child_env(job)
     assert "AGENTDECK_URL" not in jobs_module._child_env(job), "a suite never reaches the deck"
-    helpers = SimpleNamespace(
-        id="h",
-        lane=LOCAL,
-        log_path=tmp_path / "h.log",
-        quarantined=(),
-        command=["/x/agentdeck", "pre-review-helpers"],
-        session_key="claude_code:alt:abc",
-    )
-    env = jobs_module._child_env(helpers, "/ssd")
-    assert env["TMPDIR"] == "/var/tmp" and env["AGENTDECK_ACCOUNT_KEY"] == "claude_code:alt"
-    assert env["AGENTDECK_URL"] == "http://127.0.0.1:9999", "the helpers read its usage"
-    helpers.session_key = "codex:cx:t1"
-    assert "AGENTDECK_ACCOUNT_KEY" not in jobs_module._child_env(helpers)
 
 
 @pytest.mark.parametrize("lane", [LOCAL, "kube"])
@@ -4018,8 +4253,8 @@ async def test_runtime_keeps_one_failed_delivery_with_a_review_pointer(tmp_path,
     db = app.state.budget_db
     db.ensure_session_chats([row["session_key"]])
     db.record_session_pull_request(row["session_key"], PullRequestRef("o/r", 2, work))
-    db.append_review_event("o/r#2", head, "asked", "ask", 1)
-    db.append_review_event("o/r#2", head, "findings", "found", 2, {"text": "detail"})
+    add_review_event(db, "o/r#2", head, "asked", "ask", 1)
+    add_review_event(db, "o/r#2", head, "findings", "found", 2, {"text": "detail"})
     cache.offer(
         "pr-ref:v1:o/r:2",
         GitHubMetadata(dict(state="OPEN", headRefName="topic", headRefOid=head)),

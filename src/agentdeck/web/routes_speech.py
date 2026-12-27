@@ -597,15 +597,21 @@ async def wake(request: Request) -> JSONResponse:
 
 
 async def _wake_check(
-    request: Request | WebSocket, word: str, audio: bytes, window: bool = False
+    request: Request | WebSocket,
+    word: str,
+    audio: bytes,
+    window: bool = False,
+    threshold: float | None = None,
 ) -> tuple[dict, dict]:
     """The detector's answer for ``audio`` in ``/api/speech/wake``'s shape, its confirming
-    done, and what the confirming adds to the wake log's line."""
+    done, and what the confirming adds to the wake log's line. ``threshold`` is used only
+    for a word that is confirmed, in place of the configured one."""
     speech = get_config(request).speech
+    if threshold is None or word not in speech.wake_confirm:
+        threshold = speech.wake_thresholds.get(word, speech.wake_threshold)
     reply = await _forward(
         request,
-        f"/wake?threshold={speech.wake_thresholds.get(word, speech.wake_threshold)}"
-        + ("" if word == WAKE_WORDS[0] else f"&word={word}"),
+        f"/wake?threshold={threshold}" + ("" if word == WAKE_WORDS[0] else f"&word={word}"),
         socket=speech.wake_socket,
         content=audio,
         headers={"Content-Type": "audio/wav"},

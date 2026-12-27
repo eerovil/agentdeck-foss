@@ -11,31 +11,23 @@ One Poller Project is described by two authored files and one derived artifact:
   paths, no GitHub node ids — those are not portable policy.
 * **Host Overlay** — uncommitted, machine-local, TOML. Credentials, the worker account, and
   paths: a checkout per repo plus where durable state lives. Rides the Manifest's contract.
-* **Resolved binding** — engine-written JSON, never hand-authored: the GitHub node ids that
-  read-only discovery looked up at activation, frozen together with a fingerprint of what was
-  activated. Regenerating it is re-activation's job (#109), never a wake's. Nothing in it
-  records an extension's code: its authority is its Manifest ``hooks`` list (#2158).
 
-The split criterion is *authored vs derived vs secret*, so each fact has exactly one home.
+There is no third file. The settings merged into the deck's checkout are what the next pass
+runs on (#6096); a project whose settings live in its own repository has a fetched copy that
+``agentdeck-project update`` replaces.
 
-Three stages, matching #116's ``inspect`` / ``activate`` / ``cycle``:
+Two readings of the same files:
 
-1. ``inspect`` — parse, validate shapes, cross-reference the two files. No network, no
-   secrets, so the Builder's draft loop can run it as often as it likes.
-2. ``resolve`` — the offline check plus **read-only** discovery: look the board's node ids up
-   once, verify every repository is reachable, and freeze both into the binding with a
-   fingerprint of what was activated.
-3. ``load`` — the hot path. Parse the two files, cross-check them, read the frozen binding,
-   and verify the fingerprint. The fingerprint is what lets a wake skip revalidation: if it
-   still matches, the manifest is byte-identical to the one that was validated at activation.
-   Nothing is ever re-discovered per wake, and drift fails closed.
+1. ``inspect`` — parse, validate shapes, cross-reference the two files, and check each enabled
+   extension's settings. No network, no secrets, so it can run as often as anyone likes.
+2. ``load`` — what every pass does: parse and cross-check, or refuse with every problem.
 
 Two rules make the loader safe to build on:
 
 * **Collect all problems, then fail closed.** Validation never stops at the first mistake:
-  it returns every problem with a location and a fix, and nothing activates while the report
-  is non-empty. Two files that must agree with each other and with a board produce mistakes
-  in bunches, and a Builder conversation that surfaces them one wake at a time is useless.
+  it returns every problem with a location and a fix, and nothing runs while the report
+  is non-empty. Two files that must agree with each other produce mistakes in bunches, and a
+  Builder conversation that surfaces them one wake at a time is useless.
 * **One contract number, exact match, refuse and point.** The engine is pinned to a single
   contract; an older or newer file is refused with the migration to run, never interpreted.
   This is #116's "no historical compatibility matrix" applied to configuration.
@@ -47,22 +39,12 @@ this module's.
 
 from __future__ import annotations
 
-import fcntl
-import hashlib
-import json
-import os
 import re
-import shutil
-import tempfile
 import tomllib
-import uuid
-from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Protocol, runtime_checkable
 
 # The one contract this engine speaks. Bump only with a Builder migration that rewrites
 # every project's files before the new engine goes live (#116).
@@ -75,17 +57,9 @@ DEFAULT_OWNERSHIP_LABEL = "claude"
 DEFAULT_TERMINAL_RECHECK_S = 900
 DEFAULT_GRAPHQL_RESERVE = 200
 DEFAULT_CORE_RESERVE = 500
-# How long a timed wake may skip its live GitHub queries while the host proves the webhook
-# streams quiet (#1631). The ceiling on trust in webhooks, not a poll interval: any missing
-# proof — dead watcher, unread streams, no recorded full wake — restores full 30s polling.
-# Zero turns the skip off entirely.
-#
-# Raised from 300 to 900 (#2082). At 300 this knob, and nothing else, was what produced every
-# full wake on the host: seven instances × 12 forced wakes an hour, against a delivery-driven
-# rate of approximately zero, because the streams really are quiet almost all of the time. The
-# number is a statement about how long an at-most-once channel may be believed without a second
-# opinion, and 15 minutes is still far inside the window in which a dropped delivery matters —
-# anything a person is actually waiting on arrives by its own webhook wake within seconds.
+# How long a project may go between two passes that read GitHub (#1631). The engine reads at
+# least every ``cycle.GITHUB_READ_EVERY_S``, so only a lower value changes anything, and zero
+# reads on every pass. The name is from when webhook streams decided it (#6096).
 DEFAULT_WEBHOOK_SKIP_S = 900
 
 # Whether a repository lets a pull request description carry a GitHub closing keyword (#1734).
@@ -130,7 +104,7 @@ REQUIRED_ROLES = tuple(role for role in Role if role not in OPTIONAL_ROLES)
 # spell their column once the underscores become spaces — which is why a reader that only maps
 # column spellings looked correct for years. ``resolved`` is the one that does not: it is #1410's
 # "Done, with nothing to merge", and no board has a *Resolved* column. Read as a column name it
-# survives as the raw word, reaches a status write that no binding has an option for, and is
+# survives as the raw word, reaches a status write no board has an option for, and is
 # retried on every wake forever (#1939). The mapping is here rather than beside the worker-control
 # command because both the command that writes a marker and the adapter that reads one back have
 # to agree about it.
@@ -175,14 +149,6 @@ DEFAULT_WORKER_MAY_MERGE = WORKER_MERGE_ON_REQUEST
 # A project with no `[board]` table keeps each card's status in a `status:*` label on the issue
 # itself. The engine core never learns about this: it still speaks role strings in and out, and
 # only the GitHub adapter knows whether that role is a Project column or a label.
-#
-# The two sentinel ids stand where a Project's node ids would sit in the frozen binding. They are
-# there so the binding says which backend was approved without changing its *shape* — adding a
-# field would make every already-activated instance recompute a different derived digest and
-# refuse to run, which is the #251 failure. A project that switches backend gets a different
-# `project_id` and therefore has to be activated again, which is the drift we do want.
-BOARDLESS_PROJECT_ID = "boardless"
-BOARDLESS_STATUS_FIELD_ID = "status-labels"
 STATUS_LABEL_PREFIX = "status:"
 
 
@@ -534,7 +500,7 @@ def _contract(raw: dict, label: str, report: Report) -> int:
         report.add(
             f"{label}.contract",
             f"contract {value} is {direction} this engine's contract {CONTRACT}",
-            "run the Builder migration for this project before activating",
+            "run the Builder migration for this project first",
         )
     return value
 
@@ -620,8 +586,8 @@ def parse_manifest(raw: dict, report: Report) -> Manifest:
         report.add(
             "manifest.policy.webhook_skip_s",
             "must be a non-negative integer",
-            "set how many seconds a webhook-quiet wake may skip live GitHub queries, "
-            "or 0 to poll fully every wake",
+            "set how many seconds may pass between two passes that read GitHub, "
+            "or 0 to read on every pass",
         )
         webhook_skip_s = DEFAULT_WEBHOOK_SKIP_S
 
@@ -768,14 +734,15 @@ def _parse_extension_hooks(name: str, value: object, report: Report) -> tuple[st
 # standing in for the person who would have typed `/merge` (#2101), so it can only exist where
 # both halves of that sentence are switched on. Refused offline, the same cross-reference the
 # comment guide gets: a Manifest that says a project merges itself, on a project whose release
-# controls are off, is drift somebody has to find at activation rather than while wondering why
+# controls are off, is a mistake somebody has to find offline rather than while wondering why
 # nothing ships.
 AUTO_RELEASE = "auto_release"
 #: A ``[[repos]]`` switch the deck's router alone reads (#4326): pre-review-done there also
 #: refuses a head with no test run, or Python code changed with no test.
 CHECK_TESTS = "check_tests"
-#: ``[[repos]]`` keys the deck's light review alone reads (#4399): the guarded list's path
-#: (a non-empty string) and the review point's limit (a positive integer, beside it only).
+#: ``[[repos]]`` keys the runtime's job admission rule reads (#4399), to decide which test jobs
+#: a repository takes: the guarded list's path (a non-empty string) and its limit (a positive
+#: integer, beside it only).
 LIGHT_REVIEW = "light_review"
 LIGHT_REVIEW_LIMIT = "light_review_limit"
 #: A ``[[repos]]`` key the deck alone reads (#5068): the command a pull request there is tested
@@ -847,7 +814,7 @@ def _parse_comment_guide(raw: object, capabilities: dict, report: Report) -> str
     A line whose capability is switched off is **reported, not quietly dropped**. Silently
     omitting it would leave an operator reading their own configured wording on a board that
     never shows it, which is the same trade the placeholder-title list already refuses: a
-    complaint before activation beats half a config nobody checked.
+    complaint before its first pass beats half a config nobody checked.
     """
     if raw is None:
         return ""
@@ -1037,7 +1004,7 @@ def _parse_placeholder_titles(raw: object, report: Report) -> tuple[str, ...]:
 
     A malformed list is refused rather than filtered down to its usable entries: the setting
     decides which titles the engine rewrites on GitHub, and half of a list nobody checked is a
-    worse answer than an offline complaint the operator can read before activating.
+    worse answer than an offline complaint the operator can read first.
     """
     if isinstance(raw, str) or not isinstance(raw, (list, tuple)):
         if raw in ((), None):
@@ -1275,7 +1242,7 @@ def _parse_repos(raw: object, report: Report) -> tuple[Repo, ...]:
             workspace = ""
         # Fail closed on anything unrecognized (#1734): an unreadable policy becomes the
         # prohibiting one, so a typo can never be the reason a worker is told to write a
-        # closing keyword the repository bans. The Problem stops activation either way.
+        # closing keyword the repository bans. The Problem stops the project either way.
         closing = entry.get("closing_keywords", CLOSING_KEYWORDS_REQUIRED)
         if not isinstance(closing, str) or closing.strip() not in CLOSING_KEYWORD_POLICIES:
             report.add(
@@ -1305,7 +1272,7 @@ def _parse_repos(raw: object, report: Report) -> tuple[Repo, ...]:
             checks_required = False
         # Read by the deck's release alone (#4172): this repository merges on a passed review
         # and green tests while the project's other ones wait for a person's Merge. The engine
-        # keeps no field for it, so an activated instance's digest does not move; it only
+        # keeps no field for it; it only
         # refuses a value the deck could misread, or one on a repository with no pull requests.
         releases = entry.get(AUTO_RELEASE, False)
         if not isinstance(releases, bool) or (releases and not flags["holds_code"]):
@@ -1325,8 +1292,8 @@ def _parse_repos(raw: object, report: Report) -> tuple[Repo, ...]:
                 "set it only where a pull request's review should wait for a test run and a "
                 "changed test",
             )
-        # Read by the deck alone (#4399), as ``check_tests`` is: a pull request that stays
-        # outside the guarded list merges on its tests and bench verdict, with no reviewer.
+        # Read by the runtime's job admission rule (#4399): a repository that names the list
+        # may queue its test script as a job. Every pull request still gets a reviewer.
         light = entry.get(LIGHT_REVIEW)
         if light is not None and (
             not isinstance(light, str) or not light.strip() or not flags["holds_code"]
@@ -1710,8 +1677,8 @@ def cross_check(manifest: Manifest, overlay: Overlay, report: Report) -> None:
             checkout_roots[root] = repo_id
     for name, block in overlay.extensions.items():
         if EXTENSION_HOOKS_KEY in block:
-            # What an extension may do is the project's policy, approved with its Manifest; a
-            # host that could widen it would grant authority no apply ever saw (#2158).
+            # What an extension may do is the project's policy, reviewed with its Manifest; a
+            # host that could widen it would grant authority no review ever saw (#2158).
             report.add(
                 f"overlay.extensions.{name}.{EXTENSION_HOOKS_KEY}",
                 "a host cannot change which hooks an extension is allowed",
@@ -1777,11 +1744,11 @@ def inspect(
     *,
     extension_validators: dict | None = None,
 ) -> Draft:
-    """Stage 1 — the offline check: parse, validate shapes, cross-reference the two files.
+    """The offline check: parse, validate shapes, cross-reference the two files.
 
     No network and no credentials are needed, so the Builder's draft loop and a read-only
     ``inspect`` can both run it as often as they like. Every problem found is reported at
-    once; a non-empty report means nothing may activate.
+    once; a non-empty report means the project is not ready.
     """
     report = Report()
     manifest_raw = _read_toml(Path(manifest_path), "manifest", report)
@@ -1805,9 +1772,9 @@ def _verification_named(raw: object, report: Report) -> None:
 
     No silent default: a repository with no tests that fell back to ``agentdeck_job`` waited
     at "Verification not run" for a suite nothing would run, and nothing at onboarding asked.
-    Defaulting to review_only instead would loosen a release gate by omission. Checked here, on
-    the activation path only: a wake's ``load`` keeps reading an installed Manifest from before
-    this rule (as ``agentdeck_job``) until it is re-activated, so a deploy never stops one.
+    Defaulting to review_only instead would loosen a release gate by omission. Checked here,
+    offline, only: ``load`` keeps reading a Manifest from before this rule (as
+    ``agentdeck_job``), so a deploy never stops one.
     """
     if not isinstance(raw, list):
         return
@@ -1822,9 +1789,6 @@ def _verification_named(raw: object, report: Report) -> None:
             )
 
 
-# --- stage 2: resolve at activation ---
-
-
 class ConfigError(Exception):
     """The configuration cannot be used. Carries the report that says why."""
 
@@ -1833,167 +1797,12 @@ class ConfigError(Exception):
         self.report = report or Report()
 
 
-class DriftError(ConfigError):
-    """What is on disk is no longer what was activated, so the engine refuses to run."""
-
-
-@dataclass(frozen=True)
-class BoardSnapshot:
-    """What read-only discovery found on the board: ids, and the columns it actually has."""
-
-    project_id: str
-    status_field_id: str
-    status_options: dict[str, str] = field(default_factory=dict)  # display name -> option id
-
-
-def boardless_snapshot() -> BoardSnapshot:
-    """What discovery finds for a project with no board: every role, backed by its label (#1481).
-
-    Every role is present, so activation binds all of them — including the optional ones, whose
-    gating asks the binding rather than the Manifest. A boardless project therefore gets Ready
-    to merge and Human review pending for free, because no column has to be made first.
-    """
-    return BoardSnapshot(
-        project_id=BOARDLESS_PROJECT_ID,
-        status_field_id=BOARDLESS_STATUS_FIELD_ID,
-        status_options={role.value: status_label(role) for role in Role},
-    )
-
-
-class Reachability(Enum):
-    """What one repository lookup established (#707).
-
-    The failure side is three-way because the remedies are three different things. A missing
-    repository is a typo in the Manifest; a refused one needs a grant; a GitHub that could not
-    answer needs nothing at all — the shared quota refills and the next deploy tick passes.
-    Collapsing the last two is what sent an on-call reader hunting a permissions problem that
-    did not exist, because a rate-limited read and a real credential failure said the same thing.
-    """
-
-    REACHABLE = "reachable"
-    ABSENT = "absent"
-    DENIED = "denied"
-    UNAVAILABLE = "unavailable"
-
-
-@dataclass(frozen=True)
-class RepoCheck:
-    """One repository lookup: what it established, and the failure it established it from.
-
-    ``detail`` is the adapter's own words for the failure, kept short and carried into the
-    activation report. It is what turns "this is transient" from a claim into evidence.
-    """
-
-    reach: Reachability
-    detail: str = ""
-
-
-@runtime_checkable
-class Discovery(Protocol):
-    """The read-only lookups activation needs. Implemented by the host, never by the engine."""
-
-    def board(self, org: str, project_number: int) -> BoardSnapshot | None:
-        """The board's node ids and columns, or None when it could not be read."""
-
-    def repo_check(self, org: str, repo_id: str) -> RepoCheck:
-        """Whether a repository is there, absent, refused, or simply unanswerable right now."""
-
-
-@dataclass(frozen=True)
-class ResolvedBinding:
-    """The derived facts, frozen at activation. Never hand-authored, never guessed.
-
-    ``extension_pins`` is a fingerprint input only and grants nothing (#2196). The derived
-    fingerprint has always covered it, so it is read back exactly as published: an edited value
-    changes the digest. A new activation writes ``{}``, and ``load`` refuses any other value,
-    because only a pre-#2158 activation wrote pins.
-    """
-
-    project_id: str
-    status_field_id: str
-    status_option_ids: dict[str, str] = field(default_factory=dict)  # role value -> option id
-    extension_pins: object = field(default_factory=dict)  # as published; grants nothing
-    approval: dict = field(default_factory=dict)  # audit metadata; not an operational input
-    fingerprint: dict = field(default_factory=dict)
-
-    def option_id(self, role: Role) -> str:
-        return self.status_option_ids.get(role.value, "")
-
-    def as_json(self) -> dict:
-        return {
-            "project_id": self.project_id,
-            "status_field_id": self.status_field_id,
-            "status_option_ids": dict(self.status_option_ids),
-            "extension_pins": self.extension_pins,
-            "approval": dict(self.approval),
-            "fingerprint": dict(self.fingerprint),
-        }
-
-
-def _digest(value: object) -> str:
-    return hashlib.sha256(
-        json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
-
-
-def _file_digest(path: Path) -> str:
-    try:
-        return hashlib.sha256(path.read_bytes()).hexdigest()
-    except OSError:
-        return ""
-
-
-def derived_of(binding: ResolvedBinding) -> dict:
-    """The derived half of the fingerprint, from one recipe used by both sides.
-
-    Activation fingerprints this and every wake recomputes it from the published binding, so a
-    shape that differs between the two reports drift on an instance that never moved — the #251
-    failure, which is terminal because the remedy it prints produces the same refusal.
-    """
-    return {
-        "project_id": binding.project_id,
-        "status_field_id": binding.status_field_id,
-        "status_option_ids": dict(binding.status_option_ids),
-        # Empty since #2158; read back as published so an edit to it is drift like any other.
-        "extension_pins": binding.extension_pins,
-    }
-
-
-# What an activation approves. The engine's own code is deliberately absent (#2153): it deploys
-# with AgentDeck as ordinary software, so a code change alone must never invalidate a binding.
-FINGERPRINT_PARTS = ("contract", "manifest", "binding")
-
-
-def fingerprint_of(
-    manifest_path: Path,
-    binding: dict,
-    *,
-    contract: int,
-) -> dict:
-    """The fingerprint of one activation: what was authored and what was derived.
-
-    The Overlay is deliberately *not* fingerprinted: rotating a credential or fixing a path
-    on one host must not require re-activating the project. The cheap Manifest-Overlay
-    cross-check on every load is what keeps an edited Overlay honest instead.
-    """
-    parts = {
-        "contract": contract,
-        "manifest": _file_digest(manifest_path),
-        "binding": _digest(binding),
-    }
-    return {**parts, "digest": _digest(parts)}
-
-
 @dataclass(frozen=True)
 class PollerConfig:
-    """One immutable configuration value: the authored files plus the frozen binding."""
+    """One immutable configuration value: the two authored files, checked against each other."""
 
     manifest: Manifest
     overlay: Overlay
-    binding: ResolvedBinding
-
-    def option_id(self, role: Role) -> str:
-        return self.binding.option_id(role)
 
     def checkout(self, repo_id: str) -> str:
         return workspace_checkout(self.manifest, self.overlay, repo_id)
@@ -2086,437 +1895,24 @@ def artifact_evidence(manifest: Manifest, overlay: Overlay) -> tuple[str, str]:
     return f"{manifest.board.org}/{repo_id}", checkout
 
 
-def resolve(
-    manifest_path: str | Path,
-    overlay_path: str | Path,
-    discovery: Discovery,
-    *,
-    extension_validators: dict | None = None,
-) -> tuple[PollerConfig | None, Report]:
-    """Stage 2 — the offline check plus read-only discovery, frozen into a binding.
+def load(manifest_path: str | Path, overlay_path: str | Path) -> PollerConfig:
+    """What every pass reads: both files, parsed and checked against each other.
 
-    Runs once, at activation. A broken pair of files is never taken to GitHub: the offline
-    report is returned as-is. Discovery that cannot answer is a problem, not an assumption —
-    an unverifiable board or repository fails closed rather than activating on a guess.
+    There is no installed copy and nothing to approve (#6096): the settings merged into the
+    checkout are the settings. Raises ``ConfigError`` with every problem when they do not parse
+    or do not fit this host, and that project then files nothing until it is fixed.
     """
-    draft = inspect(manifest_path, overlay_path, extension_validators=extension_validators)
-    if not draft.ok:
-        return None, draft.report
-
-    report = draft.report
-    manifest = draft.manifest
-    if manifest.board.boardless:
-        # Nothing to discover: the status backend is the issue's own labels, and what they are
-        # spelled is settled by the engine rather than by anything live (#1481).
-        board = boardless_snapshot()
-    else:
-        board = discovery.board(manifest.board.org, manifest.board.project_number)
-    if board is None:
-        report.add(
-            "board",
-            f"project {manifest.board.project_number} of {manifest.board.org} could not be read",
-            "check the project number and that the credentials can read the board",
-        )
-        return None, report
-
-    by_display = {name.strip().lower(): option for name, option in board.status_options.items()}
-    option_ids: dict[str, str] = {}
-    for role in Role:
-        display = manifest.board.display_name(role)
-        option = by_display.get(display.strip().lower())
-        if option is None:
-            if role in OPTIONAL_ROLES:
-                continue  # an optional column; a board without it keeps the old destinations
-            report.add(
-                f"board.statuses.{role.value}",
-                f"the board has no column named {display!r} for the {role.value} role",
-                "add the column, or map the role to an existing one under [board.statuses]",
-            )
-            continue
-        option_ids[role.value] = option
-
-    for repo in manifest.repos:
-        check = discovery.repo_check(manifest.board.org, repo.id)
-        if check.reach is Reachability.REACHABLE:
-            continue
-        because = f" ({check.detail})" if check.detail else ""
-        if check.reach is Reachability.ABSENT:
-            # No detail: a 404 says only "Not Found", which the wording already says better.
-            report.add(
-                f"manifest.repos.{repo.id}",
-                f"{manifest.board.org}/{repo.id} does not exist or is not visible",
-                "fix the repository id, or remove the entry",
-            )
-        elif check.reach is Reachability.DENIED:
-            report.add(
-                f"manifest.repos.{repo.id}",
-                f"could not be checked with these credentials{because}",
-                "grant access to the repository, then activate again",
-            )
-        else:
-            # Unavailable, and anything a later reach could add: nothing to grant and nothing to
-            # edit, or the next reader repeats the hunt this wording exists to end. The escape
-            # hatch is the detail, because "transient" is an inference and the detail is a fact.
-            report.add(
-                f"manifest.repos.{repo.id}",
-                f"GitHub could not answer right now{because}",
-                "treat as transient: wait and activate again, and read the detail if it repeats",
-            )
-
-    if not report.ok:
-        return None, report
-
-    binding = ResolvedBinding(
-        project_id=board.project_id,
-        status_field_id=board.status_field_id,
-        status_option_ids=option_ids,
-    )
-    binding = replace(
-        binding,
-        fingerprint=fingerprint_of(
-            Path(manifest_path), derived_of(binding), contract=manifest.contract
-        ),
-    )
-    return PollerConfig(manifest=manifest, overlay=draft.overlay, binding=binding), report
-
-
-@contextmanager
-def config_lock(binding_path: str | Path, *, exclusive: bool) -> Iterator[None]:
-    """Hold the instance's Manifest, binding and audit as one unit (#2157).
-
-    An apply replaces them under the exclusive lock and every load reads under the shared one,
-    so a wake never pairs a new Manifest with the old binding and refuses it as drift.
-
-    The two sides fail differently on purpose. An **exclusive** caller is an apply, and its
-    atomicity rests on this lock, so a lock that cannot be opened or taken raises ``OSError``
-    and nothing is replaced. A **shared** caller is a reader: where it cannot lock (a
-    read-only instance directory) it proceeds unlocked, because every file is still replaced
-    atomically and a torn pair still fails closed as drift.
-    """
-    target = Path(binding_path)
-    handle = None
-    try:
-        handle = open(target.with_name(target.name + ".lock"), "a")  # noqa: SIM115
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
-    except OSError:
-        if handle is not None:
-            handle.close()
-            handle = None
-        if exclusive:
-            raise
-    try:
-        yield
-    finally:
-        if handle is not None:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-            handle.close()
-
-
-class ManifestChanged(ConfigError):
-    """The candidate Manifest is no longer the bytes its binding was resolved from."""
-
-
-# The apply's one crash-atomic unit (#2157). Every apply writes a complete, immutable
-# generation directory, then switches one `current` link to it with a single rename. The fixed
-# paths every reader opens (`poller.toml`, the binding, `activation.json`) are links through
-# `current`, so a process that dies at any point leaves either the old set or the new set
-# selected, never a mix, and nothing needs rolling back.
-GENERATIONS = "generations"
-CURRENT = "current"
-_GENERATION_FILES = {
-    "manifest": "poller.toml",
-    "binding": "binding.json",
-    "audit": "activation.json",
-}
-# The generation `current` names plus the one before it, so a reader that could not take the
-# shared lock is never left holding a path that was just deleted.
-KEEP_GENERATIONS = 2
-
-
-def publish(
-    binding_path: str | Path,
-    binding: ResolvedBinding,
-    *,
-    manifest_path: str | Path,
-    candidate_path: str | Path,
-    audit_path: str | Path | None = None,
-    audit_for: Callable[[bytes | None], bytes] | None = None,
-) -> None:
-    """Commit one apply: the Manifest, the binding resolved from it, and its audit (#2157).
-
-    Under the instance's exclusive config lock the candidate is read once and checked against
-    the binding's ``manifest`` fingerprint part — also when it *is* the installed file — and a
-    candidate edited after it was resolved is refused with ``ManifestChanged``. ``audit_for``
-    is handed the current audit bytes (``None`` when there is none) and returns the new ones.
-    The three are written into a new generation and selected by one atomic switch of
-    ``current``; until that rename nothing a reader opens has changed. An instance still
-    holding plain files from before generations is refused (``ConfigError``) with nothing written.
-    """
-    target = Path(binding_path)
-    base = target.parent
-    base.mkdir(parents=True, exist_ok=True)
-    live = {"manifest": Path(manifest_path), "binding": target}
-    if audit_path is not None and audit_for is not None:
-        live["audit"] = Path(audit_path)
-    binding_bytes = (json.dumps(binding.as_json(), indent=2, sort_keys=True) + "\n").encode()
-    with config_lock(target, exclusive=True):
-        _refuse_plain_files(base, live)
-        data = Path(candidate_path).read_bytes()
-        if hashlib.sha256(data).hexdigest() != (binding.fingerprint or {}).get("manifest"):
-            report = Report()
-            report.add(
-                "manifest",
-                f"{candidate_path} changed after it was resolved",
-                "apply again so the binding is resolved from the Manifest as it is now",
-            )
-            raise ManifestChanged("the Manifest changed during this apply", report)
-        contents = {"manifest": data, "binding": binding_bytes}
-        if "audit" in live:
-            contents["audit"] = audit_for(_read_bytes(live["audit"]))
-        _switch_current(base, _write_generation(base, contents))
-        _link_through_current(base, live)
-        _prune_generations(base)
-
-
-def _refuse_plain_files(base: Path, live: dict[str, Path]) -> None:
-    """Refuse an instance whose live paths are not links through ``current``.
-
-    Every installed instance was moved onto generations by its first apply after #2157, and
-    that conversion is gone (#2196). Publishing past a plain file would leave readers on the old
-    file while ``current`` named the new set, so it stops here, before anything is written. The
-    one plain file allowed is the Manifest of an instance that was never applied: with no
-    binding there is no wake reading it, so the apply may replace it with a link.
-    """
-    never_applied = not (live["binding"].exists() or live["binding"].is_symlink())
-    plain = [
-        str(path)
-        for role, path in live.items()
-        if (path.exists() or path.is_symlink())
-        and not _links_through_current(base, role, path)
-        and not (role == "manifest" and never_applied)
-    ]
-    if plain:
-        report = Report()
-        report.add(
-            "binding",
-            "is not on the generations layout: " + ", ".join(plain),
-            "restore this instance's files as links through current before applying",
-        )
-        raise ConfigError("the instance predates the generations layout", report)
-
-
-def _link_through_current(base: Path, live: dict[str, Path]) -> None:
-    """Make each fixed path a link through ``current``: new ones, and a never-applied Manifest."""
-    for role, path in live.items():
-        if _links_through_current(base, role, path):
-            continue
-        path.parent.mkdir(parents=True, exist_ok=True)
-        link = path.with_name(f".{path.name}.{uuid.uuid4().hex}.link")
-        link.symlink_to(os.path.relpath(base / CURRENT / _GENERATION_FILES[role], path.parent))
-        try:
-            os.replace(link, path)
-        except BaseException:
-            link.unlink(missing_ok=True)
-            raise
-
-
-def _links_through_current(base: Path, role: str, path: Path) -> bool:
-    if not path.is_symlink():
-        return False
-    expected = os.path.relpath(base / CURRENT / _GENERATION_FILES[role], path.parent)
-    return os.readlink(path) == expected
-
-
-def _write_generation(base: Path, contents: dict[str, bytes | None]) -> str:
-    """Write a complete generation under a temporary name, then give it its final one."""
-    root = base / GENERATIONS
-    root.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=".staging-", dir=root))
-    try:
-        for role, data in contents.items():
-            if data is None:
-                continue  # a file the instance does not have yet stays absent
-            path = staging / _GENERATION_FILES[role]
-            with open(path, "wb") as handle:
-                handle.write(data)
-                handle.flush()
-                os.fsync(handle.fileno())
-            path.chmod(0o644)
-        staging.chmod(0o755)
-        name = f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')}-{uuid.uuid4().hex[:8]}"
-        staging.rename(root / name)
-    except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
-    _fsync_dir(root)
-    return name
-
-
-def _switch_current(base: Path, name: str) -> None:
-    """The commit: one rename replaces ``current``, so it names the old generation or the new."""
-    link = base / f".{CURRENT}.{uuid.uuid4().hex}.link"
-    link.symlink_to(f"{GENERATIONS}/{name}")
-    try:
-        os.replace(link, base / CURRENT)
-    except BaseException:
-        link.unlink(missing_ok=True)
-        raise
-    _fsync_dir(base)
-
-
-def _prune_generations(base: Path) -> None:
-    """Drop generations nothing selects any more. Best effort: the commit already landed."""
-    root = base / GENERATIONS
-    try:
-        selected = os.readlink(base / CURRENT).rsplit("/", 1)[-1]
-        entries = sorted(root.iterdir(), key=lambda path: path.name)
-        final = [path for path in entries if not path.name.startswith(".")]
-        keep = {selected} | {path.name for path in final[-KEEP_GENERATIONS:]}
-        for path in entries:
-            if path.name not in keep:
-                shutil.rmtree(path, ignore_errors=True)
-    except OSError:
-        pass
-
-
-def _fsync_dir(path: Path) -> None:
-    try:
-        fd = os.open(path, os.O_RDONLY)
-    except OSError:
-        return
-    try:
-        os.fsync(fd)
-    except OSError:
-        pass
-    finally:
-        os.close(fd)
-
-
-def _read_bytes(path: Path) -> bytes | None:
-    try:
-        return path.read_bytes()
-    except FileNotFoundError:
-        return None
-
-
-def write_binding(path: str | Path, binding: ResolvedBinding) -> None:
-    """Publish the resolved binding. Engine-written JSON; never hand-edited."""
-    # Through the link, when there is one: an applied instance's binding lives in its current
-    # generation (#2157), and replacing the link with a plain file would detach it from the
-    # Manifest it was published with.
-    target = Path(path).resolve() if Path(path).is_symlink() else Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    # A private temporary name, so two writers of the same binding never rename each other's file.
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
-    tmp = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w") as handle:
-            handle.write(json.dumps(binding.as_json(), indent=2, sort_keys=True) + "\n")
-        tmp.chmod(0o644)  # what the file always had; mkstemp's 0600 is for the name, not the data
-        tmp.replace(target)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
-
-
-def binding_from_json(raw: object) -> ResolvedBinding | None:
-    """Rehydrate a binding from its published JSON shape, or None when it is not one.
-
-    One parser for the file a wake reads and for the copy an activation record keeps, so a
-    rollback restores exactly what the wake would have loaded rather than a second opinion
-    about the same bytes.
-    """
-    if not isinstance(raw, dict):
-        return None
-    options = raw.get("status_option_ids")
-    pins = raw.get("extension_pins", {})
-    approval = raw.get("approval")
-    fingerprint = raw.get("fingerprint")
-    return ResolvedBinding(
-        project_id=str(raw.get("project_id") or ""),
-        status_field_id=str(raw.get("status_field_id") or ""),
-        status_option_ids=dict(options) if isinstance(options, dict) else {},
-        extension_pins=dict(pins) if isinstance(pins, dict) else pins,
-        approval=dict(approval) if isinstance(approval, dict) else {},
-        fingerprint=dict(fingerprint) if isinstance(fingerprint, dict) else {},
-    )
-
-
-def read_binding(path: str | Path) -> ResolvedBinding | None:
-    """Read a published binding, or None when it is absent or unreadable."""
-    try:
-        raw = json.loads(Path(path).read_text())
-    except (OSError, ValueError):
-        return None
-    return binding_from_json(raw)
-
-
-# --- stage 3: the per-cycle load ---
-
-
-def load(
-    manifest_path: str | Path,
-    overlay_path: str | Path,
-    binding_path: str | Path,
-) -> PollerConfig:
-    """Stage 3 — the hot path: read what was activated and prove it has not moved.
-
-    Raises ``ConfigError`` when the files or the binding cannot be used, and ``DriftError``
-    when what is on disk no longer matches the activation. Nothing is re-discovered: a wake
-    must be cheap, and only re-activation (#109) may resolve the board again. A binding from
-    before #2153, which also fingerprinted the engine build, is drift like any other change.
-    """
-    with config_lock(binding_path, exclusive=False):
-        return _load(manifest_path, overlay_path, binding_path)
-
-
-def _load(
-    manifest_path: str | Path,
-    overlay_path: str | Path,
-    binding_path: str | Path,
-) -> PollerConfig:
     report = Report()
     manifest_raw = _read_toml(Path(manifest_path), "manifest", report)
     overlay_raw = _read_toml(Path(overlay_path), "overlay", report)
     if manifest_raw is None or overlay_raw is None:
         raise ConfigError("configuration files could not be read", report)
-
     manifest = parse_manifest(manifest_raw, report)
     overlay = parse_overlay(overlay_raw, report)
-    # The Overlay is not fingerprinted, so this cheap cross-check is what keeps a hand-edited
-    # host file from quietly breaking an invariant the activation had verified.
     cross_check(manifest, overlay, report)
     if not report.ok:
-        raise ConfigError("configuration is no longer valid", report)
-
-    binding = read_binding(binding_path)
-    if binding is None:
-        report.add(
-            "binding",
-            f"{binding_path} is missing or unreadable",
-            "activate this project so the engine can resolve its board",
-        )
-        raise ConfigError("the resolved binding is unavailable", report)
-
-    current = fingerprint_of(Path(manifest_path), derived_of(binding), contract=manifest.contract)
-    stored = binding.fingerprint or {}
-    if current.get("digest") != stored.get("digest"):
-        changed = [part for part in FINGERPRINT_PARTS if current.get(part) != stored.get(part)]
-        report.add(
-            "binding.fingerprint",
-            "does not match what was activated (" + ", ".join(changed or ["unknown"]) + " changed)",
-            "re-activate this project so its binding is resolved again",
-        )
-        raise DriftError("configuration drifted from the activation", report)
-    if binding.extension_pins != {}:
-        report.add(
-            "binding.extension_pins",
-            "was written by an activation from before #2158, and pins no longer grant hooks",
-            "state each extension's hooks in the Manifest and re-activate this project",
-        )
-        raise DriftError("the binding predates Manifest hook lists", report)
-
-    return PollerConfig(manifest=manifest, overlay=overlay, binding=binding)
+        raise ConfigError("configuration is not valid", report)
+    return PollerConfig(manifest=manifest, overlay=overlay)
 
 
 def _command_words(value: object) -> tuple[str, ...]:

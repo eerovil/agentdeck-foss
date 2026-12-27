@@ -36,6 +36,8 @@ class AndroidBuild:
     version_code: int
     built_at: str
     commit: str
+    # This build tells the page its version code (#6184); one that tells none is older.
+    tells_version: bool = False
 
     @property
     def download_name(self) -> str:
@@ -84,6 +86,7 @@ def latest_build(folder: Path | None = None) -> AndroidBuild | None:
         version_code=code,
         built_at=str(data.get("built_at") or ""),
         commit=str(data.get("commit") or ""),
+        tells_version=data.get("tells_version") is True,
     )
 
 

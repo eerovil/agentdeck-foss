@@ -18,7 +18,8 @@ checkout it is pointed at. Exits non-zero when ``runtime.py`` is missing or a
 file does not parse; the deploy then assumes the runtime moved.
 
 ``--services`` lists the services process's files instead (#4016): the Work router and the
-merge release, which the deploy restarts after the web when one of them moved.
+merge release, which the deploy restarts after the web when one of them moved. The projects'
+settings files are among them, as the process reads their labels when it starts (#4794).
 
 Usage: runtime_paths.py [--services] [REPO]   (defaults to this script's repository)
 """
@@ -136,6 +137,9 @@ def main(argv: list[str]) -> int:
     roots, fixed = (SERVICES_ROOTS, SERVICES_FIXED) if services else (ROOTS, FIXED)
     try:
         paths = runtime_paths(repo.resolve(), roots, fixed)
+        if services:
+            manifests = sorted(repo.glob("poller/manifests/*/poller.toml"))
+            paths += [str(path.relative_to(repo)) for path in manifests]
     except (OSError, SyntaxError, ValueError) as exc:
         print(f"runtime_paths: {exc}", file=sys.stderr)
         return 1

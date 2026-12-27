@@ -26,6 +26,7 @@ from ..voice_talk import Conversation, History, HistoryFailed, Reply, SpeechFail
 from .deps import get_config, get_db, get_state, require_access, resolve_current_leg
 from .routes_speech import (
     DETECTOR_OPEN_TIMEOUT_S,
+    NEAR_MISS,
     WAKE_SPOKEN,
     WAKE_WORDS,
     _background,
@@ -47,6 +48,10 @@ log = logging.getLogger(__name__)
 router = APIRouter(dependencies=[Depends(require_access)])
 
 LANGUAGE = "fi"
+# The kitchen's "Alexa" needs only this from the detector, as speech recognition must hear
+# the name too: a clear call scored 0.59, under the 0.9 of a word trusted on its score
+# (#6365). Of 34 kept sounds from 0.5 up, two were then heard as it.
+FAMILY_WAKE = 0.5
 STORE_DIR = Path("~/.local/share/agentdeck/voice-talk")
 LISTEN_UPGRADE = "agentdeck-listen-stream"
 MAX_RECORD_BYTES = 32_000  # a second of sound, under the speech service's own limit
@@ -58,6 +63,27 @@ FACTS_TIMEOUT_S = 60.0
 _talks: dict[str, Conversation] = {}
 #: Message posts that got no answer in time, left running.
 _posts: set[asyncio.Task] = set()
+
+
+def awake() -> bool:
+    """Whether somebody talks with the deck now, so that a new web process waits for a pause
+    before it takes over (#6103). A resting conversation comes back without a sound."""
+    return any(talk.emit is not None and not talk.resting for talk in _talks.values())
+
+
+def _log_return(log_file: Path, conversation: Conversation, why: str, away_ms: str) -> None:
+    """A line came back: why the page lost the one before, kept where the journal's few days
+    do not end it (#6103). ``why`` is the socket's close code: 1012 is this deck restarting,
+    1006 the network."""
+    line = {
+        "at": time.time(),
+        "id": conversation.id,
+        "why": why[:20] or "page load",
+        "away_ms": int(away_ms) if away_ms.isdecimal() else None,
+        "resting": conversation.resting,
+    }
+    with contextlib.suppress(OSError), log_file.open("a", encoding="utf-8") as out:
+        out.write(json.dumps(line) + "\n")
 
 
 class SpeechEar:
@@ -146,15 +172,22 @@ class DeckPorts:
         """Whether "Hey Jarvis" is in a phrase, and whether speech goes on after it, as voice
         mode finds it on this host."""
         ws, speech = self.websocket, get_config(self.websocket).speech
+        family = bool(self.family_current)
         word, started = ("alexa" if self.family_current else WAKE_WORDS[0]), time.monotonic()
         try:
             if speech.wake == "detector" and speech.wake_socket:
-                result, confirm = await _wake_check(ws, word, wav)
-                phrase = uuid.uuid4().hex
-                _background(
-                    _posts,
-                    _log_wake(ws, phrase, "detector", word, wav, started, result, confirm),
+                # The family's is anyone's voice, so no words are heard with the owner
+                # check here: ``window`` confirms the name alone.
+                result, confirm = await _wake_check(
+                    ws, word, wav, window=family, threshold=FAMILY_WAKE if family else None
                 )
+                # Checked twice a second while they speak: only a near one is logged.
+                if not family or result["score"] > NEAR_MISS:
+                    phrase = uuid.uuid4().hex
+                    _background(
+                        _posts,
+                        _log_wake(ws, phrase, "detector", word, wav, started, result, confirm),
+                    )
                 return result["woken"], result["speech_after"]
             path = f"/transcribe?only={LANGUAGE}"
             reply = await _forward(ws, path, content=wav, headers={"Content-Type": "audio/wav"})
@@ -316,6 +349,11 @@ class DeckPorts:
         }
         _background(_posts, asyncio.to_thread(voice_helper._save, self.key, kept))
 
+    def note(self, what: str) -> None:
+        """How the listening went, in the voice log: see ``voice_log.html``."""
+        row = {"what": what, "at": time.time() * 1000, "source": "conversation"}
+        _background(_posts, voice_helper.pressed(self.key, [row]))
+
     def dropped(self, request_id: str, words: str, why: str) -> None:
         _background(_posts, voice_helper.dropped(self.key, request_id, words, why))
 
@@ -416,19 +454,21 @@ async def _conversation(
 async def talk(websocket: WebSocket) -> None:
     """A live voice conversation with the deck chat ``?session=`` (#5767).
 
-    ``?resume=`` the id of the conversation the page had, ``?mic=`` its microphone. The page
+    ``?resume=`` the id of the conversation the page had, ``?lost=`` why it lost the line
+    before and ``?away=`` for how many ms, ``?mic=`` its microphone. The page
     sends 16 kHz 16-bit mono sound as binary messages, and as text ``{"type": "played",
     "n"}`` when it played line ``n`` to its end, ``"failed"`` when it could not,
     ``"interrupts"`` with ``on`` for whether speech stops the reading, ``"mic_off"`` when it
     closes its microphone or changes it for another, ``"listen"`` when they tapped to talk
-    while it rests, and ``"end"``.
+    while it rests, ``"press"`` for a headset press, ``"kept_back"`` with the ``level`` and
+    ``line`` (the limit) of the loudest sound it did not send while it rested, and ``"end"``.
 
     It gets ``started`` (``id`` to resume with), ``listening`` (sound is heard from now on),
     ``say`` (``n``, ``text``, ``wav`` in base64), ``stop`` (drop every line not played),
     ``hearing``, ``you``, ``sent``, ``cancelled``, ``status``, ``resting`` (it answers
     nothing before "Hey Jarvis" or a tap; the page may then send only what is louder than the
     room) and ``awake``, both with ``beep``, and last ``ended`` (``reason``) or ``fallback``
-    (change to voice mode)."""
+    (it was given up: ask for a new one; the family's page changes to voice mode)."""
     if not _same_origin_socket(websocket):
         await websocket.close(code=1008)
         return
@@ -453,6 +493,10 @@ async def serve_talk(
     if conversation is None:
         await _last_word(websocket, "ended", "taken")
         return
+    query = websocket.query_params
+    if query.get("resume"):
+        log_file = conversation.store.path.with_name("lost-lines.jsonl")
+        _log_return(log_file, conversation, query.get("lost", ""), query.get("away", ""))
     outbox: asyncio.Queue[dict] = asyncio.Queue()
     emit = outbox.put_nowait
     conversation.attach(emit)
@@ -498,6 +542,10 @@ async def _from_page(websocket: WebSocket, conversation: Conversation, emit, wri
                 conversation.microphone_off()
             elif kind == "listen":
                 conversation.listen()
+            elif kind == "press":
+                conversation.press()
+            elif kind == "kept_back":
+                conversation.kept_back(float(told["level"]), float(told["line"]))
             elif kind == "end":
                 await conversation.close("stopped")
         except (ValueError, KeyError, TypeError, AttributeError):

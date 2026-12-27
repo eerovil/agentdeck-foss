@@ -22,56 +22,6 @@ def _write(path, lines):
     path.write_text("".join(json.dumps(x) + "\n" for x in lines))
 
 
-def test_trailing_question():
-    tq = transcripts.trailing_question
-    # Picks the question sentence even when a statement follows.
-    assert tq("Sounds good. Should I push both commits? Let me know.") == (
-        "Should I push both commits?")
-    # Last question wins when there are several.
-    assert tq("Do you want A? Or would B be better?") == "Or would B be better?"
-    # Newlines are flattened.
-    assert tq("Here is the plan.\n\nWant me to proceed with it?") == (
-        "Want me to proceed with it?")
-    # A bulleted / colon block (no full stops) must not swallow the whole thing
-    # into one giant "sentence" — the trailing line is the question.
-    recap = "Recap of what shipped:\n- kanban titles\n- colour stripes\n\nWhat's next?"
-    assert tq(recap) == "What's next?"
-    # No question → None.
-    assert tq("All done, pushed to master.") is None
-    assert tq("") is None
-    assert tq(None) is None
-    # Guards: a URL query or a ternary must not register as a question.
-    assert tq("Fetching /static/app.css?v=abc now.") is None
-    assert tq("The value is a ? b : c in that branch.") is None
-    # A markdown-wrapped question (bold/italic/quoted) still registers — the
-    # trailing "**", "_", or quote is peeled before judging and off the result.
-    assert tq("My question still stands: **how can I help?**") == (
-        "My question still stands: **how can I help?")
-    assert tq("So, _what should we do next?_") == "So, _what should we do next?"
-    assert tq('Confirm: "is this the final answer?"') == 'Confirm: "is this the final answer?'
-    # Wrappers must not turn a non-question into one, nor rescue a short fragment.
-    assert tq("All shipped and verified.**") is None
-    assert tq("ok?**") is None
-    # A markdown table cell is documentation the agent wrote about its own work,
-    # not a question for you — the sentence split cuts the row after the cell's
-    # "?", which used to leave a "question" on a finished chat (#352).
-    table = (
-        "The markdown enhancer listened to two signals:\n\n"
-        "| Signal | Fires on client-side open? |\n"
-        "| --- | --- |\n"
-        "| `window` `load` | no — the document never navigates |\n\n"
-        "Full suite: 1531 passed."
-    )
-    assert tq(table) is None
-    # A row that omits the leading pipe is still a row. A piped fragment is read
-    # strictly: missing one odd question only drops back to the session's own
-    # attention report, while a false one hijacks every card that follows.
-    assert tq("Signal | Fires on client-side open? | no") is None
-    assert tq("Checked with `rg question | wc -l`? nothing.") is None
-    # A real question after a table still registers.
-    assert tq(table + "\n\nShould I merge this now?") == "Should I merge this now?"
-
-
 def test_recent_conversation_reads_bounded_tail_and_filters_tools(tmp_path):
     path = tmp_path / "chat.jsonl"
     lines = [
@@ -161,7 +111,7 @@ def test_ask_user_question_multiple_joined(tmp_path):
     )
     _write(p, [two])
     ev = transcripts.read_events(p).events[-1]
-    assert ev.question == "Which database should we use? And which cache?"
+    assert ev.question == "Which database should we use?\n\nAnd which cache?"
 
 
 def test_answered_question_clears_pending(tmp_path):
@@ -1764,6 +1714,37 @@ def test_askuserquestion_answer_renders_as_user_reply():
     assert _askuserquestion_answer("random tool output") is None
 
 
+def test_an_answer_is_read_from_its_record_not_from_the_sentence(tmp_path):
+    """A quote mark in the question cut the sentence in the wrong place (#6121)."""
+    import json
+
+    from agentdeck.providers.claude_code.transcripts import read_events
+
+    def answered(name, prefix, *asked):
+        said = ", ".join(f'"{q}"="{a}"' for q, _header, a in asked)
+        line = {
+            "type": "user",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": prefix + said + "."}
+            ]},
+            "toolUseResult": {
+                "questions": [{"question": q, "header": h, "options": []} for q, h, _a in asked],
+                "answers": {q: a for q, _h, a in asked},
+            },
+        }
+        path = tmp_path / f"{name}.jsonl"
+        path.write_text(json.dumps(line) + "\n")
+        [event] = read_events(path).events
+        assert event.role == "user" and event.text is None
+        return event.answer
+
+    one = ('Press "Merge" now?\n\nIt says "ready".', "Merge", "Go ahead")
+    two = ("Which colour?", "Colour", "Blue, or \"teal\"")
+    for prefix in ("Your questions have been answered: ", "The user answered: "):
+        assert answered("one", prefix, one) == "Go ahead"
+        assert answered("two", prefix, one, two) == 'Merge: Go ahead\nColour: Blue, or "teal"'
+
+
 def test_answer_event_parsed_from_transcript(tmp_path):
     from agentdeck.providers.claude_code.transcripts import read_events
 
@@ -2160,6 +2141,31 @@ def test_task_ledger_holds_a_backgrounded_command_until_its_notification_lands(t
     ledger = transcripts.task_ledger(p)
     assert ledger.collected == frozenset({"bwait1"})
     assert ledger.outstanding == frozenset()
+
+
+def test_running_commands_names_a_launch_and_drops_one_that_has_ended(tmp_path):
+    """#6137: a command is described by its own Bash call; one whose notification is queued
+    has ended, though its chat has not read that yet."""
+    p = tmp_path / "t.jsonl"
+    call = {
+        "type": "assistant",
+        "message": {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "toolu_01", "name": "Bash",
+                 "input": {"command": "make all", "description": "Build the docs"}}
+            ],
+        },
+    }
+    launch = {**_background_launch("b1"), "timestamp": "2026-12-22T10:00:00Z"}
+    _write(p, [USER, call, launch])
+    (running,) = transcripts.running_commands(p)
+    assert (running.description, running.command) == ("Build the docs", "make all")
+    assert running.started_at.isoformat() == "2026-12-22T10:00:00+00:00"
+
+    ended = {"type": "queue-operation", "operation": "enqueue", "content": _notification("b1")}
+    _write(p, [USER, call, launch, ended])
+    assert transcripts.running_commands(p) == ()
 
 
 def test_task_ledger_reads_the_structured_id_not_the_prose(tmp_path):
